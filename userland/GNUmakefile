@@ -19,7 +19,7 @@ $(GLIBC_STAMP): $(GLIBC_TOOLCHAIN_STAMP)
 	$(MAKE) -C $(ROOT_DIR) setup-rootfs
 
 .PHONY: all gpu-diagnostics
-all: avory-login.elf avory-installer.elf axon.elf hello_glibc.elf booter.elf reboot.elf shutdown.elf kilo.elf ls.elf lspci.elf lsblk.elf readelf.elf pong.elf raycast.elf asplay.elf dns_lookup.elf kria.elf drm_identify.elf
+all: admenu.elf avory-login.elf avory-installer.elf axon.elf hello_glibc.elf booter.elf reboot.elf shutdown.elf kilo.elf ls.elf lspci.elf lsblk.elf readelf.elf pong.elf raycast.elf asplay.elf dns_lookup.elf kria.elf drm_identify.elf
 
 # Pinned UnixBench components plus native RAM/startup/metadata workloads.
 BENCH_SRC := benchmarks/unixbench
@@ -50,6 +50,13 @@ bench_vfs.elf: $(BENCH_SRC)/fstime.c benchmarks/metrics.c $(GLIBC_STAMP) GNUmake
 avory-login.elf: avory-login.c $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \
 		avory-login.c -lcrypt -o avory-login.elf
+
+admenu.elf: admenu.c
+	@if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then \
+		x86_64-linux-musl-gcc -O2 -Wall -Wextra -Werror -static admenu.c -o admenu.elf; \
+	else \
+		$(GLIBC_CC) $(GLIBC_USER_CFLAGS) -static admenu.c -o admenu.elf; \
+	fi
 
 INSTALLER_SRCS := installer/main.c installer/tui.c installer/disks.c installer/install.c installer/packages.c
 INSTALLER_HDRS := installer/installer.h installer/tui.h installer/disks.h installer/install.h installer/packages.h

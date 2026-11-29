@@ -1226,9 +1226,19 @@ uint32_t vfs_read(vfs_node_t *node, uint64_t offset, uint32_t size,
     uint64_t pc_limit = backing->io64->size(backing) > UINT32_MAX
                             ? 0xFFFFF000ULL
                             : (uint64_t)UINT32_MAX + 1ULL;
-    if ((backing->flags & FS_PAGE_CACHE) && offset < pc_limit &&
-        size <= pc_limit - offset)
-      return vfs_cache_read(backing, (uint32_t)offset, size, buffer);
+    if ((backing->flags & FS_PAGE_CACHE) && offset < pc_limit) {
+      if (size <= pc_limit - offset)
+        return vfs_cache_read(backing, (uint32_t)offset, size, buffer);
+      uint32_t head = (uint32_t)(pc_limit - offset);
+      uint32_t got = vfs_cache_read(backing, (uint32_t)offset, head, buffer);
+      if (got < head)
+        return got;
+      uint32_t tail = backing->io64->read(backing, pc_limit, size - head,
+                                          buffer + head);
+      if ((int32_t)tail < 0)
+        return got;
+      return got + tail;
+    }
     return backing->io64->read(backing, offset, size, buffer);
   }
 
@@ -1379,9 +1389,6 @@ void vfs_close(vfs_node_t *node) {
   if (!node || node == (vfs_node_t *)-1)
     return;
 
-  bool is_pipe = (node->flags & FS_TYPE_MASK) == FS_PIPE;
-  void *wq = node->wait_queue;
-
   if (vfs_node_unref(node)) {
     if (!vfs_node_claim_reclaim(node))
       return;
@@ -1421,14 +1428,6 @@ void vfs_close(vfs_node_t *node) {
       vfs_node_reclaim_done(node, false);
     }
     return;
-  }
-
-  // For pipes, wake blocked readers/writers AFTER decrementing refcount,
-  // so they re-check and detect EOF (refcount <= 1).
-  // Only do this when refcount > 0 (node is still alive).
-  if (is_pipe && wq) {
-    extern void wait_queue_wake_all(void *wq);
-    wait_queue_wake_all(wq);
   }
 }
 
@@ -1845,16 +1844,21 @@ int vfs_rename_cross(vfs_node_t *old_parent, char *old_name,
   return -18; // EXDEV
 }
 
+static bool vfs_is_devnode(const vfs_node_t *node) {
+  if (!node) return false;
+  uint32_t ftype = node->flags & FS_TYPE_MASK;
+  return ftype == FS_CHARDEV || ftype == FS_BLOCKDEV;
+}
+
 int vfs_chmod(vfs_node_t *node, uint16_t permission) {
-  extern int exfat_chmod_impl(vfs_node_t *node, uint16_t permission);
-  if (node && vfs_backing_node(node) &&
-      vfs_backing_node(node)->chmod == exfat_chmod_impl) {
-    return node->chmod ? node->chmod(node, permission) : -1;
-  }
   if (vfs_mount_readonly(node))
     return -30;
   if (node && node->chmod) {
     return node->chmod(node, permission);
+  }
+  if (vfs_is_devnode(node)) {
+    node->mask = permission & 07777;
+    return 0;
   }
   return -1;
 }
@@ -1864,6 +1868,11 @@ int vfs_chown(vfs_node_t *node, uint32_t uid, uint32_t gid) {
     return -30;
   if (node && node->chown) {
     return node->chown(node, uid, gid);
+  }
+  if (vfs_is_devnode(node)) {
+    if (uid != UINT32_MAX) node->uid = uid;
+    if (gid != UINT32_MAX) node->gid = gid;
+    return 0;
   }
   return -1;
 }

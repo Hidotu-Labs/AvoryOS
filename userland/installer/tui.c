@@ -435,17 +435,17 @@ void tui_draw_button(int y, int x, const char *label, bool active, bool danger) 
 }
 
 void tui_modal_message(const char *title, const char *line1, const char *line2, bool is_error) {
-    int w = 68;
+    int w = 58;
     if (w > g_term_cols - 4) w = g_term_cols - 4;
-    int h = 10;
+    int h = (line2 && line2[0]) ? 8 : 7;
     int x = (g_term_cols - w) / 2;
     int y = (g_term_rows - h) / 2;
 
     while (1) {
         tui_draw_box(y, x, h, w, title, is_error ? C_ERR : C_ACCENT, C_PANEL);
-        if (line1) tui_put_str_n(y + 3, x + 3, w - 6, is_error ? C_ERR : C_TEXT, C_PANEL, 1, line1);
-        if (line2) tui_put_str_n(y + 5, x + 3, w - 6, C_MUTED, C_PANEL, 0, line2);
-        tui_draw_button(y + h - 3, x + (w - 8) / 2, "OK", true, is_error);
+        if (line1) tui_put_str_n(y + 2, x + 3, w - 6, is_error ? C_ERR : C_TEXT, C_PANEL, 1, line1);
+        if (line2 && line2[0]) tui_put_str_n(y + 3, x + 3, w - 6, C_MUTED, C_PANEL, 0, line2);
+        tui_draw_button(y + h - 2, x + (w - 8) / 2, "OK", true, is_error);
         tui_flush();
 
         int k = tui_read_key();
@@ -454,20 +454,20 @@ void tui_modal_message(const char *title, const char *line1, const char *line2, 
 }
 
 bool tui_modal_confirm(const char *title, const char *line1, const char *line2, bool danger) {
-    int w = 68;
+    int w = 60;
     if (w > g_term_cols - 4) w = g_term_cols - 4;
-    int h = 11;
+    int h = (line2 && line2[0]) ? 8 : 7;
     int x = (g_term_cols - w) / 2;
     int y = (g_term_rows - h) / 2;
     int sel = 0; /* 0 = Cancel, 1 = Confirm */
 
     while (1) {
         tui_draw_box(y, x, h, w, title, danger ? C_ERR : C_ACCENT, C_PANEL);
-        if (line1) tui_put_str_n(y + 3, x + 3, w - 6, danger ? C_WARN : C_TEXT, C_PANEL, 1, line1);
-        if (line2) tui_put_str_n(y + 5, x + 3, w - 6, C_MUTED, C_PANEL, 0, line2);
+        if (line1) tui_put_str_n(y + 2, x + 3, w - 6, danger ? C_WARN : C_TEXT, C_PANEL, 1, line1);
+        if (line2 && line2[0]) tui_put_str_n(y + 3, x + 3, w - 6, C_MUTED, C_PANEL, 0, line2);
 
-        tui_draw_button(y + h - 3, x + w / 2 - 15, "Cancel", sel == 0, false);
-        tui_draw_button(y + h - 3, x + w / 2 + 2, danger ? "Confirm Wipe" : "Confirm", sel == 1, danger);
+        tui_draw_button(y + h - 2, x + w / 2 - 14, "Cancel", sel == 0, false);
+        tui_draw_button(y + h - 2, x + w / 2 + 1, danger ? "Confirm Wipe" : "Confirm", sel == 1, danger);
         tui_flush();
 
         int k = tui_read_key();
@@ -485,17 +485,17 @@ bool tui_prompt_text(const char *title, const char *label, char *buf, size_t buf
     snprintf(tmp, sizeof(tmp), "%s", buf);
     size_t len = strlen(tmp);
 
-    int w = 64;
+    int w = 56;
     if (w > g_term_cols - 4) w = g_term_cols - 4;
-    int h = 11;
+    int h = 8;
     int x = (g_term_cols - w) / 2;
     int y = (g_term_rows - h) / 2;
 
     while (1) {
         tui_draw_box(y, x, h, w, title, C_ACCENT, C_PANEL);
-        tui_put_str_n(y + 3, x + 3, w - 6, C_TEXT, C_PANEL, 0, label);
-        tui_draw_input(y + 5, x + 3, w - 6, tmp, true, mask);
-        tui_put_str_n(y + 8, x + 3, w - 6, C_MUTED, C_PANEL, 0, "Enter: Save   Esc: Cancel");
+        tui_put_str_n(y + 2, x + 3, w - 6, C_TEXT, C_PANEL, 0, label);
+        tui_draw_input(y + 3, x + 3, w - 6, tmp, true, mask);
+        tui_put_str_n(y + h - 2, x + 3, w - 6, C_MUTED, C_PANEL, 0, "Enter: Save   Esc: Cancel");
         tui_flush();
 
         int k = tui_read_key();

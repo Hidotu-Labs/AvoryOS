@@ -961,6 +961,41 @@ static int fs_try_native_link(vfs_node_t *parent, const char *name,
     return rc;
 }
 
+static int fs_link_or_copy(vfs_node_t *parent, const char *name,
+                           vfs_node_t *src) {
+    int nrc = fs_try_native_link(parent, name, src);
+    if (nrc != 1)
+        return nrc;
+
+    // Fallback: create the destination entry with the source's mode and owner,
+    // then copy its contents. Without vfs_chown(), tmpfs/ramfs leave the new
+    // node owned by root (uid=0, gid=0), which breaks non-root callers such as
+    // iceauth linking 0600 ICEauthority files under /tmp/runtime-$UID.
+    if (vfs_create(parent, (char *)name, src->mask & 0777) != 0)
+        return -1;
+
+    vfs_node_t *dst = vfs_finddir(parent, (char *)name);
+    if (dst) {
+        vfs_chown(dst, src->uid, src->gid);
+        if (src->mask & 07000)
+            vfs_chmod(dst, src->mask & 07777);
+        if (src->length > 0) {
+            uint8_t buf[512];
+            uint32_t offset = 0;
+            while (offset < src->length) {
+                uint32_t chunk = src->length - offset;
+                if (chunk > sizeof(buf)) chunk = sizeof(buf);
+                uint32_t rd = vfs_read(src, offset, chunk, buf);
+                if (rd == 0) break;
+                vfs_write(dst, offset, rd, buf);
+                offset += rd;
+            }
+        }
+        vfs_close(dst);
+    }
+    return 0;
+}
+
 static uint64_t sys_link(uint64_t oldpath_ptr, uint64_t newpath_ptr,
                           uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a2; (void)a3; (void)a4; (void)a5;
@@ -1021,37 +1056,10 @@ static uint64_t sys_link(uint64_t oldpath_ptr, uint64_t newpath_ptr,
         vfs_close(src);
         return (uint64_t)-17;
     }
-    {
-        int nrc = fs_try_native_link(parent, file_name, src);
-        if (nrc != 1) {
-            vfs_close(parent);
-            vfs_close(src);
-            return (uint64_t)(int64_t)nrc;
-        }
-    }
-    if (vfs_create(parent, file_name, src->mask & 0777) != 0) {
-        vfs_close(parent);
-        vfs_close(src);
-        return (uint64_t)-1;
-    }
-
-    vfs_node_t *dst = vfs_finddir(parent, file_name);
-    if (dst && src->length > 0) {
-        uint8_t buf[512];
-        uint32_t offset = 0;
-        while (offset < src->length) {
-            uint32_t chunk = src->length - offset;
-            if (chunk > sizeof(buf)) chunk = sizeof(buf);
-            uint32_t rd = vfs_read(src, offset, chunk, buf);
-            if (rd == 0) break;
-            vfs_write(dst, offset, rd, buf);
-            offset += rd;
-        }
-    }
-    if (dst) vfs_close(dst);
+    int rc = fs_link_or_copy(parent, file_name, src);
     vfs_close(parent);
     vfs_close(src);
-    return 0;
+    return (uint64_t)(int64_t)rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -1200,39 +1208,10 @@ static uint64_t sys_linkat(uint64_t olddirfd, uint64_t oldpath_ptr,
         return (uint64_t)-17; // EEXIST
     }
 
-    {
-        int nrc = fs_try_native_link(new_parent, file_name, src);
-        if (nrc != 1) {
-            if (src_owned) vfs_close(src);
-            if (new_parent_owned) vfs_close(new_parent);
-            return (uint64_t)(int64_t)nrc;
-        }
-    }
-
-    // ---- Fallback: create the destination entry and copy data --------------
-    if (vfs_create(new_parent, file_name, src->mask & 0777) != 0) {
-        if (src_owned) vfs_close(src);
-        if (new_parent_owned) vfs_close(new_parent);
-        return (uint64_t)-1;
-    }
-
-    vfs_node_t *dst = vfs_finddir(new_parent, file_name);
-    if (dst && src->length > 0) {
-        uint8_t buf[512];
-        uint32_t offset = 0;
-        while (offset < src->length) {
-            uint32_t chunk = src->length - offset;
-            if (chunk > sizeof(buf)) chunk = sizeof(buf);
-            uint32_t rd = vfs_read(src, offset, chunk, buf);
-            if (rd == 0) break;
-            vfs_write(dst, offset, rd, buf);
-            offset += rd;
-        }
-    }
-    if (dst) vfs_close(dst);
+    int rc = fs_link_or_copy(new_parent, file_name, src);
     if (src_owned) vfs_close(src);
     if (new_parent_owned) vfs_close(new_parent);
-    return 0;
+    return (uint64_t)(int64_t)rc;
 }
 
 // ---------------------------------------------------------------------------

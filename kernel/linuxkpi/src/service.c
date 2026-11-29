@@ -15,6 +15,9 @@ void kpi_service_init(struct kpi_service *svc, const char *name,
   svc->task = NULL;
   svc->gen = 0;
   spin_lock_init(&svc->lock);
+  /* Pre-spawn the daemon in boot process context so later kicks from hard
+   * IRQs (mod_timer, irq_work_queue, call_rcu) never invoke kthread_create(). */
+  kpi_service_kick(svc, false);
 }
 
 void kpi_service_kick(struct kpi_service *svc, bool bump) {
@@ -45,15 +48,12 @@ void kpi_service_kick(struct kpi_service *svc, bool bump) {
 }
 
 bool kpi_service_retire(struct kpi_service *svc, unsigned int seen_gen) {
-  bool retire;
-  unsigned long flags;
-
-  spin_lock_irqsave(&svc->lock, flags);
-  retire = kpi_service_gen(svc) == seen_gen;
-  if (retire)
-    svc->task = NULL;
-  spin_unlock_irqrestore(&svc->lock, flags);
-  return retire;
+  /* Keep core LinuxKPI service threads (ktimers, irq_work, rcu_kpi) parked
+   * in wait_event instead of retiring on idle, so hard IRQs never have to call
+   * kthread_create() with svc->lock held and IRQs disabled. */
+  (void)svc;
+  (void)seen_gen;
+  return false;
 }
 
 void kpi_service_forget(struct kpi_service *svc) {

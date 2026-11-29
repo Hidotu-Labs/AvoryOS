@@ -24,6 +24,37 @@ struct pollfd {
   short revents;
 };
 
+/* Look up an fd safely across shared CLONE_FILES tables. Single-threaded
+ * tables skip files->lock and vfs_node_ref(); shared tables pin the node. */
+static inline vfs_node_t *poll_get_fd_node(struct thread *t, int fd,
+                                           bool *pinned_out) {
+  *pinned_out = false;
+  if (!t || !t->files || fd < 0 || fd >= MAX_FDS)
+    return NULL;
+
+  if (__atomic_load_n(&t->files->ref_count, __ATOMIC_ACQUIRE) > 1) {
+    vfs_node_t *node = NULL;
+    spinlock_acquire(&t->files->lock);
+    if ((uint64_t)fd < t->files->capacity) {
+      vfs_node_t *cand = t->files->fds[fd];
+      if (fd_is_valid_node(cand)) {
+        vfs_node_ref(cand);
+        node = cand;
+        *pinned_out = true;
+      }
+    }
+    spinlock_release(&t->files->lock);
+    return node;
+  }
+
+  if ((uint64_t)fd < t->files->capacity) {
+    vfs_node_t *cand = t->files->fds[fd];
+    if (fd_is_valid_node(cand))
+      return cand;
+  }
+  return NULL;
+}
+
 /* Check all fds for readiness, return count of ready fds. */
 static int poll_check_fds(struct pollfd *fds, uint64_t nfds, struct thread *t) {
   int ready = 0;
@@ -32,12 +63,16 @@ static int poll_check_fds(struct pollfd *fds, uint64_t nfds, struct thread *t) {
     fds[i].revents = 0;
     if (fd < 0)
       continue;
-    if (!FD_IN_RANGE(t, fd) || !fd_is_valid_node(t->fds[fd])) {
+    bool pinned = false;
+    vfs_node_t *node = poll_get_fd_node(t, fd, &pinned);
+    if (!node) {
       fds[i].revents = POLLNVAL;
       ready++;
       continue;
     }
-    int ret = vfs_poll(t->fds[fd], fds[i].events);
+    int ret = vfs_poll(node, fds[i].events);
+    if (pinned)
+      vfs_close(node);
     /* poll handlers may describe every currently ready direction. Only
      * ERR/HUP/NVAL bypass the caller's interest mask. */
     if (ret > 0)
@@ -101,21 +136,31 @@ static uint64_t do_poll(struct pollfd *fds, uint64_t nfds,
 
   wait_queue_entry_t wq_stack[64];
   wait_queue_t *wq_ptrs_stack[64];
+  vfs_node_t *wq_nodes_stack[64];
+  bool wq_pinned_stack[64];
   wait_queue_entry_t *wq_entries = wq_stack;
   wait_queue_t **wq_ptrs = wq_ptrs_stack;
+  vfs_node_t **wq_nodes = wq_nodes_stack;
+  bool *wq_pinned = wq_pinned_stack;
   size_t max_wq = 64;
 
   if (nfds > 64) {
     size_t alloc_count = (nfds > MAX_FDS) ? MAX_FDS : (size_t)nfds;
     wait_queue_entry_t *dyn_entries = kmalloc(alloc_count * sizeof(wait_queue_entry_t));
     wait_queue_t **dyn_ptrs = kmalloc(alloc_count * sizeof(wait_queue_t *));
-    if (dyn_entries && dyn_ptrs) {
+    vfs_node_t **dyn_nodes = kmalloc(alloc_count * sizeof(vfs_node_t *));
+    bool *dyn_pinned = kmalloc(alloc_count * sizeof(bool));
+    if (dyn_entries && dyn_ptrs && dyn_nodes && dyn_pinned) {
       wq_entries = dyn_entries;
       wq_ptrs = dyn_ptrs;
+      wq_nodes = dyn_nodes;
+      wq_pinned = dyn_pinned;
       max_wq = alloc_count;
     } else {
       if (dyn_entries) kfree(dyn_entries);
       if (dyn_ptrs) kfree(dyn_ptrs);
+      if (dyn_nodes) kfree(dyn_nodes);
+      if (dyn_pinned) kfree(dyn_pinned);
     }
   }
 
@@ -129,43 +174,54 @@ static uint64_t do_poll(struct pollfd *fds, uint64_t nfds,
       break;
 
     size_t wq_count = 0;
-    size_t valid_fds = 0;
-    /* A timer must not park us before the wake entries and fallback deadline
-     * exist. Producers may still race registration; the readiness recheck
-     * below catches events that arrived before their entry was linked. */
+    for (uint64_t i = 0; i < nfds && wq_count < max_wq; i++) {
+      int fd = fds[i].fd;
+      if (fd < 0)
+        continue;
+      bool pinned = false;
+      vfs_node_t *node = poll_get_fd_node(t, fd, &pinned);
+      if (!node)
+        continue;
+      if (node->wait_queue) {
+        wq_nodes[wq_count] = node;
+        wq_pinned[wq_count] = pinned;
+        wq_ptrs[wq_count] = (wait_queue_t *)node->wait_queue;
+        wq_entries[wq_count].thread = t;
+        wq_entries[wq_count].next = NULL;
+        wq_entries[wq_count].wq = NULL;
+        wq_entries[wq_count].thread_next = NULL;
+        wq_entries[wq_count].thread_prev = NULL;
+        wq_count++;
+      } else if (pinned) {
+        vfs_close(node);
+      }
+    }
+
+    /* Keep IRQs masked across THREAD_BLOCKED, wait-queue registration, and
+     * the post-registration readiness check so a timer tick cannot preempt
+     * the thread while THREAD_BLOCKED is already set. */
     hal_irq_state_t irq_flags = hal_irq_save();
     uint64_t safety_at = lapic_timer_get_ticks() + POLL_SAFETY_NET_MS;
     t->wakeup_ticks = deadline < safety_at ? deadline : safety_at;
     t->state = THREAD_BLOCKED;
-    for (uint64_t i = 0; i < nfds; i++) {
-      int fd = fds[i].fd;
-      if (FD_IN_RANGE(t, fd) && fd_is_valid_node(t->fds[fd])) {
-        valid_fds++;
-        if (wq_count < max_wq && t->fds[fd]->wait_queue) {
-          wait_queue_t *wq = (wait_queue_t *)t->fds[fd]->wait_queue;
-          wq_entries[wq_count].thread = t;
-          wq_entries[wq_count].next = NULL;
-          wq_entries[wq_count].wq = NULL;
-          wq_entries[wq_count].thread_next = NULL;
-          wq_entries[wq_count].thread_prev = NULL;
-          wq_ptrs[wq_count] = wq;
-          wait_queue_add(wq, &wq_entries[wq_count]);
-          wq_count++;
-        }
-      }
+    for (size_t i = 0; i < wq_count; i++) {
+      wait_queue_add(wq_ptrs[i], &wq_entries[i]);
     }
-
-    hal_irq_restore(irq_flags);
 
     ready = poll_check_fds(fds, nfds, t);
     if (ready > 0) {
       t->state = THREAD_RUNNING;
       t->wakeup_ticks = 0;
+      hal_irq_restore(irq_flags);
       for (size_t i = 0; i < wq_count; i++) {
         wait_queue_remove(wq_ptrs[i], &wq_entries[i]);
+        if (wq_pinned[i])
+          vfs_close(wq_nodes[i]);
       }
       break;
     }
+
+    hal_irq_restore(irq_flags);
 
     sched_yield();
 
@@ -174,6 +230,8 @@ static uint64_t do_poll(struct pollfd *fds, uint64_t nfds,
 
     for (size_t i = 0; i < wq_count; i++) {
       wait_queue_remove(wq_ptrs[i], &wq_entries[i]);
+      if (wq_pinned[i])
+        vfs_close(wq_nodes[i]);
     }
 
     if (thread_has_pending_signal(t)) {
@@ -187,6 +245,8 @@ static uint64_t do_poll(struct pollfd *fds, uint64_t nfds,
   if (wq_entries != wq_stack) {
     kfree(wq_entries);
     kfree(wq_ptrs);
+    kfree(wq_nodes);
+    kfree(wq_pinned);
   }
 
   return (uint64_t)ready;
@@ -269,7 +329,6 @@ static uint64_t sys_ppoll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ptr,
     t->last_poll_nsec = nanoseconds;
     t->last_poll_nfds = nfds;
   }
-  uint64_t old_mask = t ? t->signal_mask : 0;
   bool swapped = false;
   if (sigmask) {
     if (sigsetsize != 8)
@@ -280,13 +339,17 @@ static uint64_t sys_ppoll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ptr,
       return (uint64_t)-14;
     new_mask &= ~((1ULL << (9 - 1)) | (1ULL << (19 - 1)));
     if (t) {
+      t->saved_signal_mask = t->signal_mask;
+      t->has_saved_signal_mask = true;
       t->signal_mask = new_mask;
       swapped = true;
     }
   }
   uint64_t ret = sys_poll(fds_ptr, nfds, timeout_ms, 0, 0, 0);
-  if (swapped)
-    t->signal_mask = old_mask;
+  if (swapped && (int64_t)ret != -4) {
+    t->signal_mask = t->saved_signal_mask;
+    t->has_saved_signal_mask = false;
+  }
   return ret;
 }
 
@@ -399,7 +462,6 @@ static uint64_t sys_pselect6(uint64_t nfds, uint64_t readfds, uint64_t writefds,
     if (sec<0 || ns<0 || ns>=1000000000) return (uint64_t)-22;
     timeout_ms = sec > INT64_MAX/1000 ? INT64_MAX : (uint64_t)sec*1000+(ns+999999)/1000000;
   }
-  uint64_t old_mask=t ? t->signal_mask : 0;
   bool swapped=false;
   if (sigmask) {
     uint64_t maskptr, len;
@@ -416,12 +478,20 @@ static uint64_t sys_pselect6(uint64_t nfds, uint64_t readfds, uint64_t writefds,
       uint64_t mask;
       if (len!=8) return (uint64_t)-22;
       if (copy_from_user(&mask, (void *)maskptr, 8)) return (uint64_t)-14;
-      if (t) { t->signal_mask=mask & ~((1ULL<<8)|(1ULL<<18)); swapped=true; }
+      if (t) {
+        t->saved_signal_mask = t->signal_mask;
+        t->has_saved_signal_mask = true;
+        t->signal_mask = mask & ~((1ULL<<8)|(1ULL<<18));
+        swapped = true;
+      }
     }
   }
   uint64_t ret=do_pselect6(nfds, readfds ? (uint64_t)sets[0] : 0,
       writefds ? (uint64_t)sets[1] : 0, exceptfds ? (uint64_t)sets[2] : 0, timeout_ms);
-  if (swapped) t->signal_mask=old_mask;
+  if (swapped && (int64_t)ret != -4) {
+    t->signal_mask = t->saved_signal_mask;
+    t->has_saved_signal_mask = false;
+  }
   if ((int64_t)ret>=0)
     for (int i=0; i<3; i++)
       if (ptrs[i] && copy_to_user((void *)ptrs[i], sets[i], bytes)) return (uint64_t)-14;

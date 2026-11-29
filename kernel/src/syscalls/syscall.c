@@ -742,6 +742,10 @@ void syscall_dispatcher(struct syscall_regs *regs) {
       signal_finish_syscall(regs, syscall_num, syscall_return_ip);
       if (t) t->restore_callee_regs = 1;
     }
+    if (t && __builtin_expect(t->has_saved_signal_mask, 0)) {
+      t->signal_mask = t->saved_signal_mask;
+      t->has_saved_signal_mask = false;
+    }
     if (t)
       __atomic_store_n(&t->in_syscall, false, __ATOMIC_RELAXED);
     if (t && __builtin_expect(syscall_num == SYS_RT_SIGRETURN, 0)) {
@@ -826,6 +830,10 @@ finish_filtered:
     signal_finish_syscall(regs, syscall_num == SYS_RT_SIGRETURN ? UINT64_MAX : syscall_num,
                            syscall_return_ip);
     if (t) t->restore_callee_regs = 1;
+  }
+  if (t && __builtin_expect(t->has_saved_signal_mask, 0)) {
+    t->signal_mask = t->saved_signal_mask;
+    t->has_saved_signal_mask = false;
   }
   if (t)
     __atomic_store_n(&t->in_syscall, false, __ATOMIC_RELAXED);

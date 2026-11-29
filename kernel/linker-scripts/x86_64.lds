@@ -1,17 +1,24 @@
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(kmain)
 
+KERNEL_VIRT_BASE  = 0xffffffff80000000;
+KERNEL_PHYS_BASE  = 0x200000;
+KERNEL_VMA_OFFSET = KERNEL_VIRT_BASE - KERNEL_PHYS_BASE;
+
 PHDRS {
-    requests PT_LOAD;
-    text     PT_LOAD;
-    rodata   PT_LOAD;
-    data     PT_LOAD;
+    requests PT_LOAD FLAGS(6); /* PF_R | PF_W */
+    text     PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    rodata   PT_LOAD FLAGS(4); /* PF_R */
+    data     PT_LOAD FLAGS(6); /* PF_R | PF_W */
 }
 
 SECTIONS {
-    . = 0xffffffff80000000;
+    . = KERNEL_VIRT_BASE;
+    __kernel_start = .;
 
-    .limine_requests : {
+    .limine_requests : AT(ADDR(.limine_requests) - KERNEL_VMA_OFFSET) {
+        . = ALIGN(8);
+        KEEP(*(.multiboot))
         KEEP(*(.limine_requests_start))
         KEEP(*(.limine_requests))
         KEEP(*(.limine_requests_end))
@@ -19,7 +26,8 @@ SECTIONS {
 
     . = ALIGN(0x1000);
 
-    .text : {
+    .text : AT(ADDR(.text) - KERNEL_VMA_OFFSET) {
+        KEEP(*(.multiboot.text))
         __kernel_text_start = .;
         *(.text .text.*)
         __kernel_text_end = .;
@@ -27,7 +35,7 @@ SECTIONS {
 
     . = ALIGN(0x1000);
 
-    .rodata : {
+    .rodata : AT(ADDR(.rodata) - KERNEL_VMA_OFFSET) {
         *(.rodata .rodata.*)
         . = ALIGN(8);
         __start___ex_table = .;
@@ -39,13 +47,13 @@ SECTIONS {
      * parser in linuxkpi/src/params.c walks these when applying the boot
      * command line.  KEEP is mandatory: --gc-sections would discard the
      * entries (and their referenced variables/functions) otherwise. */
-    .kpi_params : ALIGN(8) {
+    .kpi_params : AT(ADDR(.kpi_params) - KERNEL_VMA_OFFSET) ALIGN(8) {
         __kpi_param_start = .;
         KEEP(*(.kpi_params))
         __kpi_param_end = .;
     } :rodata
 
-    .kpi_setups : ALIGN(8) {
+    .kpi_setups : AT(ADDR(.kpi_setups) - KERNEL_VMA_OFFSET) ALIGN(8) {
         __kpi_setup_start = .;
         KEEP(*(.kpi_setups))
         __kpi_setup_end = .;
@@ -59,7 +67,7 @@ SECTIONS {
      * in link order; the per-level symbols mirror what Linux's do_initcalls()
      * expects if we ever import it.  KEEP is mandatory: --gc-sections would
      * otherwise discard the sections and their referenced functions. */
-    .initcall : ALIGN(16) {
+    .initcall : AT(ADDR(.initcall) - KERNEL_VMA_OFFSET) ALIGN(16) {
         __initcall_start = .;
         __initcall0_start = .;
         KEEP(*(.initcall0.init))
@@ -88,13 +96,13 @@ SECTIONS {
         __initcall_end = .;
     } :data
 
-    .bug_table : ALIGN(8) {
+    .bug_table : AT(ADDR(.bug_table) - KERNEL_VMA_OFFSET) ALIGN(8) {
         __start___bug_table = .;
         KEEP(*(__bug_table))
         __stop___bug_table = .;
     } :data
 
-    .data : {
+    .data : AT(ADDR(.data) - KERNEL_VMA_OFFSET) {
         . = ALIGN(0x1000);
         __kpi_percpu_start = .;
         KEEP(*(.kpi_percpu .data..percpu .data..percpu.*))
@@ -103,7 +111,7 @@ SECTIONS {
         *(.data .data.*)
     } :data
 
-    .bss : {
+    .bss : AT(ADDR(.bss) - KERNEL_VMA_OFFSET) {
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(0x1000);
@@ -111,6 +119,19 @@ SECTIONS {
         /* Native MAX_CPUS=64: CPU zero uses the initialized template. */
         . += (__kpi_percpu_end - __kpi_percpu_start) * 63;
     } :data
+
+    . = ALIGN(0x1000);
+    __kernel_end = .;
+
+    __mb2_entry_bios32_phys = mb2_entry_bios32 - KERNEL_VMA_OFFSET;
+    __mb2_entry_efi64_phys  = mb2_entry_efi64  - KERNEL_VMA_OFFSET;
+    __mb2_stub_vma_offset   = mb2_stub_base    - KERNEL_VIRT_BASE;
+    __mb2_pml4_off          = mb2_pml4         - KERNEL_VIRT_BASE;
+    __mb2_hhdm_pdpt_off     = mb2_hhdm_pdpt    - KERNEL_VIRT_BASE;
+    __mb2_hhdm_pd_off       = mb2_hhdm_pd      - KERNEL_VIRT_BASE;
+    __mb2_kern_pdpt_off     = mb2_kern_pdpt    - KERNEL_VIRT_BASE;
+    __mb2_kern_pd_off       = mb2_kern_pd      - KERNEL_VIRT_BASE;
+    __mb2_gdt64_off         = mb2_gdt64        - KERNEL_VIRT_BASE;
 
     /DISCARD/ : {
         *(.eh_frame*)

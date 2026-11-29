@@ -70,6 +70,19 @@ static void pf_restore_irqs_after_wait(bool were_enabled) {
     hal_irq_disable();
 }
 
+/* CoW breaks replace the physical frame backing `virt` and then return to
+ * userspace (and drop the old frame's refcount). Because #PF runs with IF=0,
+ * calling tlb_shootdown_page() directly would defer the remote IPI in
+ * do_shootdown(), letting sibling CPUs read stale old/zero-page data after
+ * the faulting thread writes the new frame and releases a user lock. Open
+ * IRQs via pf_enable_irqs_for_wait() (outside mm->lock and vmm_lock) so the
+ * shootdown completes synchronously before returning or freeing old_phys. */
+static void pf_tlb_shootdown_page_sync(uint64_t virt) {
+  bool irq_state = pf_enable_irqs_for_wait();
+  tlb_shootdown_page(virt);
+  pf_restore_irqs_after_wait(irq_state);
+}
+
 static uint64_t dp_build_flags(uint64_t prot) {
   if (prot == PROT_NONE)
     return 0;
@@ -708,7 +721,10 @@ retry_cow:
         // Stale TLB: Another thread in this process already broke CoW on this
         // huge page.
         WALK_UNLOCK();
-        tlb_shootdown_page(virt);
+        /* Permission upgrade only (RO -> RW on the same frame): only the
+         * local TLB needs to drop the read-only entry; any other CPU hitting
+         * a spurious #PF on a stale RO TLB entry will invalidate locally. */
+        __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
         return 0;
       }
 
@@ -754,7 +770,10 @@ retry_cow:
         pml4[(virt >> 39) & 511] |= (PAGE_FLAG_RW | PAGE_FLAG_USER);
         pdpt[(virt >> 30) & 511] |= (PAGE_FLAG_RW | PAGE_FLAG_USER);
         WALK_UNLOCK();
-        tlb_shootdown_page(virt);
+        /* Permission upgrade only (RO -> RW on the same frame): only the
+         * local TLB needs to drop the read-only entry; any other CPU hitting
+         * a spurious #PF on a stale RO TLB entry will invalidate locally. */
+        __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
         return 0;
       }
 
@@ -769,7 +788,7 @@ retry_cow:
         pml4[(virt >> 39) & 511] |= (PAGE_FLAG_RW | PAGE_FLAG_USER);
         pdpt[(virt >> 30) & 511] |= (PAGE_FLAG_RW | PAGE_FLAG_USER);
         WALK_UNLOCK();
-        tlb_shootdown_page(virt);
+        pf_tlb_shootdown_page_sync(virt);
         for (size_t p = 0; p < 512; p++)
           pmm_decref((void *)(old_huge + p * PAGE_SIZE));
         return 0;
@@ -865,7 +884,7 @@ retry_cow:
         pdpt[(virt >> 30) & 511] |= (PAGE_FLAG_RW | PAGE_FLAG_USER);
         pd[(virt >> 21) & 511] |= (PAGE_FLAG_RW | PAGE_FLAG_USER);
         WALK_UNLOCK();
-        tlb_shootdown_page(virt);
+        pf_tlb_shootdown_page_sync(virt);
         return 0; // zero page CoW broken with fresh zeroed page
       }
 
@@ -902,16 +921,15 @@ retry_cow:
 #undef WALK_OOM
 
     if (cow_broken) {
-      /* Flushing and releasing the old frame happen outside both locks on
-       * purpose.  A shootdown IPIs every CPU and waits for them, which must
-       * never be done while holding a lock that other CPUs are waiting for -
-       * the initiator would be waiting for CPUs that are waiting for it.
-       * Dropping the frame only after the flush keeps the window closed: until
-       * every CPU has thrown away its stale writable translation, the frame
-       * cannot be handed to anybody else. */
-      tlb_shootdown_page(virt);
-      if (cow_old_phys)
+      if (cow_old_phys) {
+        /* Frame replaced (old_phys -> new_phys): shoot down synchronously
+         * across CPUs before returning or releasing old_phys. */
+        pf_tlb_shootdown_page_sync(virt);
         pmm_decref((void *)cow_old_phys);
+      } else {
+        /* Sole-owner RO -> RW upgrade on the same frame: no remote shootdown. */
+        __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+      }
       return 0; // fault handled
     }
 
@@ -1136,6 +1154,10 @@ retry_cow:
       if (!same_mapping)
         return PF_REJECT("driver mapping disappeared while the fault was in "
                          "flight (racing munmap)", cr2, 0);
+      if (!user_mode &&
+          vmm_virt_to_phys((uint64_t *)target_cr3, cr2 & ~0xFFFULL) == 0)
+        return PF_REJECT("driver fault returned without mapping PTE in kernel mode",
+                         cr2, 0);
       return 0;
     }
     vma_linux_put(vma_linux);

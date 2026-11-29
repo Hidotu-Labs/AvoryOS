@@ -213,6 +213,30 @@ static uint32_t cmdline_uint(const char *name, uint32_t fallback) {
   return any ? value : fallback;
 }
 
+static bool cmdline_extract_arg(const char *prefix, char *out, size_t out_cap) {
+  if (!kernel_boot_cmdline || !prefix || !out || out_cap == 0)
+    return false;
+  size_t plen = strlen(prefix);
+  const char *p = kernel_boot_cmdline;
+  while (*p) {
+    while (*p && strchr(" \t\r\n", *p))
+      p++;
+    const char *start = p;
+    while (*p && !strchr(" \t\r\n", *p))
+      p++;
+    size_t tok_len = (size_t)(p - start);
+    if (tok_len > plen && strncmp(start, prefix, plen) == 0) {
+      size_t val_len = tok_len - plen;
+      if (val_len >= out_cap)
+        val_len = out_cap - 1;
+      memcpy(out, start + plen, val_len);
+      out[val_len] = '\0';
+      return val_len > 0;
+    }
+  }
+  return false;
+}
+
 static void init_thread_entry(void);
 void kmain_high_half(void);
 
@@ -380,6 +404,26 @@ static void init_thread_entry(void) {
       halt();
     }
   }
+}
+
+__attribute__((no_stack_protector)) void kernel_set_boot_responses(
+    struct limine_hhdm_response *hhdm,
+    struct limine_paging_mode_response *paging,
+    struct limine_memmap_response *memmap,
+    struct limine_framebuffer_response *fb,
+    struct limine_rsdp_response *rsdp,
+    struct limine_executable_address_response *exec_addr,
+    struct limine_executable_cmdline_response *cmdline,
+    struct limine_module_response *modules) {
+  limine_base_revision[2] = 0;
+  hhdm_request.response = hhdm;
+  paging_mode_request.response = paging;
+  memmap_request.response = memmap;
+  framebuffer_request.response = fb;
+  rsdp_request.response = rsdp;
+  executable_address_request.response = exec_addr;
+  executable_cmdline_request.response = cmdline;
+  module_request.response = modules;
 }
 
 __attribute__((no_stack_protector)) void kmain(void) {
@@ -793,12 +837,43 @@ void kmain_high_half(void) {
     block_put(boot_dev);
   }
 
-  // 1. Smart discovery: partition typed as Linux root or labeled rootfs/AvoryOS-Root
-  boot_dev = block_find_by_type(PART_TYPE_LINUX_ROOT);
+  // 1. Explicit root= command-line override (PARTUUID=..., PARTLABEL=..., or dev name)
+  char root_spec[128];
+  if (cmdline_extract_arg("root=", root_spec, sizeof(root_spec))) {
+    if (strncmp(root_spec, "PARTUUID=", 9) == 0 ||
+        strncmp(root_spec, "partuuid:", 9) == 0) {
+      boot_dev = block_find_by_partuuid(root_spec + 9);
+    } else if (strncmp(root_spec, "PARTLABEL=", 10) == 0 ||
+               strncmp(root_spec, "partlabel:", 10) == 0) {
+      boot_dev = block_find_by_partlabel(root_spec + 10);
+    } else {
+      boot_dev = block_get_by_name(root_spec);
+    }
+    if (boot_dev) {
+      klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
+                               " Mounting requested root=: ");
+      klog_puts(boot_dev->name);
+      klog_puts("...\n");
+      if (ext4_mount_root(boot_dev) == 0 || ext2_mount_root(boot_dev) == 0) {
+        goto mount_success;
+      }
+      block_put(boot_dev);
+      boot_dev = NULL;
+    } else {
+      klog_puts(KLOG_CLR_YELLOW "[ WARN ]" KLOG_CLR_RESET
+                                " Requested root= device not found: ");
+      klog_puts(root_spec);
+      klog_puts("\n");
+    }
+  }
+
+  // 2. Smart discovery: prefer AvoryOS labels over generic Linux root type
+  //    so dual-boot Linux partitions are not selected ahead of AvoryOS.
+  boot_dev = block_find_by_partlabel("AvoryOS-Root");
   if (!boot_dev)
     boot_dev = block_find_by_partlabel("rootfs");
   if (!boot_dev)
-    boot_dev = block_find_by_partlabel("AvoryOS-Root");
+    boot_dev = block_find_by_type(PART_TYPE_LINUX_ROOT);
 
   if (boot_dev) {
     klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET

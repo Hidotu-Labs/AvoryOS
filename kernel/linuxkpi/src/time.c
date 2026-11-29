@@ -102,18 +102,25 @@ long schedule_timeout(long timeout) {
 }
 
 long schedule_timeout_uninterruptible(long timeout) {
+  __set_current_state(TASK_UNINTERRUPTIBLE);
   return schedule_timeout(timeout);
 }
 
 long schedule_timeout_interruptible(long timeout) {
-  if (signal_pending(current))
-    return -ERESTARTSYS;
+  __set_current_state(TASK_INTERRUPTIBLE);
+  if (signal_pending(current)) {
+    __set_current_state(TASK_RUNNING);
+    return timeout > 0 ? timeout : 0;
+  }
   return schedule_timeout(timeout);
 }
 
 long schedule_timeout_killable(long timeout) {
-  if (signal_pending(current))
-    return -ERESTARTSYS;
+  __set_current_state(TASK_KILLABLE);
+  if (signal_pending(current)) {
+    __set_current_state(TASK_RUNNING);
+    return timeout > 0 ? timeout : 0;
+  }
   return schedule_timeout(timeout);
 }
 

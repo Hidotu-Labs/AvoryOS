@@ -97,6 +97,18 @@ install_avory_tools() {
     chmod 0755 "${ROOTFS_DIR}/usr/bin/drm-identify"
     install -m 0755 "${ROOT_DIR}/initrd/drm-pick.sh" "${ROOTFS_DIR}/usr/bin/drm-pick.sh"
 
+    mkdir -p "${ROOTFS_DIR}/usr/share/avory-xorg" \
+             "${ROOTFS_DIR}/etc/X11/xinit/xinitrc.d" \
+             "${ROOTFS_DIR}/etc/profile.d"
+    install -m 0755 "${ROOT_DIR}/config/xorg/avory-nouveau-xorg.sh" \
+        "${ROOTFS_DIR}/usr/bin/avory-nouveau-xorg"
+    install -m 0644 "${ROOT_DIR}/config/xorg/10-nouveau.conf" \
+        "${ROOTFS_DIR}/usr/share/avory-xorg/10-modesetting-nouveau.conf"
+    install -m 0755 "${ROOT_DIR}/config/xorg/44-nouveau-env.sh" \
+        "${ROOTFS_DIR}/etc/X11/xinit/xinitrc.d/44-nouveau-env.sh"
+    install -m 0644 "${ROOT_DIR}/config/xorg/44-nouveau-env.sh" \
+        "${ROOTFS_DIR}/etc/profile.d/avory-nouveau.sh"
+
     if [ -f "${ROOT_DIR}/assets/boo.png" ] && [ -d "${ROOTFS_DIR}/usr/share/limine" ]; then
         install -m 0644 "${ROOT_DIR}/assets/boo.png" "${ROOTFS_DIR}/usr/share/limine/boo.png"
     fi
@@ -202,6 +214,7 @@ EOF
         cp -f "${ROOT_DIR}"/build/firmware/lib/firmware/amdgpu/*.bin "${ROOTFS_DIR}/lib/firmware/amdgpu/"
         chmod 0644 "${ROOTFS_DIR}"/lib/firmware/amdgpu/*.bin
     fi
+    rm -rf "${ROOTFS_DIR}/lib/firmware/nvidia"
 
     cat > "${ROOTFS_DIR}/usr/local/bin/avory-net-init" <<'EOF'
 #!/bin/sh
@@ -231,8 +244,8 @@ EOF
 
     cat > "${ROOTFS_DIR}/usr/local/bin/avory-xorg-init" <<'EOF'
 #!/bin/sh
-# Select the active DRM display card for Xorg (preferring amdgpu with glamor
-# over the kernel's software ascentdrm card0 fallback).
+# Select the active DRM display card for Xorg (preferring amdgpu or nouveau
+# with glamor over the kernel's software ascentdrm card0 fallback).
 CONF="/etc/X11/xorg.conf.d/10-modesetting.conf"
 IDENTIFY="/bin/drm-identify"
 PICK="/bin/drm-pick.sh"
@@ -241,12 +254,101 @@ PICK="/bin/drm-pick.sh"
 inv="$("$IDENTIFY" 2>/dev/null || true)"
 [ -n "$inv" ] || exit 0
 
+# If Nouveau has a render node and NVK ICD is installed, try the PRIME
+# selector first (Nouveau renders, VirtIO/ascentdrm presents); if Nouveau
+# itself owns the connected display, fall through to single-GPU glamor.
+if [ -x /usr/bin/avory-nouveau-xorg ] &&
+   [ -r /usr/share/vulkan/icd.d/nouveau_icd.json ] &&
+   [ -r /usr/share/avory-xorg/10-modesetting-nouveau.conf ] &&
+   ! printf '%s\n' "$inv" | awk '$2=="amdgpu" && $4==1 {found=1} END {exit !found}' &&
+   printf '%s\n' "$inv" | awk '$2=="nouveau" && $5!="-" {found=1} END {exit !found}'; then
+    if /usr/bin/avory-nouveau-xorg "$IDENTIFY" /usr/share/avory-xorg/10-modesetting-nouveau.conf > "${CONF}.tmp" 2>/dev/null; then
+        mv -f "${CONF}.tmp" "$CONF"
+        exit 0
+    fi
+    rm -f "${CONF}.tmp"
+fi
+
+# If amdgpu has a render node (e.g. iGPU) while the connected display is on
+# ascentdrm/virtio_gpu (e.g. Nouveau had no firmware so EFI fb owns the screen),
+# use AMDGPU PRIME instead of falling back to llvmpipe.
+amd_render_card="$(printf '%s\n' "$inv" | awk '$2=="amdgpu" && $5!="-" {print $1; exit}')"
+amd_connected="$(printf '%s\n' "$inv" | awk '$2=="amdgpu" && $4==1 {print $1; exit}')"
+nouveau_connected="$(printf '%s\n' "$inv" | awk '$2=="nouveau" && $4==1 && $5!="-" {print $1; exit}')"
+virt_disp_card="$(printf '%s\n' "$inv" | awk '($2=="ascentdrm" || $2=="virtio_gpu") && $4==1 {print $1; exit}')"
+if [ -n "$amd_render_card" ] && [ -z "$amd_connected" ] && [ -z "$nouveau_connected" ] &&
+   [ -n "$virt_disp_card" ] &&
+   [ ! -f /etc/avory-no-glamor ] && ! grep -qw 'avory_no_glamor=1' /proc/cmdline 2>/dev/null; then
+    mkdir -p /etc/X11/xorg.conf.d
+    cat > "${CONF}.tmp" <<XEOF
+Section "OutputClass"
+    Identifier  "AMDPrimary"
+    MatchDriver "amdgpu"
+    Driver      "modesetting"
+    Option      "PrimaryGPU" "true"
+EndSection
+
+Section "ServerLayout"
+    Identifier  "AvoryLayout"
+    Screen      0 "Screen0" 0 0
+    InputDevice "Keyboard0" "CoreKeyboard"
+    InputDevice "Mouse0" "CorePointer"
+    Option      "AutoAddDevices" "false"
+    Option      "AutoAddGPU" "true"
+    Option      "AutoBindGPU" "true"
+EndSection
+
+Section "Device"
+    Identifier  "RenderGPU"
+    Driver      "modesetting"
+    Option      "kmsdev" "${amd_render_card}"
+    Option      "AccelMethod" "glamor"
+    Option      "PageFlip" "false"
+    Option      "SWcursor" "false"
+EndSection
+
+Section "Device"
+    Identifier  "VirtualDisplay"
+    Driver      "modesetting"
+    Option      "kmsdev" "${virt_disp_card}"
+    Option      "AccelMethod" "none"
+    Option      "SWcursor" "false"
+EndSection
+
+Section "Screen"
+    Identifier  "Screen0"
+    Device      "RenderGPU"
+    GPUDevice   "VirtualDisplay"
+    DefaultDepth 24
+EndSection
+
+Section "InputDevice"
+    Identifier  "Keyboard0"
+    Driver      "evdev"
+    Option      "Device" "/dev/input/event0"
+    Option      "CoreKeyboard" "true"
+EndSection
+
+Section "InputDevice"
+    Identifier  "Mouse0"
+    Driver      "evdev"
+    Option      "Device" "/dev/input/event1"
+    Option      "CorePointer" "true"
+EndSection
+XEOF
+    mv -f "${CONF}.tmp" "$CONF"
+    exit 0
+fi
+
 card=""
 if [ -x "$PICK" ]; then
     card="$("$PICK" --display 2>/dev/null || true)"
 fi
 if [ -z "$card" ]; then
     card="$(printf '%s\n' "$inv" | awk '$2=="amdgpu" && $4==1 {print $1; exit}')"
+fi
+if [ -z "$card" ]; then
+    card="$(printf '%s\n' "$inv" | awk '$2=="nouveau" && $4==1 {print $1; exit}')"
 fi
 if [ -z "$card" ]; then
     card="$(printf '%s\n' "$inv" | awk '$4==1 {print $1; exit}')"
@@ -269,9 +371,16 @@ esac
 accel="none"
 swcursor="true"
 pageflip=""
+primary_id="AMDPrimary"
+primary_drv="amdgpu"
+if [ "$driver" = "nouveau" ]; then
+    primary_id="NouveauPrimary"
+    primary_drv="nouveau"
+fi
 if [ "$driver" = "amdgpu" ] && [ "$legacy_vi" -eq 1 ]; then
     pageflip='    Option      "PageFlip" "true"'
-elif [ "$driver" = "amdgpu" ] && [ -n "$render" ] && [ "$render" != "-" ] &&
+elif { [ "$driver" = "amdgpu" ] || [ "$driver" = "nouveau" ]; } &&
+   [ -n "$render" ] && [ "$render" != "-" ] &&
    [ ! -f /etc/avory-no-glamor ] && ! grep -qw 'avory_no_glamor=1' /proc/cmdline 2>/dev/null; then
     accel="glamor"
     swcursor="false"
@@ -283,8 +392,8 @@ fi
 mkdir -p /etc/X11/xorg.conf.d
 cat > "${CONF}.tmp" <<XEOF
 Section "OutputClass"
-    Identifier  "AMDPrimary"
-    MatchDriver "amdgpu"
+    Identifier  "${primary_id}"
+    MatchDriver "${primary_drv}"
     Driver      "modesetting"
     Option      "PrimaryGPU" "true"
 EndSection
@@ -490,7 +599,7 @@ if [ "$rc" -ne 0 ] || [ "$elapsed" -lt 35 ]; then
     echo "=== Xorg/XFCE4 failed (rc=$rc elapsed=${elapsed}s); stopping respawn ==="
     command -v drm-identify >/dev/null 2>&1 && drm-identify 2>&1 || true
     [ -r /tmp/xfce4-session-0.log ] && tail -n 25 /tmp/xfce4-session-0.log
-    [ -r /var/log/Xorg.0.log ] && grep -E '\(EE\)|\(WW\)|modeset|amdgpu|glamor|Fatal' /var/log/Xorg.0.log | tail -n 25
+    [ -r /var/log/Xorg.0.log ] && grep -E '\(EE\)|\(WW\)|modeset|amdgpu|nouveau|glamor|Fatal' /var/log/Xorg.0.log | tail -n 25
     echo "=== Dropping to rescue shell on tty1 (run startx-xfce4 to retry) ==="
     exec /bin/bash -l
 fi
@@ -512,6 +621,27 @@ export XDG_DATA_HOME="${XDG_DATA_HOME:-${_avory_home}/.local/share}"
 export XDG_STATE_HOME="${XDG_STATE_HOME:-${_avory_home}/.local/state}"
 unset _avory_home
 export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
+if [ -r /etc/X11/xinit/xinitrc.d/44-nouveau-env.sh ]; then
+    . /etc/X11/xinit/xinitrc.d/44-nouveau-env.sh
+fi
+if [ -r /etc/X11/xorg.conf.d/10-modesetting.conf ] &&
+   grep -q 'Identifier[[:space:]]*"VirtualDisplay"' /etc/X11/xorg.conf.d/10-modesetting.conf &&
+   command -v xrandr >/dev/null 2>&1; then
+    _prime_src="$(xrandr --listproviders 2>/dev/null | awk '/Source Output/ {print $4; exit}')"
+    _prime_sinks="$(xrandr --listproviders 2>/dev/null | awk -v s="$_prime_src" '/Sink Output/ && $4 != s {print $4}')"
+    if [ -n "$_prime_src" ] && [ -n "$_prime_sinks" ]; then
+        for _prime_sink in $_prime_sinks; do
+            xrandr --setprovideroutputsource "$_prime_sink" "$_prime_src" 2>/dev/null || true
+        done
+        _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" && $1 ~ /^[A-Za-z0-9-]+-[0-9]+-[0-9]+$/ {print $1; exit}')"
+        [ -n "$_prime_out" ] || _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" {print $1; exit}')"
+        if [ -n "$_prime_out" ]; then
+            xrandr --output "$_prime_out" --auto --primary --set "PRIME Synchronization" 0 2>/dev/null ||
+                xrandr --output "$_prime_out" --auto --primary 2>/dev/null || true
+        fi
+    fi
+    unset _prime_src _prime_sinks _prime_sink _prime_out
+fi
 if [ -f /etc/X11/xinit/Xresources ]; then
     xrdb -merge /etc/X11/xinit/Xresources 2>/dev/null || true
 fi

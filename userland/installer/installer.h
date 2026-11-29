@@ -71,6 +71,7 @@ typedef enum {
 
 typedef struct {
     char keymap[32];
+    char timezone[64];
     char hostname[64];
     bool enable_dhcp;
     int disk_idx;

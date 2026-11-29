@@ -178,19 +178,27 @@ static inline void __add_wait_queue_entry_tail(wait_queue_head_t *wq_head,
   })
 
 /* The _lock_irq variants drop the caller's lock around schedule() and
- * re-acquire it; AvoryOS notes the lock but does not reorder it because the
- * native wait path does not sleep with locks held (documented in
- * docs/linuxkpi-gaps.md).  Kept API-compatible. */
+ * re-acquire it on wake/exit so wakers taking that lock cannot deadlock. */
+#define __wait_event_lock_irq(wq_head, condition, lock, cmd)                  \
+  ___wait_event(wq_head, condition, TASK_UNINTERRUPTIBLE, 0, 0,               \
+                spin_unlock_irq(&(lock));                                     \
+                cmd;                                                          \
+                spin_lock_irq(&(lock)))
 #define wait_event_lock_irq(wq_head, condition, lock)                          \
   do {                                                                        \
-    (void)(lock);                                                             \
-    wait_event(wq_head, condition);                                           \
+    if (!(condition))                                                         \
+      (void)__wait_event_lock_irq(wq_head, condition, lock, schedule());      \
   } while (0)
 #define wait_event_interruptible_lock_irq(wq_head, condition, lock)            \
-  do {                                                                        \
-    (void)(lock);                                                             \
-    wait_event_interruptible(wq_head, condition);                             \
-  } while (0)
+  ({                                                                          \
+    int __ret = 0;                                                            \
+    if (!(condition))                                                         \
+      __ret = ___wait_event(wq_head, condition, TASK_INTERRUPTIBLE, 0, 0,     \
+                            spin_unlock_irq(&(lock));                         \
+                            schedule();                                       \
+                            spin_lock_irq(&(lock)));                          \
+    __ret;                                                                    \
+  })
 
 #define __wait_event_timeout(wq_head, condition, timeout)                     \
   ___wait_event(wq_head, ___wait_cond_timeout(condition),                     \

@@ -43,6 +43,10 @@ struct avm_lapic {
   uint64_t apic_base;
   uint32_t svr;
   uint32_t tpr;
+  uint32_t ldr;          /* xAPIC Logical Destination Register (bits 31:24) */
+  uint32_t dfr;          /* xAPIC Destination Format Register (bits 31:28) */
+  uint32_t icr_low;      /* last ICR low dword (delivery status bit 12 is 0) */
+  uint32_t icr_high_x2;  /* x2APIC ICR high dword (bits 63:32 of MSR 0x830) */
   uint32_t esr;
   uint32_t lvt[6];  /* timer, thermal, perf, lint0, lint1, error */
   uint32_t timer_init;
@@ -138,6 +142,10 @@ struct avm_vcpu {
   uint32_t host_apic_id;
   uint32_t host_cpu;  /* the host CPU's logical index, for the kick flag */
   uint32_t icr_high;  /* xAPIC ICR high dword, written before the low dword */
+  bool nmi_pending;   /* NMI queued by ICR/IOAPIC/MSI, awaiting injection */
+  bool nmi_masked;    /* NMI blocked after delivery until guest executes IRET */
+  bool nmi_iret_grace;/* skip NMI injection for one entry so IRET runs first */
+  bool nmi_singlestep;/* TF step over IRET when another NMI is already pending */
   /* The host CPU of the last entry, to log when the vCPU moves. */
   uint32_t last_apic_id;
   bool entered;
@@ -190,6 +198,7 @@ struct avm_vcpu {
   bool mmio_pending;
   bool mmio_read;
   bool mmio_reg8;
+  bool mmio_rex;
   uint8_t mmio_size;
   uint8_t mmio_reg;
   uint8_t mmio_insn_len;

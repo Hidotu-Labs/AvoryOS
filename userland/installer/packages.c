@@ -20,7 +20,7 @@ static const char *const base_pkgs[] = {
     "shadow", "sudo", "pam", "acl", "sed", "grep", "gawk", "tar", "gzip",
     "xz", "bzip2", "zstd", "lz4", "unzip", "zip", "e2fsprogs", "parted",
     "file", "nano", "htop", "fastfetch", "pciutils", "curl", "dosfstools", "mtools", "limine",
-    "ca-certificates", "openssl", "tzdata", "dbus", "seatd", "polkit",
+    "ca-certificates", "openssl", "openssl-3", "tzdata", "dbus", "seatd", "polkit",
     "systemd", "accountsservice", "networkmanager", "wpa_supplicant",
     "pacman", "archlinux-keyring", "libarchive", "python", "ascension-kernel",
     "alsa-lib", "alsa-plugins", "pipewire", "pipewire-pulse",

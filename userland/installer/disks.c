@@ -378,7 +378,7 @@ void disks_format_part_summary(const part_entry_t *parts, int count,
         if (!parts[i].is_free && parts[i].role != PART_NONE) active++;
     }
     if (active <= 0) {
-        snprintf(buf, buf_sz, "Default (ESP + /)");
+        snprintf(buf, buf_sz, "None assigned");
         return;
     }
     size_t off = (size_t)snprintf(buf, buf_sz, "%d parts (", active);
@@ -554,6 +554,7 @@ int disks_scan_partitions(const disk_t *d, part_entry_t *out, int max_parts) {
         uint64_t disk_mib = d->size_bytes / (1024ULL * 1024ULL);
         uint64_t max_end_mib = (disk_mib > 1) ? (disk_mib - 1) : end_mib;
         if (strcmp(fs_str, "free") == 0) {
+            if (start_mib < 1) start_mib = 1;
             if (end_mib > max_end_mib) end_mib = max_end_mib;
             size_mib = (end_mib > start_mib) ? (end_mib - start_mib) : 0;
             if (size_mib < 16) continue; /* skip tiny GPT alignment gaps */
@@ -666,21 +667,47 @@ int disks_partition_and_format(const disk_t *d,
                                install_progress_fn cb, void *ctx) {
     install_unmount_target();
 
-    if (cb) cb(10, "Creating GPT partition table...", NULL, ctx);
+    const bool is_uefi = (access("/sys/firmware/efi", F_OK) == 0);
+    const uint64_t mbr_max_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    const bool use_mbr = !is_uefi && !d->is_nvme && count <= 4 &&
+                         d->size_bytes <= mbr_max_bytes;
 
-    const char *p_mklabel[] = {"parted", "-s", d->dev_path, "mklabel", "gpt", NULL};
-    if (run_cmd_logged(p_mklabel, NULL, cb, 12, "Creating GPT label...", ctx) != 0) return -1;
+    if (cb) {
+        cb(10, use_mbr ? "Creating MBR partition table..." : "Creating GPT partition table...",
+           NULL, ctx);
+    }
+
+    const char *p_mklabel[] = {"parted", "-s", d->dev_path, "mklabel",
+                               use_mbr ? "msdos" : "gpt", NULL};
+    if (run_cmd_logged(p_mklabel, NULL, cb, 12,
+                       use_mbr ? "Creating MBR label..." : "Creating GPT label...",
+                       ctx) != 0) {
+        return -1;
+    }
+
+    if (!use_mbr) {
+        /* Reserve a 1 MiB BIOS Boot Partition (GUID 21686148-6449-6E6F-744E-656564454649)
+         * so `limine bios-install` can embed stage 2 on GPT disks for Legacy BIOS. */
+        const char *p_bios_part[] = {"parted", "-s", d->dev_path, "mkpart", "BIOSBoot", "1MiB", "2MiB", NULL};
+        if (run_cmd_logged(p_bios_part, NULL, cb, 13, "Creating BIOS boot partition...", ctx) != 0) return -1;
+        const char *p_bios_flag[] = {"parted", "-s", d->dev_path, "set", "1", "bios_grub", "on", NULL};
+        if (run_cmd_logged(p_bios_flag, NULL, cb, 13, "Setting bios_grub flag...", ctx) != 0) return -1;
+        /* Some Legacy BIOSes refuse to boot GPT MBR code unless protective MBR has 0x80. */
+        const char *p_pmbr_boot[] = {"parted", "-s", d->dev_path, "disk_set", "pmbr_boot", "on", NULL};
+        run_cmd_logged(p_pmbr_boot, NULL, cb, 13, "Setting PMBR boot flag...", ctx);
+    }
 
     uint64_t disk_mib = d->size_bytes / (1024ULL * 1024ULL);
-    uint64_t usable_mib = (disk_mib > 2) ? (disk_mib - 2) : 0;
+    uint64_t overhead_mib = use_mbr ? 2 : 3;
+    uint64_t usable_mib = (disk_mib > overhead_mib) ? (disk_mib - overhead_mib) : 0;
     uint64_t fixed_mib = 0;
     for (int i = 0; i < count; i++) fixed_mib += parts[i].size_mib;
     uint64_t rem_mib = (usable_mib > fixed_mib) ? (usable_mib - fixed_mib) : 0;
 
-    uint64_t start_mib = 1;
+    uint64_t start_mib = use_mbr ? 1 : 2;
     for (int i = 0; i < count; i++) {
         part_entry_t *p = &parts[i];
-        p->part_num = i + 1;
+        p->part_num = use_mbr ? (i + 1) : (i + 2);
         char start_s[32], end_s[32], part_num_s[16], stage[96];
         snprintf(start_s, sizeof(start_s), "%lluMiB", (unsigned long long)start_mib);
 
@@ -697,14 +724,21 @@ int disks_partition_and_format(const disk_t *d,
         const char *lbl = p->label[0] ? p->label : (p->role == PART_ESP ? "EFI" : "AvoryOS");
 
         int pct = 14 + (i * 8) / (count > 0 ? count : 1);
-        snprintf(stage, sizeof(stage), "Creating partition %d (%s)...", i + 1, p->mountpoint);
-        const char *p_mkpart[] = {"parted", "-s", d->dev_path, "mkpart", lbl, parted_fs, start_s, end_s, NULL};
+        snprintf(stage, sizeof(stage), "Creating partition %d (%s)...", p->part_num, p->mountpoint);
+        const char *p_mkpart[] = {"parted", "-s", d->dev_path, "mkpart",
+                                  use_mbr ? "primary" : lbl,
+                                  parted_fs, start_s, end_s, NULL};
         if (run_cmd_logged(p_mkpart, NULL, cb, pct, stage, ctx) != 0) return -1;
 
         if (p->role == PART_ESP) {
-            snprintf(part_num_s, sizeof(part_num_s), "%d", i + 1);
-            const char *p_flag[] = {"parted", "-s", d->dev_path, "set", part_num_s, "esp", "on", NULL};
-            if (run_cmd_logged(p_flag, NULL, cb, pct + 1, "Setting ESP flag...", ctx) != 0) return -1;
+            snprintf(part_num_s, sizeof(part_num_s), "%d", p->part_num);
+            const char *p_flag[] = {"parted", "-s", d->dev_path, "set", part_num_s,
+                                    use_mbr ? "boot" : "esp", "on", NULL};
+            if (run_cmd_logged(p_flag, NULL, cb, pct + 1,
+                               use_mbr ? "Setting boot flag..." : "Setting ESP flag...",
+                               ctx) != 0) {
+                return -1;
+            }
         }
     }
 

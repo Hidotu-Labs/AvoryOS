@@ -423,7 +423,9 @@ ssize_t unix_send_impl(socket_t *sock, const void *buf, size_t len, int flags) {
   const uint8_t *src = (const uint8_t *)buf;
 
   while (sent < len) {
-    if (sock->closing || peer_sock->closing)
+    if (sock->closing || peer_sock->closing || usk->write_shutdown ||
+        peer->read_shutdown || sock->state != SS_CONNECTED ||
+        peer_sock->state != SS_CONNECTED)
       break;
 
     spinlock_acquire(&peer->recv_lock);
@@ -452,18 +454,28 @@ ssize_t unix_send_impl(socket_t *sock, const void *buf, size_t len, int flags) {
       }
 
       struct thread *current = sched_get_current();
+      if (thread_has_pending_signal(current)) {
+        spinlock_release(&peer->recv_lock);
+        socket_put(peer_sock);
+        return -4; // EINTR
+      }
       wait_queue_entry_t entry = {.thread = current, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
 
       current->state = THREAD_BLOCKED;
       wait_queue_add(peer->wait, &entry);
       if (sndtimeo_deadline != 0)
         current->wakeup_ticks = sndtimeo_deadline;
-      /* Recheck space under recv_lock before parking. */
+      /* Recheck space and disconnect/shutdown under recv_lock before parking. */
       {
         size_t rs = peer->recv_buf_size;
         size_t rc = peer->recv_buf_count;
         size_t rspace = (rs > rc) ? (rs - rc) : 0;
-        if (rspace != 0 || sent > 0 || sock->closing || peer_sock->closing || sock->error) {
+        bool peer_dead = sock->closing || peer_sock->closing ||
+                         usk->write_shutdown || peer->read_shutdown ||
+                         sock->state != SS_CONNECTED ||
+                         peer_sock->state != SS_CONNECTED;
+        bool interrupted = thread_has_pending_signal(current);
+        if (rspace != 0 || sent > 0 || peer_dead || interrupted || sock->error) {
           current->state = THREAD_RUNNING;
           current->wakeup_ticks = 0;
           spinlock_release(&peer->recv_lock);
@@ -473,17 +485,19 @@ ssize_t unix_send_impl(socket_t *sock, const void *buf, size_t len, int flags) {
             socket_put(peer_sock);
             return sent > 0 ? (ssize_t)sent : -11; // EAGAIN
           }
-          if (sock->closing || peer_sock->closing) {
+          if (peer_dead) {
             socket_put(peer_sock);
-            return -32; // EPIPE
+            return sent > 0 ? (ssize_t)sent : -32; // EPIPE
           }
           if (sock->error) {
             int err = sock->error;
             socket_put(peer_sock);
             return -err;
           }
-          if (rspace != 0 || sent > 0)
-            continue;
+          if (interrupted) {
+            socket_put(peer_sock);
+            return sent > 0 ? (ssize_t)sent : -4; // EINTR
+          }
           continue;
         }
       }
@@ -499,15 +513,22 @@ ssize_t unix_send_impl(socket_t *sock, const void *buf, size_t len, int flags) {
         return sent > 0 ? (ssize_t)sent : -11; // EAGAIN
       }
 
-      if (sock->closing || peer_sock->closing) {
+      if (sock->closing || peer_sock->closing || usk->write_shutdown ||
+          peer->read_shutdown || sock->state != SS_CONNECTED ||
+          peer_sock->state != SS_CONNECTED) {
         socket_put(peer_sock);
-        return -32; // EPIPE
+        return sent > 0 ? (ssize_t)sent : -32; // EPIPE
       }
 
       if (sock->error) {
         int err = sock->error;
         socket_put(peer_sock);
         return -err;
+      }
+
+      if (thread_has_pending_signal(current)) {
+        socket_put(peer_sock);
+        return sent > 0 ? (ssize_t)sent : -4; // EINTR
       }
       continue;
     }
@@ -530,7 +551,9 @@ ssize_t unix_send_impl(socket_t *sock, const void *buf, size_t len, int flags) {
     unix_notify_epoll(peer->parent, EPOLLIN | EPOLLRDNORM);
   }
 
-  bool closed = sock->closing || peer_sock->closing;
+  bool closed = sock->closing || peer_sock->closing || usk->write_shutdown ||
+                peer->read_shutdown || sock->state != SS_CONNECTED ||
+                peer_sock->state != SS_CONNECTED;
   socket_put(peer_sock);
   if (sent == 0 && closed) {
     struct thread *cur = sched_get_current();
@@ -738,6 +761,10 @@ ssize_t unix_recv_impl(socket_t *sock, void *buf, size_t len, int flags) {
       }
 
       struct thread *current = sched_get_current();
+      if (thread_has_pending_signal(current)) {
+        spinlock_release(&usk->recv_lock);
+        return -4; // EINTR
+      }
       wait_queue_entry_t entry = {.thread = current, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
 
       current->state = THREAD_BLOCKED;
@@ -748,7 +775,13 @@ ssize_t unix_recv_impl(socket_t *sock, void *buf, size_t len, int flags) {
       /* Recheck under recv_lock before parking. */
       {
         size_t ravail = usk->recv_buf_count;
-        if (ravail != 0 || sock->closing || usk->read_shutdown || sock->error) {
+        spinlock_acquire(&sock->lock);
+        bool peer_eof = (usk->was_connected && sock->state != SS_CONNECTED) ||
+                        (usk->peer && usk->peer->write_shutdown);
+        spinlock_release(&sock->lock);
+        bool interrupted = thread_has_pending_signal(current);
+        if (ravail != 0 || sock->closing || usk->read_shutdown || peer_eof ||
+            interrupted || sock->error) {
           current->state = THREAD_RUNNING;
           current->wakeup_ticks = 0;
           spinlock_release(&usk->recv_lock);
@@ -758,8 +791,15 @@ ssize_t unix_recv_impl(socket_t *sock, void *buf, size_t len, int flags) {
             return received > 0 ? (ssize_t)received : -11; // EAGAIN
           if (sock->closing || usk->read_shutdown)
             return (ssize_t)received; // EOF
+          if (peer_eof && ravail == 0) {
+            if (sock->state != SS_CONNECTED && !usk->was_connected && received == 0)
+              return -107; // ENOTCONN
+            return (ssize_t)received; // EOF
+          }
           if (sock->error)
             return -sock->error;
+          if (interrupted && ravail == 0)
+            return -4; // EINTR
           continue;
         }
       }
@@ -785,6 +825,13 @@ ssize_t unix_recv_impl(socket_t *sock, void *buf, size_t len, int flags) {
       if (sock->error)
         return -sock->error;
       continue;
+    }
+
+    if (usk->scm_queue_head != NULL &&
+        usk->bytes_read < usk->scm_queue_head->stream_offset) {
+      size_t before_scm = usk->scm_queue_head->stream_offset - usk->bytes_read;
+      if (available > before_scm)
+        available = before_scm;
     }
 
     size_t to_copy = (len - received < available) ? len - received : available;
@@ -1101,6 +1148,14 @@ ssize_t unix_sendmsg_impl(socket_t *sock, struct msghdr *msg, int flags) {
   // Hold peer->recv_lock for the entire sendmsg so SCM delivery is atomic.
   spinlock_acquire(&peer->recv_lock);
 
+  if (sock->closing || peer_sock->closing || usk->write_shutdown ||
+      peer->read_shutdown || sock->state != SS_CONNECTED ||
+      peer_sock->state != SS_CONNECTED) {
+    spinlock_release(&peer->recv_lock);
+    socket_put(peer_sock);
+    return -32; // EPIPE
+  }
+
   if (!unix_ensure_recv_buf(peer, total_len)) {
     spinlock_release(&peer->recv_lock);
     socket_put(peer_sock);
@@ -1108,6 +1163,14 @@ ssize_t unix_sendmsg_impl(socket_t *sock, struct msghdr *msg, int flags) {
   }
 
   while (total_len > 0) {
+    if (sock->closing || peer_sock->closing || usk->write_shutdown ||
+        peer->read_shutdown || sock->state != SS_CONNECTED ||
+        peer_sock->state != SS_CONNECTED) {
+      spinlock_release(&peer->recv_lock);
+      socket_put(peer_sock);
+      return -32; // EPIPE
+    }
+
     size_t size  = peer->recv_buf_size;
     size_t count = peer->recv_buf_count;
     size_t space = (size > count) ? (size - count) : 0;
@@ -1123,23 +1186,37 @@ ssize_t unix_sendmsg_impl(socket_t *sock, struct msghdr *msg, int flags) {
       }
 
       struct thread *ct = sched_get_current();
+      if (thread_has_pending_signal(ct)) {
+        spinlock_release(&peer->recv_lock);
+        socket_put(peer_sock);
+        return -4; // EINTR
+      }
       wait_queue_entry_t entry = {.thread = ct, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
       ct->state = THREAD_BLOCKED;
       wait_queue_add(peer->wait, &entry);
-      /* Recheck under recv_lock: space may have freed between the first
-       * check and the add. */
+      /* Recheck under recv_lock: space may have freed or peer disconnected
+       * between the first check and the add. */
       {
         size_t rs = peer->recv_buf_size;
         size_t rc = peer->recv_buf_count;
         size_t rspace = (rs > rc) ? (rs - rc) : 0;
-        if (rspace != 0 || sock->closing || peer_sock->closing) {
+        bool peer_dead = sock->closing || peer_sock->closing ||
+                         usk->write_shutdown || peer->read_shutdown ||
+                         sock->state != SS_CONNECTED ||
+                         peer_sock->state != SS_CONNECTED;
+        bool interrupted = thread_has_pending_signal(ct);
+        if (rspace != 0 || peer_dead || interrupted) {
           ct->state = THREAD_RUNNING;
           spinlock_release(&peer->recv_lock);
           wait_queue_remove(peer->wait, &entry);
           ct->state = THREAD_RUNNING;
-          if (sock->closing || peer_sock->closing) {
+          if (peer_dead) {
             socket_put(peer_sock);
             return -32; // EPIPE
+          }
+          if (interrupted && rspace == 0) {
+            socket_put(peer_sock);
+            return -4; // EINTR
           }
           spinlock_acquire(&peer->recv_lock);
           continue;
@@ -1151,9 +1228,16 @@ ssize_t unix_sendmsg_impl(socket_t *sock, struct msghdr *msg, int flags) {
       wait_queue_remove(peer->wait, &entry);
       ct->state = THREAD_RUNNING;
 
-      if (sock->closing || peer_sock->closing) {
+      if (sock->closing || peer_sock->closing || usk->write_shutdown ||
+          peer->read_shutdown || sock->state != SS_CONNECTED ||
+          peer_sock->state != SS_CONNECTED) {
         socket_put(peer_sock);
         return -32; // EPIPE
+      }
+
+      if (thread_has_pending_signal(ct)) {
+        socket_put(peer_sock);
+        return -4; // EINTR
       }
 
       spinlock_acquire(&peer->recv_lock);

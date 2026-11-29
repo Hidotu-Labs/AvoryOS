@@ -31,6 +31,7 @@
 #include <linux/slab.h>
 #include <linux/stdarg.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 #include <linux/err.h>
 #include <linux/log2.h>
 
@@ -629,6 +630,7 @@ struct kpi_mmap_bridge {
    * the sequence moved across the driver call, so a torn pgoff never backs
    * a texture page (sparse purple/green texels until refault). */
   volatile unsigned seq;
+  struct work_struct close_work;
 };
 
 void linuxkpi_vma_ref(void *w) {
@@ -636,6 +638,20 @@ void linuxkpi_vma_ref(void *w) {
 
   if (b)
     __atomic_add_fetch(&b->refs, 1, __ATOMIC_ACQ_REL);
+}
+
+static void kpi_vma_close_work(struct work_struct *w) {
+  struct kpi_mmap_bridge *b =
+      container_of(w, struct kpi_mmap_bridge, close_work);
+
+  if (!b->closed) {
+    b->closed = true;
+    if (b->vma.vm_ops && b->vma.vm_ops->close)
+      b->vma.vm_ops->close(&b->vma);
+  }
+  if (b->vma.vm_file)
+    fput(b->vma.vm_file);
+  kfree(b);
 }
 
 void linuxkpi_vma_unref(void *w) {
@@ -646,14 +662,15 @@ void linuxkpi_vma_unref(void *w) {
   if (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) != 0)
     return;
 
-  if (!b->closed) {
-    b->closed = true;
-    if (b->vma.vm_ops && b->vma.vm_ops->close)
-      b->vma.vm_ops->close(&b->vma);
+  /* Final VMA unrefs happen from cpu->idle_thread (deferred mm teardown),
+   * with IRQs disabled (#PF), or while holding current->mm->lock.  Run
+   * sleeping TTM/GEM teardown and DRM fput() in system_wq process context. */
+  if (system_wq) {
+    INIT_WORK(&b->close_work, kpi_vma_close_work);
+    schedule_work(&b->close_work);
+    return;
   }
-  if (b->vma.vm_file)
-    fput(b->vma.vm_file);
-  kfree(b);
+  kpi_vma_close_work(&b->close_work);
 }
 
 /* VM_DONTEXPAND lives only in the Linux-facing vm_area_struct; native mremap
@@ -679,6 +696,24 @@ void linuxkpi_vma_rebase(void *w, unsigned long start, unsigned long end,
   b->vma.vm_start = start;
   b->vma.vm_end = end;
   b->vma.vm_pgoff = pgoff >> PAGE_SHIFT;
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_add_fetch(&b->seq, 1, __ATOMIC_RELEASE);
+}
+
+void linuxkpi_vma_set_prot(void *w, uint64_t prot) {
+  struct kpi_mmap_bridge *b = w;
+
+  if (!b)
+    return;
+  __atomic_add_fetch(&b->seq, 1, __ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  b->vma.vm_flags &= ~(VM_READ | VM_WRITE | VM_EXEC);
+  if (prot & PROT_READ)
+    b->vma.vm_flags |= VM_READ;
+  if (prot & PROT_WRITE)
+    b->vma.vm_flags |= VM_WRITE;
+  if (prot & PROT_EXEC)
+    b->vma.vm_flags |= VM_EXEC;
   __atomic_thread_fence(__ATOMIC_RELEASE);
   __atomic_add_fetch(&b->seq, 1, __ATOMIC_RELEASE);
 }

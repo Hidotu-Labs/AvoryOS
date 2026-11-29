@@ -63,6 +63,60 @@ static int copy_file(const char *src, const char *dst, mode_t mode) {
     return n < 0 ? -1 : 0;
 }
 
+static void write_avory_limine_entries(FILE *f, const char *kernel_lpath,
+                                       const char *root_arg,
+                                       bool has_systemd, bool has_sddm) {
+    fprintf(f,
+            "\n/AvoryOS (OpenRC)\n"
+            "    protocol: limine\n"
+            "    path: %s\n"
+            "    cmdline: %s init=/sbin/init splash quiet\n"
+            "    resolution: 1280x800\n",
+            kernel_lpath, root_arg);
+    if (has_systemd) {
+        fprintf(f,
+                "\n/AvoryOS (systemd)\n"
+                "    protocol: limine\n"
+                "    path: %s\n"
+                "    cmdline: %s init=/usr/lib/systemd/systemd systemd.unit=%s systemd.log_target=console plymouth.enable=0\n"
+                "    resolution: 1280x800\n",
+                kernel_lpath,
+                root_arg,
+                has_sddm ? "graphical.target" : "multi-user.target");
+    }
+    fprintf(f,
+            "\n/AvoryOS (Rescue Shell)\n"
+            "    protocol: limine\n"
+            "    path: %s\n"
+            "    cmdline: %s init=/bin/bash screenlog\n"
+            "    resolution: 1280x800\n",
+            kernel_lpath, root_arg);
+}
+
+static int append_avory_to_limine_conf(const char *conf_path, const char *kernel_lpath,
+                                       const char *root_arg,
+                                       bool has_systemd, bool has_sddm) {
+    FILE *rf = fopen(conf_path, "r");
+    if (!rf) return -1;
+    bool already = false;
+    char line[512];
+    while (fgets(line, sizeof(line), rf)) {
+        if (strstr(line, "/AvoryOS (OpenRC)") != NULL) {
+            already = true;
+            break;
+        }
+    }
+    fclose(rf);
+    if (already) return 0;
+
+    FILE *af = fopen(conf_path, "a");
+    if (!af) return -1;
+    fputs("\n# --- AvoryOS ---\n", af);
+    write_avory_limine_entries(af, kernel_lpath, root_arg, has_systemd, has_sddm);
+    fclose(af);
+    return 0;
+}
+
 /* Apply \b and \r the way a terminal would, so progress counters such as
  * mke2fs's "0/261\b\b\b\b\b" end up as their final text. */
 static void flatten_progress(char *s) {
@@ -512,10 +566,77 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         install_unmount_target();
         return -1;
     }
+    const bool is_uefi = (access("/sys/firmware/efi", F_OK) == 0);
     bool have_bios_stage = access("/usr/share/limine/limine-bios.sys", R_OK) == 0 &&
         copy_file("/usr/share/limine/limine-bios.sys", TARGET_MOUNT "/boot/limine/limine-bios.sys", 0644) == 0;
+    if (!is_uefi && !have_bios_stage) {
+        snprintf(err_buf, err_sz, "/usr/share/limine/limine-bios.sys is missing; cannot install BIOS bootloader");
+        install_unmount_target();
+        return -1;
+    }
     bool have_wallpaper = access("/usr/share/limine/boo.png", R_OK) == 0 &&
         copy_file("/usr/share/limine/boo.png", TARGET_MOUNT "/boot/limine/boo.png", 0644) == 0;
+
+    bool esp_preserved = false;
+    if (!wipe_disk) {
+        for (int i = 0; i < part_count; i++) {
+            if (!parts[i].is_free && parts[i].role == PART_ESP &&
+                parts[i].existing && !parts[i].format) {
+                esp_preserved = true;
+                break;
+            }
+        }
+    }
+
+    static const char *const limine_paths[] = {
+        "::/limine.conf",
+        "::/limine/limine.conf",
+        "::/boot/limine.conf",
+        "::/boot/limine/limine.conf",
+        "::/EFI/limine/limine.conf",
+        "::/EFI/BOOT/limine.conf",
+    };
+    const size_t n_limine_paths = sizeof(limine_paths) / sizeof(limine_paths[0]);
+    bool has_existing_bootx64 = false;
+    bool limine_exists[sizeof(limine_paths) / sizeof(limine_paths[0])] = {0};
+    bool found_existing_limine = false;
+    if (esp_preserved) {
+        char probe_out[512];
+        const char *bootx64_argv[] = {"env", "MTOOLS_SKIP_CHECK=1", "mdir", "-b", "-i",
+                                      esp_dev, "::/EFI/BOOT/BOOTX64.EFI", NULL};
+        if (run_cmd_capture(bootx64_argv, probe_out, sizeof(probe_out)) == 0 && probe_out[0]) {
+            has_existing_bootx64 = true;
+        }
+        for (size_t i = 0; i < n_limine_paths; i++) {
+            const char *lprobe_argv[] = {"env", "MTOOLS_SKIP_CHECK=1", "mdir", "-b", "-i",
+                                         esp_dev, limine_paths[i], NULL};
+            if (run_cmd_capture(lprobe_argv, probe_out, sizeof(probe_out)) == 0 && probe_out[0]) {
+                limine_exists[i] = true;
+                found_existing_limine = true;
+            }
+        }
+    }
+
+    const bool preserve_existing_limine = (esp_preserved && found_existing_limine);
+    const char *kernel_lpath = preserve_existing_limine ? "boot():/boot/avoryos/kernel" : "boot():/boot/kernel";
+    const char *kernel_mpath = preserve_existing_limine ? "::/boot/avoryos/kernel" : "::/boot/kernel";
+
+    char root_partuuid[64] = {0};
+    char root_arg[96];
+    const char *pu_argv[] = {"blkid", "-s", "PARTUUID", "-o", "value", root_dev, NULL};
+    if (run_cmd_capture(pu_argv, root_partuuid, sizeof(root_partuuid)) == 0) {
+        size_t len = strlen(root_partuuid);
+        while (len > 0 && (root_partuuid[len - 1] == '\n' ||
+                           root_partuuid[len - 1] == '\r' ||
+                           root_partuuid[len - 1] == ' ')) {
+            root_partuuid[--len] = '\0';
+        }
+    }
+    if (root_partuuid[0]) {
+        snprintf(root_arg, sizeof(root_arg), "root=PARTUUID=%s", root_partuuid);
+    } else {
+        snprintf(root_arg, sizeof(root_arg), "root=PARTLABEL=AvoryOS-Root");
+    }
 
     FILE *lconf = fopen(TARGET_MOUNT "/boot/limine/limine.conf", "w");
     if (!lconf) {
@@ -537,31 +658,12 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
     }
     const bool has_sddm = (cfg->desktop != DE_CONSOLE) &&
                           (access(TARGET_MOUNT "/usr/bin/sddm", X_OK) == 0);
+    const bool has_systemd = (access(TARGET_MOUNT "/usr/lib/systemd/systemd", X_OK) == 0);
 
-    fprintf(lconf,
-            "\n/AvoryOS (OpenRC)\n"
-            "    protocol: limine\n"
-            "    path: boot():/boot/kernel\n"
-            "    cmdline: init=/sbin/init splash quiet\n"
-            "    resolution: 1280x800\n\n");
-    if (access(TARGET_MOUNT "/usr/lib/systemd/systemd", X_OK) == 0) {
-        fprintf(lconf,
-                "/AvoryOS (systemd)\n"
-                "    protocol: limine\n"
-                "    path: boot():/boot/kernel\n"
-                "    cmdline: init=/usr/lib/systemd/systemd systemd.unit=%s systemd.log_target=console plymouth.enable=0\n"
-                "    resolution: 1280x800\n\n",
-                has_sddm ? "graphical.target" : "multi-user.target");
-    }
-    fprintf(lconf,
-            "/AvoryOS (Rescue Shell)\n"
-            "    protocol: limine\n"
-            "    path: boot():/boot/kernel\n"
-            "    cmdline: init=/bin/bash screenlog\n"
-            "    resolution: 1280x800\n");
+    write_avory_limine_entries(lconf, kernel_lpath, root_arg, has_systemd, has_sddm);
 
-    /* Detect other OS UEFI bootloaders on an existing ESP and add chainload entries */
-    if (!wipe_disk) {
+    /* Detect other OS UEFI bootloaders on any existing ESP/FAT partition on the disk */
+    if (!wipe_disk && !preserve_existing_limine) {
         static const struct { const char *label; const char *mpath; const char *lpath; } other_os[] = {
             {"Windows Boot Manager", "::/EFI/Microsoft/Boot/bootmgfw.efi", "/EFI/Microsoft/Boot/bootmgfw.efi"},
             {"Ubuntu",               "::/EFI/ubuntu/grubx64.efi",         "/EFI/ubuntu/grubx64.efi"},
@@ -570,16 +672,43 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
             {"Arch Linux",           "::/EFI/arch/grubx64.efi",           "/EFI/arch/grubx64.efi"},
             {"Linux (systemd-boot)", "::/EFI/systemd/systemd-bootx64.efi","/EFI/systemd/systemd-bootx64.efi"},
         };
+        const size_t n_os = sizeof(other_os) / sizeof(other_os[0]);
+        bool found[sizeof(other_os) / sizeof(other_os[0])] = {0};
+
+        /* Build list of FAT partitions to probe: AvoryOS's ESP first (boot()),
+         * then any other untouched FAT/ESP partitions on the disk (boot(N)). */
+        struct { char dev[80]; char uri[24]; } cands[MAX_PARTITIONS + 1];
+        int n_cands = 0;
+        snprintf(cands[n_cands].dev, sizeof(cands[n_cands].dev), "%s", esp_dev);
+        snprintf(cands[n_cands].uri, sizeof(cands[n_cands].uri), "boot()");
+        n_cands++;
+
+        for (int j = 0; j < part_count && n_cands < MAX_PARTITIONS + 1; j++) {
+            if (!parts[j].existing || parts[j].is_free || parts[j].format) continue;
+            if (!parts[j].dev_path[0] || parts[j].part_num <= 0) continue;
+            if (strcmp(parts[j].dev_path, esp_dev) == 0) continue;
+            if (strncmp(parts[j].cur_fs, "fat", 3) != 0 &&
+                strcmp(parts[j].cur_fs, "vfat") != 0) continue;
+
+            snprintf(cands[n_cands].dev, sizeof(cands[n_cands].dev), "%s", parts[j].dev_path);
+            snprintf(cands[n_cands].uri, sizeof(cands[n_cands].uri), "boot(%d)", parts[j].part_num);
+            n_cands++;
+        }
+
         char mdir_out[512];
-        for (size_t i = 0; i < sizeof(other_os) / sizeof(other_os[0]); i++) {
-            const char *mdir_argv[] = {"env", "MTOOLS_SKIP_CHECK=1", "mdir", "-b", "-i", esp_dev,
-                                       other_os[i].mpath, NULL};
-            if (run_cmd_capture(mdir_argv, mdir_out, sizeof(mdir_out)) == 0 && mdir_out[0]) {
-                fprintf(lconf,
-                        "\n/%s\n"
-                        "    protocol: efi\n"
-                        "    path: boot():%s\n",
-                        other_os[i].label, other_os[i].lpath);
+        for (int c = 0; c < n_cands; c++) {
+            for (size_t i = 0; i < n_os; i++) {
+                if (found[i]) continue;
+                const char *mdir_argv[] = {"env", "MTOOLS_SKIP_CHECK=1", "mdir", "-b", "-i",
+                                           cands[c].dev, other_os[i].mpath, NULL};
+                if (run_cmd_capture(mdir_argv, mdir_out, sizeof(mdir_out)) == 0 && mdir_out[0]) {
+                    found[i] = true;
+                    fprintf(lconf,
+                            "\n/%s\n"
+                            "    protocol: efi\n"
+                            "    path: %s:%s\n",
+                            other_os[i].label, cands[c].uri, other_os[i].lpath);
+                }
             }
         }
     }
@@ -587,20 +716,24 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
 
     /* Limine's UEFI loader reads limine.conf next to itself first; the BIOS
      * stage searches /boot/limine and the volume root. Install to both
-     * EFI/avoryos and EFI/BOOT so firmware with or without NVRAM entries boots. */
+     * EFI/avoryos and EFI/BOOT so firmware with or without NVRAM entries boots.
+     * When preserving an existing Limine install (e.g. CachyOS), leave its
+     * BOOTX64.EFI intact and append AvoryOS entries to its limine.conf. */
     struct { const char *src; const char *dst; bool want; } esp_files[] = {
-        {"/usr/share/limine/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI", true},
+        {"/usr/share/limine/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI", !(preserve_existing_limine && has_existing_bootx64)},
         {"/usr/share/limine/BOOTX64.EFI", "::/EFI/avoryos/BOOTX64.EFI", true},
-        {TARGET_MOUNT "/boot/kernel", "::/boot/kernel", true},
-        {TARGET_MOUNT "/boot/limine/limine.conf", "::/EFI/BOOT/limine.conf", true},
+        {TARGET_MOUNT "/boot/kernel", kernel_mpath, true},
+        {TARGET_MOUNT "/boot/limine/limine.conf", "::/EFI/BOOT/limine.conf", !preserve_existing_limine},
         {TARGET_MOUNT "/boot/limine/limine.conf", "::/EFI/avoryos/limine.conf", true},
-        {TARGET_MOUNT "/boot/limine/limine.conf", "::/boot/limine/limine.conf", true},
-        {TARGET_MOUNT "/boot/limine/limine.conf", "::/limine.conf", true},
-        {TARGET_MOUNT "/boot/limine/limine-bios.sys", "::/boot/limine/limine-bios.sys", have_bios_stage},
-        {TARGET_MOUNT "/boot/limine/boo.png", "::/boot/limine/boo.png", have_wallpaper},
+        {TARGET_MOUNT "/boot/limine/limine.conf", "::/boot/limine/limine.conf", !preserve_existing_limine},
+        {TARGET_MOUNT "/boot/limine/limine.conf", "::/limine.conf", !preserve_existing_limine},
+        {TARGET_MOUNT "/boot/limine/limine-bios.sys", "::/boot/limine/limine-bios.sys", have_bios_stage && !preserve_existing_limine},
+        {TARGET_MOUNT "/boot/limine/boo.png", "::/boot/limine/boo.png", have_wallpaper && !preserve_existing_limine},
     };
     bool esp_ok = true;
-    const char *mmd_dirs[] = {"::/EFI", "::/EFI/BOOT", "::/EFI/avoryos", "::/boot", "::/boot/limine", NULL};
+    const char *mmd_dirs_full[] = {"::/EFI", "::/EFI/BOOT", "::/EFI/avoryos", "::/boot", "::/boot/limine", NULL};
+    const char *mmd_dirs_pres[] = {"::/EFI", "::/EFI/avoryos", "::/boot", "::/boot/avoryos", NULL};
+    const char **mmd_dirs = preserve_existing_limine ? mmd_dirs_pres : mmd_dirs_full;
     for (int d_i = 0; mmd_dirs[d_i]; d_i++) {
         const char *mmd_argv[] = {"env", "MTOOLS_SKIP_CHECK=1", "mmd", "-D", "s", "-i", esp_dev,
                                   mmd_dirs[d_i], NULL};
@@ -625,6 +758,28 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
                 esp_ok = false;
                 break;
             }
+        }
+    }
+    if (esp_ok && preserve_existing_limine) {
+        const char *tmp_lconf = "/tmp/avory_existing_limine.conf";
+        for (size_t i = 0; i < n_limine_paths; i++) {
+            if (!limine_exists[i]) continue;
+            const char *pull_argv[] = {"env", "MTOOLS_SKIP_CHECK=1", "mcopy", "-o", "-i", esp_dev,
+                                       limine_paths[i], tmp_lconf, NULL};
+            if (run_cmd_logged(pull_argv, NULL, cb, 83, "Reading existing limine.conf...", ctx) != 0 ||
+                append_avory_to_limine_conf(tmp_lconf, kernel_lpath, root_arg, has_systemd, has_sddm) != 0) {
+                unlink(tmp_lconf);
+                esp_ok = false;
+                break;
+            }
+            const char *push_argv[] = {"env", "MTOOLS_SKIP_CHECK=1", "mcopy", "-o", "-i", esp_dev,
+                                       tmp_lconf, limine_paths[i], NULL};
+            if (run_cmd_logged(push_argv, NULL, cb, 83, "Updating existing limine.conf...", ctx) != 0) {
+                unlink(tmp_lconf);
+                esp_ok = false;
+                break;
+            }
+            unlink(tmp_lconf);
         }
     }
     if (!esp_ok) {
@@ -654,6 +809,19 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
                 break;
             }
         }
+        if (vfat_ok && preserve_existing_limine) {
+            for (size_t i = 0; i < n_limine_paths; i++) {
+                if (!limine_exists[i]) continue;
+                char existing_path[512];
+                snprintf(existing_path, sizeof(existing_path), TARGET_MOUNT "/boot/efi%s", limine_paths[i] + 2);
+                if (access(existing_path, F_OK) == 0 &&
+                    append_avory_to_limine_conf(existing_path, kernel_lpath, root_arg, has_systemd, has_sddm) != 0) {
+                    snprintf(err_buf, err_sz, "Failed to update %s on the ESP", limine_paths[i] + 2);
+                    vfat_ok = false;
+                    break;
+                }
+            }
+        }
         sync();
         if (umount(TARGET_MOUNT "/boot/efi") != 0) {
             const char *um_esp[] = {"umount", TARGET_MOUNT "/boot/efi", NULL};
@@ -665,7 +833,7 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         }
     }
 
-    if (access("/sys/firmware/efi", F_OK) == 0 &&
+    if (!preserve_existing_limine && is_uefi &&
         (access("/usr/bin/efibootmgr", X_OK) == 0 || access("/usr/sbin/efibootmgr", X_OK) == 0)) {
         char pnum_s[16] = "1";
         for (int i = 0; i < part_count; i++) {
@@ -679,13 +847,20 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         run_cmd_logged(efi_argv, NULL, cb, 84, "Registering UEFI boot entry...", ctx);
     }
 
-    if (wipe_disk || access("/sys/firmware/efi", F_OK) != 0) {
+    if (!(!wipe_disk && (disk->is_nvme || esp_preserved)) && (wipe_disk || !is_uefi)) {
         const char *limine_argv[] = {"limine", "bios-install", disk->dev_path, NULL};
-        run_cmd_logged(limine_argv, NULL, cb, 84, "Installing Limine BIOS stage...", ctx);
+        if (run_cmd_logged(limine_argv, NULL, cb, 84, "Installing Limine BIOS stage...", ctx) != 0) {
+            if (wipe_disk && !is_uefi) {
+                snprintf(err_buf, err_sz, "Failed to install Limine BIOS stage onto %s", disk->dev_path);
+                install_unmount_target();
+                return -1;
+            }
+            install_log("Warning: limine bios-install failed (non-fatal in non-destructive mode)");
+        }
     }
 
     /* fstab with UUIDs */
-    if (cb) cb(88, "Generating /etc/fstab, hostname, and keymap...", NULL, ctx);
+    if (cb) cb(88, "Generating /etc/fstab, hostname, timezone, and keymap...", NULL, ctx);
     char root_spec[96], esp_spec[96], uuid[64];
     if (disks_get_uuid(root_dev, uuid, sizeof(uuid))) {
         snprintf(root_spec, sizeof(root_spec), "UUID=%s", uuid);
@@ -752,6 +927,23 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
                 "::1         localhost ip6-localhost ip6-loopback\n",
                 cfg->hostname);
         fclose(hosts);
+    }
+
+    /* Timezone (/etc/localtime + /etc/timezone) */
+    const char *tz = cfg->timezone[0] ? cfg->timezone : "UTC";
+    char tz_target[160], tz_check[256];
+    snprintf(tz_target, sizeof(tz_target), "/usr/share/zoneinfo/%s", tz);
+    snprintf(tz_check, sizeof(tz_check), TARGET_MOUNT "%s", tz_target);
+    if (access(tz_check, F_OK) == 0) {
+        unlink(TARGET_MOUNT "/etc/localtime");
+        if (symlink(tz_target, TARGET_MOUNT "/etc/localtime") != 0) {
+            copy_file(tz_check, TARGET_MOUNT "/etc/localtime", 0644);
+        }
+    }
+    FILE *tzf = fopen(TARGET_MOUNT "/etc/timezone", "w");
+    if (tzf) {
+        fprintf(tzf, "%s\n", tz);
+        fclose(tzf);
     }
 
     /* Keymap (TTY vconsole + Xorg XKB) */

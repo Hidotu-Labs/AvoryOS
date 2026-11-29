@@ -473,6 +473,8 @@ ifeq ($(USE_RUST),1)
 endif
 endif
 
+obj-$(ARCH)/src/boot/multiboot2.c.o: override CFLAGS += -fno-stack-protector
+
 .PHONY: all
 all: bin-$(ARCH)/$(OUTPUT)
 

@@ -554,6 +554,11 @@ int vma_mprotect_pkey(struct vma_list *list, uint64_t start, uint64_t end,
       updated->pkey = target_pkey;
     vma_file_unref(vma_file_node);
     vma_attach_linux(list, m_start, vma_linux_vma);
+    if (vma_linux_vma) {
+      extern void linuxkpi_vma_set_prot(void *, uint64_t) __attribute__((weak));
+      if (linuxkpi_vma_set_prot)
+        linuxkpi_vma_set_prot(vma_linux_vma, new_prot);
+    }
     vma_linux_put(vma_linux_vma);
 
     curr = m_end;

@@ -21,4 +21,10 @@ const void *linuxkpi_native_fb_snapshot(unsigned int *w, unsigned int *h,
 
 void linuxkpi_memcpy_to_wc(void *dst, const void *src, unsigned long n);
 
+_Bool linuxkpi_drm_direct_begin(unsigned int *w, unsigned int *h,
+                                unsigned int *pitch, void **vaddr_out);
+void linuxkpi_drm_direct_put_pixel(unsigned int x, unsigned int y,
+                                   unsigned int rgb);
+void linuxkpi_drm_direct_flush(void);
+
 #endif /* LINUXKPI_DRM_CONSOLE_H */

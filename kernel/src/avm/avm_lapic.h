@@ -6,11 +6,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* In-kernel local APIC.  The guest reaches it through x2APIC MSRs, so no
- * instruction decoding is needed.  The xAPIC MMIO page is not emulated yet. */
+/* In-kernel local APIC, supporting both x2APIC MSRs and xAPIC MMIO. */
 
 #define MSR_APIC_BASE 0x1B
 #define X2APIC_MSR_ICR 0x830
+#define X2APIC_MSR_SELF_IPI 0x83F
 #define X2APIC_MSR_FIRST 0x800
 #define X2APIC_MSR_LAST 0x8FF
 
@@ -33,13 +33,19 @@ int avm_lapic_next_vector(struct avm_vcpu *vcpu);
 /* Advances the timer to the current host time. */
 void avm_lapic_tick(struct avm_vcpu *vcpu);
 
-/* Sets a vector in IRR, for an external interrupt from the IOAPIC.  Vectors
- * below 16 are reserved and ignored.  The caller holds vm->irq_lock. */
+/* Sets a vector in IRR, for an external interrupt from the IOAPIC or an IPI.
+ * Vectors below 16 are reserved and ignored.  The caller holds vm->irq_lock. */
 void avm_lapic_raise(struct avm_vcpu *vcpu, uint8_t vector);
 
-/* xAPIC MMIO, offsets 0x020-0x3F0 in the APIC page.  Each register maps onto
- * its x2APIC MSR.  ICR is not supported yet.  Unsupported offsets return -1
- * and leave the value as 0. */
+/* Returns the current Processor Priority Register (PPR) value for arbitration. */
+uint32_t avm_lapic_ppr(const struct avm_vcpu *vcpu);
+
+/* True when vcpu matches the physical or logical destination (xAPIC or x2APIC). */
+bool avm_lapic_match_dest(const struct avm_vcpu *vcpu, bool logical,
+                          uint32_t dest, bool x2apic);
+
+/* xAPIC MMIO, offsets 0x020-0x3F0 in the APIC page.  Unsupported offsets
+ * return -1 and leave the value as 0. */
 int avm_lapic_mmio_read(struct avm_vcpu *vcpu, uint32_t off, uint32_t *out);
 int avm_lapic_mmio_write(struct avm_vcpu *vcpu, uint32_t off, uint32_t val);
 /* True when a pending vector can be delivered now (TPR and ISR permitting).

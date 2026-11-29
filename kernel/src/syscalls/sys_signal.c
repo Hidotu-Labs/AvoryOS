@@ -1926,8 +1926,13 @@ void signal_notify_thread(struct thread *t, int sig) {
   if (!t || sig <= 0 || sig > 64)
     return;
 
-  // Wake up thread if it's sleeping/blocked
-  if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED) {
+  // Wake up thread if it's sleeping/blocked (or closing a LinuxKPI wait race)
+  extern void linuxkpi_wake_thread(void *thread) __attribute__((weak));
+  if (linuxkpi_wake_thread &&
+      (__atomic_load_n(&t->kpi_wait_prepared, __ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&t->kpi_timeout_active, __ATOMIC_ACQUIRE))) {
+    linuxkpi_wake_thread(t);
+  } else if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED) {
     sched_wakeup(t);
   } else if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) && lapic_is_ready()) {
     /* Running on another CPU: like Linux's kick_process(), interrupt it so

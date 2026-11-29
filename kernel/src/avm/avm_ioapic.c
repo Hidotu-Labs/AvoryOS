@@ -1,6 +1,7 @@
 #include "avm_ioapic.h"
 
 #include "avm_lapic.h"
+#include "avm_smp.h"
 
 #include "../lib/string.h"
 
@@ -76,21 +77,36 @@ int avm_ioapic_mmio_write(struct avm_vm *vm, uint32_t off, uint32_t val) {
   return 0;
 }
 
-/* Delivers a pin's entry as a fixed interrupt to the LAPIC it names.  Only the
- * fixed delivery mode and physical destinations are modelled. */
+/* Delivers a pin's entry to the matching LAPIC(s).  Supports Fixed, Lowest
+ * Priority and NMI delivery modes with physical or logical destinations. */
 static void deliver(struct avm_vm *vm, uint32_t pin) {
   uint64_t entry = vm->ioapic.redir[pin];
   if (entry & REDIR_MASK)
     return;
-  if ((entry >> 8) & 7)
-    return;  /* not a fixed interrupt */
-
+  uint32_t mode = (uint32_t)((entry >> 8) & 7);
+  bool logical = ((entry >> 11) & 1) != 0;
   uint8_t vector = (uint8_t)entry;
   uint8_t dest = (uint8_t)(entry >> 56);
+
+  if (mode == 1) {
+    struct avm_vcpu *best = avm_smp_lowest_prio(vm, logical, dest, false);
+    if (best)
+      avm_lapic_raise(best, vector);
+    return;
+  }
+  if (mode != 0 && mode != 4)
+    return;
+
   for (uint32_t i = 0; i < AVM_MAX_VCPUS; i++) {
     struct avm_vcpu *vcpu = vm->vcpus[i];
-    if (vcpu && (dest == 0xFF || dest == (uint8_t)vcpu->id))
+    if (!vcpu || !avm_lapic_match_dest(vcpu, logical, dest, false))
+      continue;
+    if (mode == 4) {
+      if (vcpu->mp_state == AVM_MP_RUNNABLE)
+        __atomic_store_n(&vcpu->nmi_pending, true, __ATOMIC_RELEASE);
+    } else {
       avm_lapic_raise(vcpu, vector);
+    }
   }
 }
 

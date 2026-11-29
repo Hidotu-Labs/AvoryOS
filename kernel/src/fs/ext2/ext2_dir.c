@@ -23,22 +23,13 @@ struct dirent *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie) {
   if (!mnt)
     return NULL;
 
-  spinlock_acquire(&node->readdir_cursor_lock);
-
   ext2_inode_t inode;
-  if (ext2_read_inode(mnt, node->inode, &inode)) {
-    spinlock_release(&node->readdir_cursor_lock);
+  if (ext2_read_inode(mnt, node->inode, &inode))
     return NULL;
-  }
-
-  struct dirent *d = vfs_readdir_buffer();
-  memset(d, 0, sizeof(*d));
 
   uint8_t *block_buf = kmalloc(mnt->block_size);
-  if (!block_buf) {
-    spinlock_release(&node->readdir_cursor_lock);
+  if (!block_buf)
     return NULL;
-  }
 
   uint32_t dir_size   = inode.i_size;
   uint32_t byte_pos   = 0;
@@ -50,10 +41,16 @@ struct dirent *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie) {
    * sequential fast path while the directory is unchanged; after a mutation,
    * rescan to the cookie boundary because unlink may have lengthened the
    * preceding record across the old position. */
+  spinlock_acquire(&node->readdir_cursor_lock);
   if (cookie && cookie == node->readdir_cursor_cookie &&
-      generation == node->readdir_cursor_generation) {
+      generation == node->readdir_cursor_generation &&
+      node->readdir_cursor_offset <= dir_size) {
     byte_pos = node->readdir_cursor_offset;
   }
+  spinlock_release(&node->readdir_cursor_lock);
+
+  struct dirent *d = vfs_readdir_buffer();
+  memset(d, 0, sizeof(*d));
 
   while (byte_pos < dir_size) {
     uint32_t logical_block   = byte_pos / mnt->block_size;
@@ -63,7 +60,8 @@ struct dirent *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie) {
       uint64_t disk_block = ext2_get_block_num(mnt, &inode, logical_block);
       if (disk_block == 0)
         break;
-      ext2_read_block(mnt, disk_block, block_buf);
+      if (ext2_read_block(mnt, disk_block, block_buf) != 0)
+        break;
       loaded_logical_block = logical_block;
     }
 
@@ -86,10 +84,12 @@ struct dirent *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie) {
       d->ino = entry->inode;
       d->d_type = ext2_dirent_dtype(entry->file_type);
       d->d_off = next_pos;
+      kfree(block_buf);
+
+      spinlock_acquire(&node->readdir_cursor_lock);
       node->readdir_cursor_cookie = d->d_off;
       node->readdir_cursor_offset = next_pos;
       node->readdir_cursor_generation = generation;
-      kfree(block_buf);
       spinlock_release(&node->readdir_cursor_lock);
       return d;
     }
@@ -97,6 +97,7 @@ struct dirent *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie) {
   }
 
   kfree(block_buf);
+  spinlock_acquire(&node->readdir_cursor_lock);
   node->readdir_cursor_cookie = 0;
   node->readdir_cursor_offset = 0;
   node->readdir_cursor_generation = generation;

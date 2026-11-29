@@ -8,6 +8,7 @@
 #include "../console/klog.h"
 
 extern struct fb_info fb_global;
+extern void virtio_gpu_console_commit(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 
 /* Copy a byte range between a linear caller buffer and the ring-rotated
  * backbuffer.  /dev/fb0 offsets are display-relative, so translate each row
@@ -107,6 +108,8 @@ uint32_t fb_dev_write(struct vfs_node *node, uint32_t offset, uint32_t size, uin
             uint32_t h = (end_y > fb_global.var.yres ? fb_global.var.yres : end_y) - start_y;
             if (h > 0) {
                 fb_mark_dirty(0, start_y, fb_global.var.xres, h);
+                if (!to_backbuffer)
+                    virtio_gpu_console_commit(0, start_y, fb_global.var.xres, h);
             }
         }
     }
@@ -203,6 +206,8 @@ int fb_dev_ioctl(struct vfs_node *node, uint32_t cmd, uint64_t arg) {
         struct fb_var_screeninfo *var = (struct fb_var_screeninfo *)arg;
         fb_global.var.xoffset = var->xoffset;
         fb_global.var.yoffset = var->yoffset;
+        if (!fb_is_backbuffer_enabled())
+            virtio_gpu_console_commit(0, 0, fb_global.var.xres, fb_global.var.yres);
         return 0;
     }
     case FBIOBLANK: {
@@ -249,6 +254,8 @@ int fb_dev_ioctl(struct vfs_node *node, uint32_t cmd, uint64_t arg) {
             return -14;
         struct fb_copyarea *area = (struct fb_copyarea *)arg;
         fb_mark_dirty(area->dx, area->dy, area->width, area->height);
+        if (!fb_is_backbuffer_enabled())
+            virtio_gpu_console_commit(area->dx, area->dy, area->width, area->height);
         return 0;
     }
 

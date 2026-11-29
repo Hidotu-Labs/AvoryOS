@@ -197,10 +197,18 @@ static int set_lapic(struct avm_vcpu *vcpu, uint64_t arg) {
     return -EFAULT;
   avm_irq_lock(vcpu->vm);
   for (uint32_t off = APIC_REG_FIRST; off <= APIC_REG_LAST; off += 0x10) {
-    if (off == APIC_ICR_LOW || off == APIC_ICR_HIGH || off == APIC_EOI)
-      continue;
     uint32_t v;
     memcpy(&v, l.regs + off, 4);
+    if (off == APIC_EOI)
+      continue;
+    if (off == APIC_ICR_LOW) {
+      vcpu->lapic.icr_low = v & ~(1u << 12);
+      continue;
+    }
+    if (off == APIC_ICR_HIGH) {
+      vcpu->icr_high = v;
+      continue;
+    }
     avm_lapic_mmio_write(vcpu, off, v); /* read-only registers refuse */
   }
   avm_irq_unlock(vcpu->vm);

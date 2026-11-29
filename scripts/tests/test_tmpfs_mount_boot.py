@@ -23,8 +23,22 @@ int main(void) {
 
     pid_t child = fork();
     if (child == 0) {
-        if (setgid(1000) != 0 || setuid(1000) != 0 ||
-            open("/mnt/session", O_CREAT | O_WRONLY, 0600) < 0)
+        if (setgid(1000) != 0 || setuid(1000) != 0)
+            _exit(1);
+        int fd = open("/mnt/session", O_CREAT | O_WRONLY, 0600);
+        if (fd < 0 || write(fd, "ice", 3) != 3 || close(fd) != 0)
+            _exit(1);
+        if (link("/mnt/session", "/mnt/session-link") != 0 ||
+            linkat(AT_FDCWD, "/mnt/session", AT_FDCWD, "/mnt/session-linkat", 0) != 0)
+            _exit(1);
+        struct stat lst;
+        if (stat("/mnt/session-link", &lst) != 0 || lst.st_uid != 1000 ||
+            lst.st_gid != 1000 || (lst.st_mode & 0777) != 0600 ||
+            lst.st_size != 3 || access("/mnt/session-link", R_OK) != 0)
+            _exit(1);
+        if (stat("/mnt/session-linkat", &lst) != 0 || lst.st_uid != 1000 ||
+            lst.st_gid != 1000 || (lst.st_mode & 0777) != 0600 ||
+            lst.st_size != 3 || access("/mnt/session-linkat", R_OK) != 0)
             _exit(1);
         _exit(0);
     }

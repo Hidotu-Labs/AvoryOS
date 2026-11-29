@@ -14,6 +14,7 @@
 #include "drivers/input/mouse.h"
 #include "mm/heap.h"
 #include "lib/string.h"
+#include "lib/tsc.h"
 #include "mm/pmm.h"
 #include "socket/af_netlink.h"
 #include "fs/sysfs.h"
@@ -2178,6 +2179,209 @@ void virtio_gpu_console_commit(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
         pending_ch = ch;
         console_commit_pending = true;
     }
+}
+
+static uint32_t ld_vgpu_res_id;
+static uint32_t ld_vgpu_w;
+static uint32_t ld_vgpu_h;
+static struct vgpu_scanout_image *ld_vgpu_image;
+
+bool virtio_gpu_direct_begin(unsigned int *w, unsigned int *h,
+                             unsigned int *pitch, void **vaddr_out) {
+    ld_vgpu_res_id = 0;
+    ld_vgpu_w = 0;
+    ld_vgpu_h = 0;
+    ld_vgpu_image = NULL;
+
+    if (!gpu.initialized)
+        return false;
+
+    uint32_t res_id = __atomic_load_n(&gpu.head_resource[0], __ATOMIC_ACQUIRE);
+    struct vgpu_scanout_surface *surf =
+        __atomic_load_n(&scanout_heads[0].current, __ATOMIC_ACQUIRE);
+    if (surf) {
+        uint32_t match_id = res_id ? res_id :
+            __atomic_load_n(&scanout_heads[0].selected_id, __ATOMIC_ACQUIRE);
+        struct vgpu_scanout_image *image = NULL;
+        for (unsigned i = 0; i < 2; i++) {
+            if (surf->images[i].resource_id &&
+                (!match_id || surf->images[i].resource_id == match_id)) {
+                image = &surf->images[i];
+                break;
+            }
+        }
+        if (!image) {
+            for (unsigned i = 0; i < 2; i++) {
+                if (surf->images[i].resource_id) {
+                    image = &surf->images[i];
+                    break;
+                }
+            }
+        }
+        if (image && image->storage && image->storage->virt &&
+            image->width && image->height) {
+            ld_vgpu_res_id = image->resource_id;
+            ld_vgpu_w = image->width;
+            ld_vgpu_h = image->height;
+            ld_vgpu_image = image;
+            if (w) *w = image->width;
+            if (h) *h = image->height;
+            if (pitch) *pitch = image->width * 4u;
+            if (vaddr_out) *vaddr_out = image->storage->virt;
+            return true;
+        }
+    }
+
+    if (fbcon_scanout_id && (res_id == fbcon_scanout_id || res_id == 0) &&
+        gpu.scanout_dma && gpu.scanout_dma->virt &&
+        gpu.scanout_width && gpu.scanout_height) {
+        ld_vgpu_res_id = fbcon_scanout_id;
+        ld_vgpu_w = gpu.scanout_width;
+        ld_vgpu_h = gpu.scanout_height;
+        ld_vgpu_image = NULL;
+        if (w) *w = gpu.scanout_width;
+        if (h) *h = gpu.scanout_height;
+        if (pitch) *pitch = gpu.scanout_width * 4u;
+        if (vaddr_out) *vaddr_out = gpu.scanout_dma->virt;
+        return true;
+    }
+
+    return false;
+}
+
+static bool virtio_gpu_direct_submit_locked(const void *req, uint32_t req_len,
+                                            uint64_t timeout_cycles) {
+    if (gpu.command_busy)
+        gpu_reap_control_locked();
+    if (__atomic_load_n(&gpu_pm_quiescing, __ATOMIC_ACQUIRE) ||
+        !gpu.initialized || !gpu.command_dma || !req || gpu.command_busy ||
+        req_len < sizeof(struct virtio_gpu_ctrl_hdr) || req_len > REQ_CAP)
+        return false;
+
+    gpu.command_busy = true;
+    uint8_t *base = (uint8_t *)gpu.command_dma->virt;
+    memset(base + REQ_OFF, 0, req_len);
+    memset(base + RESP_OFF, 0, sizeof(struct virtio_gpu_ctrl_hdr));
+    memcpy(base + REQ_OFF, req, req_len);
+
+    uint64_t seq = __atomic_add_fetch(&gpu.next_fence_id, 1, __ATOMIC_RELAXED);
+    struct virtio_gpu_ctrl_hdr *wire =
+        (struct virtio_gpu_ctrl_hdr *)(base + REQ_OFF);
+    wire->flags |= VIRTIO_GPU_FLAG_FENCE;
+    wire->fence_id = seq;
+
+    struct virtq_iov out = {gpu.command_dma->phys + REQ_OFF, req_len};
+    struct virtq_iov in = {gpu.command_dma->phys + RESP_OFF,
+                           sizeof(struct virtio_gpu_ctrl_hdr)};
+    if (virtq_submit_deferred(&gpu.controlq, &out, 1, &in, 1,
+                              (void *)(uintptr_t)seq) < 0) {
+        gpu.command_busy = false;
+        return false;
+    }
+
+    gpu_sync_command_pending = seq;
+    gpu_sync_command_waiter = true;
+    gpu_sync_command_used = 0;
+    gpu.stats.commands_submitted++;
+    virtq_kick(&gpu.controlq);
+
+    uint64_t start_tsc = rdtsc();
+    for (;;) {
+        gpu_reap_control_locked();
+        if (!gpu_sync_command_pending) {
+            uint32_t used_len = gpu_sync_command_used;
+            gpu_sync_command_waiter = false;
+            if (used_len < sizeof(struct virtio_gpu_ctrl_hdr)) {
+                gpu.stats.invalid_responses++;
+                gpu.command_busy = false;
+                return false;
+            }
+            struct virtio_gpu_ctrl_hdr *h =
+                (struct virtio_gpu_ctrl_hdr *)(base + RESP_OFF);
+            if (!response_valid(h->type) ||
+                !(h->flags & VIRTIO_GPU_FLAG_FENCE) || h->fence_id != seq) {
+                gpu.stats.invalid_responses++;
+                gpu.command_busy = false;
+                return false;
+            }
+            if (h->type >= VIRTIO_GPU_RESP_ERR_UNSPEC)
+                gpu.stats.host_errors++;
+            gpu.command_busy = false;
+            return h->type == VIRTIO_GPU_RESP_OK_NODATA;
+        }
+        if (rdtsc() - start_tsc >= timeout_cycles) {
+            gpu.stats.commands_timed_out++;
+            gpu_sync_command_waiter = false;
+            return false;
+        }
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+
+void virtio_gpu_direct_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!gpu.initialized || !ld_vgpu_res_id || !ld_vgpu_w || !ld_vgpu_h ||
+        !w || !h || x >= ld_vgpu_w || y >= ld_vgpu_h)
+        return;
+
+    if (x + w > ld_vgpu_w)
+        w = ld_vgpu_w - x;
+    if (y + h > ld_vgpu_h)
+        h = ld_vgpu_h - y;
+    if (!w || !h)
+        return;
+
+    if (ld_vgpu_image) {
+        ld_vgpu_image->pixels_valid = false;
+        ld_vgpu_image->host_pixels_valid = false;
+    }
+
+    uint64_t mhz = tsc_get_mhz();
+    if (!mhz)
+        mhz = 1000;
+    uint64_t lock_budget = mhz * 50000ULL;
+    uint64_t cmd_budget = mhz * 250000ULL;
+
+    uint64_t t0 = rdtsc();
+    while (!gpu_gate_try_acquire(&gpu_command_owner)) {
+        if (rdtsc() - t0 >= lock_budget)
+            return;
+        __asm__ volatile("pause" ::: "memory");
+    }
+
+    t0 = rdtsc();
+    while (!spinlock_try_acquire(&gpu_poll_lock)) {
+        if (rdtsc() - t0 >= lock_budget) {
+            __atomic_store_n(&gpu_command_owner, 0, __ATOMIC_RELEASE);
+            return;
+        }
+        __asm__ volatile("pause" ::: "memory");
+    }
+
+    struct virtio_gpu_transfer_to_host_2d xfer;
+    memset(&xfer, 0, sizeof(xfer));
+    init_hdr(&xfer.hdr, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
+    xfer.r.x = x;
+    xfer.r.y = y;
+    xfer.r.width = w;
+    xfer.r.height = h;
+    xfer.offset =
+        (uint64_t)y * (uint64_t)ld_vgpu_w * 4ULL + (uint64_t)x * 4ULL;
+    xfer.resource_id = ld_vgpu_res_id;
+
+    if (virtio_gpu_direct_submit_locked(&xfer, sizeof(xfer), cmd_budget)) {
+        struct virtio_gpu_resource_flush fl;
+        memset(&fl, 0, sizeof(fl));
+        init_hdr(&fl.hdr, VIRTIO_GPU_CMD_RESOURCE_FLUSH);
+        fl.r.x = x;
+        fl.r.y = y;
+        fl.r.width = w;
+        fl.r.height = h;
+        fl.resource_id = ld_vgpu_res_id;
+        (void)virtio_gpu_direct_submit_locked(&fl, sizeof(fl), cmd_budget);
+    }
+
+    spinlock_release(&gpu_poll_lock);
+    __atomic_store_n(&gpu_command_owner, 0, __ATOMIC_RELEASE);
 }
 int virtio_gpu_prepare_prime_fb(struct drm_gem_object *obj, uint32_t width,
                                 uint32_t height, uint32_t pitch, uint32_t offset) {

@@ -117,14 +117,16 @@
 
 /* Exit reasons, in kvm_run.exit_reason. */
 #define KVM_EXIT_UNKNOWN 0
+#define KVM_EXIT_EXCEPTION 1
 #define KVM_MEM_LOG_DIRTY_PAGES (1u << 0)
 #define KVM_MEM_READONLY (1u << 1)
 #define KVM_EXIT_IO 2
+#define KVM_EXIT_DEBUG 4
 #define KVM_EXIT_HLT 5
 #define KVM_EXIT_MMIO 6
 #define KVM_EXIT_SHUTDOWN 8
+#define KVM_EXIT_FAIL_ENTRY 9
 #define KVM_EXIT_INTR 10
-#define KVM_EXIT_DEBUG 4
 #define KVM_EXIT_INTERNAL_ERROR 17
 
 /* Sub-error codes for KVM_EXIT_INTERNAL_ERROR. */
@@ -561,6 +563,14 @@ struct kvm_run {
     struct {
       uint64_t hardware_exit_reason;
     } hw;
+    struct {
+      uint64_t hardware_entry_failure_reason;
+      uint32_t cpu;
+    } fail_entry;
+    struct {
+      uint32_t exception;
+      uint32_t error_code;
+    } ex;
     struct {
       uint32_t suberror;
       uint32_t ndata;

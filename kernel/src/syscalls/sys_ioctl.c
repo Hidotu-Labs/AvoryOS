@@ -160,6 +160,14 @@ static void ioctl_log_unhandled(struct thread *thread, uint64_t fd,
   if ((request & 0xFF00) == 0x8B00)
     return;
 
+  /* parted/blkid probe every block device with floppy and CD-ROM ioctls;
+   * ENOTTY is the expected Linux response on non-floppy/non-CDROM disks. */
+  if (node && (node->flags & FS_TYPE_MASK) == FS_BLOCKDEV &&
+      (request == 0x80280215 /* FDGETFDCSTAT */ ||
+       request == 0x5331 /* CDROM_GET_CAPABILITY */ ||
+       request == 0x5395 /* CDROM_LAST_WRITTEN */))
+    return;
+
   uint64_t calls = 0;
   if (!ioctl_miss_should_log(node ? node->name : NULL, request, &calls))
     return;

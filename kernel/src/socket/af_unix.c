@@ -69,7 +69,6 @@ static int unix_shutdown(socket_t *sock, int how) {
   unix_sock_t *peer = usk->peer; // may be NULL if peer already closed
   if (peer && peer->parent && socket_try_get(peer->parent))
     peer_sock = peer->parent;
-  spinlock_release(&sock->lock);
 
   switch (how) {
   case SHUT_RD:
@@ -85,11 +84,26 @@ static int unix_shutdown(socket_t *sock, int how) {
     usk->write_shutdown = true;
     break;
   }
+  spinlock_release(&sock->lock);
+
+  if (how == SHUT_RD || how == SHUT_RDWR) {
+    if (usk->wait)
+      wait_queue_wake_all(usk->wait);
+    if (sock->node)
+      epoll_notify_event(sock->node, EPOLLIN | EPOLLHUP | EPOLLRDHUP);
+  }
 
   if (peer_sock) {
     peer = (unix_sock_t *)peer_sock->sk;
-    if (peer && peer->wait)
-      wait_queue_wake_all(peer->wait);
+    if (peer) {
+      /* Serialize with peer->recv_lock so a concurrent reader/writer checking
+       * shutdown under recv_lock before wait_queue_add/recheck cannot park
+       * after this wakeup fires. */
+      spinlock_acquire(&peer->recv_lock);
+      spinlock_release(&peer->recv_lock);
+      if (peer->wait)
+        wait_queue_wake_all(peer->wait);
+    }
     if (peer_sock->node)
       epoll_notify_event(peer_sock->node, EPOLLIN | EPOLLHUP | EPOLLRDHUP);
     socket_put(peer_sock);
@@ -390,35 +404,41 @@ void unix_destroy(socket_t *sock) {
   }
 
   // Detach the peer before freeing buffers so concurrent I/O stops seeing us.
-  if (usk->peer && usk->dgram_peer) {
+  spinlock_acquire(&sock->lock);
+  unix_sock_t *peer = usk->peer;
+  bool is_dgram_peer = usk->dgram_peer;
+  socket_t *peer_parent = (peer && peer->parent) ? peer->parent : NULL;
+  bool peer_pinned = false;
+  if (peer_parent && !is_dgram_peer)
+    peer_pinned = socket_try_get(peer_parent);
+  usk->peer = NULL;
+  usk->dgram_peer = false;
+  spinlock_release(&sock->lock);
+
+  if (peer && is_dgram_peer) {
     /* One-way datagram destination: only drop the pinning reference. */
-    socket_t *peer_parent = usk->peer->parent;
-    usk->peer = NULL;
-    usk->dgram_peer = false;
     if (peer_parent)
       socket_put(peer_parent);
-  } else if (usk->peer) {
-    unix_sock_t *peer = usk->peer;
-    socket_t *peer_parent = peer->parent;
+  } else if (peer && peer_pinned) {
+    /* Acquire peer->recv_lock before peer_parent->lock (matching af_unix_io.c
+     * recv_lock -> parent->lock order) so concurrent readers/writers checking
+     * state under recv_lock cannot miss SS_UNCONNECTED before parking. */
+    spinlock_acquire(&peer->recv_lock);
+    spinlock_acquire(&peer_parent->lock);
+    if (peer->peer == usk)
+      peer->peer = NULL;
+    peer_parent->state = SS_UNCONNECTED;
+    spinlock_release(&peer_parent->lock);
+    spinlock_release(&peer->recv_lock);
 
-    if (peer_parent && socket_try_get(peer_parent)) {
-      spinlock_acquire(&peer_parent->lock);
-      if (peer->peer == usk)
-        peer->peer = NULL;
-      peer_parent->state = SS_UNCONNECTED;
-      spinlock_release(&peer_parent->lock);
+    if (peer_parent->wait_queue)
+      wait_queue_wake_all((wait_queue_t *)peer_parent->wait_queue);
+    if (peer_parent->node)
+      epoll_notify_event(peer_parent->node, EPOLLIN | EPOLLHUP | EPOLLRDHUP);
+    if (peer->wait)
+      wait_queue_wake_all(peer->wait);
 
-      if (peer_parent->wait_queue)
-        wait_queue_wake_all((wait_queue_t *)peer_parent->wait_queue);
-      if (peer_parent->node)
-        epoll_notify_event(peer_parent->node, EPOLLIN | EPOLLHUP | EPOLLRDHUP);
-      if (peer->wait)
-        wait_queue_wake_all(peer->wait);
-
-      socket_put(peer_parent);
-    }
-
-    usk->peer = NULL;
+    socket_put(peer_parent);
   }
 
   // Destroy pending accept-queue entries.

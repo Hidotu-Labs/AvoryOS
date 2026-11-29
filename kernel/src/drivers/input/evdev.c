@@ -364,6 +364,8 @@ static int evdev_vfs_ioctl(struct vfs_node *node, uint32_t request,
     if (!buf)
       return -14;
     uint32_t len = (request >> 16) & 0x3FFF;
+    if (len == 0)
+      return 0;
     uint32_t name_len = strlen(dev->name);
     if (name_len >= len)
       name_len = len - 1;
@@ -378,6 +380,8 @@ static int evdev_vfs_ioctl(struct vfs_node *node, uint32_t request,
     if (!buf)
       return -14;
     uint32_t len = (request >> 16) & 0x3FFF;
+    if (len == 0)
+      return 0;
     uint32_t phys_len = strlen(dev->phys);
     if (phys_len >= len)
       phys_len = len - 1;
@@ -406,7 +410,7 @@ static int evdev_vfs_ioctl(struct vfs_node *node, uint32_t request,
     memset(buf, 0, len);
     if (dev->type == EVDEV_MOUSE && mouse_has_absolute_axes() && len)
       set_bit(buf, 0); /* INPUT_PROP_POINTER: absolute desktop pointer */
-    return 0;
+    return (int)len;
   }
 
   // EVIOCGKEY(len) = 0x80xx4518
@@ -434,7 +438,7 @@ static int evdev_vfs_ioctl(struct vfs_node *node, uint32_t request,
         spinlock_release(&dev->lock);
       }
     }
-    return 0;
+    return (int)len;
   }
   
   // EVIOCGABS(abs) = 0x80184540 + abs
@@ -568,8 +572,10 @@ static int evdev_vfs_ioctl(struct vfs_node *node, uint32_t request,
     int *count = (int *)arg;
     if (!count)
       return -14;
+    evdev_client_t *client = evdev_client(node);
     spinlock_acquire(&dev->lock);
-    uint32_t avail = (dev->tail - dev->head + EVDEV_RING_SIZE) % EVDEV_RING_SIZE;
+    uint32_t tail = client ? client->tail : dev->tail;
+    uint32_t avail = (dev->head - tail + EVDEV_RING_SIZE) % EVDEV_RING_SIZE;
     *count = (int)(avail * sizeof(struct input_event));
     spinlock_release(&dev->lock);
     return 0;

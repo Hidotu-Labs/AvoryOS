@@ -70,9 +70,12 @@ static inline void svm_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *a,
 #define VMCB_MSRPM_BASE_PA 0x048
 #define VMCB_GUEST_ASID 0x058
 #define VMCB_TLB_CONTROL 0x05C
+#define VMCB_INT_STATE 0x068
 #define VMCB_EXITCODE 0x070
 #define VMCB_EXITINFO1 0x078
 #define VMCB_EXITINFO2 0x080
+#define VMCB_EXITINTINFO 0x088
+#define VMCB_EXITINTINFO_ERR 0x08C
 #define VMCB_NP_ENABLE 0x090
 #define VMCB_EVENTINJ 0x0A8
 #define VMCB_INTERCEPT_EXC 0x008  /* intercept exceptions, bit n = vector n */
@@ -123,6 +126,7 @@ static inline void svm_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *a,
  * when the guest has IF clear. */
 #define INTERCEPT_NMI (1u << 1)
 #define INTERCEPT_CPUID (1u << 18)
+#define INTERCEPT_IRET (1u << 20)
 #define INTERCEPT_HLT (1u << 24)
 #define INTERCEPT_IOIO (1u << 27)
 #define INTERCEPT_MSR (1u << 28)
@@ -134,23 +138,31 @@ static inline void svm_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *a,
 #define INTERCEPT_XSETBV (1u << 13)
 
 /* Exit codes, VMCB_EXITCODE. */
+#define SVM_EXIT_EXCP_BASE 0x040
+#define SVM_EXIT_EXCP_DB 0x041 /* exception 1 (#DB) */
+#define SVM_EXIT_EXCP_LAST 0x05F
 #define SVM_EXIT_INTR 0x060
 #define SVM_EXIT_NMI 0x061
+#define SVM_EXIT_SMI 0x062
+#define SVM_EXIT_INIT 0x063
 #define SVM_EXIT_CPUID 0x072
+#define SVM_EXIT_IRET 0x074
 #define SVM_EXIT_HLT 0x078
 #define SVM_EXIT_XSETBV 0x08D
 #define SVM_EXIT_IOIO 0x07B
 #define SVM_EXIT_MSR 0x07C
 #define SVM_EXIT_SHUTDOWN 0x07F
 #define SVM_EXIT_NPF 0x400
-#define SVM_EXIT_EXCP_DB 0x041 /* exception 1 (#DB) */
 #define EXCP_DB_INTERCEPT (1u << 1)
 #define SVM_EXIT_INVALID ((uint64_t)-1)
 
-/* EVENTINJ: a general-protection fault with an error code of zero. */
+/* EVENTINJ format: valid bit 31, type bits 10:8 (0=INTR, 2=NMI, 3=EXC),
+ * errcode bit 11, vector bits 7:0. */
 #define SVM_EVENTINJ_VALID (1ull << 31)
 #define SVM_EVENTINJ_ERRCODE (1ull << 11)
+#define SVM_EVENTINJ_NMI_TYPE (2ull << 8)
 #define SVM_EVENTINJ_EXCEPTION (3ull << 8)
+#define SVM_EVENTINJ_NMI (SVM_EVENTINJ_VALID | SVM_EVENTINJ_NMI_TYPE | 2)
 #define SVM_EVENTINJ_GP (SVM_EVENTINJ_VALID | SVM_EVENTINJ_ERRCODE | SVM_EVENTINJ_EXCEPTION | 13)
 #define SVM_EVENTINJ_UD (SVM_EVENTINJ_VALID | SVM_EVENTINJ_EXCEPTION | 6)
 

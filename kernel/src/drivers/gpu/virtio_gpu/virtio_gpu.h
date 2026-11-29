@@ -83,6 +83,10 @@ bool virtio_gpu_phase4_stress_test(uint32_t resource_cycles, uint32_t damage_cyc
 void virtio_gpu_restore_console_scanout(void);
 /* Mirror a freshly swapped fbcon rect to the display while fbcon owns it. */
 void virtio_gpu_console_commit(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+/* Lock-free/non-blocking direct scanout access for crash/hang diagnostics. */
+bool virtio_gpu_direct_begin(unsigned int *w, unsigned int *h,
+                             unsigned int *pitch, void **vaddr_out);
+void virtio_gpu_direct_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 bool virtio_gpu_phase6_start(void);
 bool virtio_gpu_phase7_start(void);
 bool virtio_gpu_phase8_start(void);

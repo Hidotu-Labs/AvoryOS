@@ -514,6 +514,14 @@ void avm_irq_arm_timer(struct avm_vcpu *vcpu) {
   spinlock_acquire(&vm->irq_lock);
   uint64_t dl = next_deadline_locked(vcpu);
   spinlock_release(&vm->irq_lock);
+  /* If an NMI is already queued behind an IRET grace entry, wake quickly
+   * so it is injected right after IRET completes. */
+  if (vcpu->nmi_iret_grace &&
+      __atomic_load_n(&vcpu->nmi_pending, __ATOMIC_ACQUIRE)) {
+    uint64_t soon = now_ns() + 1000000ull;
+    if (!dl || soon < dl)
+      dl = soon;
+  }
   /* TEMPORARY: with no guest deadline, a 10 ms host timer still forces an
    * exit now and then, so a spinning guest shows up in the exit summary.
    * Remove once the stall is found. */
@@ -543,9 +551,12 @@ bool avm_irq_wait(struct avm_vcpu *vcpu, bool if_set,
     avm_lapic_tick(vcpu);
     pit_tick(vm, now_ns());
     pic_sync_cascade(vm);
-    /* With IF clear the CPU takes no maskable interrupt and no timer, so only
-     * a signal or an NMI kick ends the halt. */
-    if (if_set) {
+    /* INIT or an unmasked NMI wakes a halted vCPU regardless of IF. */
+    if (vcpu->mp_state != AVM_MP_RUNNABLE ||
+        (__atomic_load_n(&vcpu->nmi_pending, __ATOMIC_ACQUIRE) &&
+         !vcpu->nmi_masked)) {
+      ready = true;
+    } else if (if_set) {
       ready = (vm->irqchip && pic_candidate(&vm->pic[0]) >= 0) ||
               avm_lapic_deliverable_now(vcpu);
       dl = next_deadline_locked(vcpu);

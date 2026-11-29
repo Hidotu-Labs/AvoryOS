@@ -63,6 +63,18 @@ if grep -q '[[:space:]]swap[[:space:]]' /etc/fstab 2>/dev/null; then
     ebegin "Activating swap"
     swapon -a >>/var/log/boot.log 2>&1; eend $?
 fi
+if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ]; then
+    if [ ! -f /usr/share/glib-2.0/schemas/gschemas.compiled ] ||
+       [ /usr/share/glib-2.0/schemas -nt /usr/share/glib-2.0/schemas/gschemas.compiled ]; then
+        ebegin "Compiling GSettings schemas"
+        if /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1; then
+            touch /usr/share/glib-2.0/schemas/gschemas.compiled 2>/dev/null || true
+            eend 0
+        else
+            eend 1
+        fi
+    fi
+fi
 mkdir -p /var/lib/dbus /run/dbus
 chown dbus:dbus /run/dbus 2>/dev/null || true
 chmod 0755 /run/dbus

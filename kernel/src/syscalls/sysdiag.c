@@ -420,6 +420,14 @@ void sysdiag_record_missing_ioctl(uint64_t fd, uint32_t request, uint64_t arg,
   if ((request & 0xFF00) == 0x8B00)
     return;
 
+  /* parted/blkid probe every block device with floppy and CD-ROM ioctls;
+   * ENOTTY is the expected Linux response on non-floppy/non-CDROM disks. */
+  if (node && (node->flags & FS_TYPE_MASK) == FS_BLOCKDEV &&
+      (request == 0x80280215 /* FDGETFDCSTAT */ ||
+       request == 0x5331 /* CDROM_GET_CAPABILITY */ ||
+       request == 0x5395 /* CDROM_LAST_WRITTEN */))
+    return;
+
   uint64_t now_ms = lapic_timer_get_ms();
   bool first_time = false;
   const char *node_name = (node && node->name[0]) ? node->name : "anon";
@@ -602,6 +610,13 @@ static bool sysdiag_is_severe_syscall_error(uint64_t num, int64_t err,
 
   // prctl(PR_CAPBSET_READ, >40) returning -EINVAL is the standard Linux cap loop end condition
   if (num == 157 /* prctl */ && regs && regs->rdi == 23 /* PR_CAPBSET_READ */ && regs->rsi > 40) {
+    return false;
+  }
+
+  /* mincore(2) returns ENOMEM when any page in the queried range is unmapped.
+   * Mesa and Qt render threads probe NULL/handle pointers with mincore(0, 4096, ...)
+   * to test dereferenceability; ENOMEM is an expected probe result, not OOM. */
+  if (num == 27 /* mincore */ && err == -12 /* ENOMEM */) {
     return false;
   }
 
@@ -791,19 +806,21 @@ static bool sysdiag_is_acl_capability_probe(uint64_t num, int64_t err,
           strcmp(name, "system.posix_acl_default") == 0);
 }
 
-static bool sysdiag_is_sddm_theme_write_probe(uint64_t num, int64_t err,
+static bool sysdiag_is_usr_share_write_probe(uint64_t num, int64_t err,
                                              const struct thread *t,
                                              const struct syscall_regs *regs) {
-  /* Qt queries writability while reading icon-theme metadata. Restrict this
-   * exception to the observed greeter, exact theme and plain W_OK query;
-   * do not hide real open/write failures or unrelated permission denials. */
-  if (num != 21 || err != -13 || !t || !regs || regs->rsi != 2 ||
-      strcmp(t->comm, "sddm-greeter-qt") != 0)
+  /* Qt's QFileSystemEngine::fillMetaData() queries access(W_OK) on read-only
+   * system data files under /usr/share/ (e.g. icon themes, knotifications6
+   * .notifyrc files) and treats EACCES as a negative permission bit. Restrict
+   * this to plain access(W_OK) returning EACCES on /usr/share/ paths; actual
+   * open/write failures, R_OK denials, and user-path denials remain severe. */
+  if (num != 21 || err != -13 || !t || !regs || regs->rsi != 2)
     return false;
-  char path[96];
+  char path[128];
   long len = strncpy_from_user(path, (const char *)regs->rdi, sizeof(path));
-  if (len < 0 || (size_t)len >= sizeof(path)) return false;
-  return strcmp(path, "/usr/share/icons/breeze/index.theme") == 0;
+  if (len < 0 || (size_t)len >= sizeof(path))
+    return false;
+  return strncmp(path, "/usr/share/", 11) == 0;
 }
 
 static bool sysdiag_is_firefox_userns_probe(uint64_t num, int64_t err,
@@ -921,7 +938,7 @@ void sysdiag_record_syscall_error(uint64_t syscall_num, int64_t error_code,
       ((syscall_num == 21 && regs->rsi == 1) ||
        ((syscall_num == 269 || syscall_num == 439) && regs->rdx == 1)))
     severe = false;
-  if (sysdiag_is_sddm_theme_write_probe(syscall_num, error_code, t, regs))
+  if (sysdiag_is_usr_share_write_probe(syscall_num, error_code, t, regs))
     severe = false;
   if (sysdiag_is_firefox_userns_probe(syscall_num, error_code, t, regs))
     severe = false;
@@ -1042,6 +1059,13 @@ void sysdiag_record_syscall_error(uint64_t syscall_num, int64_t error_code,
                (((uint32_t)regs->rsi & 0xFF00) == 0x8B00)) {
       /* Wireless-extension probe (kdeconnectd SIOCGIWMODE): no wireless
        * hardware exists, so ENOTTY is the expected answer. */
+      severe = false;
+    } else if (syscall_num == 16 /* ioctl */ && error_code == -25 &&
+               ((uint32_t)regs->rsi == 0x80280215 /* FDGETFDCSTAT */ ||
+                (uint32_t)regs->rsi == 0x5331 /* CDROM_GET_CAPABILITY */ ||
+                (uint32_t)regs->rsi == 0x5395 /* CDROM_LAST_WRITTEN */)) {
+      /* parted/blkid probe block devices for floppy/CD-ROM capabilities;
+       * ENOTTY is the expected Linux response on disks/NVMe. */
       severe = false;
     } else if (syscall_num == 54 /* setsockopt */ && error_code == -92 &&
                regs->rsi == 1 /* SOL_SOCKET */ &&

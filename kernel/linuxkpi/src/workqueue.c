@@ -101,7 +101,8 @@ static int worker_fn(void *arg) {
 
       spin_lock_irqsave(&wq->lock, flags);
       idle = list_empty(&wq->pending) &&
-             __atomic_load_n(&wq->gen, __ATOMIC_ACQUIRE) == gen;
+             __atomic_load_n(&wq->gen, __ATOMIC_ACQUIRE) == gen &&
+             !(wq == system_wq && wq->nr_workers <= 1);
       if (idle) {
         wq->workers[idx] = NULL;
         if (wq->nr_workers)
@@ -542,6 +543,8 @@ struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags,
   init_waitqueue_head(&wq->more_work);
   init_waitqueue_head(&wq->flush_wait);
 
+  if (max_active == 0)
+    max_active = 2;
   if (max_active < 1)
     max_active = 1;
   if (max_active > KPI_WQ_MAX_WORKERS)
@@ -577,10 +580,12 @@ void destroy_workqueue(struct workqueue_struct *wq) {
 
 void linuxkpi_workqueue_init(void) {
   system_wq = alloc_workqueue("events", 0, 2);
-  system_long_wq = alloc_workqueue("events_long", 0, 1);
+  system_long_wq = alloc_workqueue("events_long", 0, 2);
   system_unbound_wq = alloc_workqueue("events_unbound", WQ_UNBOUND, 2);
-  system_highpri_wq = alloc_workqueue("events_highpri", WQ_HIGHPRI, 1);
+  system_highpri_wq = alloc_workqueue("events_highpri", WQ_HIGHPRI, 2);
   system_power_efficient_wq =
-      alloc_workqueue("events_power_efficient", 0, 1);
-  system_freezable_wq = alloc_workqueue("events_freezable", 0, 1);
+      alloc_workqueue("events_power_efficient", 0, 2);
+  system_freezable_wq = alloc_workqueue("events_freezable", 0, 2);
+  if (system_wq)
+    wq_ensure_worker(system_wq);
 }

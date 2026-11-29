@@ -18,17 +18,34 @@ static uint64_t msi_addr(uint32_t lo, uint32_t hi) {
   return ((uint64_t)hi << 32) | lo;
 }
 
-/* Delivers a fixed interrupt to the APIC named by the address.  Only fixed
- * delivery to a physical destination is modelled.  The caller holds irq_lock. */
+/* Delivers an MSI to the APIC(s) named by the address.  Supports Fixed,
+ * Lowest Priority and NMI delivery modes with physical or logical
+ * destinations.  The caller holds irq_lock. */
 static void msi_deliver_locked(struct avm_vm *vm, uint64_t addr, uint32_t data) {
-  if ((data >> 8) & 7)
-    return;
+  uint32_t mode = (data >> 8) & 7;
+  bool logical = ((addr >> 2) & 1) != 0;
   uint8_t dest = (uint8_t)(addr >> 12);
   uint8_t vector = (uint8_t)data;
+
+  if (mode == 1) {
+    struct avm_vcpu *best = avm_smp_lowest_prio(vm, logical, dest, false);
+    if (best)
+      avm_lapic_raise(best, vector);
+    return;
+  }
+  if (mode != 0 && mode != 4)
+    return;
+
   for (uint32_t i = 0; i < AVM_MAX_VCPUS; i++) {
     struct avm_vcpu *vcpu = vm->vcpus[i];
-    if (vcpu && (dest == 0xFF || dest == (uint8_t)vcpu->id))
+    if (!vcpu || !avm_lapic_match_dest(vcpu, logical, dest, false))
+      continue;
+    if (mode == 4) {
+      if (vcpu->mp_state == AVM_MP_RUNNABLE)
+        __atomic_store_n(&vcpu->nmi_pending, true, __ATOMIC_RELEASE);
+    } else {
       avm_lapic_raise(vcpu, vector);
+    }
   }
 }
 

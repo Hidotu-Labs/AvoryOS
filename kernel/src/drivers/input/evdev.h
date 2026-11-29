@@ -215,7 +215,7 @@ struct input_absinfo {
 #define EVDEV_MOUSE 1
 
 // Ring buffer size
-#define EVDEV_RING_SIZE 256
+#define EVDEV_RING_SIZE 1024
 
 // Evdev device structure
 typedef struct evdev_device {

@@ -82,7 +82,8 @@ void vma_unmap_mapping_range(void *mapping, uint64_t file_begin,
     for (t = global_thread_list; t; t = t->global_next) {
       bool seen = false;
 
-      if (!t->mm || !t->cr3)
+      if (!t->mm || !t->cr3 || t->state == THREAD_DEAD ||
+          t->state == THREAD_ZOMBIE)
         continue;
       for (i = 0; i < ndone; i++) {
         if (done[i] == t->mm) {
@@ -96,7 +97,14 @@ void vma_unmap_mapping_range(void *mapping, uint64_t file_begin,
         overflow = true;
         break;
       }
-      __atomic_add_fetch(&t->mm->ref_count, 1, __ATOMIC_ACQ_REL);
+      int cur_refs = __atomic_load_n(&t->mm->ref_count, __ATOMIC_ACQUIRE);
+      while (cur_refs > 0 &&
+             !__atomic_compare_exchange_n(&t->mm->ref_count, &cur_refs,
+                                          cur_refs + 1, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      }
+      if (cur_refs <= 0)
+        continue;
       mm = t->mm;
       cr3 = t->cr3;
       break;

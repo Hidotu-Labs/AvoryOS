@@ -20,9 +20,16 @@ bool avm_smp_wait_runnable(struct avm_vcpu *vcpu,
                            bool (*interrupted)(const struct avm_vcpu *vcpu));
 
 /* Handles a write to the ICR.  dest is the destination APIC ID (the high
- * word in x2APIC, bits 31:24 of ICR_HIGH in xAPIC).  low is the low word.
+ * dword in x2APIC, bits 31:24 of ICR_HIGH in xAPIC).  low is the low word.
+ * x2apic selects x2APIC vs xAPIC logical destination format.
  * The caller holds vm->irq_lock. */
-void avm_smp_write_icr(struct avm_vcpu *src, uint32_t dest, uint32_t low);
+void avm_smp_write_icr(struct avm_vcpu *src, uint32_t dest, uint32_t low,
+                       bool x2apic);
+
+/* Picks the lowest-priority matching vCPU for Lowest-Priority delivery.
+ * The caller holds vm->irq_lock. */
+struct avm_vcpu *avm_smp_lowest_prio(struct avm_vm *vm, bool logical,
+                                     uint32_t dest, bool x2apic);
 
 /* Forces a vCPU that is running in guest mode on another CPU to exit, so it
  * takes a pending interrupt or a new mapping.  Safe if it is not running.  The

@@ -100,6 +100,7 @@ void avm_lapic_init(struct avm_vcpu *vcpu) {
   /* Reset value: BSP flag and global enable.  Software enable is off. */
   l->apic_base = 0xFEE00000ull | (1ull << 11) | (vcpu->id == 0 ? (1ull << 8) : 0);
   l->svr = 0xFF;
+  l->dfr = 0xFFFFFFFFu;
   for (int i = 0; i < 6; i++)
     l->lvt[i] = LVT_MASKED;
   l->timer_div = 0;
@@ -140,6 +141,9 @@ int avm_lapic_rdmsr(struct avm_vcpu *vcpu, uint32_t msr, uint64_t *out) {
     return 0;
   case X2_ESR:
     *out = l->esr;
+    return 0;
+  case X2_ICR:
+    *out = ((uint64_t)l->icr_high_x2 << 32) | (l->icr_low & ~(1u << 12));
     return 0;
   case X2_LVT_TIMER:
   case X2_LVT_TIMER + 1:
@@ -209,6 +213,10 @@ int avm_lapic_wrmsr(struct avm_vcpu *vcpu, uint32_t msr, uint64_t val) {
   }
   case X2_SVR:
     l->svr = v & 0x3FF;
+    if (!(l->svr & SVR_ENABLE)) {
+      for (int i = 0; i < 6; i++)
+        l->lvt[i] |= LVT_MASKED;
+    }
     return 0;
   case X2_ESR:
     l->esr = 0;
@@ -280,13 +288,45 @@ void avm_lapic_raise(struct avm_vcpu *vcpu, uint8_t vector) {
   bit_set(vcpu->lapic.irr, vector);
 }
 
+uint32_t avm_lapic_ppr(const struct avm_vcpu *vcpu) {
+  return ppr_value(&vcpu->lapic);
+}
+
+bool avm_lapic_match_dest(const struct avm_vcpu *vcpu, bool logical,
+                          uint32_t dest, bool x2apic) {
+  if (!logical) {
+    if (x2apic)
+      return dest == 0xFFFFFFFFu || dest == vcpu->id;
+    uint8_t d = (uint8_t)dest;
+    return d == 0xFFu || d == (uint8_t)vcpu->id;
+  }
+
+  if (x2apic) {
+    if (dest == 0xFFFFFFFFu)
+      return true;
+    uint32_t ldr = (1u << (vcpu->id & 0xFu)) | ((vcpu->id & ~0xFu) << 16);
+    return (dest >> 16) == (ldr >> 16) && (dest & ldr & 0xFFFFu) != 0;
+  }
+
+  uint8_t mda = (uint8_t)dest;
+  uint8_t ldr = (uint8_t)(vcpu->lapic.ldr >> 24);
+  uint8_t model = (uint8_t)(vcpu->lapic.dfr >> 28);
+  if (model == 0x0Fu)
+    return (mda & ldr) != 0;
+  if (model == 0x00u) {
+    if (mda == 0xFFu)
+      return true;
+    return (mda & 0xF0u) == (ldr & 0xF0u) && ((mda & ldr & 0x0Fu) != 0);
+  }
+  return false;
+}
+
 /* The x2APIC MSR for an xAPIC register offset, or false when the offset has
- * no register.  ICR is two 32-bit registers here and one MSR there, so it is
- * left out. */
+ * no register.  ID, LDR, DFR and ICR are handled directly in MMIO read/write. */
 static bool xapic_msr(uint32_t off, uint32_t *msr) {
   if (off < 0x20 || off > 0x3F0 || (off & 0xF))
     return false;
-  if (off == 0x300 || off == 0x310)
+  if (off == 0x0D0 || off == 0x0E0 || off == 0x300 || off == 0x310)
     return false;
   *msr = X2APIC_MSR_FIRST + (off >> 4);
   return true;
@@ -296,9 +336,25 @@ int avm_lapic_mmio_read(struct avm_vcpu *vcpu, uint32_t off, uint32_t *out) {
   uint32_t msr;
   uint64_t v = 0;
   *out = 0;
-  if (off == 0x20) {
+  if (off == 0x020) {
     /* The xAPIC ID register holds the ID in bits 31:24. */
     *out = vcpu->id << 24;
+    return 0;
+  }
+  if (off == 0x0D0) {
+    *out = vcpu->lapic.ldr & 0xFF000000u;
+    return 0;
+  }
+  if (off == 0x0E0) {
+    *out = vcpu->lapic.dfr | 0x0FFFFFFFu;
+    return 0;
+  }
+  if (off == 0x300) {
+    *out = vcpu->lapic.icr_low & ~(1u << 12);
+    return 0;
+  }
+  if (off == 0x310) {
+    *out = vcpu->icr_high;
     return 0;
   }
   if (!xapic_msr(off, &msr))
@@ -311,6 +367,14 @@ int avm_lapic_mmio_read(struct avm_vcpu *vcpu, uint32_t off, uint32_t *out) {
 
 int avm_lapic_mmio_write(struct avm_vcpu *vcpu, uint32_t off, uint32_t val) {
   uint32_t msr;
+  if (off == 0x0D0) {
+    vcpu->lapic.ldr = val & 0xFF000000u;
+    return 0;
+  }
+  if (off == 0x0E0) {
+    vcpu->lapic.dfr = (val & 0xF0000000u) | 0x0FFFFFFFu;
+    return 0;
+  }
   if (!xapic_msr(off, &msr))
     return -1;
   return avm_lapic_wrmsr(vcpu, msr, val);

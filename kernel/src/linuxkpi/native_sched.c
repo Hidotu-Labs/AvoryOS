@@ -215,7 +215,7 @@ void linuxkpi_thread_block(void) {
     linuxkpi_set_current_state(0);
     return;
   }
-  __atomic_store_n(&t->state, THREAD_BLOCKED, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->state, THREAD_BLOCKED, __ATOMIC_SEQ_CST);
   if (cpu)
     spinlock_release(&cpu->queue_lock);
   hal_irq_restore(irq_flags);
@@ -285,7 +285,7 @@ int linuxkpi_schedule_timeout_ms(unsigned long ms) {
       woken = true;
       break;
     }
-    __atomic_store_n(&t->state, THREAD_SLEEPING, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->state, THREAD_SLEEPING, __ATOMIC_SEQ_CST);
     if (cpu)
       spinlock_release(&cpu->queue_lock);
     hal_irq_restore(irq_flags);
@@ -328,8 +328,8 @@ void linuxkpi_wake_thread(void *thread) {
    * wakes must not leak into a later mutex wait or schedule_timeout(). */
   if (__atomic_load_n(&t->kpi_timeout_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&t->kpi_wait_prepared, __ATOMIC_SEQ_CST)) {
-    __atomic_store_n(&t->kpi_block_pending, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->kpi_wake_pending, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->kpi_block_pending, true, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&t->kpi_wake_pending, true, __ATOMIC_SEQ_CST);
   }
 
   /* sched_wakeup() ignores idle threads: they are the per-CPU fallback task

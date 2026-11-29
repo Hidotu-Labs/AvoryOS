@@ -177,7 +177,7 @@ static uint64_t epoll_pwait_common(uint64_t epfd, uint64_t events_ptr,
     return (uint64_t)-22;
 
   struct thread *current = sched_get_current();
-  uint64_t old_mask = 0, new_mask = 0;
+  uint64_t new_mask = 0;
   if (sigmask_ptr) {
     if (sigsetsize != sizeof(new_mask))
       return (uint64_t)-22;
@@ -185,13 +185,16 @@ static uint64_t epoll_pwait_common(uint64_t epfd, uint64_t events_ptr,
         copy_from_user(&new_mask, (void *)sigmask_ptr, sizeof(new_mask)))
       return (uint64_t)-14;
     new_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-    old_mask = current->signal_mask;
+    current->saved_signal_mask = current->signal_mask;
+    current->has_saved_signal_mask = true;
     current->signal_mask = new_mask;
   }
   int ret = epoll_wait_impl(ep, (struct epoll_event *)events_ptr,
                             (int)maxevents, timeout_ms);
-  if (sigmask_ptr)
-    current->signal_mask = old_mask;
+  if (sigmask_ptr && ret != -4) {
+    current->signal_mask = current->saved_signal_mask;
+    current->has_saved_signal_mask = false;
+  }
   return (uint64_t)ret;
 }
 

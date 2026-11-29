@@ -246,6 +246,8 @@ static void state_in(struct avm_vcpu *vcpu) {
   VQ(v, VMCB_SAVE_CR4) = s->cr4;
   VQ(v, VMCB_SAVE_DR6) = 0xFFFF0FF0ull;
   VQ(v, VMCB_SAVE_DR7) = 0x400;
+  VD(v, VMCB_INT_STATE) = 0;
+  VD(v, VMCB_EXITINTINFO) = 0;
 }
 
 static void seg_out(uint8_t *v, uint32_t off, struct kvm_segment *s) {
@@ -308,21 +310,23 @@ void svm_sregs_out(struct avm_vcpu *vcpu, struct kvm_sregs *s) {
  * are copied here; the other GPRs go through svm_run_vcpu. */
 static void gprs_in(struct avm_vcpu *vcpu) {
   uint8_t *v = hhdm(vcpu->vmcb_pa);
+  bool db_trap = vcpu->singlestep || vcpu->nmi_singlestep;
   VQ(v, VMCB_SAVE_RAX) = vcpu->regs.rax;
   VQ(v, VMCB_SAVE_RSP) = vcpu->regs.rsp;
   VQ(v, VMCB_SAVE_RIP) = vcpu->regs.rip;
   /* Single-step sets TF and traps each instruction (#DB, intercepted).  The
    * VMM never sees TF in the registers it reads back. */
-  VQ(v, VMCB_SAVE_RFLAGS) = vcpu->regs.rflags | 2 | (vcpu->singlestep ? RFLAGS_TF : 0);
-  VD(v, VMCB_INTERCEPT_EXC) = vcpu->singlestep ? EXCP_DB_INTERCEPT : 0;
+  VQ(v, VMCB_SAVE_RFLAGS) = vcpu->regs.rflags | 2 | (db_trap ? RFLAGS_TF : 0);
+  VD(v, VMCB_INTERCEPT_EXC) = db_trap ? EXCP_DB_INTERCEPT : 0;
 }
 
 static void gprs_out(struct avm_vcpu *vcpu) {
   uint8_t *v = hhdm(vcpu->vmcb_pa);
+  bool db_trap = vcpu->singlestep || vcpu->nmi_singlestep;
   vcpu->regs.rax = VQ(v, VMCB_SAVE_RAX);
   vcpu->regs.rsp = VQ(v, VMCB_SAVE_RSP);
   vcpu->regs.rip = VQ(v, VMCB_SAVE_RIP);
-  vcpu->regs.rflags = VQ(v, VMCB_SAVE_RFLAGS) & ~(vcpu->singlestep ? RFLAGS_TF : 0);
+  vcpu->regs.rflags = VQ(v, VMCB_SAVE_RFLAGS) & ~(db_trap ? RFLAGS_TF : 0);
 }
 
 /* Puts a value from the VMM's IN reply into the low bytes of RAX.  A 32-bit
@@ -729,9 +733,21 @@ static void handle_msr(struct avm_vcpu *vcpu, uint8_t *v) {
   if (write && msr == X2APIC_MSR_ICR) {
     /* The ICR is handled here rather than in the LAPIC, because it sends to
      * other vCPUs.  The destination is the high dword in x2APIC mode. */
+    if (!vcpu->vm->irqchip) {
+      ok = false;
+    } else {
+      uint64_t val = (vcpu->regs.rdx << 32) | (vcpu->regs.rax & 0xFFFFFFFFu);
+      avm_smp_write_icr(vcpu, (uint32_t)(val >> 32), (uint32_t)val, true);
+      ok = true;
+    }
+  } else if (write && msr == X2APIC_MSR_SELF_IPI) {
     uint64_t val = (vcpu->regs.rdx << 32) | (vcpu->regs.rax & 0xFFFFFFFFu);
-    avm_smp_write_icr(vcpu, (uint32_t)(val >> 32), (uint32_t)val);
-    ok = true;
+    if (!vcpu->vm->irqchip || (val & ~0xFFull)) {
+      ok = false;
+    } else {
+      avm_smp_write_icr(vcpu, 0, (1u << 18) | (uint32_t)val, true);
+      ok = true;
+    }
   } else if (write) {
     uint64_t val = (vcpu->regs.rdx << 32) | (vcpu->regs.rax & 0xFFFFFFFFu);
     ok = guest_msr_write(vcpu, msr, val);
@@ -926,6 +942,26 @@ static void report_shutdown(struct avm_vcpu *vcpu, uint8_t *v) {
   klog_puts("\n");
 }
 
+static void report_invalid_entry(struct avm_vcpu *vcpu, uint8_t *v) {
+  klog_puts("[AVM] invalid guest state (VMEXIT_INVALID) vcpu=");
+  klog_uint64(vcpu->id);
+  klog_puts(" cs=");
+  klog_hex64(VW(v, VMCB_SAVE_CS));
+  klog_puts(" rip=");
+  klog_hex64(VQ(v, VMCB_SAVE_RIP));
+  klog_puts(" cr0=");
+  klog_hex64(VQ(v, VMCB_SAVE_CR0));
+  klog_puts(" cr3=");
+  klog_hex64(VQ(v, VMCB_SAVE_CR3));
+  klog_puts(" cr4=");
+  klog_hex64(VQ(v, VMCB_SAVE_CR4));
+  klog_puts(" efer=");
+  klog_hex64(VQ(v, VMCB_SAVE_EFER));
+  klog_puts(" rflags=");
+  klog_hex64(VQ(v, VMCB_SAVE_RFLAGS));
+  klog_puts("\n");
+}
+
 int svm_vcpu_run(struct avm_vcpu *vcpu) {
   uint8_t *v = hhdm(vcpu->vmcb_pa);
   struct kvm_run *run = vcpu->run;
@@ -986,9 +1022,28 @@ int svm_vcpu_run(struct avm_vcpu *vcpu) {
     vcpu->entered = true;
     __atomic_store_n(&vcpu->in_guest, true, __ATOMIC_RELEASE);
 
-    /* Deliver the next interrupt: the LAPIC first, then the PIC.  The guest
-     * must have IF set, and an earlier event (such as #GP) goes first. */
-    if (!vcpu->pending_event && (vcpu->regs.rflags & RFLAGS_IF) && !vcpu->block_irq) {
+    /* Intercept IRET only while an NMI is active so we unmask NMIs on return. */
+    if (vcpu->nmi_masked)
+      VD(v, VMCB_INTERCEPT_MISC1) |= INTERCEPT_IRET;
+    else
+      VD(v, VMCB_INTERCEPT_MISC1) &= ~INTERCEPT_IRET;
+
+    /* Deliver an unmasked NMI first (independent of RFLAGS.IF), then the
+     * highest-priority LAPIC/PIC interrupt if IF and shadow permit. */
+    if (!vcpu->pending_event) {
+      if (vcpu->nmi_iret_grace) {
+        vcpu->nmi_iret_grace = false;
+      } else if (__atomic_load_n(&vcpu->nmi_pending, __ATOMIC_ACQUIRE) &&
+                 !vcpu->nmi_masked && !(VD(v, VMCB_INT_STATE) & 1)) {
+        __atomic_store_n(&vcpu->nmi_pending, false, __ATOMIC_RELEASE);
+        vcpu->nmi_masked = true;
+        VD(v, VMCB_INTERCEPT_MISC1) |= INTERCEPT_IRET;
+        vcpu->pending_event = SVM_EVENTINJ_NMI;
+      }
+    }
+
+    if (!vcpu->pending_event && (vcpu->regs.rflags & RFLAGS_IF) &&
+        !vcpu->block_irq && !(VD(v, VMCB_INT_STATE) & 1)) {
       int vector = avm_irq_next_vector(vcpu);
       if (vector >= 0)
         vcpu->pending_event = SVM_EVENTINJ_VALID | (uint64_t)vector;
@@ -1013,10 +1068,33 @@ int svm_vcpu_run(struct avm_vcpu *vcpu) {
     hal_irq_restore(flags);
     gprs_out(vcpu);
     uint64_t code = VQ(v, VMCB_EXITCODE);
+    /* Preserve any hardware interrupt/exception/NMI whose IDT delivery was
+     * interrupted by this exit, so it is re-injected on the next VMRUN. */
+    if (!vcpu->pending_event && code != SVM_EXIT_SHUTDOWN &&
+        code != SVM_EXIT_INVALID) {
+      uint32_t exit_int = VD(v, VMCB_EXITINTINFO);
+      uint32_t type = (exit_int >> 8) & 7;
+      if ((exit_int & SVM_EVENTINJ_VALID) && type != 4) {
+        uint32_t err = VD(v, VMCB_EXITINTINFO_ERR);
+        vcpu->pending_event = ((uint64_t)err << 32) | exit_int;
+      }
+    }
     switch (code) {
     case SVM_EXIT_INTR:
     case SVM_EXIT_NMI:
-      /* A host interrupt arrived while the guest ran.  Resume. */
+    case SVM_EXIT_SMI:
+    case SVM_EXIT_INIT:
+      /* A host interrupt/event arrived while the guest ran.  Resume. */
+      continue;
+    case SVM_EXIT_IRET:
+      /* NMI handler completed: unmask NMIs and let IRET execute on re-entry
+       * before injecting any further NMI.  If another NMI is already queued,
+       * trap right after IRET via TF so we regain control even with IF=0. */
+      vcpu->nmi_masked = false;
+      vcpu->nmi_iret_grace = true;
+      if (__atomic_load_n(&vcpu->nmi_pending, __ATOMIC_ACQUIRE))
+        vcpu->nmi_singlestep = true;
+      VD(v, VMCB_INTERCEPT_MISC1) &= ~INTERCEPT_IRET;
       continue;
     case SVM_EXIT_CPUID:
       handle_cpuid(vcpu, v);
@@ -1066,8 +1144,26 @@ int svm_vcpu_run(struct avm_vcpu *vcpu) {
       run->exit_reason = KVM_EXIT_SHUTDOWN;
       return 0;
     case SVM_EXIT_EXCP_DB:
-      /* A single-step trap, after the instruction, so RIP is the next one. */
-      report_step(vcpu, v);
+      if (vcpu->nmi_singlestep) {
+        vcpu->nmi_singlestep = false;
+        VQ(v, VMCB_SAVE_DR6) &= ~(1ull << 14);
+        if (!vcpu->singlestep)
+          continue;
+      }
+      if (vcpu->singlestep) {
+        /* A single-step trap, after the instruction, so RIP is the next one. */
+        report_step(vcpu, v);
+        return 0;
+      }
+      run->exit_reason = KVM_EXIT_EXCEPTION;
+      run->ex.exception = 1;
+      run->ex.error_code = (uint32_t)VQ(v, VMCB_EXITINFO1);
+      return 0;
+    case SVM_EXIT_INVALID:
+      report_invalid_entry(vcpu, v);
+      run->exit_reason = KVM_EXIT_FAIL_ENTRY;
+      run->fail_entry.hardware_entry_failure_reason = code;
+      run->fail_entry.cpu = vcpu->id;
       return 0;
     case SVM_EXIT_NPF:
       /* A memory access outside every memslot: a device register, or memory
@@ -1085,8 +1181,12 @@ int svm_vcpu_run(struct avm_vcpu *vcpu) {
         return 0;
       }
     default:
-      /* Exceptions and VMEXIT_INVALID are not handled yet.  The VMM sees the
-       * raw exit code. */
+      if (code >= SVM_EXIT_EXCP_BASE && code <= SVM_EXIT_EXCP_LAST) {
+        run->exit_reason = KVM_EXIT_EXCEPTION;
+        run->ex.exception = (uint32_t)(code - SVM_EXIT_EXCP_BASE);
+        run->ex.error_code = (uint32_t)VQ(v, VMCB_EXITINFO1);
+        return 0;
+      }
       internal_error(vcpu, code);
       return 0;
     }

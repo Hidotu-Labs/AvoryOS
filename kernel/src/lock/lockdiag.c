@@ -42,7 +42,10 @@
 #include "../cpu/isr.h"
 #include "../drivers/serial.h"
 #include "../drivers/gpu/virtio_gpu/virtio_gpu.h"
+#include "../fb/framebuffer.h"
+#include "../font/font.h"
 #include "../hal/hal.h"
+#include "linuxkpi/drm_console.h"
 #include "../lib/tsc.h"
 #include "../mm/pmm.h"
 #include "../sched/sched.h"
@@ -354,13 +357,229 @@ static holds_t g_holds[MAX_CPUS];
 /* serial_write_sync() bypasses the ring buffer and serial_lock: it is the only
  * writer that still works when a CPU is parked holding the serial lock. */
 
+#define LD_SCR_MAX_ROWS 64u
+#define LD_SCR_MAX_COLS 200u
+#define LD_SCR_MARGIN_X 12u
+#define LD_SCR_MARGIN_Y 12u
+#define LD_SCR_LINE_H   16u
+#define LD_SCR_BG       0x00101820u
+#define LD_SCR_FG       0x00E8F0F8u
+#define LD_SCR_HDR      0x00FFD166u
+
+static char ld_scr_buf[LD_SCR_MAX_ROWS][LD_SCR_MAX_COLS];
+static uint16_t ld_scr_len[LD_SCR_MAX_ROWS];
+static uint32_t ld_scr_row;
+static uint32_t ld_scr_col;
+static uint32_t ld_scr_dropped;
+static uint32_t ld_scr_max_rows = LD_SCR_MAX_ROWS;
+static uint32_t ld_scr_max_cols = LD_SCR_MAX_COLS;
+static bool ld_scr_capturing;
+static volatile uint32_t ld_scr_overlay_active;
+static volatile uint32_t ld_scr_rendering;
+static volatile uint64_t ld_scr_last_refresh_tsc;
+
+static void ld_scr_begin(void) {
+  __atomic_store_n(&ld_scr_overlay_active, 0, __ATOMIC_RELEASE);
+  ld_scr_row = 0;
+  ld_scr_col = 0;
+  ld_scr_dropped = 0;
+  ld_scr_max_rows = LD_SCR_MAX_ROWS;
+  ld_scr_max_cols = LD_SCR_MAX_COLS;
+  for (uint32_t r = 0; r < LD_SCR_MAX_ROWS; r++)
+    ld_scr_len[r] = 0;
+  ld_scr_capturing = true;
+}
+
+static void ld_emit(const char *s, size_t n) {
+  if (!s || !n)
+    return;
+  serial_write_sync(s, n);
+  if (!ld_scr_capturing)
+    return;
+
+  for (size_t i = 0; i < n; i++) {
+    char c = s[i];
+    if (c == '\r')
+      continue;
+    if (c == '\n') {
+      if (ld_scr_row < ld_scr_max_rows) {
+        ld_scr_row++;
+        ld_scr_col = 0;
+      } else {
+        ld_scr_dropped++;
+      }
+      continue;
+    }
+    if (ld_scr_row >= ld_scr_max_rows)
+      continue;
+    if (ld_scr_col >= ld_scr_max_cols) {
+      ld_scr_row++;
+      ld_scr_col = 0;
+      if (ld_scr_row >= ld_scr_max_rows) {
+        ld_scr_dropped++;
+        continue;
+      }
+    }
+    ld_scr_buf[ld_scr_row][ld_scr_col++] = c;
+    ld_scr_len[ld_scr_row] = (uint16_t)ld_scr_col;
+  }
+}
+
+static inline void ld_fb_put(void *fb_vaddr, uint32_t fb_pitch, bool use_drm,
+                             uint32_t x, uint32_t y, uint32_t rgb) {
+  if (fb_vaddr) {
+    volatile uint32_t *row_ptr =
+        (volatile uint32_t *)((volatile uint8_t *)fb_vaddr +
+                              (size_t)y * fb_pitch);
+    row_ptr[x] = rgb;
+  } else if (use_drm) {
+    linuxkpi_drm_direct_put_pixel(x, y, rgb);
+  }
+}
+
+static bool ld_scr_render_inner(void) {
+  ld_scr_capturing = false;
+
+  unsigned int fb_w = 0, fb_h = 0, fb_pitch = 0;
+  void *fb_vaddr = NULL;
+  bool use_drm = linuxkpi_drm_direct_begin(&fb_w, &fb_h, &fb_pitch, &fb_vaddr);
+  bool use_vgpu = false;
+  if (!use_drm)
+    use_vgpu = virtio_gpu_direct_begin(&fb_w, &fb_h, &fb_pitch, &fb_vaddr);
+  if (!use_drm && !use_vgpu) {
+    if (fb_get_bpp() != 32)
+      return false;
+    fb_vaddr = fb_get_base();
+    fb_w = fb_get_width();
+    fb_h = fb_get_height();
+    fb_pitch = fb_get_pitch();
+    if (!fb_vaddr)
+      return false;
+  }
+
+  if (fb_w < 320 || fb_h < 200 || fb_pitch < fb_w * 4)
+    return false;
+
+  uint32_t total_rows = ld_scr_row + (ld_scr_col > 0 ? 1u : 0u);
+  if (total_rows == 0)
+    return false;
+
+  uint32_t vis_rows = (fb_h > LD_SCR_MARGIN_Y * 2)
+                          ? (fb_h - LD_SCR_MARGIN_Y * 2) / LD_SCR_LINE_H
+                          : 0;
+  uint32_t vis_cols = (fb_w > LD_SCR_MARGIN_X * 2)
+                          ? (fb_w - LD_SCR_MARGIN_X * 2) / 8u
+                          : 0;
+  if (vis_rows == 0 || vis_cols == 0)
+    return false;
+  if (vis_rows > LD_SCR_MAX_ROWS)
+    vis_rows = LD_SCR_MAX_ROWS;
+  if (vis_cols > LD_SCR_MAX_COLS)
+    vis_cols = LD_SCR_MAX_COLS;
+
+  uint32_t drawn_rows = total_rows < vis_rows ? total_rows : vis_rows;
+  uint32_t extra_lines = ld_scr_dropped +
+                         (total_rows > vis_rows ? total_rows - vis_rows : 0);
+
+  if (extra_lines > 0 && drawn_rows > 0) {
+    uint32_t last = drawn_rows - 1;
+    const char *pre = "[LOCKDIAG] ... truncated (+";
+    const char *suf = " more lines on serial)";
+    uint32_t p = 0;
+    while (pre[p] && p < vis_cols) {
+      ld_scr_buf[last][p] = pre[p];
+      p++;
+    }
+    char digits[16];
+    int d = 0;
+    uint32_t n = extra_lines;
+    do {
+      digits[d++] = (char)('0' + (n % 10));
+      n /= 10;
+    } while (n && d < (int)sizeof(digits));
+    while (d > 0 && p < vis_cols)
+      ld_scr_buf[last][p++] = digits[--d];
+    for (uint32_t k = 0; suf[k] && p < vis_cols; k++)
+      ld_scr_buf[last][p++] = suf[k];
+    ld_scr_len[last] = (uint16_t)p;
+  }
+
+  /* Clear top margin band for the report. */
+  for (uint32_t y = 0; y < LD_SCR_MARGIN_Y; y++) {
+    for (uint32_t x = 0; x < fb_w; x++)
+      ld_fb_put(fb_vaddr, fb_pitch, use_drm, x, y, LD_SCR_BG);
+  }
+
+  for (uint32_t r = 0; r < drawn_rows; r++) {
+    uint32_t base_y = LD_SCR_MARGIN_Y + r * LD_SCR_LINE_H;
+    uint32_t len = ld_scr_len[r];
+    if (len > vis_cols)
+      len = vis_cols;
+
+    uint32_t fg = LD_SCR_FG;
+    if (len >= 18 &&
+        ((ld_scr_buf[r][11] == '=' && ld_scr_buf[r][12] == '=') ||
+         (ld_scr_buf[r][11] == 'r' && ld_scr_buf[r][12] == 'e' &&
+          ld_scr_buf[r][13] == 'a' && ld_scr_buf[r][14] == 's'))) {
+      fg = LD_SCR_HDR;
+    }
+
+    for (uint32_t gy = 0; gy < LD_SCR_LINE_H; gy++) {
+      uint32_t py = base_y + gy;
+      for (uint32_t x = 0; x < LD_SCR_MARGIN_X; x++)
+        ld_fb_put(fb_vaddr, fb_pitch, use_drm, x, py, LD_SCR_BG);
+
+      uint32_t px = LD_SCR_MARGIN_X;
+      for (uint32_t c = 0; c < len; c++, px += 8u) {
+        const uint8_t *glyph = font_get_glyph((uint8_t)ld_scr_buf[r][c]);
+        uint8_t bits = glyph ? glyph[gy] : 0;
+        for (uint32_t gx = 0; gx < 8u; gx++) {
+          uint32_t col = (bits & (0x80u >> gx)) ? fg : LD_SCR_BG;
+          ld_fb_put(fb_vaddr, fb_pitch, use_drm, px + gx, py, col);
+        }
+      }
+      for (uint32_t x = px; x < fb_w; x++)
+        ld_fb_put(fb_vaddr, fb_pitch, use_drm, x, py, LD_SCR_BG);
+    }
+  }
+
+  uint32_t bottom_start = LD_SCR_MARGIN_Y + drawn_rows * LD_SCR_LINE_H;
+  uint32_t bottom_end = bottom_start + LD_SCR_MARGIN_Y;
+  if (bottom_end > fb_h)
+    bottom_end = fb_h;
+  for (uint32_t y = bottom_start; y < bottom_end; y++) {
+    for (uint32_t x = 0; x < fb_w; x++)
+      ld_fb_put(fb_vaddr, fb_pitch, use_drm, x, y, LD_SCR_BG);
+  }
+
+  if (use_drm) {
+    linuxkpi_drm_direct_flush();
+  } else if (use_vgpu) {
+    __asm__ volatile("sfence" ::: "memory");
+    virtio_gpu_direct_flush(0, 0, fb_w, bottom_end);
+  } else {
+    __asm__ volatile("sfence" ::: "memory");
+  }
+  return true;
+}
+
+static void ld_scr_render(void) {
+  if (__atomic_exchange_n(&ld_scr_rendering, 1, __ATOMIC_ACQUIRE))
+    return;
+  if (ld_scr_render_inner()) {
+    __atomic_store_n(&ld_scr_last_refresh_tsc, rdtsc(), __ATOMIC_RELEASE);
+    __atomic_store_n(&ld_scr_overlay_active, 1, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&ld_scr_rendering, 0, __ATOMIC_RELEASE);
+}
+
 static void ld_str(const char *s) {
   extern void vfs_rcu_poll(void);
   vfs_rcu_poll();
   size_t n = 0;
   while (s[n])
     n++;
-  serial_write_sync(s, n);
+  ld_emit(s, n);
 }
 
 static void ld_hex(uint64_t v) {
@@ -370,7 +589,7 @@ static void ld_hex(uint64_t v) {
   buf[1] = 'x';
   for (unsigned i = 0; i < 16; i++)
     buf[2 + i] = hex[(v >> ((15 - i) * 4)) & 0xF];
-  serial_write_sync(buf, 18);
+  ld_emit(buf, 18);
 }
 
 static void ld_dec(uint64_t v) {
@@ -380,7 +599,7 @@ static void ld_dec(uint64_t v) {
     buf[--i] = (char)('0' + (v % 10));
     v /= 10;
   } while (v != 0 && i > 0);
-  serial_write_sync(&buf[i], (size_t)(sizeof(buf) - (size_t)i));
+  ld_emit(&buf[i], (size_t)(sizeof(buf) - (size_t)i));
 }
 
 static void ld_pad(uint64_t v, int width) {
@@ -393,7 +612,7 @@ static void ld_pad(uint64_t v, int width) {
   int digits = (int)sizeof(buf) - i;
   while (digits++ < width && i > 0)
     buf[--i] = ' ';
-  serial_write_sync(&buf[i], (size_t)(sizeof(buf) - (size_t)i));
+  ld_emit(&buf[i], (size_t)(sizeof(buf) - (size_t)i));
 }
 
 /* comm is 16 bytes and not guaranteed NUL terminated, and a corrupted one must
@@ -404,7 +623,7 @@ static void ld_comm(const char *comm) {
     for (int i = 0; i < 16 && comm[i]; i++) {
       char c = comm[i];
       char out = (c >= 0x20 && c < 0x7F) ? c : '?';
-      serial_write_sync(&out, 1);
+      ld_emit(&out, 1);
     }
   }
   ld_str("'");
@@ -747,7 +966,7 @@ static void ld_poll_path(const char *p) {
     for (int i = 0; i < 47 && p[i]; i++) {
       char c = p[i];
       char out = (c >= 0x20 && c < 0x7F) ? c : '?';
-      serial_write_sync(&out, 1);
+      ld_emit(&out, 1);
     }
   }
   ld_str("'");
@@ -992,6 +1211,7 @@ static uint64_t report_start_ms;
 void lockdiag_dump_all(const char *reason) {
   if (__atomic_exchange_n(&report_active, 1, __ATOMIC_ACQUIRE))
     return;
+  ld_scr_begin();
   report_start_ms = lapic_timer_get_ms();
   uint64_t mhz = tsc_get_mhz();
   uint64_t now = rdtsc();
@@ -999,6 +1219,7 @@ void lockdiag_dump_all(const char *reason) {
   struct cpu_info *self = cpu_get_current();
 
   ld_str("\n\n[LOCKDIAG] ================= HANG REPORT =================");
+  ld_str("\n[LOCKDIAG] (press ESC to dismiss on-screen overlay)");
   ld_str("\n[LOCKDIAG] reason: ");
   ld_str(reason ? reason : "unspecified");
   ld_str("\n[LOCKDIAG] reporter cpu=");
@@ -1020,7 +1241,7 @@ void lockdiag_dump_all(const char *reason) {
     if ((uint32_t)i >= count)
       continue;
     char ch = (ack & (1ULL << i)) ? 'Y' : 'N';
-    serial_write_sync(&ch, 1);
+    ld_emit(&ch, 1);
   }
 
   for (uint32_t i = 0; i < count && i < MAX_CPUS; i++)
@@ -1120,7 +1341,16 @@ void lockdiag_dump_all(const char *reason) {
    * for without needing a debugger. */
   int shown = 0, blocked_total = 0;
   int dead_shown = 0, dead_total = 0;
-  if (spinlock_try_acquire(&tid_lock)) {
+  bool got_tid_lock = spinlock_try_acquire(&tid_lock);
+  if (!got_tid_lock) {
+    uint64_t wait_budget = mhz ? LOCKDIAG_TICKS_PER_MS(mhz) * 50ULL : 50000000ULL;
+    uint64_t t0 = rdtsc();
+    while (!got_tid_lock && rdtsc() - t0 < wait_budget) {
+      __asm__ volatile("pause" ::: "memory");
+      got_tid_lock = spinlock_try_acquire(&tid_lock);
+    }
+  }
+  if (got_tid_lock) {
     ld_str("\n[LOCKDIAG] display tasks and blocked / waiting threads:");
     /* Reserve the first pass for the compositor and native GPU workers.
      * A browser can have more than 128 sleeping threads; prioritizing its
@@ -1130,7 +1360,9 @@ void lockdiag_dump_all(const char *reason) {
     unsigned display_group_count = 0;
     for (const struct thread *t = global_thread_list; t; t = t->global_next) {
       if (strncmp(t->comm, "kwin", 4) && strncmp(t->comm, "Xorg", 4) &&
-          strncmp(t->comm, "Xwayland", 8) && strncmp(t->comm, "weston", 6))
+          strncmp(t->comm, "Xwayland", 8) && strncmp(t->comm, "weston", 6) &&
+          strncmp(t->comm, "xfwm4", 5) && strncmp(t->comm, "Thunar", 6) &&
+          strncmp(t->comm, "thunar", 6))
         continue;
       bool found = false;
       for (unsigned i = 0; i < display_group_count; i++)
@@ -1269,15 +1501,19 @@ void lockdiag_dump_all(const char *reason) {
           strncmp(t->comm, "plasmashell", 11) == 0)
         compositor_tgids[compositor_count++] = t->tgid;
     }
-    for (int pass = 0; pass < 4; pass++) {
+    for (int pass = 0; pass < 6; pass++) {
     for (const struct thread *t = global_thread_list; t; t = t->global_next) {
       /* A thread that died while holding a lock leaves it held forever, and it
        * will never appear in the blocked list: the lock spotlight above is what
        * names the holder, this is what says whether the holder still exists. */
       if (t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE) {
-        if (pass != 0) continue;
+        bool key_dead = strncmp(t->comm, "Xorg", 4) == 0 ||
+                        strncmp(t->comm, "xfwm4", 5) == 0 ||
+                        strncmp(t->comm, "Thunar", 6) == 0 ||
+                        strncmp(t->comm, "thunar", 6) == 0;
+        if (pass != (key_dead ? 0 : 5)) continue;
         dead_total++;
-        if (dead_shown < 8) {
+        if (key_dead || dead_shown < 8) {
           ld_str("\n[LOCKDIAG]   [zombie/exited] tid=");
           ld_dec(t->tid);
           ld_str(" tgid=");
@@ -1337,10 +1573,14 @@ void lockdiag_dump_all(const char *reason) {
                      strncmp(t->comm, "glxgears", 8) == 0 ||
                      strncmp(t->comm, "xfce4-ab", 8) == 0 ||
                      strncmp(t->comm, "wine", 4) == 0;
-      if ((pass == 0 && !display) ||
-          (pass == 1 && (display || !focused)) ||
-          (pass == 2 && (display || focused || t->in_futex_wait)) ||
-          (pass == 3 && (display || focused || !t->in_futex_wait)))
+      bool display_main = display && (t->tid == t->tgid);
+      bool xorg_main = display_main && strncmp(t->comm, "Xorg", 4) == 0;
+      if ((pass == 0 && !xorg_main) ||
+          (pass == 1 && (!display_main || xorg_main)) ||
+          (pass == 2 && (!display || display_main)) ||
+          (pass == 3 && (display || !focused)) ||
+          (pass == 4 && (display || focused || t->in_futex_wait)) ||
+          (pass == 5 && (display || focused || !t->in_futex_wait)))
         continue;
       blocked_total++;
       if (shown >= 128)
@@ -1525,6 +1765,7 @@ void lockdiag_dump_all(const char *reason) {
   ld_str("\n[LOCKDIAG] addresses are raw: resolve with "
          "addr2line -f -e kernel/bin-x86_64/kernel <addr>  (or nm -n that file "
          "and search); the same ELF the ISO was built from\n");
+  ld_scr_render();
   __atomic_store_n(&report_active, 0, __ATOMIC_RELEASE);
 }
 
@@ -1616,6 +1857,19 @@ void lockdiag_tick(void) {
   uint64_t mhz = tsc_get_mhz();
   if (!mhz || !probe_vector_state)
     return; /* early boot: no calibrated clock to compare against yet */
+
+  /* Keep the on-screen overlay visible over live Xorg repaints/page-flips
+   * until dismissed with ESC. */
+  if (self->cpu_id == 0 &&
+      __atomic_load_n(&ld_scr_overlay_active, __ATOMIC_ACQUIRE) &&
+      !__atomic_load_n(&report_active, __ATOMIC_ACQUIRE)) {
+    uint64_t last_ref =
+        __atomic_load_n(&ld_scr_last_refresh_tsc, __ATOMIC_RELAXED);
+    if (now >= last_ref &&
+        now - last_ref >= LOCKDIAG_TICKS_PER_MS(mhz) * 200ULL) {
+      ld_scr_render();
+    }
+  }
 
   /* Give AP bring-up time to start ticking before calling a silent core dead.
    * 10s is minutes below where a real stall matters here. */
@@ -1823,6 +2077,12 @@ void lockdiag_keyboard_event(uint16_t code, bool pressed) {
     return; /* no calibrated clock to time the window against */
   uint64_t now = rdtsc();
 
+  if (code == 1 /* KEY_ESC */ && pressed &&
+      __atomic_load_n(&ld_scr_overlay_active, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&ld_scr_overlay_active, 0, __ATOMIC_RELEASE);
+    return;
+  }
+
   if (code != LOCKDIAG_TRIGGER_KEY || !pressed)
     return;
 
@@ -1860,6 +2120,8 @@ void lockdiag_keyboard_event(uint16_t code, bool pressed) {
  * tap counter, so a driver that reports the same press through both paths still
  * needs three distinct presses. */
 void lockdiag_keyboard_scancode(uint8_t scancode, bool extended, bool release) {
+  if (scancode == 0x01 && !extended && !release)
+    lockdiag_keyboard_event(1, true);
   if (scancode == 0x1D && extended)
     lockdiag_keyboard_event(LOCKDIAG_TRIGGER_KEY, !release);
 }

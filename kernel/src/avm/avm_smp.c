@@ -16,6 +16,9 @@
 #define ICR_SHORTHAND(low) (((low) >> 18) & 3)
 
 #define ICR_MODE_FIXED 0
+#define ICR_MODE_LOWEST_PRIO 1
+#define ICR_MODE_SMI 2
+#define ICR_MODE_NMI 4
 #define ICR_MODE_INIT 5
 #define ICR_MODE_SIPI 6
 
@@ -71,38 +74,116 @@ static void sipi_reset(struct avm_vcpu *t, uint8_t vector) {
   t->sregs.gdt.limit = 0xFFFF;
   t->sregs.idt.limit = 0xFFFF;
   t->sregs.cr0 = 0x10;
+  t->pending_event = 0;
+  __atomic_store_n(&t->nmi_pending, false, __ATOMIC_RELEASE);
+  t->nmi_masked = false;
+  t->nmi_iret_grace = false;
+  t->nmi_singlestep = false;
+  t->io_in_pending = false;
+  t->io_str_pending = false;
+  t->mmio_pending = false;
+  t->step_exit = false;
   t->state_dirty = true;
 }
 
-void avm_smp_write_icr(struct avm_vcpu *src, uint32_t dest, uint32_t low) {
+static bool icr_target_match(const struct avm_vcpu *src,
+                             const struct avm_vcpu *t, uint32_t shorthand,
+                             bool logical, uint32_t dest, bool x2apic) {
+  switch (shorthand) {
+  case ICR_SH_SELF:
+    return t == src;
+  case ICR_SH_ALL:
+    return true;
+  case ICR_SH_ALL_BUT_SELF:
+    return t != src;
+  default:
+    return avm_lapic_match_dest(t, logical, dest, x2apic);
+  }
+}
+
+static struct avm_vcpu *pick_lowest_prio(struct avm_vm *vm,
+                                         const struct avm_vcpu *src,
+                                         uint32_t shorthand, bool logical,
+                                         uint32_t dest, bool x2apic) {
+  struct avm_vcpu *best = NULL;
+  uint32_t best_ppr = 0xFFFFFFFFu;
+  for (uint32_t i = 0; i < AVM_MAX_VCPUS; i++) {
+    struct avm_vcpu *t = vm->vcpus[i];
+    if (!t || t->mp_state != AVM_MP_RUNNABLE)
+      continue;
+    if (!icr_target_match(src, t, shorthand, logical, dest, x2apic))
+      continue;
+    uint32_t ppr = avm_lapic_ppr(t);
+    if (!best || ppr < best_ppr) {
+      best = t;
+      best_ppr = ppr;
+    }
+  }
+  return best;
+}
+
+struct avm_vcpu *avm_smp_lowest_prio(struct avm_vm *vm, bool logical,
+                                     uint32_t dest, bool x2apic) {
+  return pick_lowest_prio(vm, NULL, ICR_SH_NONE, logical, dest, x2apic);
+}
+
+void avm_smp_write_icr(struct avm_vcpu *src, uint32_t dest, uint32_t low,
+                       bool x2apic) {
   struct avm_vm *vm = src->vm;
   uint8_t vector = (uint8_t)ICR_VECTOR(low);
+  uint32_t mode = ICR_MODE(low);
   uint32_t shorthand = ICR_SHORTHAND(low);
+  bool logical = ICR_LOGICAL(low) != 0;
 
-  /* Logical destinations are not modelled.  Shorthands ignore the field. */
-  if (shorthand == ICR_SH_NONE && ICR_LOGICAL(low))
+  src->lapic.icr_low = low & ~(1u << 12);
+  if (x2apic)
+    src->lapic.icr_high_x2 = dest;
+
+  /* Per x86 APIC spec: SELF shorthand is only valid for Fixed delivery;
+   * ALL-including-self cannot broadcast INIT or SIPI. */
+  if (shorthand == ICR_SH_SELF && mode != ICR_MODE_FIXED)
     return;
+  if (shorthand == ICR_SH_ALL &&
+      (mode == ICR_MODE_INIT || mode == ICR_MODE_SIPI))
+    return;
+
+  if (mode == ICR_MODE_FIXED || mode == ICR_MODE_LOWEST_PRIO) {
+    if (vector < 16) {
+      src->lapic.esr |= (1u << 5); /* Send Illegal Vector */
+      return;
+    }
+  }
+
+  if (mode == ICR_MODE_LOWEST_PRIO) {
+    struct avm_vcpu *best =
+        pick_lowest_prio(vm, src, shorthand, logical, dest, x2apic);
+    if (best) {
+      avm_lapic_raise(best, vector);
+      if (best != src)
+        avm_smp_kick(best);
+    }
+    return;
+  }
 
   for (uint32_t i = 0; i < AVM_MAX_VCPUS; i++) {
     struct avm_vcpu *t = vm->vcpus[i];
     if (!t)
       continue;
-
-    bool hit;
-    switch (shorthand) {
-    case ICR_SH_SELF: hit = t == src; break;
-    case ICR_SH_ALL: hit = true; break;
-    case ICR_SH_ALL_BUT_SELF: hit = t != src; break;
-    default: hit = dest == t->id; break;
-    }
-    if (!hit)
+    if (!icr_target_match(src, t, shorthand, logical, dest, x2apic))
       continue;
 
-    switch (ICR_MODE(low)) {
+    switch (mode) {
     case ICR_MODE_FIXED:
       avm_lapic_raise(t, vector);
       if (t != src)
         avm_smp_kick(t);
+      break;
+    case ICR_MODE_NMI:
+      if (t->mp_state == AVM_MP_RUNNABLE) {
+        __atomic_store_n(&t->nmi_pending, true, __ATOMIC_RELEASE);
+        if (t != src)
+          avm_smp_kick(t);
+      }
       break;
     case ICR_MODE_INIT:
       /* INIT asserts a reset: the APIC returns to its reset state, and the
@@ -110,15 +191,23 @@ void avm_smp_write_icr(struct avm_vcpu *src, uint32_t dest, uint32_t low) {
       if (!ICR_LEVEL(low))
         break;
       avm_lapic_init(t);
+      t->icr_high = 0;
+      t->pending_event = 0;
+      __atomic_store_n(&t->nmi_pending, false, __ATOMIC_RELEASE);
+      t->nmi_masked = false;
+      t->nmi_iret_grace = false;
+      t->nmi_singlestep = false;
       t->mp_state = AVM_MP_INIT_DONE;
-      avm_smp_kick(t);
+      if (t != src)
+        avm_smp_kick(t);
       break;
     case ICR_MODE_SIPI:
-      if (t->mp_state == AVM_MP_INIT_DONE) {
+      if (t != src && t->mp_state == AVM_MP_INIT_DONE) {
         sipi_reset(t, vector);
         t->mp_state = AVM_MP_RUNNABLE;
       }
       break;
+    case ICR_MODE_SMI:
     default:
       break;
     }

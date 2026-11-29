@@ -13,6 +13,9 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_mode.h>
+#include <drm/drm_modeset_helper_vtables.h>
+#include <drm/drm_panic.h>
+#include <drm/drm_plane.h>
 #include <drm/drm_print.h>
 
 #include <linux/iosys-map.h>
@@ -343,4 +346,65 @@ void linuxkpi_drm_console_blit_rect(const void *src_base, unsigned int src_w,
     wmb();
   }
   spin_unlock_irqrestore(&kpi_console_lock, flags);
+}
+
+static struct drm_scanout_buffer ld_drm_sb;
+
+_Bool linuxkpi_drm_direct_begin(unsigned int *w, unsigned int *h,
+                                unsigned int *pitch, void **vaddr_out) {
+  struct kpi_drm_console *con =
+      __atomic_load_n(&kpi_console_client, __ATOMIC_ACQUIRE);
+  if (!con || !con->client.dev)
+    return 0;
+
+  struct drm_plane *plane;
+  drm_for_each_plane(plane, con->client.dev) {
+    if (plane->type != DRM_PLANE_TYPE_PRIMARY || !plane->helper_private ||
+        !plane->helper_private->get_scanout_buffer)
+      continue;
+    memset(&ld_drm_sb, 0, sizeof(ld_drm_sb));
+    if (plane->helper_private->get_scanout_buffer(plane, &ld_drm_sb) == 0 &&
+        ld_drm_sb.width > 0 && ld_drm_sb.height > 0) {
+      if (!iosys_map_is_null(&ld_drm_sb.map[0])) {
+        if (w) *w = ld_drm_sb.width;
+        if (h) *h = ld_drm_sb.height;
+        if (pitch) *pitch = ld_drm_sb.pitch[0];
+        if (vaddr_out) {
+          *vaddr_out = ld_drm_sb.map[0].is_iomem
+                           ? (void __force *)ld_drm_sb.map[0].vaddr_iomem
+                           : ld_drm_sb.map[0].vaddr;
+        }
+        return 1;
+      }
+      if (ld_drm_sb.set_pixel) {
+        if (w) *w = ld_drm_sb.width;
+        if (h) *h = ld_drm_sb.height;
+        if (pitch) *pitch = ld_drm_sb.pitch[0];
+        if (vaddr_out) *vaddr_out = NULL;
+        return 1;
+      }
+    }
+  }
+
+  if (con->active && !iosys_map_is_null(&con->map) && con->width > 0 &&
+      con->height > 0) {
+    memset(&ld_drm_sb, 0, sizeof(ld_drm_sb));
+    if (w) *w = con->width;
+    if (h) *h = con->height;
+    if (pitch) *pitch = con->pitch;
+    if (vaddr_out) *vaddr_out = kpi_drm_console_dst(con);
+    return 1;
+  }
+
+  return 0;
+}
+
+void linuxkpi_drm_direct_put_pixel(unsigned int x, unsigned int y,
+                                   unsigned int rgb) {
+  if (ld_drm_sb.set_pixel)
+    ld_drm_sb.set_pixel(&ld_drm_sb, x, y, rgb);
+}
+
+void linuxkpi_drm_direct_flush(void) {
+  wmb();
 }

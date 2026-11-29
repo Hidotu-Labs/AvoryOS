@@ -35,8 +35,11 @@ exist. That does not confirm their meaning or the bit positions.
 - EVENTINJ for external interrupts (vector delivery) and for #GP.
 - VM_HSAVE_PA, EFER.SVME, VMSAVE/VMLOAD around VMRUN.
 
-Not yet exercised: a #GP injected for an unknown MSR, SHUTDOWN, exception exits
-(0x40 + vector), and VMEXIT_INVALID.
+Exercised by `scripts/tests/test_avm_ipi_svm_boot.py`: #GP injected for an
+unknown MSR, SHUTDOWN (`KVM_EXIT_SHUTDOWN`), `VMEXIT_INVALID`
+(`KVM_EXIT_FAIL_ENTRY`), and multi-vCPU ICR/NMI/IRET/INIT-on-HLT flows.
+Exception exits (`0x40 + vector`) map to `KVM_EXIT_EXCEPTION` (with `#DB`
+under `KVM_GUESTDBG_SINGLESTEP` reporting `KVM_EXIT_DEBUG`).
 
 ## Still to verify against the manual
 
@@ -98,9 +101,10 @@ Limits:
 
 ## Deviations from the design
 
-- KVM_RUN does not check for pending signals, so there is no KVM_EXIT_INTR.
 - TLB_CONTROL flushes the guest TLB on every entry. Correct but slow.
-- Exception exits and VMEXIT_INVALID still return KVM_EXIT_INTERNAL_ERROR.
+- Exception exits (0x40..0x5F) now report `KVM_EXIT_EXCEPTION` (except `#DB`
+  under single-step, which reports `KVM_EXIT_DEBUG`), and `VMEXIT_INVALID`
+  reports `KVM_EXIT_FAIL_ENTRY`.
 
 ## Phase 3: SMP (gate passes)
 
@@ -151,8 +155,10 @@ Limits:
 
 - A guest that sets XCR0 to a subset of the host's value gets #GP, so guests
   that want fewer state components are not supported yet.
-- Logical destinations, SMI, STARTUP from the guest's own shorthand
-  interactions, and INIT to a running BSP are not modelled.
+- SMI is ignored (SMM is not supported).
+- ICR supports Fixed, Lowest-Priority, NMI, INIT, and SIPI delivery modes with
+  physical and logical destinations (both xAPIC LDR/DFR flat/cluster and
+  x2APIC), as well as x2APIC SELF_IPI (MSR 0x83F) and IRET-based NMI unmasking.
 - ASIDs are cycled through the ASIDs the CPU has. The TLB is flushed on every
   entry, which is what makes sharing an ASID safe.
 - Nested virtualization here gates the INTR intercept on the guest's IF; the
