@@ -104,6 +104,7 @@ the driver and check the resulting images with `fsck.exfat`.
 - `initrd/` — early boot configuration and services
 - `scripts/` — build and setup scripts
 - [Documentation index](docs/index.md) — build, architecture, kernel, graphics, userland, testing, and support guides
+- [Contributing](CONTRIBUTING.md) — development, testing, and pull request guidance
 - `assets/` — images and other project assets
 
 ## License
