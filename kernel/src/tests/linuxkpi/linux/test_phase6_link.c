@@ -9,7 +9,7 @@
  *   - with kpi_amdgpu=1 (the default since C3) the passed GPU is routed
  *     through amdgpu_pci_probe(); C4 requires the probe to complete and bind
  *     the driver, so a gate-on probe that does not bind is a suite failure
- *     (run C4 boots from a cold GPU; see docs/amdgpu-testing.md).
+ *     (run boots from a cold GPU; see docs/graphics/display-desktop-and-gpu-support.md).
  *
  * When amdgpu is not linked (KPI_AMDGPU=0) the driver is not registered, so
  * the suite logs [SKIP] and never fails.  The helpers it calls live in

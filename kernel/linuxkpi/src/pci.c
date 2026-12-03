@@ -7,7 +7,7 @@
  * enable/master, a direct probe/remove driver registry, config state
  * save/restore, ROM BAR sizing + mapping, and the PCIe link helpers.
  *
- * Deliberately not modeled yet (recorded in docs/linuxkpi-gaps.md):
+ * Deliberately not modeled yet (recorded in docs/graphics/linuxkpi-driver-development.md):
  *   - pci_dev reference counting: `pci_get_device()`-style wrappers live for
  *     the whole kernel lifetime; pci_dev_get/put are no-ops.
  *   - the generic driver core: pci_register_driver() probes directly through
@@ -83,7 +83,7 @@ static LIST_HEAD(kpi_pci_drivers);
  * from the Limine cmdline).  The default was flipped to 1 in C3: early init
  * must run on the passed GPU, and `kpi_amdgpu=0` stays as the one-line revert
  * to the C2 behavior.  Deliberately non-upstream; recorded in
- * docs/linuxkpi-gaps.md (P6 C2/C3). */
+ * docs/graphics/linuxkpi-driver-development.md. */
 static bool kpi_amdgpu = true;
 module_param(kpi_amdgpu, bool, 0);
 
@@ -2221,7 +2221,7 @@ void pci_unmap_rom(struct pci_dev *pdev, void __iomem *rom) {
  * the Raphael bring-up path: PCIe MPS/bandwidth reporting, BAR resizing,
  * function-level reset and resource reassignment (no bridge windows), atomic
  * ops-to-root (no ACS routing), hotplug ignore, and MSI state restore.
- * Recorded in docs/linuxkpi-gaps.md (P6 C2). */
+ * Recorded in docs/graphics/linuxkpi-driver-development.md. */
 
 int pcie_get_mps(struct pci_dev *dev) {
   (void)dev;

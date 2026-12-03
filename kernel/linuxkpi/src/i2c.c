@@ -6,7 +6,7 @@
  * OF/ACPI adapter lookup, no /dev/i2c-N, no suspend/resume.  Lock ops and the
  * SMBus data types exist for i2c-algo-bit/drm_dp_helper; SMBus emulation
  * itself is still absent.  Every divergence is recorded in
- * docs/linuxkpi-gaps.md (P5 C4 / P6 C1). */
+ * docs/graphics/linuxkpi-driver-development.md. */
 
 #include <linux/device.h>
 #include <linux/err.h>

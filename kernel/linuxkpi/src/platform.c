@@ -5,7 +5,7 @@
  * platform_device_register_simple()).  This keeps two global lists and does
  * synchronous name matching: registering either side probes every match.
  * There is no deferred probe, no id auto-allocation, and no driver core
- * refcounting; each is recorded in docs/linuxkpi-gaps.md as it becomes
+ * refcounting; each is recorded in docs/graphics/linuxkpi-driver-development.md as it becomes
  * relevant. */
 
 #include <linux/device.h>

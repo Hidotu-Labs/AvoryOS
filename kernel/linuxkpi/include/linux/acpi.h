@@ -58,7 +58,7 @@ struct acpi_table_header {
 
 /* Instance 0 and 1 both return the first table: the native walker keeps no
  * instance list, and real callers use 1 (amdgpu's VFCT lookup) while test
- * code commonly uses 0.  Recorded in docs/linuxkpi-gaps.md. */
+ * code commonly uses 0.  Recorded in docs/graphics/linuxkpi-driver-development.md. */
 acpi_status acpi_get_table(char *signature, u32 instance,
                            struct acpi_table_header **out_table);
 void acpi_put_table(struct acpi_table_header *table);

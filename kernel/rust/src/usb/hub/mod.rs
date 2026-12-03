@@ -1,4 +1,4 @@
-//! USB hub class driver (Phase 5 of docs/usb-storage-plan.md).
+//! USB hub class driver; see docs/kernel/usb-and-audio.md.
 //!
 //! [`Hub`] is generic over the transport, the host callbacks and the clock,
 //! so the protocol runs under host tests against a scripted mock hub.  The

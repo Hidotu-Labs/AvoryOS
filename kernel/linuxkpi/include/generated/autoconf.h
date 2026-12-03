@@ -121,7 +121,7 @@
  * The object list is generated from the pinned 6.6 Makefiles by
  * scripts/linux/kbuild-subset.py; these symbols control both the generated
  * list and the #if arms in the sources.  Deliberately absent (see
- * docs/linuxkpi-gaps.md P6 C1): HWMON (weak stubs), POWER_SUPPLY (stock
+ * docs/graphics/linuxkpi-driver-development.md): HWMON (weak stubs), POWER_SUPPLY (stock
  * stub), INTERVAL_TREE (amdgpu_vm.c defines its own), PROC_FS, PERF_EVENTS,
  * COMPAT, VGA_SWITCHEROO, HSA_AMD, DRM_AMD_ACP, DRM_AMDGPU_SI/CIK,
  * HMM_MIRROR, DRM_AMD_SECURE_DISPLAY, DRM_FBDEV_EMULATION, DRM_DP_AUX_BUS. */

@@ -6,7 +6,7 @@
  * Upstream's i2c.h pulls in acpi/of/regulator/irqdomain just to declare the
  * adapter model; this overlay declares the subset the DRM DDC/EDID path and
  * the future amdgpu DM adapter need.  The minimal core behind it lives in
- * linuxkpi/src/i2c.c (Phase 5 C4) and is documented in docs/linuxkpi-gaps.md:
+ * linuxkpi/src/i2c.c and is documented in docs/graphics/linuxkpi-driver-development.md:
  * no i2c clients/instantiation, no OF/ACPI adapter lookup, no /dev/i2c-N, no
  * SMBus emulation, no bus-segment/mux locking.  Drivers register a
  * master_xfer algorithm, call i2c_transfer() and are done. */
@@ -97,7 +97,7 @@ struct i2c_msg {
 
 /* SMBus transaction data (upstream uapi values).  The fields exist so
  * smbus_xfer algorithm callbacks and i2c-algo-bit compile; the core still
- * implements no SMBus emulation (documented in docs/linuxkpi-gaps.md). */
+ * implements no SMBus emulation (documented in docs/graphics/linuxkpi-driver-development.md). */
 #define I2C_SMBUS_BLOCK_MAX 32
 union i2c_smbus_data {
   __u8 byte;

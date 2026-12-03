@@ -8,7 +8,7 @@
  * preemption disabled, IRQs masked or inside an interrupt warns once per
  * caller site (WARN, never BUG).  The implementation lives in
  * linuxkpi/src/preempt.c; the divergence is recorded in
- * docs/linuxkpi-gaps.md (P5 C6). */
+ * docs/graphics/linuxkpi-driver-development.md. */
 
 #include_next <linux/kernel.h>
 #include <linux/minmax.h>

@@ -12,7 +12,7 @@
  * compile to nothing because CONFIG_PM/CONFIG_PM_SLEEP are unset, matching
  * upstream's #else arms, and real suspend/resume is Phase 8 work.
  *
- * Recorded in docs/linuxkpi-gaps.md (P5 C5). */
+ * Recorded in docs/graphics/linuxkpi-driver-development.md. */
 
 #include <linux/types.h>
 #include <linux/suspend.h>
@@ -53,7 +53,7 @@ struct dev_pm_ops {
 
 /* A device's power-management domain.  amdgpu embeds one in struct
  * amdgpu_device (vga_pm_domain); only the type is needed because runtime PM
- * is inert (docs/linuxkpi-gaps.md, P5 C5). */
+ * is inert (docs/graphics/linuxkpi-driver-development.md). */
 struct dev_pm_domain {
   struct dev_pm_ops ops;
   int (*start)(struct device *dev);

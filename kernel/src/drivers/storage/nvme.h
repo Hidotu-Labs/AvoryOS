@@ -9,9 +9,8 @@
  * per namespace, 4Kn media via 512-byte virtual sectors with RMW, chained PRP
  * lists, FUA writes, graceful CC.SHN, reset recovery and the hardening audit
  * (integer bounds, DMA lifetime, IRQ teardown, CID exhaustion, barriers and
- * bounce zeroing).  The constants for later phases live here so the register
- * layout has a single source of truth; docs/nvme.md maps each audit item to
- * its implementation and test.
+ * bounce zeroing). The constants for later phases live here so the register
+ * layout has a single source of truth; see the storage and filesystem guide.
  */
 
 #include <stdbool.h>

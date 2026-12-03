@@ -10,7 +10,7 @@
  *   - flush_work()/flush_workqueue() wait for queued and running work;
  *   - delayed work is driven by the LinuxKPI timer wheel.
  * Concurrency-managed pools, CPU affinity and WQ_* policy are accepted but
- * not yet honored (see docs/linuxkpi-progress.md). */
+ * not yet honored (see docs/graphics/linuxkpi-driver-development.md). */
 
 #include <linux/completion.h>
 #include <linux/list.h>

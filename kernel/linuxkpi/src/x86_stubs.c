@@ -6,7 +6,7 @@
  * transitions update the HHDM and track the effective type for CPU aliases.
  *   - clear_page()'s alternatives target memset over the HHDM.
  *
- * Recorded in docs/linuxkpi-gaps.md (Phase 4). */
+ * Recorded in docs/graphics/linuxkpi-driver-development.md. */
 
 #include <asm/page.h>
 #include <asm/processor.h>

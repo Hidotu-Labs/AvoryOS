@@ -1,4 +1,4 @@
-/* Linux firmware loader for LinuxKPI (Phase 5 C3).
+/* Linux firmware loader for LinuxKPI.
  *
  * Synchronous request_firmware() over the native VFS: it reads
  * /lib/firmware/<name> through the kernel-side open/size/read/close bridge
@@ -6,7 +6,7 @@
  * use from Phase 6c on; the disk image installs them with the
  * linux-firmware-install.sh manifest.
  *
- * Deliberate simplifications (docs/linuxkpi-gaps.md):
+ * Deliberate simplifications (docs/graphics/linuxkpi-driver-development.md):
  *   - synchronous only: request_firmware_nowait/direct/into_buf are not
  *     implemented until a compiled driver needs them,
  *   - no firmware caching layer, no sysfs fallback, no uevents,

@@ -2,7 +2,7 @@
  * against but that AvoryOS implements in later phases.  Everything here is
  * weak: the real implementation (aperture/VBIOS in Phase 6) overrides these
  * without touching the callers.  Each stub is recorded in
- * docs/linuxkpi-gaps.md.  The i2c stubs that used to live here were replaced
+ * docs/graphics/linuxkpi-driver-development.md.  The i2c stubs that used to live here were replaced
  * by the real minimal core (linuxkpi/src/i2c.c, Phase 5 C4). */
 
 #include <asm/pgtable_types.h>

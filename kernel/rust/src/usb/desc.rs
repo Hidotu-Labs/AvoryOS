@@ -3,7 +3,7 @@
 //! No allocation, no panics: every read goes through `get()`, and every
 //! malformed length is returned as a [`DescError`].  Not wired into the probe
 //! yet (Phase 1).  Layouts follow the USB 2.0 and 3.x specs, checked against
-//! the fixtures in `docs/fixtures/`.
+//! the captured descriptor layouts exercised by these tests.
 
 pub const DT_CONFIG: u8 = 0x02;
 pub const DT_INTERFACE: u8 = 0x04;
@@ -301,7 +301,7 @@ pub fn parse_hub_ss(raw: &[u8]) -> Result<HubSs, DescError> {
 mod tests {
     use super::*;
 
-    /// docs/fixtures/qemu-usb-storage-bot.md, SuperSpeed set, total_len 44.
+    /// Captured SuperSpeed mass-storage configuration descriptor, total_len 44.
     const STORAGE_SS: [u8; 44] = [
         // Configuration
         0x09, 0x02, 0x2C, 0x00, 0x01, 0x01, 0x06, 0xC0, 0x00,
@@ -317,7 +317,7 @@ mod tests {
         0x06, 0x30, 0x0F, 0x00, 0x00, 0x00,
     ];
 
-    /// docs/fixtures/qemu-usb-hub.md, hub A 0x29 (8 ports, 10 bytes as emitted).
+    /// Captured USB 2.0 hub descriptor (8 ports, 10 bytes as emitted).
     const HUB_20: [u8; 10] = [0x0A, 0x29, 0x08, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF];
 
     #[test]

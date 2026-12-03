@@ -1,4 +1,4 @@
-//! USB mass-storage class driver (Phase 6 of docs/usb-storage-plan.md).
+//! USB mass-storage class driver; see docs/kernel/usb-and-audio.md.
 //!
 //! Layers: [`bot`] frames commands (CBW/CSW, reset recovery), [`scsi`] builds
 //! the SCSI commands the disk needs, and [`device`] owns one LUN (start-up,

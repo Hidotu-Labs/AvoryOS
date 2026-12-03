@@ -11,7 +11,7 @@
  * path only needs mmap_read_unlock() around dma_resv waits.
  *
  * When a future phase grows a real Linux mm, this file must map to the native
- * address-space lock instead.  Update docs/linuxkpi-gaps.md with that change.
+ * address-space lock instead.  Track changes in docs/graphics/linuxkpi-driver-development.md.
  */
 
 #include <linux/types.h>

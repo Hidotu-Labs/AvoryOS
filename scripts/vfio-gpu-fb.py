@@ -277,7 +277,7 @@ def cmd_restore(args) -> int:
        after["FB_OFFSET"] != snapshot["FB_OFFSET"]:
         print("[vfio-gpu-fb] replay did not stick -- the GC block is not "
               "powered/posted; a cold host boot with the iGPU enabled is "
-              "required (see docs/amdgpu-testing.md)", file=sys.stderr)
+              "required (see docs/virtualization/qemu-and-vfio.md)", file=sys.stderr)
         return 1
     print(f"[vfio-gpu-fb] replayed the snapshot from {args.file}")
     return 0

@@ -1,7 +1,7 @@
-/* Phase 5 C4 — minimal I2C core (DDC/EDID) self-test.
+/* Minimal I2C core (DDC/EDID) self-test.
  *
  * The core is self-authored (no i2c-core-base.c import; see
- * docs/linuxkpi-gaps.md, P5 C4).  This suite covers:
+ * docs/graphics/linuxkpi-driver-development.md).  This suite covers:
  *
  *   1. adapter registration (dynamic + numbered), lookup and verify,
  *   2. message roundtrip through a scripted backend: address/flag/length

@@ -31,7 +31,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         for tool in ('git', 'meson', 'ninja', 'cc', 'pkg-config'):
             if not shutil.which(tool):
-                raise SystemExit(f'Host virgl build needs {tool}; see docs/virgl.md')
+                raise SystemExit(f'Host virgl build needs {tool}; see docs/graphics/display-desktop-and-gpu-support.md')
         if not SOURCE.exists():
             run(['git', 'clone', '--depth', '1', '--branch', '1.3.0',
                  'https://gitlab.freedesktop.org/virgl/virglrenderer.git', SOURCE])

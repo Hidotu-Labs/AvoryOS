@@ -1,7 +1,8 @@
 /* Small implementations for symbols imported DRM code references but that
  * live in upstream files AvoryOS does not compile (yet).  Everything here is
  * weak so the real imported implementation wins the moment it is added to
- * scripts/linux/files.txt; each entry is tracked in docs/linuxkpi-gaps.md. */
+ * scripts/linux/files.txt; each entry is tracked in
+ * docs/graphics/linuxkpi-driver-development.md. */
 
 #include <linux/thread_info.h> /* must precede asm/smp.h (NOT_STACK et al.) */
 #include <asm/pgtable_types.h>

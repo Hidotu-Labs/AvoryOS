@@ -1,6 +1,6 @@
 # AvoryOS
 
-AvoryOS is an open-source hobby operating system for x86_64 PCs. It includes a monolithic kernel, a Linux-compatible system call interface, POSIX-oriented userland, networking, and a graphical desktop environment.
+AvoryOS is an open-source hobby operating system for x86_64 PCs. It includes a monolithic kernel, selected Linux-compatible syscall interfaces, POSIX-oriented userland, networking, and a graphical desktop environment.
 
 ![AvoryOS desktop](assets/showcase.png)
 ![AvoryOS desktop showcase](assets/showcase2.png)
@@ -18,9 +18,9 @@ AMDGPU and NVIDIA support is under active development. For stable graphics in QE
 
 ## Boot speed and diagnostics
 
-The default and minimal images boot their first Limine entry immediately
-(`timeout: 0`). Hold a key during boot to access the menu, or set `timeout: 3`
-in `limine.conf` / `limine-minimal.conf` before rebuilding for a visible countdown.
+The regular and minimal Limine configurations use a five-second menu timeout.
+Change `timeout:` in `limine.conf` or `limine-minimal.conf` before rebuilding
+if you want a different delay.
 
 Kernel boot stress tests and benchmarks are opt-in. Add `boot_selftest=1` to
 the kernel command line to run the early memory/CPU tests and LinuxKPI suites
@@ -59,9 +59,10 @@ make
 
 The userland benchmarks build as individual `.elf` targets like the other
 tests. They cover VFS, CPU usage, process startup, RAM and heavy iterations;
-see [benchmark instructions](docs/userland-benchmarks.md).
+see [testing and benchmark instructions](docs/development/testing-diagnostics-and-benchmarks.md).
 
-The default target builds the kernel, ISO, GPT disk image, and OVMF firmware. To run the system in QEMU:
+The default target builds the kernel, ISO, GPT disk image, OVMF firmware, and
+the default Nouveau firmware profile. To run the system in QEMU:
 
 Each kernel source state gets a generated build tag, shown in the boot message and `uname -v`. Rebuilding without kernel or LinuxKPI source changes keeps the same tag; changing those sources generates a new one.
 
@@ -102,7 +103,7 @@ the driver and check the resulting images with `fsck.exfat`.
 - `userland/` — userland programs and utilities
 - `initrd/` — early boot configuration and services
 - `scripts/` — build and setup scripts
-- `docs/` — project documentation
+- [Documentation index](docs/index.md) — build, architecture, kernel, graphics, userland, testing, and support guides
 - `assets/` — images and other project assets
 
 ## License

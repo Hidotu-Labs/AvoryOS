@@ -7,7 +7,7 @@
  * enable/disable/synchronize with per-vector mask callbacks registered by the
  * PCI layer.
  *
- * Deliberate simplifications (recorded in docs/linuxkpi-gaps.md):
+ * Deliberate simplifications (recorded in docs/graphics/linuxkpi-driver-development.md):
  *   - the descriptor lock is held while hard handlers run, because action
  *     nodes are freed on free_irq(); handlers must not call request_irq()/
  *     free_irq()/disable_irq*()/synchronize_*irq() on their own IRQ,
@@ -460,7 +460,7 @@ int generic_handle_domain_irq(struct irq_domain *domain, unsigned int hwirq) {
 
 /* IRQ-chip registration is inert (the native IDT/vector layer owns dispatch);
  * amdgpu_irq.c calls these for its optional ACP domain path.  Recorded in
- * docs/linuxkpi-gaps.md (P6 C2). */
+ * docs/graphics/linuxkpi-driver-development.md. */
 void irq_set_chip_and_handler_name(unsigned int irq, struct irq_chip *chip,
                                    irq_flow_handler_t handle,
                                    const char *name) {

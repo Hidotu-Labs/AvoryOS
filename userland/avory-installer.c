@@ -1626,7 +1626,7 @@ static wizard_step_t screen_installing(void) {
         /* Root's home is "/" on AvoryOS. Join the XDG defaults through
          * "${HOME%/}" so startx sessions never export //.cache-style paths:
          * WebKitGTK rejects those as sandbox roots and Epiphany aborts on the
-         * critical that follows (docs/epiphany-pulse-launch-abort.md). */
+         * resulting critical. */
         const char *xdg_env =
             "_avory_home=\"${HOME:-/}\"\n"
             "_avory_home=\"${_avory_home%/}\"\n"

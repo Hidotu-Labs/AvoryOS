@@ -45,7 +45,7 @@ struct device_driver;
 /* Minimal bus_type: the bus shims (platform.c, pci.c) match synchronously and
  * only need the name.  Upstream's <linux/device/bus.h> is deliberately not
  * pulled in because it redefines pm_message_t, which this overlay provides
- * (see below).  Recorded in docs/linuxkpi-gaps.md. */
+ * (see below).  Recorded in docs/graphics/linuxkpi-driver-development.md. */
 struct bus_type {
   const char *name;
   const struct attribute_group **dev_groups;
@@ -266,7 +266,7 @@ int driver_register(struct device_driver *drv);
 void driver_unregister(struct device_driver *drv);
 
 /* Groups are accepted but not materialized yet (sysfs dynamic nodes are a
- * native-sysfs follow-up; see docs/linuxkpi-gaps.md). */
+ * native-sysfs follow-up; see docs/graphics/linuxkpi-driver-development.md). */
 int device_add_groups(struct device *dev, const struct attribute_group **groups);
 void device_remove_groups(struct device *dev,
                           const struct attribute_group **groups);

@@ -93,7 +93,7 @@ def main():
         lock.write_text(json.dumps({'selected': {'firmware': spec}}))
         rows = stage(source, args.output, lock)
     else:
-        rows = stage(args.source, args.output, ROOT/'docs/nouveau/c0-lock.json')
+        rows = stage(args.source, args.output, ROOT/'scripts/nouveau/firmware-profile-lock.json')
     print(f'Staged {len(rows)} pinned Nouveau files ({sum(r["size"] for r in rows):,} bytes) and NVIDIA notice in {args.output}')
 
 if __name__ == '__main__':

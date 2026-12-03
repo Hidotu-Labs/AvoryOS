@@ -5,8 +5,8 @@
 #   scripts/kpi-triage.sh                 # build with KPI_AMDGPU=1 and analyze
 #   scripts/kpi-triage.sh <logfile>       # analyze an existing log
 #
-# Writes build/p6a-gaps.md (per-bucket counts + samples, ready to be folded
-# into docs/linuxkpi-gaps.md) and prints a summary.
+# Writes build/p6a-gaps.md (per-bucket counts + samples) and prints a summary.
+# See docs/graphics/linuxkpi-driver-development.md for the integration overview.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

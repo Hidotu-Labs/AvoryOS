@@ -1,4 +1,4 @@
-//! USB class drivers in Rust.  Plan: docs/usb-storage-plan.md.
+//! USB class drivers implemented in Rust; see docs/kernel/usb-and-audio.md.
 //!
 //! Panic policy: no unwrap/expect/indexing/panic in this module tree.
 

@@ -7,7 +7,8 @@
  * by device_add() and for PCI wrappers at wrapper creation) and otherwise
  * accept the registration as a no-op.  Device attribute groups, binary
  * attributes, `is_visible()`/`is_bin_visible()`, named subgroups and
- * per-attribute context release are implemented; see docs/linuxkpi-gaps.md
+ * per-attribute context release are implemented; see
+ * docs/graphics/linuxkpi-driver-development.md
  * (P5 C5) for the remaining divergences (no kernfs link support, no
  * refcounted kobjects). */
 
