@@ -177,6 +177,11 @@ RUN_VIRGL_FIXED = $(if $(filter 1,$(RUN_VIRGL)),$(filter 1,$(RUN_VIRGL_HOST_FIX)
 RUN_VENUS_ICD ?= $(wildcard /usr/share/vulkan/icd.d/nvidia_icd.json)
 RUN_VENUS_ENV = $(if $(and $(RUN_VENUS_ENABLED),$(RUN_VENUS_ICD)),VK_DRIVER_FILES="$(RUN_VENUS_ICD)")
 RUN_VIRGL_ENV = $(if $(or $(RUN_VIRGL_FIXED),$(RUN_VENUS_ENV)),env $(if $(RUN_VIRGL_FIXED),LD_LIBRARY_PATH="$(abspath build/virgl-host/lib):$${LD_LIBRARY_PATH:-}") $(RUN_VENUS_ENV))
+WSL_GUI_ENV := $(shell if grep -qi microsoft /proc/sys/kernel/osrelease && \
+	test -d /mnt/wslg/runtime-dir && test -S /mnt/wslg/PulseServer; then \
+	printf '%s' 'XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir PULSE_SERVER=unix:/mnt/wslg/PulseServer'; \
+	fi)
+RUN_HOST_ENV = $(if $(WSL_GUI_ENV),env $(WSL_GUI_ENV))
 $(VIRGL_HOST_LIB): scripts/virgl/nvidia-dmabuf-pitch.patch scripts/virgl/compat-context.patch scripts/virgl/draw-state-overhead.patch scripts/virgl/host-dispatch-profile.patch scripts/virgl/vertex-shader-selection.patch scripts/build-virgl-host.py scripts/virgl/missing-vertex-buffer.patch scripts/virgl/missing-vertex-buffer-v1.patch scripts/virgl/fog-semantic.patch scripts/virgl/nvidia-vertex-binding.patch scripts/virgl/nvidia-vertex-binding-v1.patch
 	python3 scripts/build-virgl-host.py
 .PHONY: virgl-host
@@ -243,7 +248,7 @@ run: DISPLAY_OPT = -display $(RUN_DISPLAY),gl=$(RUN_GL),show-cursor=$(GTK_SHOW_C
 run: QEMUFLAGS = $(QEMU_MEM) $(RUN_VENUS_MEM_FLAGS) -vga none -device $(RUN_GPU),$(RUN_GPU_OPTS) $(RUN_EXTRA_QEMU_FLAGS)
 run: edk2-ovmf $(IMAGE_NAME).iso $(RUN_DISK_DEP) $(if $(RUN_VIRGL_FIXED),$(VIRGL_HOST_LIB)) $(if $(RUN_QEMU_LOCAL),$(QEMU_HOST_BIN))
 	@mkdir -p "$(dir $(RUN_SERIAL_LOG))"
-	$(RUN_VIRGL_ENV) $(RUN_QEMU) \
+	$(RUN_HOST_ENV) $(RUN_VIRGL_ENV) $(RUN_QEMU) \
 		-M q35,pcspk-audiodev=snd0 \
 		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-$(ARCH).fd,readonly=on \
 		-cdrom $(IMAGE_NAME).iso \
@@ -275,7 +280,7 @@ run-installed: DISPLAY_OPT = -display $(RUN_DISPLAY),gl=$(RUN_GL),show-cursor=$(
 run-installed: edk2-ovmf $(if $(RUN_VIRGL_FIXED),$(VIRGL_HOST_LIB)) $(if $(RUN_QEMU_LOCAL),$(QEMU_HOST_BIN))
 	@test -s "$(INSTALL_TARGET_IMG)" || { echo "$(INSTALL_TARGET_IMG) missing; run make run-installer first" >&2; exit 1; }
 	@mkdir -p "$(dir $(RUN_SERIAL_LOG))"
-	$(RUN_VIRGL_ENV) $(RUN_QEMU) \
+	$(RUN_HOST_ENV) $(RUN_VIRGL_ENV) $(RUN_QEMU) \
 		-M q35,pcspk-audiodev=snd0 \
 		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-$(ARCH).fd,readonly=on \
 		-drive file=$(INSTALL_TARGET_IMG),format=raw,if=none,id=target0 \
@@ -318,7 +323,7 @@ $(USB_STORAGE_IMG):
 .PHONY: run-usb-storage
 run-usb-storage: edk2-ovmf $(IMAGE_NAME).iso $(USB_STORAGE_DISK_DEP) $(USB_STORAGE_IMG)
 	@set -e; \
-	qemu-system-$(ARCH) \
+	$(RUN_HOST_ENV) qemu-system-$(ARCH) \
 		-M q35 $(RUN_ACCEL_FLAGS) \
 		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-$(ARCH).fd,readonly=on \
 		-cdrom $(IMAGE_NAME).iso \
@@ -338,7 +343,7 @@ run-usb-storage: edk2-ovmf $(IMAGE_NAME).iso $(USB_STORAGE_DISK_DEP) $(USB_STORA
 .PHONY: run-usb-hub
 run-usb-hub: edk2-ovmf $(IMAGE_NAME).iso $(USB_STORAGE_DISK_DEP) $(USB_STORAGE_IMG)
 	@set -e; \
-	qemu-system-$(ARCH) \
+	$(RUN_HOST_ENV) qemu-system-$(ARCH) \
 		-M q35 $(RUN_ACCEL_FLAGS) \
 		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-$(ARCH).fd,readonly=on \
 		-cdrom $(IMAGE_NAME).iso \
@@ -391,7 +396,7 @@ RUN_ISO_DEP ?= $(RUN_ISO)
 .PHONY: run-vfio
 run-vfio: QEMUFLAGS = -vga none -device virtio-vga,addr=06.0,xres=1280,yres=800$(VFIO_VIRTIO_GPU_EXTRA)
 run-vfio: edk2-ovmf $(RUN_ISO_DEP) $(RUN_DISK_DEP)
-	$(VFIO_LAUNCHER) qemu-system-$(ARCH) \
+	$(RUN_HOST_ENV) $(VFIO_LAUNCHER) qemu-system-$(ARCH) \
 		-M q35 \
 		-m $(VFIO_MEM) \
 		$(RUN_ACCEL_FLAGS) \
@@ -439,7 +444,7 @@ run-amd-gpu: run-vfio
 
 .PHONY: run-dist
 run-dist: edk2-ovmf avoryos-dist.iso
-	qemu-system-$(ARCH) \
+	$(RUN_HOST_ENV) qemu-system-$(ARCH) \
 		-M q35 \
 		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-$(ARCH).fd,readonly=on \
 		-cdrom avoryos-dist.iso \
@@ -501,7 +506,7 @@ minimal-iso: $(MINIMAL_ISO)
 run-minimal: DISPLAY_OPT = -display $(RUN_DISPLAY),gl=$(RUN_GL),show-cursor=$(GTK_SHOW_CURSOR)$(if $(filter gtk,$(RUN_DISPLAY)),$(NET_COMMA)zoom-to-fit=off$(NET_COMMA)grab-on-hover=on)
 run-minimal: QEMUFLAGS = $(QEMU_MEM) $(RUN_VENUS_MEM_FLAGS) -vga none -device $(RUN_GPU),$(RUN_GPU_OPTS)
 run-minimal: edk2-ovmf $(MINIMAL_ISO) $(if $(RUN_VIRGL_FIXED),$(VIRGL_HOST_LIB)) $(if $(RUN_QEMU_LOCAL),$(QEMU_HOST_BIN))
-	$(RUN_VIRGL_ENV) $(RUN_QEMU) \
+	$(RUN_HOST_ENV) $(RUN_VIRGL_ENV) $(RUN_QEMU) \
 		-M q35 \
 		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-$(ARCH).fd,readonly=on \
 		-cdrom $(MINIMAL_ISO) \
@@ -1182,7 +1187,8 @@ disk.img:
 endif
 
 edk2-ovmf:
-	curl -L https://github.com/osdev0/edk2-ovmf-nightly/releases/latest/download/edk2-ovmf.tar.gz | gunzip | tar -xf -
+	curl -fL https://github.com/osdev0/edk2-ovmf-nightly-bins/releases/latest/download/edk2-ovmf-bins.tar.gz | tar -xzf -
+	mv edk2-ovmf-bins edk2-ovmf
 
 limine/limine:
 	rm -rf limine

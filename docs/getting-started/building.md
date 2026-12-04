@@ -9,27 +9,50 @@ image work: the default is all selected GSP firmware families, while
 
 ## Host requirements
 
-Install the base build tools and the dependencies Axon checks when it is built
-on the host. On Ubuntu/Debian, a starting point is:
+Install the host tools and development packages used by the full default
+`make` flow. On Ubuntu/Debian:
 
 ```sh
 sudo apt update
-sudo apt install build-essential nasm git python3 curl bc pkg-config \
-  libarchive-dev libcurl4-openssl-dev zstd xorriso qemu-system-x86 \
+sudo apt install build-essential git curl python3 python3-venv pkg-config \
+  bc zstd xorriso nasm unzip meson ninja-build \
+  libarchive-dev libcurl4-openssl-dev libepoxy-dev libglib2.0-dev \
+  libpixman-1-dev libvirglrenderer-dev libsdl2-dev libslirp-dev \
+  gcc-mingw-w64-x86-64 qemu-system-x86 \
   e2fsprogs util-linux parted dosfstools mtools
 ```
 
-Some targets have additional host requirements. The default virgl `make run`
-path may build local virglrenderer and QEMU variants; those paths also use
-Meson and Ninja. The LinuxKPI import script requires `bc` and a host C
-compiler for upstream-generated headers. `make run-usb-storage` creates a
-FAT test image and needs `mkfs.fat` from `dosfstools`.
+The default flow also builds host virglrenderer and QEMU variants. Meson and
+Ninja build those components; `libepoxy-dev` is needed by virglrenderer, while
+QEMU's configure step needs the GLib, Pixman, SDL2, and virglrenderer
+development files. `python3-venv` lets QEMU create its Python build
+environment. QEMU may download its pinned Python build dependencies during
+configuration, so that step needs network access.
 
 The `pkg-config` modules `libarchive` and `libcurl` are required to build the
 host Axon program. `zstd` is needed by `tar` to extract compressed Arch package
-archives. A failure from one of these tools is a host setup issue; errors
-reported by a package hook inside `build/arch/rootfs` are a separate target
-rootfs issue.
+archives. `unzip` extracts the Quake II demo archive, and
+`gcc-mingw-w64-x86-64` builds the Windows compatibility benchmark. The
+LinuxKPI import script requires `bc` and a host C compiler for
+upstream-generated headers. `make run-usb-storage` creates a FAT test image
+and needs `mkfs.fat` from `dosfstools`. A failure from one of these tools is a
+host setup issue; errors reported by a package hook inside `build/arch/rootfs`
+are a separate target rootfs issue.
+
+The kernel and the Rust-based `kria` userland program use different Rust
+targets. Install Rust with rustup and add both targets:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+. "$HOME/.cargo/env"
+rustup target add x86_64-unknown-none x86_64-unknown-linux-musl
+```
+
+The kernel uses NASM's `ERETS`/`ERETU` instructions and needs NASM 3.02 or
+newer. If the Ubuntu/Debian `nasm` package is older, install a current release
+from the [NASM download page](https://www.nasm.us/). `clang` is optional and is
+only needed if explicitly building the kernel with `CC=clang`; GCC is the
+default host compiler.
 
 ## Bootstrap and build
 

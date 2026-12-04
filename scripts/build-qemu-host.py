@@ -53,7 +53,7 @@ def main():
         BUILD.mkdir(exist_ok=True)
         run([SOURCE / 'configure', '--target-list=x86_64-softmmu',
              '--disable-werror', '--disable-docs', '--disable-tools',
-             '--disable-guest-agent', '--disable-download', '--disable-modules',
+             '--disable-guest-agent', '--disable-modules',
              '--enable-sdl', '--enable-opengl', '--enable-virglrenderer'], cwd=BUILD)
         run(['ninja', '-C', BUILD, '-j8', 'qemu-system-x86_64'])
         bindir = PREFIX / 'bin'

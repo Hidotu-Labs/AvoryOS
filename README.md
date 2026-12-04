@@ -43,7 +43,9 @@ options such as `vfs_selftest=1`, `fb_bench=1`, and `rcu_bench=1` remain availab
 
 ## Build
 
-On a Linux host, install the usual build tools and utilities, including Make, a C compiler, NASM, Git, Python 3, `xorriso`, QEMU, and the ext4 and partitioning utilities (`e2fsprogs`, `parted` or `util-linux`).
+**Before building, read the [build guide](docs/getting-started/building.md).**
+It lists the host packages and Rust/NASM setup needed for the full default
+build, including its QEMU and graphics components.
 
 Bootstrap required dependencies and toolchains:
 

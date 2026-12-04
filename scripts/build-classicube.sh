@@ -112,10 +112,10 @@ build_classicube() {
                 echo "Error: Mesa libGL not found under $MESA_ROOT" >&2
                 exit 1
             fi
-            CFLAGS="-O2 -fno-stack-protector \
+            CFLAGS="--sysroot=$PREFIX -O2 -fno-stack-protector \
                     -DCC_BUILD_X11 -DCC_GFX_BACKEND=2 -DCC_BUILD_POSIX \
                     -DCC_BUILD_NOMUSIC -I$MESA_ROOT/usr/include -I$PREFIX/include"
-            LDFLAGS="-L$MESA_ROOT/usr/lib -L$MESA_ROOT/lib \
+            LDFLAGS="--sysroot=$PREFIX -L$MESA_ROOT/usr/lib -L$MESA_ROOT/lib \
                      -Wl,-dynamic-linker,/lib64/ld-linux-x86-64.so.2 \
                      -Wl,-rpath,/usr/lib \
                      -Wl,-rpath-link,$MESA_ROOT/usr/lib \
