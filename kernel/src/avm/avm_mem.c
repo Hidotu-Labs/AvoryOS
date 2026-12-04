@@ -174,13 +174,13 @@ int avm_mem_map_slot(struct avm_vm *vm, const struct avm_slot *slot) {
     uint64_t npt_pa = leaf ? (*leaf & PAGE_MASK) : ~0ull;
     uint64_t host_pa = vmm_virt_to_phys(pml4, slot->hva + i * AVM_PAGE_SIZE) & PAGE_MASK;
     if (npt_pa != host_pa) {
-      klog_puts("[AVM] npt verify FAILED: gpa=");
-      klog_hex64(gpa);
-      klog_puts(" npt=");
-      klog_hex64(npt_pa);
-      klog_puts(" host=");
-      klog_hex64(host_pa);
-      klog_puts("\n");
+      kprintf("%s", ("[AVM] npt verify FAILED: gpa="));
+      kprintf("0x%016llX", (unsigned long long)(gpa));
+      kprintf("%s", (" npt="));
+      kprintf("0x%016llX", (unsigned long long)(npt_pa));
+      kprintf("%s", (" host="));
+      kprintf("0x%016llX", (unsigned long long)(host_pa));
+      kprintf("%s", ("\n"));
       avm_unmap_pages(vm->npt_root, slot->gpa, pages);
       return -EFAULT;
     }

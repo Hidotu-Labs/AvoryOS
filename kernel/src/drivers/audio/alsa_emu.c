@@ -6,7 +6,7 @@
 #include "../../fb/framebuffer.h"
 #include "../../fs/ramfs.h"
 #include "../../fs/vfs.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../include/arch/uaccess.h"
 #include "../../lib/string.h"
 #include "../../mm/heap.h"
@@ -641,11 +641,11 @@ static int alsa_ctl_ioctl_internal(struct vfs_node *node, uint32_t request, uint
             static uint32_t miss_logs;
             if (miss_logs < 8 && KLOG_RATELIMITED_EX("ALSA ELEM_READ miss", 1, 10000)) {
                 miss_logs++;
-                klog_puts("[ALSA] ELEM_INFO miss numid=");
-                klog_uint64(info->id.numid);
-                klog_puts(" name='");
-                klog_puts(info->id.name[0] ? (const char *)info->id.name : "<by-id>");
-                klog_puts("'\n");
+                kprintf("%s", ("[ALSA] ELEM_INFO miss numid="));
+                kprintf("%llu", (unsigned long long)(info->id.numid));
+                kprintf("%s", (" name='"));
+                kprintf("%s", (info->id.name[0] ? (const char *)info->id.name : "<by-id>"));
+                kprintf("%s", ("'\n"));
             }
         }
         return -2; // -ENOENT
@@ -668,11 +668,11 @@ static int alsa_ctl_ioctl_internal(struct vfs_node *node, uint32_t request, uint
             static uint32_t miss_logs;
             if (miss_logs < 8) {
                 miss_logs++;
-                klog_puts("[ALSA] ELEM_READ miss numid=");
-                klog_uint64(val->id.numid);
-                klog_puts(" name='");
-                klog_puts(val->id.name[0] ? (const char *)val->id.name : "<by-id>");
-                klog_puts("'\n");
+                kprintf("%s", ("[ALSA] ELEM_READ miss numid="));
+                kprintf("%llu", (unsigned long long)(val->id.numid));
+                kprintf("%s", (" name='"));
+                kprintf("%s", (val->id.name[0] ? (const char *)val->id.name : "<by-id>"));
+                kprintf("%s", ("'\n"));
             }
         }
         return -2; // -ENOENT
@@ -1275,7 +1275,7 @@ static int alsa_pcm_ioctl_internal(struct vfs_node *node, uint32_t request, uint
         if (alsa_buffer_frames < 2) {
             alsa_buffer_frames = 2;
         }
-        klogf("[ALSA] HW_PARAMS access=%u fmt=0x%x ch=%u rate=%u buf=%u per=%u\n",
+        kprintf("[ALSA] HW_PARAMS access=%u fmt=0x%x ch=%u rate=%u buf=%u per=%u\n",
               chosen_access, params->masks[1].bits[0], alsa_channels,
               alsa_sample_rate, params->intervals[9].min, params->intervals[5].min);
 
@@ -1629,7 +1629,7 @@ static int alsa_pcm_ioctl_internal(struct vfs_node *node, uint32_t request, uint
         uint64_t frames = xferi->frames;
         if (frames == 0) { xferi->result = 0; return 0; }
         if (frames > 16384)
-            klogf("[ALSA] MMAP_COMMIT large frames=%llu buf=%u rate=%u\n",
+            kprintf("[ALSA] MMAP_COMMIT large frames=%llu buf=%u rate=%u\n",
                   (unsigned long long)frames, buf_frames, alsa_sample_rate);
         if (frames > buf_frames) frames = buf_frames;
         uint32_t off = (uint32_t)(alsa_mmap_appl_offset % buf_frames);
@@ -1698,7 +1698,7 @@ static int alsa_pcm_ioctl_internal(struct vfs_node *node, uint32_t request, uint
         return -22; // -EINVAL (non-interleaved not supported)
     }
 
-    klogf("[ALSA] Unhandled PCM ioctl 0x%08x\n", request);
+    kprintf("[ALSA] Unhandled PCM ioctl 0x%08x\n", request);
     return -25; // -ENOTTY (Inappropriate ioctl for device)
 }
 

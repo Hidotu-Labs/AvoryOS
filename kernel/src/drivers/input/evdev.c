@@ -98,17 +98,31 @@ evdev_device_t *evdev_get_mouse(void) {
 }
 
 // Timestamp helper
-extern uint64_t pit_get_ticks(void);
+extern uint64_t lapic_timer_get_ns(void);
 
+/* CLOCK_MONOTONIC, the clock libinput selects with EVIOCSCLOCKID and compares
+ * against clock_gettime() for pointer acceleration and its timers. The old
+ * 100 Hz PIT count had 10 ms steps (many motion events shared a timestamp, so
+ * libinput saw zero time between them) and a different base from every other
+ * monotonic timestamp. */
 static void evdev_timestamp(uint64_t *sec, uint64_t *usec) {
-  uint64_t ticks = pit_get_ticks();
-  *sec = ticks / 100; // PIT runs at 100 Hz
-  *usec = (ticks % 100) * 10000;
+  uint64_t ns = lapic_timer_get_ns();
+  *sec = ns / 1000000000ULL;
+  *usec = (ns % 1000000000ULL) / 1000ULL;
 }
+
+/* Input delivery counters for the frame-stall watcher (/proc/drmstalls):
+ * whether input kept arriving while the compositor slept through a hitch. */
+uint64_t evdev_input_events;
+uint64_t evdev_last_input_ns;
 
 // Push an event into the ring buffer
 void evdev_push_event(evdev_device_t *dev, uint16_t type, uint16_t code,
                       int32_t value) {
+  if (type != EV_SYN) {
+    __atomic_add_fetch(&evdev_input_events, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&evdev_last_input_ns, lapic_timer_get_ns(), __ATOMIC_RELAXED);
+  }
   uint64_t flags;
   spinlock_acquire_save(&dev->lock, &flags);
   uint32_t next = (dev->head + 1) % EVDEV_RING_SIZE;
@@ -601,9 +615,9 @@ static int evdev_vfs_ioctl(struct vfs_node *node, uint32_t request,
   // those represent missing evdev feature coverage worth knowing about.
   if (((request & 0xFF) >= 0x00 && (request & 0xFF00) == 0x4500) ||
       ((request >> 8 & 0xFF) == 0x45)) {
-    klog_puts("[EVDEV] unknown ioctl ");
-    klog_hex32(request);
-    klog_puts("\n");
+    kprintf("%s", ("[EVDEV] unknown ioctl "));
+    kprintf("0x%08X", (unsigned)(request));
+    kprintf("%s", ("\n"));
   }
   return -25; // ENOTTY
 }
@@ -745,6 +759,6 @@ void evdev_init(void) {
 
   evdev_ready = true;
 
-  klog_puts(
-      "[OK] evdev input subsystem initialized (event0=kbd, event1=mouse)\n");
+  kprintf("%s", (
+      "[OK] evdev input subsystem initialized (event0=kbd, event1=mouse)\n"));
 }

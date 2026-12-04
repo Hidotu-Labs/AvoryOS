@@ -94,7 +94,7 @@ void slab_cache_init(void) {
   // but for bootstrap we use conservative estimates that get
   // overridden when the subsystem calls kmem_cache_create.
 
-  klog_puts("[SLAB] Named object slab cache subsystem initialized.\n");
+  kprintf("%s", ("[SLAB] Named object slab cache subsystem initialized.\n"));
 }
 
 kmem_cache_t *kmem_cache_create(const char *name, size_t obj_size,
@@ -130,7 +130,7 @@ kmem_cache_t *kmem_cache_create(const char *name, size_t obj_size,
 
   if (slot == -1) {
     spinlock_release(&slab_global_lock);
-    klog_puts("[SLAB] ERROR: Cache registry full!\n");
+    kprintf("%s", ("[SLAB] ERROR: Cache registry full!\n"));
     return NULL;
   }
 
@@ -159,9 +159,9 @@ kmem_cache_t *kmem_cache_create(const char *name, size_t obj_size,
     c->objs_per_slab = 128;
   if (c->objs_per_slab == 0) {
     spinlock_release(&slab_global_lock);
-    klog_puts("[SLAB] ERROR: Object too large for single-page slab: ");
-    klog_puts(name);
-    klog_puts("\n");
+    kprintf("%s", ("[SLAB] ERROR: Object too large for single-page slab: "));
+    kprintf("%s", (name));
+    kprintf("%s", ("\n"));
     return NULL;
   }
 
@@ -170,15 +170,15 @@ kmem_cache_t *kmem_cache_create(const char *name, size_t obj_size,
 
   spinlock_release(&slab_global_lock);
 
-  klog_puts("[SLAB] Created cache '");
-  klog_puts(c->name);
-  klog_puts("': obj_size=");
-  klog_uint64(obj_size);
-  klog_puts(" aligned=");
-  klog_uint64(aligned_size);
-  klog_puts(" per_slab=");
-  klog_uint64(c->objs_per_slab);
-  klog_puts("\n");
+  kprintf("%s", ("[SLAB] Created cache '"));
+  kprintf("%s", (c->name));
+  kprintf("%s", ("': obj_size="));
+  kprintf("%llu", (unsigned long long)(obj_size));
+  kprintf("%s", (" aligned="));
+  kprintf("%llu", (unsigned long long)(aligned_size));
+  kprintf("%s", (" per_slab="));
+  kprintf("%llu", (unsigned long long)(c->objs_per_slab));
+  kprintf("%s", ("\n"));
 
   return c;
 }
@@ -190,11 +190,11 @@ void kmem_cache_destroy(kmem_cache_t *cache) {
   spinlock_acquire(&slab_global_lock);
 
   if (cache->active_objects > 0) {
-    klog_puts("[SLAB] WARNING: Destroying cache '");
-    klog_puts(cache->name);
-    klog_puts("' with ");
-    klog_uint64(cache->active_objects);
-    klog_puts(" active objects!\n");
+    kprintf("%s", ("[SLAB] WARNING: Destroying cache '"));
+    kprintf("%s", (cache->name));
+    kprintf("%s", ("' with "));
+    kprintf("%llu", (unsigned long long)(cache->active_objects));
+    kprintf("%s", (" active objects!\n"));
   }
 
   // Find slot and mark as unused
@@ -322,16 +322,16 @@ void kmem_cache_free(kmem_cache_t *cache, void *obj) {
 
   // Validate magic
   if (s->magic != SLAB_PAGE_MAGIC) {
-    klog_puts("[SLAB] ERROR: kmem_cache_free invalid magic! ptr=");
-    klog_uint64((uint64_t)obj);
-    klog_puts("\n");
+    kprintf("%s", ("[SLAB] ERROR: kmem_cache_free invalid magic! ptr="));
+    kprintf("%llu", (unsigned long long)((uint64_t)obj));
+    kprintf("%s", ("\n"));
     spinlock_release(&slab_global_lock);
     return;
   }
 
   // Validate cache ownership
   if (s->cache != cache) {
-    klog_puts("[SLAB] ERROR: Object freed to wrong cache!\n");
+    kprintf("%s", ("[SLAB] ERROR: Object freed to wrong cache!\n"));
     spinlock_release(&slab_global_lock);
     return;
   }
@@ -339,29 +339,29 @@ void kmem_cache_free(kmem_cache_t *cache, void *obj) {
   // Calculate object index
   uint64_t object_base = page_base + cache->object_offset;
   if ((uint64_t)obj < object_base) {
-    klog_puts("[SLAB] ERROR: Object points inside slab metadata!\n");
+    kprintf("%s", ("[SLAB] ERROR: Object points inside slab metadata!\n"));
     spinlock_release(&slab_global_lock);
     return;
   }
   uint64_t offset = (uint64_t)obj - object_base;
   if (offset % cache->obj_aligned != 0) {
-    klog_puts("[SLAB] ERROR: Object is not aligned to its cache!\n");
+    kprintf("%s", ("[SLAB] ERROR: Object is not aligned to its cache!\n"));
     spinlock_release(&slab_global_lock);
     return;
   }
   uint32_t idx = offset / cache->obj_aligned;
 
   if (idx >= s->total_count) {
-    klog_puts("[SLAB] ERROR: Object index out of range!\n");
+    kprintf("%s", ("[SLAB] ERROR: Object index out of range!\n"));
     spinlock_release(&slab_global_lock);
     return;
   }
 
   // Double-free detection
   if (!BITMAP_TEST(s->bitmap, idx)) {
-    klog_puts("[SLAB] WARNING: Double free detected in cache '");
-    klog_puts(cache->name);
-    klog_puts("'!\n");
+    kprintf("%s", ("[SLAB] WARNING: Double free detected in cache '"));
+    kprintf("%s", (cache->name));
+    kprintf("%s", ("'!\n"));
     spinlock_release(&slab_global_lock);
     return;
   }
@@ -455,37 +455,37 @@ void kmem_cache_shrink_all(void) {
 void kmem_cache_print_all(void) {
   spinlock_acquire(&slab_global_lock);
 
-  klog_puts("\n═══ Kernel Object Slab Cache Registry ═══\n");
-  klog_puts(
-      "Name                  ObjSize  Active   Allocs   Frees    Slabs\n");
-  klog_puts(
-      "────────────────────  ───────  ───────  ───────  ───────  ─────\n");
+  kprintf("%s", ("\n═══ Kernel Object Slab Cache Registry ═══\n"));
+  kprintf("%s", (
+      "Name                  ObjSize  Active   Allocs   Frees    Slabs\n"));
+  kprintf("%s", (
+      "────────────────────  ───────  ───────  ───────  ───────  ─────\n"));
 
   for (int i = 0; i < SLAB_CACHE_MAX_CACHES; i++) {
     if (!cache_used[i])
       continue;
     kmem_cache_t *c = &cache_pool[i];
 
-    klog_puts(c->name);
+    kprintf("%s", (c->name));
     // Pad name to 22 chars
     int nlen = 0;
     while (c->name[nlen])
       nlen++;
     for (int p = nlen; p < 22; p++)
-      klog_puts(" ");
+      kprintf("%s", (" "));
 
-    klog_uint64(c->obj_size);
-    klog_puts("      ");
-    klog_uint64(c->active_objects);
-    klog_puts("      ");
-    klog_uint64(c->total_allocs);
-    klog_puts("      ");
-    klog_uint64(c->total_frees);
-    klog_puts("      ");
-    klog_uint64(c->total_slabs);
-    klog_puts("\n");
+    kprintf("%llu", (unsigned long long)(c->obj_size));
+    kprintf("%s", ("      "));
+    kprintf("%llu", (unsigned long long)(c->active_objects));
+    kprintf("%s", ("      "));
+    kprintf("%llu", (unsigned long long)(c->total_allocs));
+    kprintf("%s", ("      "));
+    kprintf("%llu", (unsigned long long)(c->total_frees));
+    kprintf("%s", ("      "));
+    kprintf("%llu", (unsigned long long)(c->total_slabs));
+    kprintf("%s", ("\n"));
   }
-  klog_puts("═══════════════════════════════════════════\n\n");
+  kprintf("%s", ("═══════════════════════════════════════════\n\n"));
 
   spinlock_release(&slab_global_lock);
 }

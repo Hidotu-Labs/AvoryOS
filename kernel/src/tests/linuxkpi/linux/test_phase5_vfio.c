@@ -37,12 +37,12 @@ module_param(kpi_vfio_test, bool, 0);
 static int p5v_failures;
 
 static void p5v_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: vfio %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: vfio %s\n", what);
 }
 
 static void p5v_fail(const char *what, long v) {
   p5v_failures++;
-  klogf("[FAIL] LinuxKPI: vfio %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: vfio %s (%ld)\n", what, v);
 }
 
 static irqreturn_t p5v_irq(int irq, void *dev_id) {
@@ -65,11 +65,11 @@ void linuxkpi_test_phase5_vfio(void) {
   p5v_failures = 0;
 
   if (!kpi_vfio_test) {
-    klog_puts("[SKIP] LinuxKPI: vfio suite (kpi_vfio_test=0)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: vfio suite (kpi_vfio_test=0)\n"));
     return;
   }
 
-  klog_puts("[LINUXKPI] Phase 5 VFIO self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 VFIO self-test\n"));
 
   gpu = pci_get_device(P5V_VENDOR, P5V_DEVICE, NULL);
   if (!gpu) {
@@ -77,11 +77,11 @@ void linuxkpi_test_phase5_vfio(void) {
     return;
   }
 
-  klogf("[INFO] LinuxKPI: vfio GPU %s class=0x%06x rev=0x%02x\n",
+  kprintf("[INFO] LinuxKPI: vfio GPU %s class=0x%06x rev=0x%02x\n",
         pci_name(gpu), gpu->class >> 8, gpu->revision);
   for (i = 0; i < 6; i++) {
     if (gpu->resource[i].flags)
-      klogf("[INFO] LinuxKPI: vfio BAR%d start=0x%llx size=0x%llx flags=0x%lx\n",
+      kprintf("[INFO] LinuxKPI: vfio BAR%d start=0x%llx size=0x%llx flags=0x%lx\n",
             i, (unsigned long long)gpu->resource[i].start,
             (unsigned long long)resource_size(&gpu->resource[i]),
             gpu->resource[i].flags);
@@ -104,7 +104,7 @@ void linuxkpi_test_phase5_vfio(void) {
   if (mmio) {
     u32 id = readl(mmio);
 
-    klogf("[INFO] LinuxKPI: vfio BAR5[0x0]=0x%08x\n", id);
+    kprintf("[INFO] LinuxKPI: vfio BAR5[0x0]=0x%08x\n", id);
     p5v_ok("BAR5 mapped and read once");
   } else {
     p5v_fail("BAR5 iomap", 0);
@@ -115,7 +115,7 @@ void linuxkpi_test_phase5_vfio(void) {
   if (rom && rom_size) {
     u32 crc = crc32_le(~0u, (unsigned char const *)rom, rom_size) ^ ~0u;
 
-    klogf("[INFO] LinuxKPI: vfio rom crc32=0x%08x size=%zu first=%02x %02x\n",
+    kprintf("[INFO] LinuxKPI: vfio rom crc32=0x%08x size=%zu first=%02x %02x\n",
           crc, rom_size, readb(rom), readb((u8 __iomem *)rom + 1));
     p5v_ok("pci_map_rom VBIOS image (compare crc32 on the host)");
   } else {
@@ -124,7 +124,7 @@ void linuxkpi_test_phase5_vfio(void) {
   if (rom)
     pci_unmap_rom(gpu, rom);
 
-  klogf("[INFO] LinuxKPI: vfio msi=%d msix=%d\n", pci_msi_vec_count(gpu),
+  kprintf("[INFO] LinuxKPI: vfio msi=%d msix=%d\n", pci_msi_vec_count(gpu),
         pci_msix_vec_count(gpu));
   ret = pci_alloc_irq_vectors(gpu, 1, 1, PCI_IRQ_MSI | PCI_IRQ_MSIX);
   if (ret == 1) {
@@ -133,7 +133,7 @@ void linuxkpi_test_phase5_vfio(void) {
     if (vec >= 0) {
       irq = (unsigned int)vec;
       if (request_irq(irq, p5v_irq, IRQF_SHARED, "p5vfio", gpu) == 0) {
-        klogf("[INFO] LinuxKPI: vfio irq=%u installed\n", irq);
+        kprintf("[INFO] LinuxKPI: vfio irq=%u installed\n", irq);
         p5v_ok("pci_alloc_irq_vectors + request_irq installed");
         free_irq(irq, gpu);
       } else {
@@ -154,7 +154,7 @@ void linuxkpi_test_phase5_vfio(void) {
   pci_dev_put(gpu);
 
   if (p5v_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: vfio suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: vfio suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: vfio suite had %d failure(s)\n", p5v_failures);
+    kprintf("[FAIL] LinuxKPI: vfio suite had %d failure(s)\n", p5v_failures);
 }

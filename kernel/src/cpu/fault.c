@@ -253,7 +253,7 @@ uint64_t stack_chk_gen_canary(void) {
 
 __attribute__((no_stack_protector, noreturn)) void __stack_chk_fail(void) {
   __asm__ volatile("cli");
-  klog_puts("KERNEL PANIC: stack smashing detected\n");
+  kprintf("%s", ("KERNEL PANIC: stack smashing detected\n"));
   for (;;)
     __asm__ volatile("hlt");
 }

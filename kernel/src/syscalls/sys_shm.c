@@ -90,7 +90,7 @@ static void shm_destroy_segment(struct shm_segment *seg) {
 void shm_init(void) {
   memset(shm_table, 0, sizeof(shm_table));
   shm_next_id = 1;
-  klog_puts("[SHM] Shared memory subsystem initialized.\n");
+  kprintf("%s", ("[SHM] Shared memory subsystem initialized.\n"));
 }
 
 // sys_shmget
@@ -126,7 +126,7 @@ int64_t sys_shmget(uint64_t key, uint64_t size, uint64_t shmflg, uint64_t a3,
           uint64_t have = shm_table[i].size;
           uint32_t id_dbg = shm_table[i].shmid;
           spinlock_release(&shm_lock);
-          klogf("[SHM] shmget key=%u denied: want=%llu > segsz=%llu "
+          kprintf("[SHM] shmget key=%u denied: want=%llu > segsz=%llu "
                 "(shmid=%u)\n",
                 (unsigned)key, (unsigned long long)want,
                 (unsigned long long)have, id_dbg);
@@ -658,9 +658,9 @@ int64_t sys_shmctl(uint64_t shmid, uint64_t cmd, uint64_t buf, uint64_t a3,
 void shm_print_status(void) {
   spinlock_acquire(&shm_lock);
 
-  klog_puts("\n═══ System V Shared Memory Segments ═══\n");
-  klog_puts("ID    Key       Size      Pages  Attach  Status\n");
-  klog_puts("────  ────────  ────────  ─────  ──────  ──────\n");
+  kprintf("%s", ("\n═══ System V Shared Memory Segments ═══\n"));
+  kprintf("%s", ("ID    Key       Size      Pages  Attach  Status\n"));
+  kprintf("%s", ("────  ────────  ────────  ─────  ──────  ──────\n"));
 
   int found = 0;
   for (int i = 0; i < SHM_MAX_SEGMENTS; i++) {
@@ -669,24 +669,24 @@ void shm_print_status(void) {
     found++;
     struct shm_segment *seg = &shm_table[i];
 
-    klog_uint64(seg->shmid);
-    klog_puts("     ");
-    klog_uint64(seg->key);
-    klog_puts("        ");
-    klog_uint64(seg->size);
-    klog_puts("       ");
-    klog_uint64(seg->num_pages);
-    klog_puts("     ");
-    klog_uint64(seg->nattch);
-    klog_puts("      ");
-    klog_puts(seg->marked_destroy ? "DESTROY" : "ACTIVE");
-    klog_puts("\n");
+    kprintf("%llu", (unsigned long long)(seg->shmid));
+    kprintf("%s", ("     "));
+    kprintf("%llu", (unsigned long long)(seg->key));
+    kprintf("%s", ("        "));
+    kprintf("%llu", (unsigned long long)(seg->size));
+    kprintf("%s", ("       "));
+    kprintf("%llu", (unsigned long long)(seg->num_pages));
+    kprintf("%s", ("     "));
+    kprintf("%llu", (unsigned long long)(seg->nattch));
+    kprintf("%s", ("      "));
+    kprintf("%s", (seg->marked_destroy ? "DESTROY" : "ACTIVE"));
+    kprintf("%s", ("\n"));
   }
 
   if (!found) {
-    klog_puts("  (no segments)\n");
+    kprintf("%s", ("  (no segments)\n"));
   }
-  klog_puts("════════════════════════════════════════\n\n");
+  kprintf("%s", ("════════════════════════════════════════\n\n"));
 
   spinlock_release(&shm_lock);
 }
@@ -698,8 +698,8 @@ void syscall_register_shm(void) {
   syscall_register(SYS_SHMAT, (syscall_handler_t)sys_shmat);
   syscall_register(SYS_SHMDT, (syscall_handler_t)sys_shmdt);
   syscall_register(SYS_SHMCTL, (syscall_handler_t)sys_shmctl);
-  klog_puts("[SHM] Syscalls registered (shmget=29, shmat=30, shmctl=31, "
-            "shmdt=67).\n");
+  kprintf("%s", ("[SHM] Syscalls registered (shmget=29, shmat=30, shmctl=31, "
+            "shmdt=67).\n"));
 }
 
 /* Last task reference to this IPC namespace has gone. Unpublish IDs/keys and

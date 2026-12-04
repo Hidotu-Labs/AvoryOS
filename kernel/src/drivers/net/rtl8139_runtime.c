@@ -3,12 +3,13 @@
 #include "console/klog.h"
 #include "cpu/irq.h"
 #include "drivers/pci/pci.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include "lib/string.h"
 #include "lock/spinlock.h"
 #include "mm/pmm.h"
 #include "net/core.h"
 #include "sched/sched.h"
+#include "socket/af_netlink.h"
 #include "smp/cpu.h"
 
 #include <stddef.h>
@@ -89,10 +90,23 @@ static bool rtl8139_service_inner(bool poll_rx);
 static int rtl8139_transmit_inner(struct net_device *dev, const void *frame,
                                   size_t length);
 
+/* Set from IRQ/service context; netlink is published from the worker only. */
+static bool link_notify_pending;
+
 static void rtl8139_service_worker(void) {
   struct thread *self = sched_get_current();
   for (;;) {
     bool more_rx = rtl8139_service(true);
+    if (__atomic_exchange_n(&link_notify_pending, false, __ATOMIC_ACQ_REL)) {
+      struct net_device *dev = rtl8139_netdev();
+      if (dev) {
+        kprintf("[RTL8139] %s link %s\n", dev->name,
+                dev->ops && dev->ops->link_up && dev->ops->link_up(dev)
+                    ? "up" : "down");
+        if (net_device_is_default(dev))
+          netlink_notify_link(dev);
+      }
+    }
     if (more_rx) {
       sched_yield();
       continue;
@@ -222,7 +236,7 @@ bool rtl8139_phase2_init(void) {
   outl(io + RTL_TCR, TCR_IFG96 | TCR_MAX_DMA);
   outb(io + RTL_CR, CR_TX_ENABLE);
   phase2_ready = true;
-  klog_puts("[RTL8139] transmit path enabled\n");
+  kprintf("%s", ("[RTL8139] transmit path enabled\n"));
   return true;
 }
 
@@ -322,8 +336,10 @@ static bool rtl8139_service_inner(bool poll_rx) {
       recover_rx_overflow();
       spinlock_release(&rx_lock);
     }
-    if (status & INT_LINK_CHANGE)
+    if (status & INT_LINK_CHANGE) {
       dev->stats.link_changes++;
+      __atomic_store_n(&link_notify_pending, true, __ATOMIC_RELEASE);
+    }
     if (status & INT_TIMEOUT)
       dev->stats.rx_errors++;
   }
@@ -373,11 +389,11 @@ bool rtl8139_phase3_init(void) {
   uint16_t io = rtl8139_io_base();
   outw(io + RTL_IMR, 0);
   if (!irq_install_handler(rtl8139_irq_line(), rtl8139_irq, 0x000f)) {
-    klog_puts("[RTL8139] IRQ registration failed\n");
+    kprintf("%s", ("[RTL8139] IRQ registration failed\n"));
     return false;
   }
   if (!ensure_service_worker()) {
-    klog_puts("[RTL8139] service worker creation failed\n");
+    kprintf("%s", ("[RTL8139] service worker creation failed\n"));
     return false;
   }
   rx_offset = 0;
@@ -396,7 +412,7 @@ bool rtl8139_phase3_init(void) {
       pci_config_read16(pci->bus, pci->slot, pci->func, 0x04);
   pci_config_write16(pci->bus, pci->slot, pci->func, 0x04,
                      command & ~(1u << 10));
-  klog_puts("[RTL8139] receive and interrupt paths enabled\n");
+  kprintf("%s", ("[RTL8139] receive and interrupt paths enabled\n"));
   return true;
 }
 

@@ -108,12 +108,12 @@ struct p6d_atomic_buf {
 static int p6d_failures;
 
 static void p6d_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: dcn %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: dcn %s\n", what);
 }
 
 static void p6d_fail(const char *what, long v) {
   p6d_failures++;
-  klogf("[FAIL] LinuxKPI: dcn %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: dcn %s (%ld)\n", what, v);
 }
 
 static void p6d_scratch_alloc(struct p6d_scratch *s) {
@@ -622,7 +622,7 @@ void linuxkpi_test_phase6_dcn(void) {
 
   node = p6d_find_card(&s, &card);
   if (!node) {
-    klog_puts("[SKIP] LinuxKPI: dcn KMS suite (no amdgpu card node)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: dcn KMS suite (no amdgpu card node)\n"));
     p6d_scratch_free(&s);
     return;
   }
@@ -636,7 +636,7 @@ void linuxkpi_test_phase6_dcn(void) {
   if (dev)
     aconnector = p6d_find_connector(dev);
   if (!aconnector) {
-    klog_puts("[SKIP] LinuxKPI: dcn no amdgpu connector to force\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: dcn no amdgpu connector to force\n"));
     goto out;
   }
 
@@ -647,7 +647,7 @@ void linuxkpi_test_phase6_dcn(void) {
   mutex_unlock(&dev->mode_config.mutex);
 
   if (aconnector->status == connector_status_connected) {
-    klogf("[  OK  ] LinuxKPI: dcn physical sink %s (card%d)\n",
+    kprintf("[  OK  ] LinuxKPI: dcn physical sink %s (card%d)\n",
           aconnector->name, card);
   } else {
     forced = 1;
@@ -724,12 +724,12 @@ void linuxkpi_test_phase6_dcn(void) {
   }
 
   if (forced)
-    klogf("[  OK  ] LinuxKPI: dcn forced %s (card%d, EDID override), "
+    kprintf("[  OK  ] LinuxKPI: dcn forced %s (card%d, EDID override), "
           "connector=%u crtc=%u modes=%u (%ux%u)\n",
           aconnector->name, card, conn_id, crtc_id, mode_count, mode.hdisplay,
           mode.vdisplay);
   else
-    klogf("[  OK  ] LinuxKPI: dcn physical %s (card%d), connector=%u crtc=%u "
+    kprintf("[  OK  ] LinuxKPI: dcn physical %s (card%d), connector=%u crtc=%u "
           "modes=%u (%ux%u)\n",
           aconnector->name, card, conn_id, crtc_id, mode_count, mode.hdisplay,
           mode.vdisplay);
@@ -764,7 +764,7 @@ void linuxkpi_test_phase6_dcn(void) {
                     &cursor_props))
     cursor_plane = 0;
 
-  klogf("[  OK  ] LinuxKPI: dcn atomic objects plane=%u cursor=%u\n",
+  kprintf("[  OK  ] LinuxKPI: dcn atomic objects plane=%u cursor=%u\n",
         primary_plane, cursor_plane);
 
   if (p6d_dumb_create(node, &s, mode.hdisplay, mode.vdisplay, &dumb1,
@@ -838,7 +838,7 @@ void linuxkpi_test_phase6_dcn(void) {
     uint32_t seq = p6d_wait_flip_event(node, &s);
 
     if (seq)
-      klogf("[  OK  ] LinuxKPI: dcn page-flip event 1 (seq=%u)\n", seq);
+      kprintf("[  OK  ] LinuxKPI: dcn page-flip event 1 (seq=%u)\n", seq);
     else
       p6d_fail("page-flip event 1 missing", 0);
   }
@@ -856,7 +856,7 @@ void linuxkpi_test_phase6_dcn(void) {
     uint32_t seq = p6d_wait_flip_event(node, &s);
 
     if (seq)
-      klogf("[  OK  ] LinuxKPI: dcn page-flip event 2 (seq=%u)\n", seq);
+      kprintf("[  OK  ] LinuxKPI: dcn page-flip event 2 (seq=%u)\n", seq);
     else
       p6d_fail("page-flip event 2 missing", 0);
   }
@@ -969,7 +969,7 @@ out:
     p6d_dumb_destroy(node, &s, dumb1);
   if (aconnector) {
     if (keep_sink)
-      klogf("[  OK  ] LinuxKPI: dcn emulated sink kept on %s (card%d, "
+      kprintf("[  OK  ] LinuxKPI: dcn emulated sink kept on %s (card%d, "
             "kpi_emu_sink=1)\n",
             aconnector->name, card);
     else {
@@ -984,5 +984,5 @@ out:
   if (!p6d_failures)
     p6d_ok("suite complete");
   else
-    klogf("[FAIL] LinuxKPI: dcn suite had %d failure(s)\n", p6d_failures);
+    kprintf("[FAIL] LinuxKPI: dcn suite had %d failure(s)\n", p6d_failures);
 }

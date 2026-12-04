@@ -21,13 +21,14 @@ static inline void sched_sync_cgroup_weight(struct thread *t) {
 #include "../console/console.h"
 #include "../console/klog.h"
 #include "../cpu/features.h"
-#include "../cpu/gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/fpu.h"
-#include "../cpu/idt.h"
+#include <ascension/arch/x86_64/idt.h>
 #include "../cpu/msr.h"
 #include "../fs/procfs.h"
 #include "../fs/vfs.h"
 #include "../lib/string.h"
+#include "../lib/tsc.h"
 #include "../lock/spinlock.h"
 #include "../mm/heap.h"
 #include "../mm/pcid.h"
@@ -41,6 +42,77 @@ extern void tss_set_rsp0(uint64_t rsp0);
 extern void signal_send(struct thread *, int);
 extern void signal_notify_thread(struct thread *t, int sig);
 static struct thread *sched_power_freeze_owner;
+
+#define SCHED_STEAL_SAMPLE_WIDTH 4U
+#define SCHED_STEAL_EMPTY_MIN_MS 4U
+#define SCHED_STEAL_EMPTY_MAX_MS 64U
+#define SCHED_STEAL_CAND_MIN_MS 2U
+#define SCHED_STEAL_CAND_MAX_MS 16U
+
+/* Bitmask of CPUs with >= 2 runnable tasks and at least one migratable
+ * task, plus a monotonic sequence bumped on false->true transitions. Both are
+ * updated only when a CPU's overload state flips, avoiding per-enqueue atomic
+ * contention while letting idle CPUs skip empty peer scans and wake from
+ * backoff promptly on new imbalance. */
+static uint64_t sched_steal_donor_mask __attribute__((aligned(64))) = 0;
+static uint32_t sched_steal_overload_seq __attribute__((aligned(64))) = 0;
+
+static inline bool sched_task_migratable_from(struct thread *t,
+                                              uint32_t cpu_id) {
+  if (!t || cpu_id >= 64)
+    return false;
+  uint64_t aff = __atomic_load_n(&t->cpu_affinity, __ATOMIC_RELAXED);
+  return !aff || (aff & ~(1ULL << cpu_id)) != 0;
+}
+
+static inline void sched_announce_overload_locked(struct cpu_info *cpu) {
+  if (__atomic_load_n(&cpu->runnable_count, __ATOMIC_RELAXED) >= 2 &&
+      cpu->steal_has_migratable && !cpu->steal_overload_announced &&
+      cpu->cpu_id < 64) {
+    cpu->steal_overload_announced = true;
+    __atomic_fetch_or(&sched_steal_donor_mask, 1ULL << cpu->cpu_id,
+                      __ATOMIC_RELEASE);
+    __atomic_add_fetch(&sched_steal_overload_seq, 1, __ATOMIC_RELEASE);
+  }
+}
+
+static inline void sched_steal_arm_backoff(struct cpu_info *cpu,
+                                           uint64_t now_ms, uint32_t min_ms,
+                                           uint32_t max_ms) {
+  uint32_t next_bo = cpu->steal_backoff_ms ? cpu->steal_backoff_ms * 2U : min_ms;
+  if (next_bo < min_ms)
+    next_bo = min_ms;
+  if (next_bo > max_ms)
+    next_bo = max_ms;
+  cpu->steal_backoff_ms = next_bo;
+  cpu->steal_next_ms = now_ms + next_bo;
+}
+
+static inline void sched_inc_runnable_locked(struct cpu_info *cpu,
+                                             struct thread *t) {
+  if (!cpu)
+    return;
+  if (sched_task_migratable_from(t, cpu->cpu_id))
+    cpu->steal_has_migratable = true;
+  __atomic_add_fetch(&cpu->runnable_count, 1, __ATOMIC_RELEASE);
+  sched_announce_overload_locked(cpu);
+}
+
+static inline void sched_dec_runnable_locked(struct cpu_info *cpu) {
+  if (!cpu)
+    return;
+  if (__atomic_load_n(&cpu->runnable_count, __ATOMIC_RELAXED)) {
+    uint32_t rem =
+        __atomic_sub_fetch(&cpu->runnable_count, 1, __ATOMIC_RELEASE);
+    if (rem == 0)
+      cpu->steal_has_migratable = false;
+    if (rem < 2 && cpu->steal_overload_announced && cpu->cpu_id < 64) {
+      cpu->steal_overload_announced = false;
+      __atomic_fetch_and(&sched_steal_donor_mask, ~(1ULL << cpu->cpu_id),
+                         __ATOMIC_RELEASE);
+    }
+  }
+}
 
 static void ipi_reschedule_handler(struct registers *regs) {
   (void)regs;
@@ -160,7 +232,7 @@ void sched_deadline_expire_locked(struct cpu_info *cpu, uint64_t now) {
           eevfd_place_entity(&cpu->eevfd, &t->se, false);
           eevfd_enqueue_entity(&cpu->eevfd, &t->se);
           t->on_runqueue = true;
-          __atomic_add_fetch(&cpu->runnable_count, 1, __ATOMIC_RELEASE);
+          sched_inc_runnable_locked(cpu, t);
         }
       }
     } else {
@@ -217,6 +289,24 @@ static bool sched_cpu_accepting_work(struct cpu_info *cpu) {
     return false;
   uint8_t status = __atomic_load_n(&cpu->status, __ATOMIC_ACQUIRE);
   return status == CPU_STATUS_BSP || status == CPU_STATUS_ONLINE;
+}
+
+static inline bool sched_should_try_steal(struct cpu_info *cpu,
+                                          uint64_t now_ms) {
+  if (!sched_cpu_accepting_work(cpu) || cpu_get_count() <= 1)
+    return false;
+  uint32_t seq = __atomic_load_n(&sched_steal_overload_seq, __ATOMIC_ACQUIRE);
+  if (seq != cpu->steal_seen_seq) {
+    cpu->steal_seen_seq = seq;
+    cpu->steal_backoff_ms = 0;
+    cpu->steal_next_ms = 0;
+    return true;
+  }
+  if (cpu->steal_next_ms && now_ms < cpu->steal_next_ms) {
+    __atomic_add_fetch(&cpu->steal_skipped_backoff, 1, __ATOMIC_RELAXED);
+    return false;
+  }
+  return true;
 }
 
 static uint32_t sched_cpu_load(struct cpu_info *cpu) {
@@ -309,6 +399,19 @@ void sched_init(void) {
     cpu->stats_system_ms = 0;
     cpu->stats_idle_ms = 0;
     cpu->stats_last_ms = lapic_timer_get_ms();
+    cpu->steal_scans = 0;
+    cpu->steal_skipped_backoff = 0;
+    cpu->steal_no_donor = 0;
+    cpu->steal_failed_candidate = 0;
+    cpu->steal_candidates_checked = 0;
+    cpu->steal_successes = 0;
+    cpu->steal_scan_cycles = 0;
+    cpu->steal_next_ms = 0;
+    cpu->steal_backoff_ms = 0;
+    cpu->steal_scan_cursor = (count > 1) ? ((i + 1) % count) : 0;
+    cpu->steal_seen_seq = 0;
+    cpu->steal_overload_announced = false;
+    cpu->steal_has_migratable = false;
 
     // Register reschedule IPI handler once on BSP
     if (i == 0) {
@@ -434,7 +537,8 @@ static struct cpu_info *sched_lock_task_rq(struct thread *t,
   }
 }
 
-/* Pull one runnable, off-CPU task from the busiest runqueue onto `dst_cpu`.
+/* Pull one runnable, off-CPU task from the busiest runqueue in a bounded
+ * rotating sample onto `dst_cpu`.
  * Caller holds NO queue_locks and has interrupts disabled. */
 static bool sched_steal_one_task(struct cpu_info *dst_cpu) {
   if (!sched_cpu_accepting_work(dst_cpu))
@@ -444,30 +548,72 @@ static bool sched_steal_one_task(struct cpu_info *dst_cpu) {
   if (count <= 1)
     return false;
 
+  uint64_t scan_t0 = rdtsc();
+  uint64_t now_ms = lapic_timer_get_ms();
+  __atomic_add_fetch(&dst_cpu->steal_scans, 1, __ATOMIC_RELAXED);
+
+  /* Snapshot the overload sequence before scanning so a concurrent enqueue of
+   * a migratable task on a busy core is noticed on the next check instead of
+   * sleeping for the backoff window. */
+  dst_cpu->steal_seen_seq =
+      __atomic_load_n(&sched_steal_overload_seq, __ATOMIC_ACQUIRE);
+
+  uint32_t sample_limit = count - 1;
+  if (sample_limit > SCHED_STEAL_SAMPLE_WIDTH)
+    sample_limit = SCHED_STEAL_SAMPLE_WIDTH;
+
+  uint32_t start = dst_cpu->steal_scan_cursor % count;
+  uint32_t sampled = 0;
+  uint32_t step = 0;
   struct cpu_info *busiest = NULL;
   uint32_t max_load = 1; /* Need at least 2 runnable tasks on donor to steal */
 
-  for (uint32_t i = 0; i < count; i++) {
-    struct cpu_info *c = cpu_get_info(i);
-    if (!c || c == dst_cpu || !sched_cpu_accepting_work(c))
-      continue;
-    uint32_t load = sched_runnable_snapshot(c);
-    if (load > max_load) {
-      max_load = load;
-      busiest = c;
+  uint64_t donor_mask =
+      __atomic_load_n(&sched_steal_donor_mask, __ATOMIC_ACQUIRE);
+  if (dst_cpu->cpu_id < 64)
+    donor_mask &= ~(1ULL << dst_cpu->cpu_id);
+
+  if (donor_mask) {
+    while (step < count && sampled < sample_limit) {
+      uint32_t idx = (start + step) % count;
+      step++;
+      if (idx < 64 && !(donor_mask & (1ULL << idx)))
+        continue;
+      struct cpu_info *c = cpu_get_info(idx);
+      if (!c || c == dst_cpu || !sched_cpu_accepting_work(c))
+        continue;
+      sampled++;
+      uint32_t load = sched_runnable_snapshot(c);
+      if (load > max_load) {
+        max_load = load;
+        busiest = c;
+      }
     }
+    dst_cpu->steal_scan_cursor = (start + step) % count;
   }
 
-  if (!busiest)
+  if (!busiest) {
+    __atomic_add_fetch(&dst_cpu->steal_no_donor, 1, __ATOMIC_RELAXED);
+    sched_steal_arm_backoff(dst_cpu, now_ms, SCHED_STEAL_EMPTY_MIN_MS,
+                            SCHED_STEAL_EMPTY_MAX_MS);
+    __atomic_add_fetch(&dst_cpu->steal_scan_cycles, rdtsc() - scan_t0,
+                       __ATOMIC_RELAXED);
     return false;
+  }
 
   sched_lock_two_rq(dst_cpu, busiest);
 
   bool stolen = false;
-  if (busiest->eevfd.nr_running >= 1 &&
+  bool dst_got_work = (dst_cpu->eevfd.nr_running > 0);
+  uint64_t checked = 0;
+  if (!dst_got_work &&
+      sched_cpu_accepting_work(dst_cpu) &&
+      sched_cpu_accepting_work(busiest) &&
+      busiest->eevfd.nr_running >= 1 &&
       __atomic_load_n(&busiest->runnable_count, __ATOMIC_RELAXED) >= 2) {
     for (struct rb_node *n = rb_first(&busiest->eevfd.tasks_tree); n;
          n = rb_next(n)) {
+      checked++;
       struct sched_entity *se = rb_entry(n, struct sched_entity, rb_node);
       struct thread *cand = rb_entry(se, struct thread, se);
 
@@ -486,20 +632,34 @@ static bool sched_steal_one_task(struct cpu_info *dst_cpu) {
       /* Migrate `cand` from `busiest` to `dst_cpu` */
       eevfd_dequeue_entity(&busiest->eevfd, &cand->se);
       cand->on_runqueue = false;
-      if (__atomic_load_n(&busiest->runnable_count, __ATOMIC_RELAXED))
-        __atomic_sub_fetch(&busiest->runnable_count, 1, __ATOMIC_RELEASE);
+      sched_dec_runnable_locked(busiest);
 
       __atomic_store_n(&cand->cpu_index, dst_cpu->cpu_id, __ATOMIC_RELEASE);
       eevfd_migrate_entity(&busiest->eevfd, &dst_cpu->eevfd, &cand->se);
       eevfd_enqueue_entity(&dst_cpu->eevfd, &cand->se);
       cand->on_runqueue = true;
-      __atomic_add_fetch(&dst_cpu->runnable_count, 1, __ATOMIC_RELEASE);
+      sched_inc_runnable_locked(dst_cpu, cand);
       stolen = true;
       break;
     }
   }
 
   sched_unlock_two_rq(dst_cpu, busiest);
+  if (checked)
+    __atomic_add_fetch(&dst_cpu->steal_candidates_checked, checked,
+                       __ATOMIC_RELAXED);
+  if (stolen || dst_got_work) {
+    if (stolen)
+      __atomic_add_fetch(&dst_cpu->steal_successes, 1, __ATOMIC_RELAXED);
+    dst_cpu->steal_backoff_ms = 0;
+    dst_cpu->steal_next_ms = 0;
+  } else {
+    __atomic_add_fetch(&dst_cpu->steal_failed_candidate, 1, __ATOMIC_RELAXED);
+    sched_steal_arm_backoff(dst_cpu, now_ms, SCHED_STEAL_CAND_MIN_MS,
+                            SCHED_STEAL_CAND_MAX_MS);
+  }
+  __atomic_add_fetch(&dst_cpu->steal_scan_cycles, rdtsc() - scan_t0,
+                     __ATOMIC_RELAXED);
   return stolen;
 }
 
@@ -578,7 +738,7 @@ __attribute__((optimize("O3"))) void sched_enqueue_thread(struct thread *t, stru
   eevfd_enqueue_entity(&target_cpu->eevfd, &t->se);
   t->on_runqueue = true;
   if (t->state == THREAD_READY || t->state == THREAD_RUNNING)
-    __atomic_add_fetch(&target_cpu->runnable_count, 1, __ATOMIC_RELEASE);
+    sched_inc_runnable_locked(target_cpu, t);
 
   __atomic_store_n(&t->cpu_index, target_cpu->cpu_id, __ATOMIC_RELEASE);
 
@@ -662,9 +822,11 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
      * neighbour then wait for that neighbour's slice on every tick. Pull one
      * from the busiest core here; if something arrived, fall through and
      * dispatch it instead of keeping prev. */
-    spinlock_release(&cpu->queue_lock);
-    sched_steal_one_task(cpu);
-    spinlock_acquire(&cpu->queue_lock);
+    if (sched_should_try_steal(cpu, now)) {
+      spinlock_release(&cpu->queue_lock);
+      sched_steal_one_task(cpu);
+      spinlock_acquire(&cpu->queue_lock);
+    }
     if (cpu->eevfd.nr_running == 0) {
       eevfd_update_curr(&cpu->eevfd, now_ns);
       prev->runtime_total = prev->se.prev_sum_exec_ns / 1000000ULL;
@@ -691,15 +853,13 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
       eevfd_dequeue_entity(&cpu->eevfd, &prev->se);
       prev->on_runqueue = false;
     }
-    if (__atomic_load_n(&cpu->runnable_count, __ATOMIC_RELAXED))
-      __atomic_sub_fetch(&cpu->runnable_count, 1, __ATOMIC_RELEASE);
+    sched_dec_runnable_locked(cpu);
   } else if (prev->state == THREAD_BLOCKED || prev->state == THREAD_SLEEPING) {
     if (prev->se.on_rq) {
       eevfd_dequeue_entity(&cpu->eevfd, &prev->se);
       prev->on_runqueue = false;
     }
-    if (__atomic_load_n(&cpu->runnable_count, __ATOMIC_RELAXED))
-      __atomic_sub_fetch(&cpu->runnable_count, 1, __ATOMIC_RELEASE);
+    sched_dec_runnable_locked(cpu);
   } else {
     /* prev is still running or ready */
     if (!prev->is_idle && !prev->se.on_rq) {
@@ -738,12 +898,14 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
   if (cpu->eevfd.nr_running == 0 &&
       (prev->is_idle || prev->state == THREAD_RUNNING ||
        prev->state == THREAD_READY)) {
-    spinlock_release(&cpu->queue_lock);
-    sched_steal_one_task(cpu);
-    spinlock_acquire(&cpu->queue_lock);
-    now = lapic_timer_get_ms();
-    now_ns = lapic_timer_get_ns();
-    sched_deadline_expire_locked(cpu, now);
+    if (sched_should_try_steal(cpu, now)) {
+      spinlock_release(&cpu->queue_lock);
+      sched_steal_one_task(cpu);
+      spinlock_acquire(&cpu->queue_lock);
+      now = lapic_timer_get_ms();
+      now_ns = lapic_timer_get_ns();
+      sched_deadline_expire_locked(cpu, now);
+    }
   }
 
   // 2. Select earliest eligible virtual deadline task. A remote kill can
@@ -771,8 +933,7 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
     sched_deadline_remove_locked(cpu, candidate);
     eevfd_dequeue_entity(&cpu->eevfd, &candidate->se);
     candidate->on_runqueue = false;
-    if (__atomic_load_n(&cpu->runnable_count, __ATOMIC_RELAXED))
-      __atomic_sub_fetch(&cpu->runnable_count, 1, __ATOMIC_RELEASE);
+    sched_dec_runnable_locked(cpu);
   }
   for (int ti = 0; ti < throttled_count; ti++) {
     eevfd_enqueue_entity(&cpu->eevfd, &throttled[ti]->se);
@@ -1237,7 +1398,8 @@ __attribute__((optimize("O3"))) void sched_tick(struct registers *regs) {
     }
 
     bool preempt = false;
-    if (curr->is_idle && cpu->eevfd.nr_running == 0) {
+    if (curr->is_idle && cpu->eevfd.nr_running == 0 &&
+        sched_should_try_steal(cpu, now)) {
       spinlock_release(&cpu->queue_lock);
       sched_steal_one_task(cpu);
       spinlock_acquire(&cpu->queue_lock);
@@ -1351,28 +1513,28 @@ void sched_print_tasks(void) {
       struct sched_entity *se = rb_entry(n, struct sched_entity, rb_node);
       struct thread *curr = rb_entry(se, struct thread, se);
 
-      klog_puts("TID: ");
-      klog_uint64(curr->tid);
-      klog_puts(" CPU: ");
-      klog_uint64(cpu->cpu_id);
-      klog_puts(" Nice: ");
+      kprintf("%s", ("TID: "));
+      kprintf("%llu", (unsigned long long)(curr->tid));
+      kprintf("%s", (" CPU: "));
+      kprintf("%llu", (unsigned long long)(cpu->cpu_id));
+      kprintf("%s", (" Nice: "));
       if (curr->nice_value < 0) {
-        klog_puts("-");
-        klog_uint64((uint64_t)(-curr->nice_value));
+        kprintf("%s", ("-"));
+        kprintf("%llu", (unsigned long long)((uint64_t)(-curr->nice_value)));
       } else {
-        klog_uint64((uint64_t)curr->nice_value);
+        kprintf("%llu", (unsigned long long)((uint64_t)curr->nice_value));
       }
-      klog_puts(" W: ");
-      klog_uint64(curr->se.weight);
-      klog_puts(" V: ");
-      klog_uint64(curr->se.vruntime / 1000000ULL);
-      klog_puts(" D: ");
-      klog_uint64(curr->se.deadline / 1000000ULL);
-      klog_puts(" State: ");
-      klog_puts(curr->state == THREAD_RUNNING ? "RUN " : "RDY ");
-      klog_puts(" Comm: ");
-      klog_puts(curr->comm);
-      klog_puts("\n");
+      kprintf("%s", (" W: "));
+      kprintf("%llu", (unsigned long long)(curr->se.weight));
+      kprintf("%s", (" V: "));
+      kprintf("%llu", (unsigned long long)(curr->se.vruntime / 1000000ULL));
+      kprintf("%s", (" D: "));
+      kprintf("%llu", (unsigned long long)(curr->se.deadline / 1000000ULL));
+      kprintf("%s", (" State: "));
+      kprintf("%s", (curr->state == THREAD_RUNNING ? "RUN " : "RDY "));
+      kprintf("%s", (" Comm: "));
+      kprintf("%s", (curr->comm));
+      kprintf("%s", ("\n"));
 
       n = rb_next(n);
     }
@@ -1391,8 +1553,7 @@ void remove_from_runqueue(struct thread *t) {
   if (t->se.on_rq) {
     eevfd_dequeue_entity(&cpu_local->eevfd, &t->se);
     t->on_runqueue = false;
-    if (__atomic_load_n(&cpu_local->runnable_count, __ATOMIC_RELAXED))
-      __atomic_sub_fetch(&cpu_local->runnable_count, 1, __ATOMIC_RELEASE);
+    sched_dec_runnable_locked(cpu_local);
   }
   if (cpu_local->eevfd.curr == &t->se) {
     cpu_local->eevfd.curr = NULL;
@@ -1430,8 +1591,7 @@ bool sched_prepare_thread_reap(struct thread *t) {
   if (t->se.on_rq) {
     eevfd_dequeue_entity(&cpu->eevfd, &t->se);
     t->on_runqueue = false;
-    if (__atomic_load_n(&cpu->runnable_count, __ATOMIC_RELAXED))
-      __atomic_sub_fetch(&cpu->runnable_count, 1, __ATOMIC_RELEASE);
+    sched_dec_runnable_locked(cpu);
   }
   if (cpu->eevfd.curr == &t->se)
     cpu->eevfd.curr = NULL;
@@ -1596,7 +1756,7 @@ __attribute__((optimize("O3"))) void sched_wakeup(struct thread *t) {
           eevfd_place_entity(&dest->eevfd, &t->se, false);
         eevfd_enqueue_entity(&dest->eevfd, &t->se);
         t->on_runqueue = true;
-        __atomic_add_fetch(&dest->runnable_count, 1, __ATOMIC_RELEASE);
+        sched_inc_runnable_locked(dest, t);
 
         struct thread *running = dest->current_thread;
         bool should_kick =
@@ -1636,8 +1796,23 @@ void sched_enforce_affinity(struct thread *t) {
     return;
 
   uint32_t cur_idx = __atomic_load_n(&t->cpu_index, __ATOMIC_ACQUIRE);
-  if (affinity & (1ULL << cur_idx))
+  if (affinity & (1ULL << cur_idx)) {
+    /* Affinity may have just been widened to allow other CPUs to steal queued
+     * tasks from this CPU; wake steal backoff if it already has >= 2 runnable. */
+    struct cpu_info *cur_cpu = cpu_get_info(cur_idx);
+    if (cur_cpu &&
+        __atomic_load_n(&cur_cpu->runnable_count, __ATOMIC_RELAXED) >= 2 &&
+        !__atomic_load_n(&cur_cpu->steal_overload_announced, __ATOMIC_RELAXED) &&
+        (affinity & ~(1ULL << cur_idx)) != 0) {
+      hal_irq_state_t flags = hal_irq_save();
+      spinlock_acquire(&cur_cpu->queue_lock);
+      cur_cpu->steal_has_migratable = true;
+      sched_announce_overload_locked(cur_cpu);
+      spinlock_release(&cur_cpu->queue_lock);
+      hal_irq_restore(flags);
+    }
     return;
+  }
 
   int pref_node = -1;
   if (t->numa_policy.mode != MPOL_DEFAULT)
@@ -1663,14 +1838,13 @@ void sched_enforce_affinity(struct thread *t) {
         t->se.on_rq && !t->deadline_queued) {
       eevfd_dequeue_entity(&src->eevfd, &t->se);
       t->on_runqueue = false;
-      if (__atomic_load_n(&src->runnable_count, __ATOMIC_RELAXED))
-        __atomic_sub_fetch(&src->runnable_count, 1, __ATOMIC_RELEASE);
+      sched_dec_runnable_locked(src);
 
       __atomic_store_n(&t->cpu_index, dest->cpu_id, __ATOMIC_RELEASE);
       eevfd_migrate_entity(&src->eevfd, &dest->eevfd, &t->se);
       eevfd_enqueue_entity(&dest->eevfd, &t->se);
       t->on_runqueue = true;
-      __atomic_add_fetch(&dest->runnable_count, 1, __ATOMIC_RELEASE);
+      sched_inc_runnable_locked(dest, t);
       migrated = true;
     } else if (__atomic_load_n(&src->current_thread, __ATOMIC_ACQUIRE) == t) {
       __atomic_store_n(&t->need_resched, true, __ATOMIC_RELEASE);

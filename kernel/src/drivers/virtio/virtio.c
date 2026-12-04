@@ -1,4 +1,4 @@
-#include "drivers/virtio/virtio.h"
+#include <ascension/drivers/virtio/virtio.h>
 #include "console/klog.h"
 #include "lib/string.h"
 #include "mm/pmm.h"
@@ -50,7 +50,7 @@ bool virtq_init(struct virtqueue *vq, uint16_t num) {
 
   void *phys = pmm_alloc_pages(pages_needed);
   if (!phys) {
-    klog_puts("[VIRTIO] Failed to allocate virtqueue\n");
+    kprintf("%s", ("[VIRTIO] Failed to allocate virtqueue\n"));
     return false;
   }
 
@@ -329,11 +329,11 @@ static void virtq_test_complete(struct virtqueue *vq, uint16_t head,
 }
 
 bool virtio_self_test(void) {
-  klog_puts("[VIRTIO] Phase 1 split-queue stress test starting\n");
+  kprintf("%s", ("[VIRTIO] Phase 1 split-queue stress test starting\n"));
   size_t free_before = pmm_get_free_pages();
   struct virtqueue vq;
   if (!virtq_init(&vq, 64)) {
-    klog_puts("[VIRTIO] FAIL: queue allocation\n");
+    kprintf("%s", ("[VIRTIO] FAIL: queue allocation\n"));
     return false;
   }
 
@@ -343,7 +343,7 @@ bool virtio_self_test(void) {
     void *expected = (void *)(uintptr_t)(i + 1);
     int head = virtq_submit(&vq, &out, 1, &in, 1, expected);
     if (head < 0) {
-      klog_puts("[VIRTIO] FAIL: stress submission\n");
+      kprintf("%s", ("[VIRTIO] FAIL: stress submission\n"));
       virtq_destroy(&vq);
       return false;
     }
@@ -352,7 +352,7 @@ bool virtio_self_test(void) {
     uint32_t len = 0;
     if (!virtq_poll_complete(&vq, &cookie, &len) ||
         cookie != expected || len != in.len) {
-      klog_puts("[VIRTIO] FAIL: stress completion\n");
+      kprintf("%s", ("[VIRTIO] FAIL: stress completion\n"));
       virtq_destroy(&vq);
       return false;
     }
@@ -360,7 +360,7 @@ bool virtio_self_test(void) {
 
   if (!virtq_is_idle(&vq) || vq.avail->idx != (uint16_t)1000000 ||
       vq.used->idx != (uint16_t)1000000) {
-    klog_puts("[VIRTIO] FAIL: index wrap or idle state\n");
+    kprintf("%s", ("[VIRTIO] FAIL: index wrap or idle state\n"));
     virtq_destroy(&vq);
     return false;
   }
@@ -370,13 +370,13 @@ bool virtio_self_test(void) {
     heads[i] = virtq_submit(&vq, &out, 1, &in, 1,
                             (void *)(uintptr_t)(i + 1));
     if (heads[i] < 0) {
-      klog_puts("[VIRTIO] FAIL: exhaustion setup\n");
+      kprintf("%s", ("[VIRTIO] FAIL: exhaustion setup\n"));
       virtq_destroy(&vq);
       return false;
     }
   }
   if (virtq_submit(&vq, &out, 1, &in, 1, NULL) >= 0) {
-    klog_puts("[VIRTIO] FAIL: exhaustion not detected\n");
+    kprintf("%s", ("[VIRTIO] FAIL: exhaustion not detected\n"));
     virtq_destroy(&vq);
     return false;
   }
@@ -385,7 +385,7 @@ bool virtio_self_test(void) {
     void *cookie;
     uint32_t len;
     if (!virtq_poll_complete(&vq, &cookie, &len)) {
-      klog_puts("[VIRTIO] FAIL: exhaustion recovery\n");
+      kprintf("%s", ("[VIRTIO] FAIL: exhaustion recovery\n"));
       virtq_destroy(&vq);
       return false;
     }
@@ -398,7 +398,7 @@ bool virtio_self_test(void) {
   void *cookie;
   uint32_t len;
   if (virtq_poll_complete(&vq, &cookie, &len)) {
-    klog_puts("[VIRTIO] FAIL: invalid used id accepted\n");
+    kprintf("%s", ("[VIRTIO] FAIL: invalid used id accepted\n"));
     virtq_destroy(&vq);
     return false;
   }
@@ -408,17 +408,17 @@ bool virtio_self_test(void) {
   if (stats.submitted != 1000032 || stats.completed != 1000032 ||
       stats.rejected != 1 || stats.invalid_used != 1 ||
       vq.num_free != vq.num) {
-    klog_puts("[VIRTIO] FAIL: counter mismatch\n");
+    kprintf("%s", ("[VIRTIO] FAIL: counter mismatch\n"));
     virtq_destroy(&vq);
     return false;
   }
 
   virtq_destroy(&vq);
   if (pmm_get_free_pages() != free_before) {
-    klog_puts("[VIRTIO] FAIL: queue page leak\n");
+    kprintf("%s", ("[VIRTIO] FAIL: queue page leak\n"));
     return false;
   }
 
-  klog_puts("[VIRTIO] PASS: 1000000 cycles, wrap, exhaustion, invalid-id, teardown\n");
+  kprintf("%s", ("[VIRTIO] PASS: 1000000 cycles, wrap, exhaustion, invalid-id, teardown\n"));
   return true;
 }

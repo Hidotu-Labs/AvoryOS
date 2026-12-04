@@ -835,6 +835,37 @@ bool block_name_in_use(const char *name) {
   return dev != NULL;
 }
 
+/* Disk index to its Linux name: 0 -> sda, 25 -> sdz, 26 -> sdaa, 701 -> sdzz,
+ * 702 -> sdaaa.  The suffix is bijective base 26 (no zero digit). */
+static void block_sd_name(uint32_t index, char name[16]) {
+  char suffix[8];
+  int len = 0;
+  uint32_t n = index + 1;
+  while (n > 0 && len < (int)sizeof(suffix)) {
+    n--;
+    suffix[len++] = (char)('a' + n % 26);
+    n /= 26;
+  }
+  name[0] = 's';
+  name[1] = 'd';
+  for (int i = 0; i < len; i++)
+    name[2 + i] = suffix[len - 1 - i];
+  name[2 + len] = '\0';
+}
+
+/* Registration is single-threaded per driver, so no reservation is needed
+ * between the check and block_register().  At most BLOCK_MAX_DEVICES names can
+ * be taken, so one of the first BLOCK_MAX_DEVICES + 1 is free whenever the
+ * registry has room. */
+bool block_pick_sd_name(char name[16]) {
+  for (uint32_t i = 0; i <= BLOCK_MAX_DEVICES; i++) {
+    block_sd_name(i, name);
+    if (!block_name_in_use(name))
+      return true;
+  }
+  return false;
+}
+
 void block_put(struct block_device *dev) {
   if (!dev)
     return;
@@ -842,7 +873,7 @@ void block_put(struct block_device *dev) {
     dev->release(dev);
 }
 
-int block_register(struct block_device *dev) {
+int block_register_early(struct block_device *dev) {
   if (!dev)
     return -1;
   dev->published_root = NULL; /* not every driver zeroes its struct */
@@ -864,6 +895,12 @@ int block_register(struct block_device *dev) {
   block_ref(dev); /* the registry's */
   registered[num_devices++] = dev;
   spinlock_release(&block_table_lock);
+  return 0;
+}
+
+int block_register(struct block_device *dev) {
+  if (block_register_early(dev) != 0)
+    return -1;
 
   // Register to VFS if root exists
   if (fs_root)
@@ -1025,9 +1062,11 @@ void block_repopulate_devices(void) {
   if (!fs_root)
     return;
 
-  for (int i = 0; i < num_devices; i++) {
-    struct block_device *dev = registered[i];
-    if (dev)
-      block_publish_node(dev);
+  for (int i = 0;; i++) {
+    struct block_device *dev = block_get(i);
+    if (!dev)
+      break;
+    block_publish_node(dev);
+    block_put(dev);
   }
 }

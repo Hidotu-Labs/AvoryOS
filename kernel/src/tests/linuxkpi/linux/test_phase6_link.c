@@ -33,12 +33,12 @@ extern bool linuxkpi_ioremap_was_mapped(resource_size_t offset,
 static int p6l_failures;
 
 static void p6l_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: link %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: link %s\n", what);
 }
 
 static void p6l_fail(const char *what, long v) {
   p6l_failures++;
-  klogf("[FAIL] LinuxKPI: link %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: link %s (%ld)\n", what, v);
 }
 
 void linuxkpi_test_phase6_link(void) {
@@ -48,7 +48,7 @@ void linuxkpi_test_phase6_link(void) {
   p6l_failures = 0;
 
   if (!linuxkpi_pci_driver_registered("amdgpu")) {
-    klog_puts("[SKIP] LinuxKPI: link suite (amdgpu not linked)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: link suite (amdgpu not linked)\n"));
     return;
   }
   p6l_ok("amdgpu pci driver registered");
@@ -73,7 +73,7 @@ void linuxkpi_test_phase6_link(void) {
       p6l_fail("gate on: bound to amdgpu but probe result nonzero",
                linuxkpi_pci_amdgpu_probe_result());
   } else if (linuxkpi_pci_amdgpu_probe_attempted()) {
-    klogf("[INFO] LinuxKPI: link amdgpu probe result %d "
+    kprintf("[INFO] LinuxKPI: link amdgpu probe result %d "
           "(cold-start the GPU before a C4 boot)\n",
           linuxkpi_pci_amdgpu_probe_result());
     if (linuxkpi_ioremap_was_mapped(pci_resource_start(pdev, 5),

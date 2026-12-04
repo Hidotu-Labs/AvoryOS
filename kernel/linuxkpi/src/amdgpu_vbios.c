@@ -83,12 +83,12 @@ static bool linuxkpi_amdgpu_acpi_vfct_bios(struct amdgpu_device *adev) {
     if (!hdr) {
       char tables[192];
       linuxkpi_acpi_format_table_signatures(tables, sizeof(tables));
-      klogf("[INFO] LinuxKPI: amdgpu VFCT ACPI table not present for %04x:%04x (ACPI: %s)\n",
+      kprintf("[INFO] LinuxKPI: amdgpu VFCT ACPI table not present for %04x:%04x (ACPI: %s)\n",
             adev->pdev->vendor, adev->pdev->device, tables);
       return false;
     }
     if (!csum_ok)
-      klogf("[WARN] LinuxKPI: ACPI VFCT table has invalid checksum, trying anyway\n");
+      kprintf("[WARN] LinuxKPI: ACPI VFCT table has invalid checksum, trying anyway\n");
   }
 
   tbl_size = hdr->length;
@@ -166,7 +166,7 @@ static bool linuxkpi_amdgpu_shadow_bios(struct amdgpu_device *adev) {
   iounmap(rom);
 
   if (buf[0] != 0x55 || buf[1] != 0xAA) {
-    klogf("[INFO] LinuxKPI: legacy shadow ROM 0xC0000 sig=%02x %02x\n",
+    kprintf("[INFO] LinuxKPI: legacy shadow ROM 0xC0000 sig=%02x %02x\n",
           buf[0], buf[1]);
     kfree(buf);
     return false;
@@ -181,7 +181,7 @@ static bool linuxkpi_amdgpu_shadow_bios(struct amdgpu_device *adev) {
     if (pcir_off <= rom_len - 8 && !memcmp(buf + pcir_off, "PCIR", 4)) {
       uint16_t ven = (uint16_t)(buf[pcir_off + 4] | (buf[pcir_off + 5] << 8));
       if (ven != adev->pdev->vendor) {
-        klogf("[INFO] LinuxKPI: shadow ROM PCIR vendor %04x != %04x\n",
+        kprintf("[INFO] LinuxKPI: shadow ROM PCIR vendor %04x != %04x\n",
               ven, adev->pdev->vendor);
         kfree(buf);
         return false;
@@ -191,7 +191,7 @@ static bool linuxkpi_amdgpu_shadow_bios(struct amdgpu_device *adev) {
 
   adev->bios = buf;
   if (!linuxkpi_check_atom_bios(adev, rom_len)) {
-    klogf("[INFO] LinuxKPI: legacy shadow ROM 0xC0000 failed AtomBIOS check (len=%zu)\n",
+    kprintf("[INFO] LinuxKPI: legacy shadow ROM 0xC0000 failed AtomBIOS check (len=%zu)\n",
           rom_len);
     amdgpu_bios_release(adev);
     return false;

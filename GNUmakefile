@@ -3,6 +3,10 @@
 .DEFAULT_GOAL := all
 
 ARCH := x86_64
+
+ifeq ($(ARCH),aarch64)
+include scripts/aarch64/GNUmakefile
+else
 # QEMU audio backend latency (microseconds).  The guest HDA driver targets tens
 # of milliseconds end to end, so a 500 ms host backend would swamp it.  Raise
 # AUDIO_LATENCY/AUDIO_BUFLEN if the host audio crackles on a loaded machine.
@@ -70,9 +74,9 @@ GLIBC_USER_CFLAGS := -O2 -Wall -Wextra -fno-stack-protector \
 GLIBC_USER_CXXFLAGS := -O2 -Wall -Wextra -fno-stack-protector \
 	--sysroot=$(GLIBC_SYSROOT) -Wl,-T,$(CURDIR)/config/userland-link.ld
 
-AXON_PROFILE_FILES := $(wildcard config/xorg/*) config/vlc/vlc.sh \
+AXON_PROFILE_FILES := $(wildcard config/xorg/*) \
 	config/axon/mirrorlist config/wireplumber/20-avoryos-hda.conf userland/avory-account \
-	userland/test_accounts.sh config/sddm/10-theme.conf
+	userland/test_accounts.sh config/sddm/10-theme.conf config/xdg/mimeapps.list
 
 userland/avory-login.elf: userland/avory-login.c userland/GNUmakefile config/userland-link.ld $(GLIBC_STAMP) $(GLIBC_TOOLCHAIN_STAMP)
 	$(MAKE) -C userland -f GNUmakefile avory-login.elf
@@ -80,6 +84,10 @@ userland/avory-login.elf: userland/avory-login.c userland/GNUmakefile config/use
 
 SYSTEMD_UNIT_FILES := config/systemd/avory-login.service \
 	config/systemd/avory-early-init.service \
+	config/systemd/avory-resolv-conf.service \
+	config/systemd/avory-uname-linux.service \
+	config/systemd/avory-uname-linux-saver.service \
+	config/systemd/avory-uname-linux.sh \
 	config/systemd/seatd.service.d/avoryos.conf \
 	config/systemd/systemd-hostnamed.service.d/avoryos.conf \
 	config/systemd/systemd-vconsole-setup.service.d/avoryos.conf \
@@ -92,8 +100,17 @@ $(ARCH_STAMP): $(SYSTEMD_UNIT_FILES) scripts/setup-rootfs.sh scripts/axon-common
 	@bash scripts/setup-rootfs.sh
 	@touch $(ARCH_STAMP)
 
+# Compile udev's hardware database on the host.  Without a prebuilt
+# /etc/udev/hwdb.bin, systemd-hwdb-update compiles ~40 hwdb.d files at boot,
+# which takes minutes on AvoryOS; the installer also copies this file to the
+# target so a fresh install starts with it.
+ARCH_HWDB := build/arch/rootfs/etc/udev/hwdb.bin
+$(ARCH_HWDB): $(ARCH_STAMP)
+	systemd-hwdb --root=build/arch/rootfs update
+	@touch $@
+
 .PHONY: setup-rootfs
-setup-rootfs: $(ARCH_STAMP)
+setup-rootfs: $(ARCH_STAMP) $(ARCH_HWDB)
 
 
 $(GLIBC_TOOLCHAIN_STAMP): scripts/glibc-toolchain.sh
@@ -434,7 +451,7 @@ avoryos-dist.iso: limine/limine kernel disk.img limine.conf create_dist_usb.sh
 	./create_dist_usb.sh avoryos-dist.iso
 
 # ── Minimal ISO ─────────────────────────────────────────────────────────────
-# bash + GNU coreutils + Xorg + XFCE4 + BusyBox init/D-Bus, without the full
+# bash + GNU coreutils + Xorg + SDDM + Cinnamon + BusyBox init/D-Bus, without the full
 # desktop stack.  scripts/build-minimal.sh assembles an independent rootfs and
 # disk image under build/minimal/; create_dist_usb.sh packages it as a
 # self-contained ISO (the disk image is embedded as a Limine module, exactly
@@ -445,6 +462,7 @@ MINIMAL_STAMP := build/minimal/rootfs/.avoryos-minimal
 
 $(MINIMAL_STAMP): scripts/build-minimal.sh scripts/axon-common.sh \
 		scripts/configure-pacman.sh scripts/minimal-rootfs-packages.txt \
+		$(wildcard config/sddm/themes/avory/*) \
 		config/axon/mirrorlist config/init/udhcpc.script initrd/drm-pick.sh \
 		scripts/tests/capture-glx-stall.sh \
 		userland/drm_identify.c $(GLIBC_TOOLCHAIN_STAMP) \
@@ -455,8 +473,15 @@ $(MINIMAL_STAMP): scripts/build-minimal.sh scripts/axon-common.sh \
 .PHONY: minimal-rootfs
 minimal-rootfs: $(MINIMAL_STAMP)
 
-$(MINIMAL_DISK): $(MINIMAL_STAMP) scripts/build-minimal.sh
-	./scripts/build-minimal.sh disk
+MINIMAL_HWDB := build/minimal/rootfs/etc/udev/hwdb.bin
+$(MINIMAL_HWDB): $(MINIMAL_STAMP)
+	systemd-hwdb --root=build/minimal/rootfs update
+	@touch $@
+
+# Make already rebuilt the rootfs above when needed; letting the disk step
+# redo it would touch the stamp and force a full repack on every run.
+$(MINIMAL_DISK): $(MINIMAL_STAMP) $(MINIMAL_HWDB) scripts/build-minimal.sh
+	MINIMAL_SKIP_ROOTFS=1 ./scripts/build-minimal.sh disk
 
 .PHONY: minimal-disk
 minimal-disk: $(MINIMAL_DISK)
@@ -470,9 +495,13 @@ $(MINIMAL_ISO): $(MINIMAL_KERNEL_DEP) limine/limine $(MINIMAL_DISK) limine-minim
 .PHONY: minimal-iso
 minimal-iso: $(MINIMAL_ISO)
 
+# Same virgl/Venus GPU as `make run` (RUN_VIRGL=0 for the plain 2D device), so
+# Cinnamon's GL compositor gets hardware acceleration instead of llvmpipe.
 .PHONY: run-minimal
-run-minimal: edk2-ovmf $(MINIMAL_ISO)
-	qemu-system-$(ARCH) \
+run-minimal: DISPLAY_OPT = -display $(RUN_DISPLAY),gl=$(RUN_GL),show-cursor=$(GTK_SHOW_CURSOR)$(if $(filter gtk,$(RUN_DISPLAY)),$(NET_COMMA)zoom-to-fit=off$(NET_COMMA)grab-on-hover=on)
+run-minimal: QEMUFLAGS = $(QEMU_MEM) $(RUN_VENUS_MEM_FLAGS) -vga none -device $(RUN_GPU),$(RUN_GPU_OPTS)
+run-minimal: edk2-ovmf $(MINIMAL_ISO) $(if $(RUN_VIRGL_FIXED),$(VIRGL_HOST_LIB)) $(if $(RUN_QEMU_LOCAL),$(QEMU_HOST_BIN))
+	$(RUN_VIRGL_ENV) $(RUN_QEMU) \
 		-M q35 \
 		-drive if=pflash,unit=0,format=raw,file=edk2-ovmf/ovmf-code-$(ARCH).fd,readonly=on \
 		-cdrom $(MINIMAL_ISO) \
@@ -482,10 +511,13 @@ run-minimal: edk2-ovmf $(MINIMAL_ISO)
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-tablet,bus=xhci.0 \
+		$(DISPLAY_OPT) \
 		$(QEMUFLAGS)
 
 .PHONY: clean-minimal
 clean-minimal:
+	@# Packages such as ca-certificates ship read-only dirs (cadir is 0555).
+	[ ! -d build/minimal ] || chmod -R u+w build/minimal
 	rm -rf build/minimal $(MINIMAL_ISO)
 
 BENCH_COMPAT_APP := $(if $(or $(wildcard userland/bench_compat.exe),$(shell command -v x86_64-w64-mingw32-gcc 2>/dev/null)),userland/bench_compat.exe)
@@ -601,7 +633,7 @@ DISK_CACHE_ARGS = --cache $(DISK_PRISTINE_CACHE) --metadata $(DISK_PRISTINE_META
 	--trees build/arch/rootfs build/firmware/lib/firmware userland/quake2 config \
 	--inputs $(DISK_NON_APP_DEPS) $(USERLAND_DISK_APPS) --apps $(USERLAND_DISK_APPS)
 DISK_NON_APP_DEPS := GNUmakefile \
-	userland/winoptions userland/icewm-menu $(ARCH_STAMP) \
+	userland/winoptions userland/icewm-menu $(ARCH_STAMP) $(ARCH_HWDB) \
 	scripts/setup-rootfs.sh scripts/axon-common.sh config/sddm/10-theme.conf \
 	scripts/rootfs-packages.txt $(AXON_PROFILE_FILES) userland/avory-login.c \
 	scripts/glibc-toolchain.sh $(GLIBC_TOOLCHAIN_STAMP) \
@@ -1308,7 +1340,7 @@ NOUVEAU_GPU_DIAG ?= 0
 # Prefer the 60 Hz display-info mode for the CPU-copy virtual scanout.
 # High-refresh EDID modes add compositor work and reduce uncapped client FPS.
 NOUVEAU_VIRTIO_EDID ?= off
-NOUVEAU_618_CMDLINE := init=/sbin/init splash quiet kpi_amdgpu=1 kpi_nouveau=1 kpi_nouveau_remove_on_shutdown=1 kpi_nouveau_bdf=0000:01:00.0 nouveau.modeset=1 nouveau.runpm=0 nouveau.config=NvGspRm=1 nouveau.debug=$(NOUVEAU_DEBUG) drm.debug=$(NOUVEAU_DRM_DEBUG) virtio_gpu.present_batch=$(NOUVEAU_PRESENT_BATCH) gpu_diag=$(NOUVEAU_GPU_DIAG)
+NOUVEAU_618_CMDLINE := init=/usr/lib/systemd/systemd systemd.unit=multi-user.target systemd.log_target=console systemd.show_status=yes plymouth.enable=0 splash quiet kpi_amdgpu=1 kpi_nouveau=1 kpi_nouveau_remove_on_shutdown=1 kpi_nouveau_bdf=0000:01:00.0 nouveau.modeset=1 nouveau.runpm=0 nouveau.config=NvGspRm=1 nouveau.debug=$(NOUVEAU_DEBUG) drm.debug=$(NOUVEAU_DRM_DEBUG) virtio_gpu.present_batch=$(NOUVEAU_PRESENT_BATCH) gpu_diag=$(NOUVEAU_GPU_DIAG)
 
 .PHONY: nouveau-618-desktop-firmware nouveau-firmware run-nouveau
 nouveau-618-desktop-firmware: kernel disk.img
@@ -1352,3 +1384,10 @@ run-nouveau:
 nouveau-firmware:
 	@mkdir -p build/logs
 	python3 scripts/nouveau-firmware-stage.py
+
+# Dispatch from the default x86_64 configuration into the AArch64 runner.
+.PHONY: run-arm64
+run-arm64:
+	$(MAKE) ARCH=aarch64 run-arm64
+
+endif # ARCH=aarch64

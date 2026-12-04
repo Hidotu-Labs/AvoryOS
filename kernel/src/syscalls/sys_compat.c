@@ -3,7 +3,7 @@
  * Numbering: Linux arch/x86/entry/syscalls/syscall_32.tbl. */
 #include "sys_io_shared.h"
 #include "../cpu/isr.h"
-#include "../cpu/gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/msr.h"
 #include "../cpu/features.h"
 #define PAGE_SIZE 4096
@@ -452,7 +452,7 @@ void syscall_compat_dispatch(struct registers *regs) {
     regs->rax=(uint32_t)err;
     static uint32_t missing_logs;
     if (err == -38 && __atomic_add_fetch(&missing_logs, 1, __ATOMIC_RELAXED) <= 16)
-      klogf("[COMPAT32] unsupported i386 syscall %u (ebx=%u) at %llx\n",
+      kprintf("[COMPAT32] unsupported i386 syscall %u (ebx=%u) at %llx\n",
             number, (uint32_t)regs->rbx, (unsigned long long)regs->rip);
   } else {
     bool exec = native.rax == SYS_EXECVE;

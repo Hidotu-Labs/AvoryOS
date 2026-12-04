@@ -17,7 +17,7 @@ static uint64_t dma_last_phys;
 #define DMA_LOW_END 0x1000000        // 16MB
 #define DMA_32BIT_END 0x100000000ULL // 4GB
 
-void dma_alloc_init(void) { klog_puts("[DMA] Allocator initialized\n"); }
+void dma_alloc_init(void) { kprintf("%s", ("[DMA] Allocator initialized\n")); }
 
 /* DMA RAM has no remaining device/user aliases when its owner releases it.
  * Restore the shared direct map before the PMM can give the frames to a WB
@@ -37,7 +37,7 @@ static bool dma_retype_page(uint64_t phys, uint64_t cache_flags) {
 static bool dma_restore_pages(uint64_t phys, size_t pages) {
   for (size_t i = 0; i < pages; i++) {
     if (!dma_retype_page(phys + i * PAGE_SIZE, 0)) {
-      klog_puts("[DMA] Cache restore failed; retaining DMA frames\n");
+      kprintf("%s", ("[DMA] Cache restore failed; retaining DMA frames\n"));
       return false;
     }
   }
@@ -112,7 +112,7 @@ dma_buffer_t *dma_alloc(size_t size, uint32_t flags) {
 
   if (!phys) {
     __atomic_store_n(&dma_last_failure, "PMM physical allocation", __ATOMIC_RELAXED);
-    klog_puts("[DMA] Failed to allocate physical memory\n");
+    kprintf("%s", ("[DMA] Failed to allocate physical memory\n"));
     return NULL;
   }
   __atomic_store_n(&dma_last_phys, (uint64_t)phys, __ATOMIC_RELAXED);
@@ -122,7 +122,7 @@ dma_buffer_t *dma_alloc(size_t size, uint32_t flags) {
     uint64_t page_phys = (uint64_t)phys + i * PAGE_SIZE;
     if (!dma_retype_page(page_phys, PAGE_FLAG_PCD | PAGE_FLAG_PWT)) {
       __atomic_store_n(&dma_last_failure, "VMM page mapping", __ATOMIC_RELAXED);
-      klog_puts("[DMA] Failed to map page\n");
+      kprintf("%s", ("[DMA] Failed to map page\n"));
       if (dma_restore_pages((uint64_t)phys, i))
         dma_release_restored_pages((uint64_t)phys, allocated_pages);
       return NULL;
@@ -141,7 +141,7 @@ dma_buffer_t *dma_alloc(size_t size, uint32_t flags) {
   dma_buffer_t *buf = (dma_buffer_t *)kmalloc(sizeof(dma_buffer_t));
   if (!buf) {
     __atomic_store_n(&dma_last_failure, "heap metadata allocation", __ATOMIC_RELAXED);
-    klog_puts("[DMA] Failed to allocate buffer structure\n");
+    kprintf("%s", ("[DMA] Failed to allocate buffer structure\n"));
     if (!(flags & DMA_FLAG_NOCACHE))
       pmm_free_pages(phys, allocated_pages);
     else if (dma_restore_pages((uint64_t)phys, allocated_pages))

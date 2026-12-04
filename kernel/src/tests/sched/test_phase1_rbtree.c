@@ -7,7 +7,7 @@
 #define P1_ASSERT(expr)                                                       \
     do {                                                                      \
         if (!(expr)) {                                                        \
-            klog_puts("[EEVFD P1] FAIL: " #expr "\n");                        \
+            kprintf("%s", ("[EEVFD P1] FAIL: " #expr "\n"));                        \
             g_phase1_fail = 1;                                                \
             return;                                                           \
         }                                                                     \
@@ -284,27 +284,27 @@ static void test_eevfd_math(void) {
 /* ────────────────────────────────────────────────────────────────────────── */
 
 void eevfd_test_phase1(void) {
-    klog_puts("[TEST] EEVFD Phase 1: Red-Black Tree & Fixed-Point Math Engine...\n");
+    kprintf("%s", ("[TEST] EEVFD Phase 1: Red-Black Tree & Fixed-Point Math Engine...\n"));
     g_phase1_fail = 0;
 
     test_rb_basic();
     if (g_phase1_fail) {
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 1: Basic RB-tree failed!\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 1: Basic RB-tree failed!\n"));
         return;
     }
 
     test_rb_augmented();
     if (g_phase1_fail) {
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 1: Augmented RB-tree failed!\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 1: Augmented RB-tree failed!\n"));
         return;
     }
 
     test_eevfd_math();
     if (g_phase1_fail) {
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 1: Fixed-point math failed!\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 1: Fixed-point math failed!\n"));
         return;
     }
 
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
-              " EEVFD Phase 1 Passed: 1,500-node RB-Tree & Math Stress Tests.\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
+              " EEVFD Phase 1 Passed: 1,500-node RB-Tree & Math Stress Tests.\n"));
 }

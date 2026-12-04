@@ -249,9 +249,9 @@ static uint32_t dirindex_test_failures;
 static void dirindex_expect(bool ok, const char *what) {
   if (!ok)
     dirindex_test_failures++;
-  klog_puts(ok ? "[VFS-SELFTEST] ok   " : "[VFS-SELFTEST] FAIL ");
-  klog_puts(what);
-  klog_putchar('\n');
+  kprintf("%s", (ok ? "[VFS-SELFTEST] ok   " : "[VFS-SELFTEST] FAIL "));
+  kprintf("%s", (what));
+  kprintf("%c", ('\n'));
 }
 
 #define DIRINDEX_TEST_NODES 64u
@@ -414,19 +414,19 @@ out:
 static void dirindex_bench_report(const char *name, uint64_t ops,
                                   uint64_t cycles) {
   uint64_t ns = tsc_cycles_to_ns(cycles);
-  klog_puts("[VFS-BENCH] ");
-  klog_puts(name);
-  klog_puts(": ");
-  klog_uint64(ops);
-  klog_puts(" ops, ");
-  klog_uint64(ops ? cycles / ops : 0);
-  klog_puts(" cycles/op");
+  kprintf("%s", ("[VFS-BENCH] "));
+  kprintf("%s", (name));
+  kprintf("%s", (": "));
+  kprintf("%llu", (unsigned long long)(ops));
+  kprintf("%s", (" ops, "));
+  kprintf("%llu", (unsigned long long)(ops ? cycles / ops : 0));
+  kprintf("%s", (" cycles/op"));
   if (ns) {
-    klog_puts(", ");
-    klog_uint64(ops ? ns / ops : 0);
-    klog_puts(" ns/op");
+    kprintf("%s", (", "));
+    kprintf("%llu", (unsigned long long)(ops ? ns / ops : 0));
+    kprintf("%s", (" ns/op"));
   }
-  klog_putchar('\n');
+  kprintf("%c", ('\n'));
 }
 
 /* "f0123" - prefix plus four decimal digits, no printf in the VFS. */
@@ -444,23 +444,23 @@ void vfs_dirindex_bench(void) {
   if (!parent || (parent->flags & FS_TYPE_MASK) != FS_DIRECTORY ||
       !parent->create || !parent->unlink || !parent->mkdir ||
       parent->finddir != vfs_dirindex_finddir) {
-    klog_puts("[VFS-BENCH] dirindex skipped: /tmp is not a dirindex-backed "
-              "directory\n");
+    kprintf("%s", ("[VFS-BENCH] dirindex skipped: /tmp is not a dirindex-backed "
+              "directory\n"));
     vfs_close(parent);
     return;
   }
 
   char name[8];
   if (vfs_mkdir(parent, "dirbench", 0777) != 0) {
-    klog_puts("[VFS-BENCH] dirindex skipped: cannot create /tmp/dirbench\n");
+    kprintf("%s", ("[VFS-BENCH] dirindex skipped: cannot create /tmp/dirbench\n"));
     vfs_close(parent);
     return;
   }
   vfs_node_t *dir = vfs_resolve_path("/tmp/dirbench");
   if (!dir || (dir->finddir != vfs_dirindex_finddir &&
                dir->finddir != vfs_dirindex_finddir_ref)) {
-    klog_puts("[VFS-BENCH] dirindex skipped: /tmp/dirbench resolved without "
-              "the index\n");
+    kprintf("%s", ("[VFS-BENCH] dirindex skipped: /tmp/dirbench resolved without "
+              "the index\n"));
     vfs_close(dir);
     vfs_close(parent);
     return;
@@ -538,7 +538,7 @@ void vfs_dirindex_bench(void) {
                           scan_cycles - hash_cycles);
 
   if (found == 0 || missed)
-    klog_puts("[VFS-BENCH] dirindex WARNING: lookups did not agree\n");
+    kprintf("%s", ("[VFS-BENCH] dirindex WARNING: lookups did not agree\n"));
 
   for (uint32_t i = 0; i < made; i++) {
     dirindex_bench_name(name, 'f', i);

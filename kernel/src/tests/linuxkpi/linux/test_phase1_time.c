@@ -245,7 +245,7 @@ static bool test_completion_credits(void) {
     return false;
 
   unsigned int consumed = (unsigned int)w[0].consumed + (unsigned int)w[1].consumed;
-  klogf("[KPI-COMPLETION] waiters=2 signals=1 consumed=%u remaining=%u\n",
+  kprintf("[KPI-COMPLETION] waiters=2 signals=1 consumed=%u remaining=%u\n",
         consumed, token.done);
   return consumed == 1 && token.done == 0;
 }
@@ -554,7 +554,7 @@ static bool test_rcu_lifetime(void) {
   WRITE_ONCE(rcu_lifetime_stop, 1);
   for (int i = 0; i < 2; i++) kthread_stop(readers[i]);
   rcu_barrier();
-  klogf("[KPI-RCU] lifetime test: reads=%u retired=%u premature=%u\n",
+  kprintf("[KPI-RCU] lifetime test: reads=%u retired=%u premature=%u\n",
         rcu_lifetime_reads, rcu_lifetime_retired, rcu_lifetime_bad);
   return rcu_lifetime_reads && rcu_lifetime_retired == RCU_LIFETIME_OBJECTS &&
          !rcu_lifetime_bad;
@@ -587,12 +587,12 @@ void linuxkpi_test_phase1_time(void) {
       {"rcu lifetime", test_rcu_lifetime},
   };
 
-  klog_puts("[LINUXKPI] Phase 1 time/sync self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 1 time/sync self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s (upstream) correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s (upstream) correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s (upstream) wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s (upstream) wrong result\n", tests[i].name);
   }
 }

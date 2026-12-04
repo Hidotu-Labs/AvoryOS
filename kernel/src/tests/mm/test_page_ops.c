@@ -13,20 +13,20 @@
 static void print_speedup(uint64_t base, uint64_t opt) {
   if (!opt) return;
   uint64_t scaled = (base * 10 + opt / 2) / opt;
-  klog_puts(" (");
-  klog_uint64(scaled / 10);
-  klog_puts(".");
-  klog_uint64(scaled % 10);
-  klog_puts("X)");
+  kprintf("%s", (" ("));
+  kprintf("%llu", (unsigned long long)(scaled / 10));
+  kprintf("%s", ("."));
+  kprintf("%llu", (unsigned long long)(scaled % 10));
+  kprintf("%s", ("X)"));
 }
 
 void test_page_ops(void) {
-  klog_puts("[TEST] Running Hardware-Accelerated Page Operations Test Suite...\n");
+  kprintf("%s", ("[TEST] Running Hardware-Accelerated Page Operations Test Suite...\n"));
 
   void *p1_phys = pmm_alloc_page();
   void *p2_phys = pmm_alloc_page();
   if (!p1_phys || !p2_phys) {
-    klog_puts(KLOG_CLR_RED "[FAIL] test_page_ops: failed to allocate test pages\n" KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FAIL] test_page_ops: failed to allocate test pages\n" KLOG_CLR_RESET));
     if (p1_phys) pmm_free_page(p1_phys);
     if (p2_phys) pmm_free_page(p2_phys);
     return;
@@ -48,7 +48,7 @@ void test_page_ops(void) {
   }
 
   if (!zero_ok) {
-    klog_puts(KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_nt failed to zero entire 4KB page\n" KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_nt failed to zero entire 4KB page\n" KLOG_CLR_RESET));
     pmm_free_page(p1_phys);
     pmm_free_page(p2_phys);
     return;
@@ -64,7 +64,7 @@ void test_page_ops(void) {
     }
   }
   if (!zero_ok) {
-    klog_puts(KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_erms failed to zero entire 4KB page\n" KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_erms failed to zero entire 4KB page\n" KLOG_CLR_RESET));
     pmm_free_page(p1_phys);
     pmm_free_page(p2_phys);
     return;
@@ -82,7 +82,7 @@ void test_page_ops(void) {
     }
   }
   if (!zero_ok) {
-    klog_puts(KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_nt_batch failed to zero batch pages\n" KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_nt_batch failed to zero batch pages\n" KLOG_CLR_RESET));
     pmm_free_page(p1_phys);
     pmm_free_page(p2_phys);
     return;
@@ -99,7 +99,7 @@ void test_page_ops(void) {
       }
     }
     if (!zero_ok) {
-      klog_puts(KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_avx2 failed to zero entire 4KB page\n" KLOG_CLR_RESET);
+      kprintf("%s", (KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_avx2 failed to zero entire 4KB page\n" KLOG_CLR_RESET));
       pmm_free_page(p1_phys);
       pmm_free_page(p2_phys);
       return;
@@ -115,13 +115,13 @@ void test_page_ops(void) {
       }
     }
     if (!zero_ok) {
-      klog_puts(KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_avx2_batch failed to zero batch pages\n" KLOG_CLR_RESET);
+      kprintf("%s", (KLOG_CLR_RED "[FAIL] test_page_ops: page_zero_avx2_batch failed to zero batch pages\n" KLOG_CLR_RESET));
       pmm_free_page(p1_phys);
       pmm_free_page(p2_phys);
       return;
     }
   }
-  klog_puts("  [PAGE_OPS] page_zero (NT, ERMS, Batched NT & AVX2) 4KB byte-level verification passed\n");
+  kprintf("%s", ("  [PAGE_OPS] page_zero (NT, ERMS, Batched NT & AVX2) 4KB byte-level verification passed\n"));
 
   // 2. Correctness: page_copy_nt
   for (size_t i = 0; i < 4096; i++) {
@@ -139,7 +139,7 @@ void test_page_ops(void) {
   }
 
   if (!copy_ok) {
-    klog_puts(KLOG_CLR_RED "[FAIL] test_page_ops: page_copy_nt content mismatch\n" KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FAIL] test_page_ops: page_copy_nt content mismatch\n" KLOG_CLR_RESET));
     pmm_free_page(p1_phys);
     pmm_free_page(p2_phys);
     return;
@@ -155,12 +155,12 @@ void test_page_ops(void) {
     }
   }
   if (!copy_ok) {
-    klog_puts(KLOG_CLR_RED "[FAIL] test_page_ops: page_copy_erms content mismatch\n" KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FAIL] test_page_ops: page_copy_erms content mismatch\n" KLOG_CLR_RESET));
     pmm_free_page(p1_phys);
     pmm_free_page(p2_phys);
     return;
   }
-  klog_puts("  [PAGE_OPS] page_copy (NT & ERMS) 4KB pattern integrity verified\n");
+  kprintf("%s", ("  [PAGE_OPS] page_copy (NT & ERMS) 4KB pattern integrity verified\n"));
 
   // 3. Micro-benchmark (1,000 iterations each)
   const uint32_t iters = 1000;
@@ -225,39 +225,39 @@ void test_page_ops(void) {
   t1 = rdtsc();
   uint64_t memcpy_cycles = (t1 - t0) / iters;
 
-  klog_puts("  [BENCH] page_zero_nt: ");
-  klog_uint64(zero_nt_cycles);
-  klog_puts(" cycles");
+  kprintf("%s", ("  [BENCH] page_zero_nt: "));
+  kprintf("%llu", (unsigned long long)(zero_nt_cycles));
+  kprintf("%s", (" cycles"));
   print_speedup(memset_cycles, zero_nt_cycles);
-  klog_puts(" | erms: ");
-  klog_uint64(zero_erms_cycles);
-  klog_puts(" cycles");
+  kprintf("%s", (" | erms: "));
+  kprintf("%llu", (unsigned long long)(zero_erms_cycles));
+  kprintf("%s", (" cycles"));
   print_speedup(memset_cycles, zero_erms_cycles);
-  klog_puts(" | memset: ");
-  klog_uint64(memset_cycles);
-  klog_puts(" cycles (baseline)");
+  kprintf("%s", (" | memset: "));
+  kprintf("%llu", (unsigned long long)(memset_cycles));
+  kprintf("%s", (" cycles (baseline)"));
   if (cpu_has_avx2()) {
-    klog_puts(" | avx2: ");
-    klog_uint64(zero_avx2_cycles);
-    klog_puts(" cycles");
+    kprintf("%s", (" | avx2: "));
+    kprintf("%llu", (unsigned long long)(zero_avx2_cycles));
+    kprintf("%s", (" cycles"));
     print_speedup(memset_cycles, zero_avx2_cycles);
   }
-  klog_puts("\n");
+  kprintf("%s", ("\n"));
 
-  klog_puts("  [BENCH] page_copy_nt: ");
-  klog_uint64(copy_nt_cycles);
-  klog_puts(" cycles");
+  kprintf("%s", ("  [BENCH] page_copy_nt: "));
+  kprintf("%llu", (unsigned long long)(copy_nt_cycles));
+  kprintf("%s", (" cycles"));
   print_speedup(memcpy_cycles, copy_nt_cycles);
-  klog_puts(" | erms: ");
-  klog_uint64(copy_erms_cycles);
-  klog_puts(" cycles");
+  kprintf("%s", (" | erms: "));
+  kprintf("%llu", (unsigned long long)(copy_erms_cycles));
+  kprintf("%s", (" cycles"));
   print_speedup(memcpy_cycles, copy_erms_cycles);
-  klog_puts(" | memcpy: ");
-  klog_uint64(memcpy_cycles);
-  klog_puts(" cycles (baseline)\n");
+  kprintf("%s", (" | memcpy: "));
+  kprintf("%llu", (unsigned long long)(memcpy_cycles));
+  kprintf("%s", (" cycles (baseline)\n"));
 
   pmm_free_page(p1_phys);
   pmm_free_page(p2_phys);
 
-  klog_puts(KLOG_CLR_GREEN "[PASS] Hardware-Accelerated Page Operations tests PASSED successfully!\n" KLOG_CLR_RESET);
+  kprintf("%s", (KLOG_CLR_GREEN "[PASS] Hardware-Accelerated Page Operations tests PASSED successfully!\n" KLOG_CLR_RESET));
 }

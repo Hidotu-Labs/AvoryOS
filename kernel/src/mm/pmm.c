@@ -7,6 +7,36 @@
 #include "sched/sched.h"
 #include "smp/cpu.h"
 
+#define PMM_ZONE_LOCK_CPUS 64
+static uint32_t pmm_zone_lock_depth[PMM_ZONE_LOCK_CPUS];
+
+static uint32_t pmm_zone_lock_slot(void) {
+  struct cpu_info *cpu = cpu_get_current();
+  uint32_t id = cpu ? cpu->cpu_id : 0;
+  return id < PMM_ZONE_LOCK_CPUS ? id : PMM_ZONE_LOCK_CPUS - 1;
+}
+
+/* The depth changes only while IRQs are masked by the held lock, so the CPU
+ * cannot migrate between the update and the check. */
+void pmm_zone_lock(spinlock_t *lock) {
+  spinlock_acquire(lock);
+  pmm_zone_lock_depth[pmm_zone_lock_slot()]++;
+}
+
+void pmm_zone_unlock(spinlock_t *lock) {
+  uint32_t slot = pmm_zone_lock_slot();
+  if (pmm_zone_lock_depth[slot])
+    pmm_zone_lock_depth[slot]--;
+  spinlock_release(lock);
+}
+
+bool pmm_zone_lock_held_here(void) {
+  hal_irq_state_t flags = hal_irq_save();
+  bool held = pmm_zone_lock_depth[pmm_zone_lock_slot()] != 0;
+  hal_irq_restore(flags);
+  return held;
+}
+
 void pmm_bitmap_set_range(uint8_t *bm, size_t start_bit, size_t count) {
   if (start_bit < pmm_lowest_page)
     return;
@@ -177,26 +207,26 @@ void pmm_sites_dump(const char *tag) {
   }
   spinlock_release(&pmm_sites_lock);
 
-  klogf("[INFO] PMM site dump (%s)\n", tag);
+  kprintf("[INFO] PMM site dump (%s)\n", tag);
   for (size_t i = 0; i < PMM_SITE_SLOTS; i++) {
     struct pmm_site *site = &alloc_snap[i];
     if (!site->pages)
       continue;
-    klog_puts("  alloc=");
-    klog_hex64((uint64_t)site->caller);
-    klog_puts(" pages=");
-    klog_uint64(site->pages);
-    klog_putchar('\n');
+    kprintf("%s", ("  alloc="));
+    kprintf("0x%016llX", (unsigned long long)((uint64_t)site->caller));
+    kprintf("%s", (" pages="));
+    kprintf("%llu", (unsigned long long)(site->pages));
+    kprintf("%c", ('\n'));
   }
   for (size_t i = 0; i < PMM_SITE_SLOTS; i++) {
     struct pmm_site *site = &free_snap[i];
     if (!site->pages)
       continue;
-    klog_puts("  free =");
-    klog_hex64((uint64_t)site->caller);
-    klog_puts(" pages=");
-    klog_uint64(site->pages);
-    klog_putchar('\n');
+    kprintf("%s", ("  free ="));
+    kprintf("0x%016llX", (unsigned long long)((uint64_t)site->caller));
+    kprintf("%s", (" pages="));
+    kprintf("%llu", (unsigned long long)(site->pages));
+    kprintf("%c", ('\n'));
   }
 }
 
@@ -220,14 +250,14 @@ static void pmm_report_ref_error(const char *operation, uint64_t phys,
                                  uint16_t ref, void *caller) {
   if (__atomic_add_fetch(&pmm_ref_errors, 1, __ATOMIC_RELAXED) > 16)
     return;
-  klog_puts("[PMM] REF ERROR: ");
-  klog_puts(operation);
-  klog_puts(" phys="); klog_hex64(phys);
-  klog_puts(" ref="); klog_uint64(ref);
-  klog_puts(" caller="); klog_hex64((uint64_t)caller);
-  klog_puts(" allocated=");
-  klog_uint64(pmm_bitmap_test(pmm_bitmap, phys / PAGE_SIZE - pmm_lowest_page));
-  klog_puts("\n");
+  kprintf("%s", ("[PMM] REF ERROR: "));
+  kprintf("%s", (operation));
+  kprintf("%s", (" phys=")); kprintf("0x%016llX", (unsigned long long)(phys));
+  kprintf("%s", (" ref=")); kprintf("%llu", (unsigned long long)(ref));
+  kprintf("%s", (" caller=")); kprintf("0x%016llX", (unsigned long long)((uint64_t)caller));
+  kprintf("%s", (" allocated="));
+  kprintf("%llu", (unsigned long long)(pmm_bitmap_test(pmm_bitmap, phys / PAGE_SIZE - pmm_lowest_page)));
+  kprintf("%s", ("\n"));
 }
 
 /* Never publish an underflow value: another CPU can allocate a PCP page
@@ -298,9 +328,9 @@ __attribute__((optimize("O3"))) void pmm_decref(void *ptr) {
   int node = numa_phys_to_node((uint64_t)ptr);
   struct numa_node *n = numa_get_node(node);
 
-  spinlock_acquire(&n->zone.lock);
+  pmm_zone_lock(&n->zone.lock);
   buddy_free_internal(&n->zone, (uint64_t)ptr, 0);
-  spinlock_release(&n->zone.lock);
+  pmm_zone_unlock(&n->zone.lock);
   if (pmm_sites_enabled)
     pmm_site_record_free(1, __builtin_return_address(0));
 }
@@ -334,10 +364,10 @@ void pmm_mark_used(void *ptr, size_t count) {
       uint64_t n =
           __atomic_add_fetch(&buddy_mark_used_skips, 1, __ATOMIC_RELAXED);
       if (n <= 8) {
-        klog_puts(KLOG_CLR_RED
-                  "[PMM] WARN: pmm_mark_used on a free buddy page " KLOG_CLR_RESET);
-        klog_hex64((uint64_t)pfn * PAGE_SIZE);
-        klog_puts(" - ignored\n");
+        kprintf("%s", (KLOG_CLR_RED
+                  "[PMM] WARN: pmm_mark_used on a free buddy page " KLOG_CLR_RESET));
+        kprintf("0x%016llX", (unsigned long long)((uint64_t)pfn * PAGE_SIZE));
+        kprintf("%s", (" - ignored\n"));
       }
       continue;
     }
@@ -471,7 +501,7 @@ __attribute__((optimize("O3"))) void pmm_free_pages(void *ptr, size_t count) {
     if (numa_phys_to_node(addr + i * PAGE_SIZE) != node)
       return;
 
-  spinlock_acquire(&n->zone.lock);
+  pmm_zone_lock(&n->zone.lock);
 
   for (size_t i = 0; i < num_pages; i++) {
     /* A big block is released page by page, each with its own coalescing
@@ -481,9 +511,9 @@ __attribute__((optimize("O3"))) void pmm_free_pages(void *ptr, size_t count) {
      * freed and the rest are still ours, so letting go between batches is
      * safe. */
     if (i && (i & 63) == 0) {
-      spinlock_release(&n->zone.lock);
+      pmm_zone_unlock(&n->zone.lock);
       tlb_shootdown_poll();
-      spinlock_acquire(&n->zone.lock);
+      pmm_zone_lock(&n->zone.lock);
     }
     uint64_t phys = addr + i * PAGE_SIZE;
     /* Mixed/shared blocks must release every last-reference page, even if
@@ -500,19 +530,19 @@ __attribute__((optimize("O3"))) void pmm_free_pages(void *ptr, size_t count) {
       uint64_t skips =
           __atomic_add_fetch(&buddy_double_free_skips, 1, __ATOMIC_RELAXED);
       if (skips <= 8) {
-        klog_puts(KLOG_CLR_RED
-                  "[PMM] WARN: free of already-free page " KLOG_CLR_RESET);
-        klog_hex64(phys);
-        klog_puts(" caller=");
-        klog_hex64((uint64_t)__builtin_return_address(0));
-        klog_puts(" - ignored\n");
+        kprintf("%s", (KLOG_CLR_RED
+                  "[PMM] WARN: free of already-free page " KLOG_CLR_RESET));
+        kprintf("0x%016llX", (unsigned long long)(phys));
+        kprintf("%s", (" caller="));
+        kprintf("0x%016llX", (unsigned long long)((uint64_t)__builtin_return_address(0)));
+        kprintf("%s", (" - ignored\n"));
       }
       continue;
     }
     buddy_free_internal(&n->zone, phys, 0);
   }
 
-  spinlock_release(&n->zone.lock);
+  pmm_zone_unlock(&n->zone.lock);
   if (pmm_sites_enabled)
     pmm_site_record_free(num_pages, __builtin_return_address(0));
 }

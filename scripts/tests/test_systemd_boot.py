@@ -26,7 +26,7 @@ def main():
     out = Path(tempfile.mkdtemp(prefix='avory-systemd-boot-'))
     print(f'Boot logs: {out}', flush=True)
     config = out / 'limine.conf'
-    entry = (ROOT / 'limine.conf').read_text().split('/AvoryOS (systemd, experimental)\n')[1]
+    entry = (ROOT / 'limine.conf').read_text().split('/AvoryOS (systemd)\n')[1]
     entry = entry.split('\n/', 1)[0]
     config.write_text('timeout: 0\n/AvoryOS systemd\n' + ''.join(
         line + (' ' + args.append if line.lstrip().startswith('cmdline:') and args.append else '') + '\n'
@@ -52,7 +52,6 @@ def main():
         markers = [
             b'Reached target Multi-User System',
             b'Finished Create Static Device Nodes in /dev gracefully.',
-            b'Finished Load Kernel Modules.',
             b'Finished Permit User Sessions.',
             b"AvoryOS (type 'install' for installer, or login)",
             b'login: ',

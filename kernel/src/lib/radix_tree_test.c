@@ -106,9 +106,9 @@ bool asc_radix_tree_phase1_stress_test(uint64_t iterations, uint64_t seed) {
   asc_radix_tree_destroy(&tree, NULL);
   kfree(reference);
   if (!pass) {
-    klog_puts("[RADIX] Phase 1 stress failed, seed=");
-    klog_hex64(seed);
-    klog_puts("\n");
+    kprintf("%s", ("[RADIX] Phase 1 stress failed, seed="));
+    kprintf("0x%016llX", (unsigned long long)(seed));
+    kprintf("%s", ("\n"));
   }
   return pass;
 }

@@ -420,7 +420,7 @@ static void kstack_note_depth(const void *stack, size_t stack_size,
     ;
   if (used <= deepest || used < stack_size / 2)
     return;
-  klogf("[KSTACK] deepest kernel stack so far: %zu of %zu bytes tid=%u "
+  kprintf("[KSTACK] deepest kernel stack so far: %zu of %zu bytes tid=%u "
         "comm='%s'\n",
         used, stack_size, owner ? owner->tid : 0, owner ? owner->comm : "?");
 }
@@ -437,7 +437,7 @@ void kstack_check_live(const struct thread *t) {
     return;
   if (!canary_ok) {
     __asm__ volatile("cli");
-    klogf("[KSTACK] FATAL: KERNEL STACK OVERFLOW (canary smashed): "
+    kprintf("[KSTACK] FATAL: KERNEL STACK OVERFLOW (canary smashed): "
           "tid=%u comm='%s' stack=%#llx-%#llx word0=%#llx above-canary=%#llx\n",
           t->tid, t->comm, (unsigned long long)t->stack_base,
           (unsigned long long)(t->stack_base + t->stack_size),
@@ -451,7 +451,7 @@ void kstack_check_live(const struct thread *t) {
   uint64_t phys = kstack_is_vmap(t->stack_base, t->stack_size)
                       ? 0
                       : (t->stack_base - pmm_get_hhdm_offset());
-  klogf("[KSTACK] kernel stack within 8 bytes of its bottom: tid=%u comm='%s' "
+  kprintf("[KSTACK] kernel stack within 8 bytes of its bottom: tid=%u comm='%s' "
         "stack=%#llx-%#llx phys=%#llx word0=%#llx above-canary=%#llx\n",
         t->tid, t->comm, (unsigned long long)t->stack_base,
         (unsigned long long)(t->stack_base + t->stack_size),
@@ -527,7 +527,7 @@ void thread_stack_release(uint64_t stack_base, size_t stack_size,
   /* Check stack overflow canary zone at the bottom of the stack */
   if (!kstack_verify_canary(stack)) {
     struct cpu_info *cpu = cpu_get_current();
-    klogf("[KSTACK] WARNING: Kernel stack canary corrupted: stack=%p tid=%u "
+    kprintf("[KSTACK] WARNING: Kernel stack canary corrupted: stack=%p tid=%u "
           "tgid=%u comm='%s' reaped_on_cpu=%u\n",
           stack, owner ? owner->tid : 0, owner ? owner->tgid : 0,
           owner ? owner->comm : "?", cpu ? cpu->cpu_id : UINT32_MAX);
@@ -881,6 +881,8 @@ bool sched_get_thread_snapshot(uint32_t tid,
   snapshot->tgid = t->tgid;
   snapshot->parent_tid = t->parent ? t->parent->tid : 0;
   snapshot->pgid = t->pgid;
+  snapshot->sid = t->sid;
+  snapshot->job_stop_signal = t->job_stop_signal;
   snapshot->state = t->state;
   snapshot->runtime_total = t->runtime_total;
   snapshot->runtime_user_ms =
@@ -888,6 +890,11 @@ bool sched_get_thread_snapshot(uint32_t tid,
   snapshot->runtime_system_ms =
       __atomic_load_n(&t->runtime_system_ms, __ATOMIC_RELAXED);
   snapshot->start_time_ms = t->start_time_ms;
+  for (int i = 0; i < THREAD_POLL_HIST; i++)
+    snapshot->poll_hist[i] = t->poll_hist[i];
+  snapshot->poll_hist_next = __atomic_load_n(&t->poll_hist_next, __ATOMIC_RELAXED);
+  snapshot->on_cpu = __atomic_load_n(&t->on_cpu, __ATOMIC_RELAXED);
+  snapshot->in_syscall = __atomic_load_n(&t->in_syscall, __ATOMIC_RELAXED);
   if (t->mm) {
     snapshot->nr_faults = __atomic_load_n(&t->mm->nr_faults, __ATOMIC_RELAXED);
     snapshot->maj_flt = __atomic_load_n(&t->mm->maj_flt, __ATOMIC_RELAXED);

@@ -86,6 +86,10 @@ bool vmm_map_range(uint64_t *pml4, uint64_t virtual_addr,
 bool vmm_map_huge_page(uint64_t *pml4, uint64_t virtual_addr,
                        uint64_t physical_addr, uint64_t flags);
 
+// Pre-allocates empty PDPT tables in `pml4` for a range of PML4 slots.
+bool vmm_prepopulate_pml4(uint64_t *pml4, uint64_t start_va, size_t count,
+                          uint64_t stride, uint64_t flags);
+
 // Unmap a virtual page
 void vmm_unmap_page(uint64_t *pml4, uint64_t virtual_addr);
 /* Batch unmap primitives for teardown_range(): the caller must hold mm->lock

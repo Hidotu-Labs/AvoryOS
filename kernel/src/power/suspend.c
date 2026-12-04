@@ -1,17 +1,17 @@
 #include "suspend.h"
 
 #include "../acpi/acpi.h"
-#include "../apic/ioapic.h"
+#include <ascension/apic/ioapic.h>
 #include "../apic/lapic.h"
 #include "../apic/lapic_timer.h"
 #include "../cpu/features.h"
 #include "../cpu/fpu.h"
-#include "../cpu/gdt.h"
-#include "../cpu/idt.h"
+#include <ascension/arch/x86_64/gdt.h>
+#include <ascension/arch/x86_64/idt.h>
 #include "../cpu/irq.h"
 #include "../cpu/isr.h"
 #include "../cpu/msr.h"
-#include "../cpu/pic.h"
+#include <ascension/cpu/pic.h> 
 #include "../drivers/manager/device.h"
 #include "../drivers/pci/pci.h"
 #include "../drivers/serial.h"
@@ -36,7 +36,7 @@ int power_s3_prepare(uint64_t resume_rsp, uint64_t resume_rip) {
     return -16;
 
   if (!acpi_s3_supported()) {
-    klog_puts("[S3] Refusing suspend: ACPI S3 wake or PM1 control is unavailable.\n");
+    kprintf("%s", ("[S3] Refusing suspend: ACPI S3 wake or PM1 control is unavailable.\n"));
     return -95;
   }
 
@@ -44,7 +44,7 @@ int power_s3_prepare(uint64_t resume_rsp, uint64_t resume_rip) {
   sys_sync_all_open_files();
 
   if (!cpu_quiesce_aps(POWER_S3_AP_TIMEOUT_MS)) {
-    klog_puts("[S3] Refusing suspend: an application processor is busy.\n");
+    kprintf("%s", ("[S3] Refusing suspend: an application processor is busy.\n"));
     return -16;
   }
 
@@ -65,7 +65,7 @@ int power_s3_prepare(uint64_t resume_rsp, uint64_t resume_rip) {
   pci_save_platform_s3_state();
 
   if (!cpu_prepare_s3_wake(resume_rsp, resume_rip)) {
-    klog_puts("[S3] Refusing suspend: low-memory wake vector setup failed.\n");
+    kprintf("%s", ("[S3] Refusing suspend: low-memory wake vector setup failed.\n"));
     (void)dm_resume_devices();
     sched_power_thaw_current();
     cpu_release_aps();

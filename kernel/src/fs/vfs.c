@@ -6,6 +6,7 @@
 #include "drivers/storage/block.h"
 #include "dirindex.h"
 #include "inotify.h"
+#include "fuse.h"
 #include "../apic/lapic_timer.h"
 #include "../drivers/timer/rtc.h"
 #include "../console/klog.h"
@@ -157,6 +158,19 @@ static vfs_node_t *vfs_follow_mount(vfs_node_t *node) {
 }
 
 static uint64_t vfs_next_mount_id = 18;
+static uint64_t vfs_mount_generation = 1;
+
+extern void procfs_notify_mountinfo(void) __attribute__((weak));
+
+uint64_t vfs_get_mount_generation(void) {
+  return __atomic_load_n(&vfs_mount_generation, __ATOMIC_ACQUIRE);
+}
+
+void vfs_mount_changed(void) {
+  __atomic_fetch_add(&vfs_mount_generation, 1, __ATOMIC_RELEASE);
+  if (procfs_notify_mountinfo)
+    procfs_notify_mountinfo();
+}
 
 /* Bounded 4-way dentry cache. Positive entries own a child reference;
  * positive and negative entries both own a parent reference. */
@@ -1252,6 +1266,24 @@ uint32_t vfs_read(vfs_node_t *node, uint64_t offset, uint32_t size,
   return 0;
 }
 
+/* O_NONBLOCK lives in node->flags, where drivers test it. A mount-namespace
+ * view forwards read/write to its backing node, so the flag must be set
+ * there as well: a sandboxed systemd-logind opens /dev/input/event* with
+ * O_NONBLOCK through such a view, and the evdev instance behind it blocked
+ * libinput's drain read in the compositor it handed the fd to. */
+void vfs_node_set_nonblock(vfs_node_t *node, bool nonblock) {
+  if (!node)
+    return;
+  for (vfs_node_t *n = node; n; n = n->view_backing) {
+    if (nonblock)
+      __atomic_or_fetch(&n->flags, FS_NONBLOCK, __ATOMIC_RELAXED);
+    else
+      __atomic_and_fetch(&n->flags, ~(uint32_t)FS_NONBLOCK, __ATOMIC_RELAXED);
+    if (n->view_backing == n)
+      break;
+  }
+}
+
 uint32_t vfs_write(vfs_node_t *node, uint64_t offset, uint32_t size,
                    uint8_t *buffer) {
   if (!node)
@@ -1343,12 +1375,14 @@ static void vfs_node_reclaim_done(vfs_node_t *node, bool released) {
 }
 
 /* Ordinary VFS nodes keep their actual parent vnode instead of reconstructing
- * ancestry from a pathname that can disappear while an open directory is
+ * ancestry from a pathname that can disappear while a directory or file is
  * still in use. The lock lets rename, lookup, and final reclamation transfer
  * the owned reference without racing a concurrent openat(".."). */
 void vfs_node_set_parent(vfs_node_t *node, vfs_node_t *parent) {
-  if (!node || !parent || node == parent ||
-      (node->flags & FS_TYPE_MASK) != FS_DIRECTORY)
+  if (!node || !parent || node == parent)
+    return;
+  uint32_t type = node->flags & FS_TYPE_MASK;
+  if (type != FS_DIRECTORY && type != FS_FILE)
     return;
 
   vfs_node_ref(parent);
@@ -1365,7 +1399,7 @@ void vfs_node_set_parent(vfs_node_t *node, vfs_node_t *parent) {
     vfs_close(old_parent);
 }
 
-static vfs_node_t *vfs_node_parent_ref(vfs_node_t *node) {
+vfs_node_t *vfs_node_parent_ref(vfs_node_t *node) {
   if (!node)
     return NULL;
   spinlock_acquire(&node->parent_lock);
@@ -1627,14 +1661,14 @@ int vfs_mkdir(vfs_node_t *node, char *name, uint16_t permission) {
         vfs_close(existing);
         return -17; // EEXIST
       }
-      klogf("[VFS] mkdir '%s' in '%s' failed in the backend: %d\n", name,
+      kprintf("[VFS] mkdir '%s' in '%s' failed in the backend: %d\n", name,
             node->name, result);
     }
     return result;
   }
   /* No mkdir operation on this directory: Linux reports EPERM, but a bare -1
    * left callers (udev creating /dev/dri/by-path) guessing why. */
-  klogf("[VFS] mkdir '%s' refused: directory '%s' has no mkdir op (type=%u)\n",
+  kprintf("[VFS] mkdir '%s' refused: directory '%s' has no mkdir op (type=%u)\n",
         name, node->name, (unsigned)(node->flags & FS_TYPE_MASK));
   return -1;
 }
@@ -1817,6 +1851,8 @@ int vfs_rename_cross(vfs_node_t *old_parent, char *old_name,
    * EXDEV for anything else, so other backends keep their old behaviour. */
   if (old_parent->rename && old_parent->rename == new_parent->rename) {
     extern int tmpfs_rename_cross(vfs_node_t *, char *, vfs_node_t *, char *);
+    /* FUSE shares this bookkeeping; its backend re-checks one connection. */
+    bool fuse = fuse_is_inode(old_parent) && fuse_is_inode(new_parent);
     vfs_node_t *source = vfs_finddir(old_parent, old_name);
     vfs_node_t *replaced = vfs_finddir(new_parent, new_name);
     /* Pin event targets before invalidating. In particular, looking up an
@@ -1826,7 +1862,8 @@ int vfs_rename_cross(vfs_node_t *old_parent, char *old_name,
     vfs_dentry_invalidate(new_parent, new_name);
     vfs_readdir_generation_advance(old_parent);
     vfs_readdir_generation_advance(new_parent);
-    int rc = tmpfs_rename_cross(old_parent, old_name, new_parent, new_name);
+    int rc = fuse ? fuse_rename_cross(old_parent, old_name, new_parent, new_name)
+                  : tmpfs_rename_cross(old_parent, old_name, new_parent, new_name);
     if (!rc) {
       vfs_dir_changed(old_parent);
       vfs_dir_changed(new_parent);
@@ -2457,6 +2494,7 @@ int vfs_mount_ex(vfs_node_t *mountpoint, vfs_node_t *target,
   vfs_mount_mask_recompute();
   spinlock_release(&vfs_mount_lock);
   vfs_dentry_invalidate(NULL, NULL);
+  vfs_mount_changed();
   return 0;
 }
 
@@ -2509,6 +2547,7 @@ int vfs_initial_unmount(vfs_node_t *root, unsigned flags) {
     vfs_close(m->mountpoint);
   vfs_close(root);
   kfree(m);
+  vfs_mount_changed();
   return 0;
 }
 
@@ -2669,10 +2708,11 @@ int vfs_inplace_unmount(vfs_node_t *point, unsigned flags) {
 
   vfs_dentry_invalidate(NULL, NULL);
   vfs_close(root);  /* the reference the mount entry held */
-  klogf("[VFS] unmounted %s (mount %llu)\n", m->path, (unsigned long long)m->mount_id);
+  kprintf("[VFS] unmounted %s (mount %llu)\n", m->path, (unsigned long long)m->mount_id);
   block_put(m->dev);
   kfree(m->saved);
   kfree(m);
+  vfs_mount_changed();
   return 0;
 }
 
@@ -2835,9 +2875,9 @@ static uint32_t vfs_selftest_failures;
 static void vfs_selftest_expect(bool ok, const char *what) {
   if (!ok)
     vfs_selftest_failures++;
-  klog_puts(ok ? "[VFS-SELFTEST] ok   " : "[VFS-SELFTEST] FAIL ");
-  klog_puts(what);
-  klog_putchar('\n');
+  kprintf("%s", (ok ? "[VFS-SELFTEST] ok   " : "[VFS-SELFTEST] FAIL "));
+  kprintf("%s", (what));
+  kprintf("%c", ('\n'));
 }
 
 static vfs_node_t *vfs_probe_node_create(const char *name) {
@@ -3299,26 +3339,26 @@ void vfs_selftest_maybe_run(void) {
     return;
 
   vfs_selftest_failures = 0;
-  klog_puts("[VFS-SELFTEST] path cache invalidation + page cache refs\n");
+  kprintf("%s", ("[VFS-SELFTEST] path cache invalidation + page cache refs\n"));
   bool path_ok = vfs_path_cache_selftest();
   bool page_ok = vfs_cache_ref_selftest();
   bool page_lockless_ok = vfs_cache_lockless_selftest();
   bool dir_ok = vfs_dirindex_selftest();
   bool lockless_ok = vfs_lockless_selftest();
   bool prefix_ok = vfs_prefix_resume_selftest();
-  klog_puts("[VFS-SELFTEST] path cache: ");
-  klog_puts(path_ok ? "PASS" : "FAIL");
-  klog_puts(", page cache refs: ");
-  klog_puts(page_ok ? "PASS" : "FAIL");
-  klog_puts(", page lockless: ");
-  klog_puts(page_lockless_ok ? "PASS" : "FAIL");
-  klog_puts(", dirindex: ");
-  klog_puts(dir_ok ? "PASS" : "FAIL");
-  klog_puts(", lockless lookups: ");
-  klog_puts(lockless_ok ? "PASS" : "FAIL");
-  klog_puts(", prefix resume: ");
-  klog_puts(prefix_ok ? "PASS" : "FAIL");
-  klog_putchar('\n');
+  kprintf("%s", ("[VFS-SELFTEST] path cache: "));
+  kprintf("%s", (path_ok ? "PASS" : "FAIL"));
+  kprintf("%s", (", page cache refs: "));
+  kprintf("%s", (page_ok ? "PASS" : "FAIL"));
+  kprintf("%s", (", page lockless: "));
+  kprintf("%s", (page_lockless_ok ? "PASS" : "FAIL"));
+  kprintf("%s", (", dirindex: "));
+  kprintf("%s", (dir_ok ? "PASS" : "FAIL"));
+  kprintf("%s", (", lockless lookups: "));
+  kprintf("%s", (lockless_ok ? "PASS" : "FAIL"));
+  kprintf("%s", (", prefix resume: "));
+  kprintf("%s", (prefix_ok ? "PASS" : "FAIL"));
+  kprintf("%c", ('\n'));
 }
 
 /* ── `vfs_selftest` for /proc resolutions ───────────────────────────────────
@@ -3377,26 +3417,26 @@ void vfs_procfs_selftest(void) {
       vfs_close(cached);
   }
 
-  klog_puts("[VFS-SELFTEST] procfs paths: ");
-  klog_puts(vfs_selftest_failures == 0 ? "PASS" : "FAIL");
-  klog_putchar('\n');
+  kprintf("%s", ("[VFS-SELFTEST] procfs paths: "));
+  kprintf("%s", (vfs_selftest_failures == 0 ? "PASS" : "FAIL"));
+  kprintf("%c", ('\n'));
 }
 
 static void vfs_bench_report(const char *name, uint64_t ops, uint64_t cycles) {
   uint64_t ns = tsc_cycles_to_ns(cycles);
-  klog_puts("[VFS-BENCH] ");
-  klog_puts(name);
-  klog_puts(": ");
-  klog_uint64(ops);
-  klog_puts(" ops, ");
-  klog_uint64(ops ? cycles / ops : 0);
-  klog_puts(" cycles/op");
+  kprintf("%s", ("[VFS-BENCH] "));
+  kprintf("%s", (name));
+  kprintf("%s", (": "));
+  kprintf("%llu", (unsigned long long)(ops));
+  kprintf("%s", (" ops, "));
+  kprintf("%llu", (unsigned long long)(ops ? cycles / ops : 0));
+  kprintf("%s", (" cycles/op"));
   if (ns) {
-    klog_puts(", ");
-    klog_uint64(ops ? ns / ops : 0);
-    klog_puts(" ns/op");
+    kprintf("%s", (", "));
+    kprintf("%llu", (unsigned long long)(ops ? ns / ops : 0));
+    kprintf("%s", (" ns/op"));
   }
-  klog_putchar('\n');
+  kprintf("%c", ('\n'));
 }
 
 /* Fill the path cache with VFS_BENCH_PATHS synthetic entries backed by a pool
@@ -3483,7 +3523,7 @@ static void vfs_path_cache_bench(void) {
     vfs_bench_report("cached dcache-hit saved   ", hit_iters,
                      locked_cycles - lockless_cycles);
   if (!hits)
-    klog_puts("[VFS-BENCH] path-cache A/B found no entries\n");
+    kprintf("%s", ("[VFS-BENCH] path-cache A/B found no entries\n"));
 
   vfs_path_cache_invalidate();
   for (uint32_t i = 0; i < created; i++)
@@ -3582,7 +3622,7 @@ static void vfs_cold_leaf_bench(void) {
   if (warm)
     vfs_close(warm);
   if (warm != leaf) {
-    klog_puts("[VFS-BENCH] cold-leaf fixture failed to resolve\n");
+    kprintf("%s", ("[VFS-BENCH] cold-leaf fixture failed to resolve\n"));
     vfs_mock_release(base);
     return;
   }
@@ -3613,8 +3653,8 @@ static void vfs_cold_leaf_bench(void) {
   vfs_resolve_force_restart = false;
 
   if (hits != (uint64_t)VFS_COLD_LEAF_ITERS * 2)
-    klog_puts("[VFS-BENCH] cold-leaf: resolutions failed, numbers not "
-              "comparable\n");
+    kprintf("%s", ("[VFS-BENCH] cold-leaf: resolutions failed, numbers not "
+              "comparable\n"));
 
   vfs_bench_report("cold-leaf resume-prefix", VFS_COLD_LEAF_ITERS,
                    resume_cycles);
@@ -3696,20 +3736,20 @@ static uint64_t vfs_dentry_bench_single(bool force_locked) {
 
 static void vfs_dentry_bench_report(const char *name, uint64_t ops,
                                     uint64_t cycles, uint64_t single_cycles) {
-  klog_puts("[VFS-BENCH] ");
-  klog_puts(name);
-  klog_puts(": ");
-  klog_uint64(ops);
-  klog_puts(" ops, ");
+  kprintf("%s", ("[VFS-BENCH] "));
+  kprintf("%s", (name));
+  kprintf("%s", (": "));
+  kprintf("%llu", (unsigned long long)(ops));
+  kprintf("%s", (" ops, "));
   uint64_t per_op = ops ? cycles / ops : 0;
-  klog_uint64(per_op);
-  klog_puts(" cycles/op");
+  kprintf("%llu", (unsigned long long)(per_op));
+  kprintf("%s", (" cycles/op"));
   if (single_cycles && per_op) {
-    klog_puts(", ");
-    klog_uint64(per_op * 100 / single_cycles);
-    klog_puts("% of 1cpu");
+    kprintf("%s", (", "));
+    kprintf("%llu", (unsigned long long)(per_op * 100 / single_cycles));
+    kprintf("%s", ("% of 1cpu"));
   }
-  klog_putchar('\n');
+  kprintf("%c", ('\n'));
 }
 
 /* Start the workers and return how many came up. */
@@ -3801,15 +3841,15 @@ static void vfs_dentry_bench_stress_phase(void) {
 
   uint64_t hits = __atomic_load_n(&vfs_dentry_bench_hits, __ATOMIC_RELAXED);
   uint64_t bad = __atomic_load_n(&vfs_dentry_bench_bad, __ATOMIC_RELAXED);
-  klog_puts("[VFS-BENCH] 4cpu stress+churn: ");
-  klog_uint64(mutations);
-  klog_puts(" mutations, ");
-  klog_uint64(hits);
-  klog_puts(" hits, ");
-  klog_uint64(bad);
-  klog_puts(" dead, ");
-  klog_uint64(cycles);
-  klog_puts(" cycles\n");
+  kprintf("%s", ("[VFS-BENCH] 4cpu stress+churn: "));
+  kprintf("%llu", (unsigned long long)(mutations));
+  kprintf("%s", (" mutations, "));
+  kprintf("%llu", (unsigned long long)(hits));
+  kprintf("%s", (" hits, "));
+  kprintf("%llu", (unsigned long long)(bad));
+  kprintf("%s", (" dead, "));
+  kprintf("%llu", (unsigned long long)(cycles));
+  kprintf("%s", (" cycles\n"));
 }
 
 static void vfs_dentry_lockless_bench(void) {
@@ -3842,12 +3882,12 @@ static void vfs_dentry_lockless_bench(void) {
                      locked - lockless);
 
   if (cpu_get_count() >= 2) {
-    klog_puts("[VFS-BENCH] multi-cpu dentry lookup, same bucket\n");
+    kprintf("%s", ("[VFS-BENCH] multi-cpu dentry lookup, same bucket\n"));
     vfs_dentry_bench_run_phase("4cpu dentry locked  ", true, locked);
     vfs_dentry_bench_run_phase("4cpu dentry lockless", false, lockless);
     vfs_dentry_bench_stress_phase();
   } else {
-    klog_puts("[VFS-BENCH] multi-cpu dentry lookup skipped: single CPU\n");
+    kprintf("%s", ("[VFS-BENCH] multi-cpu dentry lookup skipped: single CPU\n"));
   }
 
   vfs_dentry_invalidate(vfs_dentry_bench_parent, vfs_dentry_bench_name);
@@ -3859,17 +3899,17 @@ void vfs_bench_maybe_run(void) {
   if (!kernel_boot_cmdline || !strstr(kernel_boot_cmdline, "vfs_bench"))
     return;
 
-  klog_puts("[VFS-BENCH] path cache + page cache operations (");
-  klog_uint64(VFS_BENCH_PATHS);
-  klog_puts(" cached paths)\n");
+  kprintf("%s", ("[VFS-BENCH] path cache + page cache operations ("));
+  kprintf("%llu", (unsigned long long)(VFS_BENCH_PATHS));
+  kprintf("%s", (" cached paths)\n"));
   vfs_path_cache_bench();
   vfs_dentry_lockless_bench();
   vfs_cold_leaf_bench();
   if (!vfs_path_unlink_bench())
-    klog_puts("[VFS-BENCH] create+unlink pair skipped: no writable /tmp\n");
+    kprintf("%s", ("[VFS-BENCH] create+unlink pair skipped: no writable /tmp\n"));
   vfs_cache_bench();
   /* Last: the dirindex A/B creates and removes its own files under /tmp, so
    * it runs after the caches above have taken their measurements. */
   vfs_dirindex_bench();
-  klog_puts("[VFS-BENCH] done\n");
+  kprintf("%s", ("[VFS-BENCH] done\n"));
 }

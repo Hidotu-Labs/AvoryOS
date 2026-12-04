@@ -27,7 +27,7 @@
 #include "usb_mouse.h"
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/dma_alloc.h"
 #include "../../mm/heap.h"
@@ -516,43 +516,43 @@ static const char *hid_field_name(uint8_t kind) {
 }
 
 static void hid_log_layout(const struct hid_mouse_layout *l) {
-  klog_puts("[USB-MOUSE] Layout: ");
-  klog_puts(l->has_report_id ? "report-id, " : "no report-id, ");
-  klog_uint64(l->report_count);
-  klog_puts(" report(s), ");
-  klog_uint64(l->button_count);
-  klog_puts(" button(s)\n");
+  kprintf("%s", ("[USB-MOUSE] Layout: "));
+  kprintf("%s", (l->has_report_id ? "report-id, " : "no report-id, "));
+  kprintf("%llu", (unsigned long long)(l->report_count));
+  kprintf("%s", (" report(s), "));
+  kprintf("%llu", (unsigned long long)(l->button_count));
+  kprintf("%s", (" button(s)\n"));
   if (l->dropped_fields) {
-    klog_puts("[USB-MOUSE] WARNING: dropped ");
-    klog_uint64(l->dropped_fields);
-    klog_puts(" mouse field(s): raise HID_MAX_FIELDS\n");
+    kprintf("%s", ("[USB-MOUSE] WARNING: dropped "));
+    kprintf("%llu", (unsigned long long)(l->dropped_fields));
+    kprintf("%s", (" mouse field(s): raise HID_MAX_FIELDS\n"));
   }
 
   for (uint8_t r = 0; r < HID_MAX_REPORTS; r++) {
     const struct hid_mouse_report *rep = &l->reports[r];
     if (!rep->used)
       continue;
-    klog_puts("[USB-MOUSE]   report id=");
-    klog_uint64(rep->id);
-    klog_puts(" size=");
-    klog_uint64((rep->total_bits + 7) / 8);
-    klog_puts(" bytes, fields:");
+    kprintf("%s", ("[USB-MOUSE]   report id="));
+    kprintf("%llu", (unsigned long long)(rep->id));
+    kprintf("%s", (" size="));
+    kprintf("%llu", (unsigned long long)((rep->total_bits + 7) / 8));
+    kprintf("%s", (" bytes, fields:"));
     for (uint8_t f = 0; f < rep->field_count; f++) {
       const struct hid_mouse_field *field = &rep->fields[f];
-      klog_puts(" ");
-      klog_puts(hid_field_name(field->kind));
+      kprintf("%s", (" "));
+      kprintf("%s", (hid_field_name(field->kind)));
       if (field->kind == HID_FIELD_BUTTON) {
-        klog_puts("#");
-        klog_uint64(field->button_index + 1);
+        kprintf("%s", ("#"));
+        kprintf("%llu", (unsigned long long)(field->button_index + 1));
       }
-      klog_puts("@");
-      klog_uint64(field->bit_offset);
-      klog_puts("+");
-      klog_uint64(field->bit_size);
+      kprintf("%s", ("@"));
+      kprintf("%llu", (unsigned long long)(field->bit_offset));
+      kprintf("%s", ("+"));
+      kprintf("%llu", (unsigned long long)(field->bit_size));
       if (field->is_signed)
-        klog_puts("s");
+        kprintf("%s", ("s"));
     }
-    klog_puts("\n");
+    kprintf("%s", ("\n"));
   }
 }
 
@@ -663,6 +663,14 @@ static struct thread *usb_mouse_worker_thread;
 /* HCD IRQ/watchdog polling and the process-context fallback worker share this
  * try-gate so they cannot consume the same completion or race the same pipe. */
 static volatile uint8_t usb_mouse_polling;
+/* Set by every poll request.  A caller that loses the try-gate leaves this
+ * set, and the gate holder re-runs the poll before leaving.  Without it a
+ * completion that arrived while another CPU held the gate (xHCI watchdog,
+ * fallback worker) was never decoded: EHCI/OHCI/UHCI only poll from their
+ * IRQ, the pipe is not resubmitted, so no further IRQ ever comes.  The mouse
+ * froze with whatever button state it last reported, typically mid-drag
+ * with the left button held, leaving xfwm4 stuck in its move grab. */
+static volatile bool usb_mouse_repoll;
 
 static void usb_mouse_wake_worker(void) {
   struct thread *worker =
@@ -766,14 +774,14 @@ static bool usb_mouse_parse_report(struct usb_mouse_state *ms,
       ms->layout = ms->report_layout;
       ms->using_boot = false;
       ms->boot_layout = false;
-      klog_puts("[USB-MOUSE] Switching to report layout\n");
+      kprintf("%s", ("[USB-MOUSE] Switching to report layout\n"));
     }
   } else if (ms->boot_capable && len <= 4 &&
              !hid_report_matches(&ms->layout, buf, len)) {
     hid_build_boot_layout(&ms->layout, ms->max_packet);
     ms->using_boot = true;
     ms->boot_layout = true;
-    klog_puts("[USB-MOUSE] Short reports: using boot layout\n");
+    kprintf("%s", ("[USB-MOUSE] Short reports: using boot layout\n"));
   }
 
   const struct hid_mouse_layout *layout = &ms->layout;
@@ -806,7 +814,7 @@ static bool usb_mouse_parse_report(struct usb_mouse_state *ms,
     ms->unknown_reports++;
     ms->parse_failures++;
     if (ms->unknown_reports <= 16) {
-      klogf("[USB-MOUSE] Unrecognized report len=%u id=%u expected_id=%u "
+      kprintf("[USB-MOUSE] Unrecognized report len=%u id=%u expected_id=%u "
             "expected_bits=%u has_report_id=%u\n",
             len, report_id,
             rep ? rep->id : usb_mouse_layout_report_id(layout),
@@ -935,11 +943,11 @@ static void usb_mouse_setup_interrupt_xfer(struct usb_mouse_state *mouse) {
     hc->frame_list[i] = mouse->int_qh_phys | TD_LINK_QH;
   }
 
-  klog_puts("[USB-MOUSE] Interrupt transfer scheduled (interval=");
-  klog_uint64(sched_interval);
-  klog_puts("ms, endpoint=");
-  klog_uint64(mouse->ep_number);
-  klog_puts(")\n");
+  kprintf("%s", ("[USB-MOUSE] Interrupt transfer scheduled (interval="));
+  kprintf("%llu", (unsigned long long)(sched_interval));
+  kprintf("%s", ("ms, endpoint="));
+  kprintf("%llu", (unsigned long long)(mouse->ep_number));
+  kprintf("%s", (")\n"));
 }
 
 static void usb_mouse_resubmit_td(struct usb_mouse_state *mouse) {
@@ -1013,7 +1021,7 @@ static int usb_mouse_get_protocol(struct usb_device *dev, uint8_t iface,
   int result = usb_control_transfer(dev, &req, buf, 1);
   if (value)
     *value = buf[0];
-  klogf("[USB-MOUSE] GET_PROTOCOL iface=%u -> res=%d value=%u\n", iface,
+  kprintf("[USB-MOUSE] GET_PROTOCOL iface=%u -> res=%d value=%u\n", iface,
         result, buf[0]);
   return result;
 }
@@ -1052,8 +1060,8 @@ bool usb_mouse_probe(struct usb_device *dev) {
 static bool usb_mouse_probe_with(struct usb_device *dev,
                                  struct mouse_candidate *candidates) {
 
-  klogf("[USB-MOUSE] driver build %s %s\n", __DATE__, __TIME__);
-  klogf("[USB-MOUSE] probe begin addr=%u port=%u speed=%s hcd=%s vid=0x%04X "
+  kprintf("[USB-MOUSE] driver build %s %s\n", __DATE__, __TIME__);
+  kprintf("[USB-MOUSE] probe begin addr=%u port=%u speed=%s hcd=%s vid=0x%04X "
         "pid=0x%04X class=0x%02X\n",
         dev->address, dev->port + 1, usb_speed_name(dev->speed),
         dev->hcd->name ? dev->hcd->name : "?", dev->desc.vendor_id,
@@ -1069,7 +1077,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
     state_index = mouse_count++;
   if (state_index < 0)
     return false;
-  klogf("[USB-MOUSE] using state slot %d (mouse_count=%d)\n", state_index,
+  kprintf("[USB-MOUSE] using state slot %d (mouse_count=%d)\n", state_index,
         mouse_count);
 
   // Only cast to uhci_controller if this device is actually on a UHCI HCD.
@@ -1092,7 +1100,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   req.length = 9;
 
   if (usb_control_transfer(dev, &req, config_buf, 9) < 0) {
-    klog_puts("[USB-MOUSE] Failed to get config descriptor header\n");
+    kprintf("%s", ("[USB-MOUSE] Failed to get config descriptor header\n"));
     return false;
   }
 
@@ -1101,14 +1109,14 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   uint16_t total_len = cfg->total_length;
   if (total_len > sizeof(config_buf))
     total_len = sizeof(config_buf);
-  klogf("[USB-MOUSE] config total_len=%u num_interfaces=%u config_value=%u "
+  kprintf("[USB-MOUSE] config total_len=%u num_interfaces=%u config_value=%u "
         "attributes=0x%02X max_power=%u\n",
         cfg->total_length, cfg->num_interfaces, cfg->config_value,
         cfg->attributes, cfg->max_power);
 
   req.length = total_len;
   if (usb_control_transfer(dev, &req, config_buf, total_len) < 0) {
-    klog_puts("[USB-MOUSE] Failed to get full config descriptor\n");
+    kprintf("%s", ("[USB-MOUSE] Failed to get full config descriptor\n"));
     return false;
   }
 
@@ -1133,13 +1141,13 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
           (struct usb_interface_descriptor_m *)&config_buf[offset];
       current = NULL;
 
-      klog_puts("[USB-MOUSE] Interface: class=");
-      klog_hex32(iface->interface_class);
-      klog_puts(" subclass=");
-      klog_hex32(iface->interface_subclass);
-      klog_puts(" protocol=");
-      klog_hex32(iface->interface_protocol);
-      klog_puts("\n");
+      kprintf("%s", ("[USB-MOUSE] Interface: class="));
+      kprintf("0x%08X", (unsigned)(iface->interface_class));
+      kprintf("%s", (" subclass="));
+      kprintf("0x%08X", (unsigned)(iface->interface_subclass));
+      kprintf("%s", (" protocol="));
+      kprintf("0x%08X", (unsigned)(iface->interface_protocol));
+      kprintf("%s", ("\n"));
 
       if (iface->interface_class == USB_CLASS_HID &&
           iface->interface_protocol != USB_PROTOCOL_KEYBOARD &&
@@ -1168,13 +1176,13 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
         current->max_packet = ep->max_packet_size;
         current->interval = ep->interval;
 
-        klog_puts("[USB-MOUSE] Interrupt IN endpoint: addr=");
-        klog_hex32(current->ep_addr);
-        klog_puts(" maxpkt=");
-        klog_uint64(current->max_packet);
-        klog_puts(" interval=");
-        klog_uint64(current->interval);
-        klog_puts("\n");
+        kprintf("%s", ("[USB-MOUSE] Interrupt IN endpoint: addr="));
+        kprintf("0x%08X", (unsigned)(current->ep_addr));
+        kprintf("%s", (" maxpkt="));
+        kprintf("%llu", (unsigned long long)(current->max_packet));
+        kprintf("%s", (" interval="));
+        kprintf("%llu", (unsigned long long)(current->interval));
+        kprintf("%s", ("\n"));
       } else {
       }
     }
@@ -1197,7 +1205,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   candidate_count = usable;
   if (!candidate_count) {
     mouse_last_probe_failure = "no HID mouse interface with interrupt IN";
-    klog_puts("[USB-MOUSE] No HID mouse interface found\n");
+    kprintf("%s", ("[USB-MOUSE] No HID mouse interface found\n"));
     return false;
   }
 
@@ -1211,7 +1219,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
 
     if (usb_control_transfer(dev, &req, NULL, 0) < 0) {
       mouse_last_probe_failure = "SET_CONFIGURATION failed";
-      klog_puts("[USB-MOUSE] SET_CONFIGURATION failed\n");
+      kprintf("%s", ("[USB-MOUSE] SET_CONFIGURATION failed\n"));
       return false;
     }
     dev->configuration_value = cfg->config_value;
@@ -1220,8 +1228,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   }
 
   // Small settle delay
-  for (int i = 0; i < 5000; i++)
-    io_wait();
+  lapic_timer_sleep(1);
 
   // 4. Fetch and parse each candidate's report descriptor.  Retry once: a
   //    device that just changed configuration can NAK/STALL the first
@@ -1237,18 +1244,17 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
       res = usb_hid_get_report_descriptor(dev, cand->iface_num, desc,
                                           sizeof(desc));
       if (res < 0)
-        for (int j = 0; j < 2000; j++)
-          io_wait();
+        lapic_timer_sleep(1);
     }
     if (res < 0) {
-      klog_puts("[USB-MOUSE] Report descriptor fetch failed for iface ");
-      klog_uint64(cand->iface_num);
-      klog_puts("\n");
+      kprintf("%s", ("[USB-MOUSE] Report descriptor fetch failed for iface "));
+      kprintf("%llu", (unsigned long long)(cand->iface_num));
+      kprintf("%s", ("\n"));
       continue;
     }
     cand->layout_ok = hid_parse_mouse_layout(desc, sizeof(desc), &cand->layout);
     if (!cand->layout_ok)
-      klog_puts("[USB-MOUSE] No mouse collection in report descriptor\n");
+      kprintf("%s", ("[USB-MOUSE] No mouse collection in report descriptor\n"));
   }
 
   // 5. Pick a candidate: a decodable layout wins; otherwise a boot-capable
@@ -1271,18 +1277,18 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   }
   if (best < 0) {
     mouse_last_probe_failure = "no decodable report layout";
-    klog_puts("[USB-MOUSE] No decodable report layout\n");
+    kprintf("%s", ("[USB-MOUSE] No decodable report layout\n"));
     return false;
   }
   struct mouse_candidate *chosen = &candidates[best];
 
-  klog_puts("[USB-MOUSE] HID mouse detected (iface=");
-  klog_uint64(chosen->iface_num);
-  klog_puts(", protocol=");
-  klog_uint64(chosen->protocol);
-  klog_puts(", layout=");
-  klog_puts(chosen->layout_ok ? "report" : "boot-fallback");
-  klog_puts(")\n");
+  kprintf("%s", ("[USB-MOUSE] HID mouse detected (iface="));
+  kprintf("%llu", (unsigned long long)(chosen->iface_num));
+  kprintf("%s", (", protocol="));
+  kprintf("%llu", (unsigned long long)(chosen->protocol));
+  kprintf("%s", (", layout="));
+  kprintf("%s", (chosen->layout_ok ? "report" : "boot-fallback"));
+  kprintf("%s", (")\n"));
 
   // 6. Do NOT send SET_PROTOCOL.  Linux's usbhid never sends it, and the
   //    Logitech Unifying receiver's mouse interface stops forwarding reports
@@ -1298,12 +1304,12 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   if (!layout.valid && chosen->boot_capable) {
     hid_build_boot_layout(&layout, chosen->max_packet);
     using_boot = true;
-    klog_puts("[USB-MOUSE] Using boot protocol fallback layout\n");
+    kprintf("%s", ("[USB-MOUSE] Using boot protocol fallback layout\n"));
   }
 
   if (!layout.valid) {
     mouse_last_probe_failure = "no usable layout";
-    klog_puts("[USB-MOUSE] No usable report layout\n");
+    kprintf("%s", ("[USB-MOUSE] No usable report layout\n"));
     return false;
   }
 
@@ -1355,7 +1361,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
     alt_req.index = chosen->iface_num;
     alt_req.length = 0;
     if (usb_control_transfer(dev, &alt_req, NULL, 0) < 0)
-      klog_puts("[USB-MOUSE] SET_INTERFACE failed (non-fatal)\n");
+      kprintf("%s", ("[USB-MOUSE] SET_INTERFACE failed (non-fatal)\n"));
   } else {
   }
 
@@ -1368,7 +1374,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   void *buf = dma_alloc_page_flags(DMA_FLAG_32BIT, &phys);
   if (!buf) {
     mouse_last_probe_failure = "DMA buffer allocation failed";
-    klog_puts("[USB-MOUSE] Failed to allocate DMA buffer\n");
+    kprintf("%s", ("[USB-MOUSE] Failed to allocate DMA buffer\n"));
     return false;
   }
   memset(buf, 0, 4096);
@@ -1420,11 +1426,11 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
     }
   }
 
-  klog_puts("[USB-MOUSE] GET_REPORT(input) ");
+  kprintf("%s", ("[USB-MOUSE] GET_REPORT(input) "));
   if (get_report_result < 0) {
-    klog_puts("failed - device returned no data\n");
+    kprintf("%s", ("failed - device returned no data\n"));
   } else {
-    klog_puts("ok\n");
+    kprintf("%s", ("ok\n"));
   }
 
   // 11. Start the interrupt transfer.  If opening the pipe fails, try one
@@ -1446,7 +1452,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   }
   if (ms->generic_pipe) {
     ms->transport = "generic";
-    klog_puts("[USB-MOUSE] Generic HCD interrupt pipe active\n");
+    kprintf("%s", ("[USB-MOUSE] Generic HCD interrupt pipe active\n"));
   } else if (ms->hc != NULL) {
     ms->transport = "uhci";
     usb_mouse_setup_interrupt_xfer(ms);
@@ -1464,7 +1470,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
           ms->transport = "ehci";
           pipe_found = true;
         } else
-          klog_puts("[USB-MOUSE] Failed to set up EHCI interrupt pipe\n");
+          kprintf("%s", ("[USB-MOUSE] Failed to set up EHCI interrupt pipe\n"));
         break;
       }
     }
@@ -1481,22 +1487,22 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
             ms->transport = "ohci";
             pipe_found = true;
           } else
-            klog_puts("[USB-MOUSE] Failed to set up OHCI interrupt pipe\n");
+            kprintf("%s", ("[USB-MOUSE] Failed to set up OHCI interrupt pipe\n"));
           break;
         }
       }
     }
   }
 
-  klog_puts("[USB-MOUSE] Mouse driver attached (addr=");
-  klog_uint64(dev->address);
-  klog_puts(", ep=");
-  klog_uint64(ms->ep_number);
-  klog_puts(", iface=");
-  klog_uint64(ms->interface_number);
-  klog_puts(", transport=");
-  klog_puts(ms->transport);
-  klog_puts(")\n");
+  kprintf("%s", ("[USB-MOUSE] Mouse driver attached (addr="));
+  kprintf("%llu", (unsigned long long)(dev->address));
+  kprintf("%s", (", ep="));
+  kprintf("%llu", (unsigned long long)(ms->ep_number));
+  kprintf("%s", (", iface="));
+  kprintf("%llu", (unsigned long long)(ms->interface_number));
+  kprintf("%s", (", transport="));
+  kprintf("%s", (ms->transport));
+  kprintf("%s", (")\n"));
 
   mouse_last_probe_failure = "none";
   usb_mouse_wake_worker();
@@ -1514,7 +1520,7 @@ void usb_mouse_disconnect(struct usb_device *dev) {
     ms->active = false;
     ms->dev = NULL;
     ms->control_poll_active = false;
-    klog_puts("[USB-MOUSE] Mouse detached\n");
+    kprintf("%s", ("[USB-MOUSE] Mouse detached\n"));
   }
   bool absolute = false;
   for (int i = 0; i < mouse_count; i++)
@@ -1585,7 +1591,7 @@ static void usb_mouse_control_poll(struct usb_mouse_state *ms) {
   if (result < 0) {
     ms->control_poll_failures++;
     if (ms->control_poll_failures <= 3)
-      klogf("[USB-MOUSE] GET_REPORT fallback failed (%d), failure %u\n",
+      kprintf("[USB-MOUSE] GET_REPORT fallback failed (%d), failure %u\n",
             result, ms->control_poll_failures);
     return;
   }
@@ -1609,10 +1615,34 @@ static void usb_mouse_control_poll(struct usb_mouse_state *ms) {
   usb_mouse_decode(ms, report, len);
 }
 
+/* For the frame-stall watcher: completed interrupt-IN mouse reports. */
+uint64_t usb_mouse_reports_total;
+
+static void usb_mouse_poll_locked(void);
+
+/* Release the poll gate, then take it back and poll again for as long as a
+ * request arrived while it was held. */
+static void usb_mouse_poll_release(void) {
+  for (;;) {
+    __atomic_clear(&usb_mouse_polling, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&usb_mouse_repoll, __ATOMIC_ACQUIRE))
+      return;
+    if (__atomic_test_and_set(&usb_mouse_polling, __ATOMIC_ACQUIRE))
+      return; // The new holder sees the request.
+    usb_mouse_poll_locked();
+  }
+}
+
 void usb_mouse_poll(void) {
+  __atomic_store_n(&usb_mouse_repoll, true, __ATOMIC_RELEASE);
   if (__atomic_test_and_set(&usb_mouse_polling, __ATOMIC_ACQUIRE))
     return;
+  usb_mouse_poll_locked();
+  usb_mouse_poll_release();
+}
 
+static void usb_mouse_poll_locked(void) {
+  __atomic_store_n(&usb_mouse_repoll, false, __ATOMIC_SEQ_CST);
   for (int i = 0; i < mouse_count; i++) {
     struct usb_mouse_state *ms = &mice[i];
     if (!ms->active)
@@ -1627,13 +1657,14 @@ void usb_mouse_poll(void) {
         continue;
       }
       ms->pipe_completions++;
+      __atomic_add_fetch(&usb_mouse_reports_total, 1, __ATOMIC_RELAXED);
       if (!ms->interrupt_proven) {
         ms->interrupt_proven = true;
         if (ms->control_poll_active) {
           ms->control_poll_active = false;
           ms->have_last_control_report = false;
-          klog_puts("[USB-MOUSE] interrupt endpoint recovered; stopping "
-                    "GET_REPORT fallback\n");
+          kprintf("%s", ("[USB-MOUSE] interrupt endpoint recovered; stopping "
+                    "GET_REPORT fallback\n"));
           usb_mouse_wake_worker();
         }
       }
@@ -1687,8 +1718,6 @@ void usb_mouse_poll(void) {
 
     usb_mouse_resubmit_td(ms);
   }
-
-  __atomic_clear(&usb_mouse_polling, __ATOMIC_RELEASE);
 }
 
 static uint64_t usb_mouse_poll_fallbacks(void) {
@@ -1713,8 +1742,8 @@ static uint64_t usb_mouse_poll_fallbacks(void) {
     if (!ms->control_poll_active) {
       ms->control_poll_active = true;
       ms->next_control_poll_ms = now;
-      klog_puts("[USB-MOUSE] interrupt endpoint silent; starting "
-                "process-context GET_REPORT fallback\n");
+      kprintf("%s", ("[USB-MOUSE] interrupt endpoint silent; starting "
+                "process-context GET_REPORT fallback\n"));
     }
     if (now >= ms->next_control_poll_ms) {
       usb_mouse_control_poll(ms);
@@ -1728,7 +1757,7 @@ static uint64_t usb_mouse_poll_fallbacks(void) {
       next_wake_ms = ms->next_control_poll_ms;
   }
 
-  __atomic_clear(&usb_mouse_polling, __ATOMIC_RELEASE);
+  usb_mouse_poll_release();
   now = lapic_timer_get_ms();
   return next_wake_ms > now ? next_wake_ms - now : 1;
 }
@@ -1750,7 +1779,7 @@ void usb_mouse_start_worker(void) {
   struct thread *worker =
       sched_create_kernel_thread(usb_mouse_worker, cpu_get_current(), false);
   if (!worker) {
-    klog_puts("[USB-MOUSE] failed to start process-context fallback worker\n");
+    kprintf("%s", ("[USB-MOUSE] failed to start process-context fallback worker\n"));
     return;
   }
   strcpy(worker->comm, "usb-mouse");
@@ -1758,7 +1787,7 @@ void usb_mouse_start_worker(void) {
   __atomic_store_n(&usb_mouse_worker_thread, worker, __ATOMIC_RELEASE);
   usb_mouse_worker_started = true;
   sched_enqueue_thread(worker, cpu_get_current());
-  klog_puts("[USB-MOUSE] process-context fallback worker started\n");
+  kprintf("%s", ("[USB-MOUSE] process-context fallback worker started\n"));
 }
 
 // Layout self-test
@@ -1773,9 +1802,9 @@ void usb_mouse_start_worker(void) {
 static int usb_mouse_selftest_failures;
 
 static void usb_mouse_selftest_check(const char *name, bool ok) {
-  klog_puts(ok ? "[USB-MOUSE-TEST] PASS " : "[USB-MOUSE-TEST] FAIL ");
-  klog_puts(name);
-  klog_puts("\n");
+  kprintf("%s", (ok ? "[USB-MOUSE-TEST] PASS " : "[USB-MOUSE-TEST] FAIL "));
+  kprintf("%s", (name));
+  kprintf("%s", ("\n"));
   if (!ok)
     usb_mouse_selftest_failures++;
 }
@@ -1833,7 +1862,7 @@ static void usb_mouse_selftest_layout(const char *name, const uint8_t *desc,
 
 void usb_mouse_selftest(void) {
   usb_mouse_selftest_failures = 0;
-  klog_puts("[USB-MOUSE-TEST] Running HID mouse parser self-test\n");
+  kprintf("%s", ("[USB-MOUSE-TEST] Running HID mouse parser self-test\n"));
 
   usb_mouse_selftest_layout("boot layout", hid_test_boot_descriptor,
                             sizeof(hid_test_boot_descriptor), false, 3);
@@ -1939,8 +1968,8 @@ void usb_mouse_selftest(void) {
   ok = !usb_mouse_parse_report(&ms, gaming_report, 3, &delta);
   usb_mouse_selftest_check("truncated report ignored", ok);
 
-  klog_puts(usb_mouse_selftest_failures ? "[USB-MOUSE-TEST] FAILED\n"
-                                        : "[USB-MOUSE-TEST] PASSED\n");
+  kprintf("%s", (usb_mouse_selftest_failures ? "[USB-MOUSE-TEST] FAILED\n"
+                                        : "[USB-MOUSE-TEST] PASSED\n"));
 }
 
 #endif // USB_MOUSE_SELFTEST

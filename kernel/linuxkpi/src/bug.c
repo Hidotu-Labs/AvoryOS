@@ -11,6 +11,6 @@ void __warn_printk(const char *fmt, ...) {
   va_list args;
 
   va_start(args, fmt);
-  vklogf(fmt, args);
+  vkprintf(fmt, args);
   va_end(args);
 }

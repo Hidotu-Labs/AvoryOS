@@ -18,11 +18,11 @@ void linuxkpi_run_initcalls_inline(void) {
   size_t total = (size_t)(__initcall_end - __initcall_start);
 
   if (total == 0) {
-    klog_puts("[KERNEL] LinuxKPI: no initcalls registered\n");
+    kprintf("%s", ("[KERNEL] LinuxKPI: no initcalls registered\n"));
     return;
   }
 
-  klogf("[KERNEL] LinuxKPI: running %llu initcall(s)...\n",
+  kprintf("[KERNEL] LinuxKPI: running %llu initcall(s)...\n",
         (unsigned long long)total);
 
   size_t failed = 0;
@@ -30,23 +30,23 @@ void linuxkpi_run_initcalls_inline(void) {
     linuxkpi_initcall_fn_t fn = __initcall_start[i];
     if (!fn)
       continue;
-    klog_puts("[KERNEL] LinuxKPI: initcall #");
-    klog_uint64(i);
-    klog_puts(" @ ");
-    klog_hex64((uint64_t)(uintptr_t)fn);
-    klog_puts("\n");
+    kprintf("%s", ("[KERNEL] LinuxKPI: initcall #"));
+    kprintf("%llu", (unsigned long long)(i));
+    kprintf("%s", (" @ "));
+    kprintf("0x%016llX", (unsigned long long)((uint64_t)(uintptr_t)fn));
+    kprintf("%s", ("\n"));
     int rc = fn();
     if (rc != 0) {
       failed++;
-      klogf("[KERNEL] LinuxKPI: initcall #%llu returned %d\n",
+      kprintf("[KERNEL] LinuxKPI: initcall #%llu returned %d\n",
             (unsigned long long)i, rc);
     }
   }
 
   if (failed) {
-    klogf("[KERNEL] LinuxKPI: %llu initcall(s) failed\n",
+    kprintf("[KERNEL] LinuxKPI: %llu initcall(s) failed\n",
           (unsigned long long)failed);
   } else {
-    klog_puts("[KERNEL] LinuxKPI: all initcalls completed\n");
+    kprintf("%s", ("[KERNEL] LinuxKPI: all initcalls completed\n"));
   }
 }

@@ -58,7 +58,7 @@ void vmm_init(void) {
   //    This is vital — Limine places its tables in reclaimable memory.
   void *new_pml4_phys = pmm_alloc();
   if (!new_pml4_phys) {
-    klog_puts("[VMM] FATAL: Failed to allocate new kernel PML4\n");
+    kprintf("%s", ("[VMM] FATAL: Failed to allocate new kernel PML4\n"));
     return;
   }
   uint64_t *new_pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)new_pml4_phys);
@@ -98,7 +98,7 @@ void vmm_init(void) {
   // Switch to the newly allocated kernel-owned PML4.
   __asm__ volatile("mov %0, %%cr3" ::"r"(new_pml4_phys) : "memory");
   vmm_initialized = true;
-  klog_puts("[VMM] Switched to new, independent kernel-owned PML4.\n");
+  kprintf("%s", ("[VMM] Switched to new, independent kernel-owned PML4.\n"));
 }
 
 static void vmm_protect_table_recursive(uint64_t phys, int level) {

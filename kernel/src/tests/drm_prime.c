@@ -102,7 +102,7 @@ done:
   if (b && !list_empty(&b->dev.gem_objects)) ok = false;
   kfree(b);
   kfree(a);
-  klog_puts(ok ? "[  OK  ] PRIME: cross-device sharing, repeated import, re-export, legacy framebuffer and teardown\n"
-                : "[FAIL] PRIME: cross-device sharing/lifetime test\n");
+  kprintf("%s", (ok ? "[  OK  ] PRIME: cross-device sharing, repeated import, re-export, legacy framebuffer and teardown\n"
+                : "[FAIL] PRIME: cross-device sharing/lifetime test\n"));
 #endif
 }

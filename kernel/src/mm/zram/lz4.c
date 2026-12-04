@@ -69,6 +69,26 @@ size_t zram_lz4_compress(const void *src, size_t n, void *dst, size_t cap) {
   memcpy(out + at, in + anchor, literal);
   return at + literal;
 }
+/* Copy a back-reference: `match` bytes at dp, sourced `distance` bytes
+ * earlier.  Overlapping matches (distance < match) repeat a period of
+ * `distance` bytes, so copy one period and then double the valid prefix with
+ * non-overlapping memcpy calls.  The prefix length stays a multiple of
+ * `distance`, which keeps the repeat aligned.  Byte-at-a-time copying here
+ * dominated decode time on zero-filled and repetitive disk regions. */
+static void match_copy(uint8_t *dp, size_t distance, size_t match) {
+  if (distance >= match) {
+    memcpy(dp, dp - distance, match);
+    return;
+  }
+  memcpy(dp, dp - distance, distance);
+  size_t len = distance;
+  while (len < match) {
+    size_t chunk = match - len < len ? match - len : len;
+    memcpy(dp + len, dp, chunk);
+    len += chunk;
+  }
+}
+
 static int length(const uint8_t *in, size_t n, size_t *at, size_t *value) {
   uint8_t b;
   do {
@@ -114,8 +134,7 @@ int zram_lz4_decompress_partial(const void *src, size_t n, void *dst,
       return -1;
     if (match > capacity - done)
       return -1;
-    for (size_t i = 0; i < match; i++)
-      out[done + i] = out[done + i - distance];
+    match_copy(out + done, distance, match);
     done += match;
   }
   return -1;

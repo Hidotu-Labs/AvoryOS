@@ -11,4 +11,10 @@ int fuse_mount_at(vfs_node_t *point, const char *source, const char *type,
 bool fuse_is_root(vfs_node_t *node);
 bool fuse_mount_busy(vfs_node_t *node);
 void fuse_detach_mount(vfs_node_t *node);
+/* Any inode of a FUSE mount (view nodes resolve to their backing inode). */
+bool fuse_is_inode(vfs_node_t *node);
+/* SETATTR atime/mtime; the caller has done the permission check. */
+int fuse_set_times(vfs_node_t *node, uint32_t atime, uint32_t mtime);
+/* RENAME across directories of one connection; -EXDEV otherwise. */
+int fuse_rename_cross(vfs_node_t *old_dir, char *old_name, vfs_node_t *new_dir, char *new_name);
 #endif

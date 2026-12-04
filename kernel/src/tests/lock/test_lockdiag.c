@@ -23,42 +23,42 @@
 
 /* What a real shootdown would see on this core. */
 static void check_rule(void) {
-  klog_puts("[SELFTEST] lockdep rule, vmm_lock free -> self-holds=");
-  klog_puts(lockdiag_self_holds_vmm_lock(0) ? "TRUE (WRONG)\n" : "false (ok)\n");
+  kprintf("%s", ("[SELFTEST] lockdep rule, vmm_lock free -> self-holds="));
+  kprintf("%s", (lockdiag_self_holds_vmm_lock(0) ? "TRUE (WRONG)\n" : "false (ok)\n"));
 
   /* Pretend this core is inside vmm_lock, the way fork() is when it issues the
    * batched CoW shootdown from vmm_clone_user_mappings_vma(). */
   lockdiag_spot_take(LOCKDIAG_SPOT_VMM, 0, (uint64_t)&check_rule);
-  klog_puts("[SELFTEST] lockdep rule, vmm_lock held -> self-holds=");
-  klog_puts(lockdiag_self_holds_vmm_lock(0) ? "true (ok), would WARN\n"
-                                            : "FALSE (WRONG)\n");
+  kprintf("%s", ("[SELFTEST] lockdep rule, vmm_lock held -> self-holds="));
+  kprintf("%s", (lockdiag_self_holds_vmm_lock(0) ? "true (ok), would WARN\n"
+                                            : "FALSE (WRONG)\n"));
   lockdiag_spot_drop(LOCKDIAG_SPOT_VMM);
 
   if (lockdiag_self_holds_vmm_lock(0))
-    klog_puts("[SELFTEST] FAIL: spotlight stuck after release\n");
+    kprintf("%s", ("[SELFTEST] FAIL: spotlight stuck after release\n"));
 }
 
 void test_lockdiag_selftest(void) {
-  klog_puts("\n[SELFTEST] ===== lockdiag report self-test =====\n");
+  kprintf("%s", ("\n[SELFTEST] ===== lockdiag report self-test =====\n"));
 
   check_rule();
 
   lockdiag_stats_t *s = lockdiag_stats();
   if (!s)
-    klog_puts("[SELFTEST] FAIL: no stats object\n");
-  klog_puts("[SELFTEST] (a full HANG REPORT follows; it is deliberate and the "
-            "machine is healthy)\n");
+    kprintf("%s", ("[SELFTEST] FAIL: no stats object\n"));
+  kprintf("%s", ("[SELFTEST] (a full HANG REPORT follows; it is deliberate and the "
+            "machine is healthy)\n"));
 
   lockdiag_dump_all("self-test: deliberate report on a healthy machine");
 
-  klog_puts("[SELFTEST] expect above: one line per CPU, PROBE-ACK with a RIP "
+  kprintf("%s", ("[SELFTEST] expect above: one line per CPU, PROBE-ACK with a RIP "
             "per answering CPU, the vmm_lock spotlight line, and a futex "
-            "census.\n");
-  klog_puts("[SELFTEST] ===== self-test done =====\n\n");
+            "census.\n"));
+  kprintf("%s", ("[SELFTEST] ===== self-test done =====\n\n"));
 }
 
 #else
 void test_lockdiag_selftest(void) {
-  klog_puts("[SELFTEST] lockdiag compiled out (LOCKDIAG=0)\n");
+  kprintf("%s", ("[SELFTEST] lockdiag compiled out (LOCKDIAG=0)\n"));
 }
 #endif

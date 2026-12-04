@@ -104,7 +104,7 @@ void gpu_diag_prime_error(unsigned int stage, const void *object,
    * These callers are setup ioctls in task context with no native KMS lock. */
   if (__atomic_fetch_add(&prime_error_lines, 1, __ATOMIC_RELAXED) < 16) {
     struct thread *t = sched_get_current();
-    klogf("[GPUDBG] PRIME stage=%u detail=0x%llx size=%llu error=%ld tid=%u\n",
+    kprintf("[GPUDBG] PRIME stage=%u detail=0x%llx size=%llu error=%ld tid=%u\n",
           stage, (unsigned long long)detail, (unsigned long long)size,
           result, t ? t->tid : 0);
   }
@@ -221,7 +221,7 @@ void gpu_diag_dump(void) {
   spinlock_acquire(&diag_lock); __atomic_store_n(&level,0,__ATOMIC_RELAXED); spinlock_release(&diag_lock);
   char text[513]; unsigned int offset=0, n;
   uint64_t started=lapic_timer_get_ms();
-  klog_puts("[GPUDBG] frozen flight recorder begin\n");
+  kprintf("%s", ("[GPUDBG] frozen flight recorder begin\n"));
   while ((n=gpu_diag_read(offset,512,(unsigned char *)text))) {
     /* Queue complete lines so another CPU's log record cannot be inserted
      * into an event whose tail was left for the next 512-byte chunk. */
@@ -233,12 +233,12 @@ void gpu_diag_dump(void) {
      * A disconnected/stalled UART must not keep a proc write blocked forever;
      * the frozen proc file remains readable if this export times out. */
     if (!gpu_diag_drain_serial(8192,started)) {
-      klog_puts("[GPUDBG] serial export timed out; read frozen /proc/gpu_debug\n");
+      kprintf("%s", ("[GPUDBG] serial export timed out; read frozen /proc/gpu_debug\n"));
       return;
     }
-    text[n]=0; klog_puts(text); offset+=n;
+    text[n]=0; kprintf("%s", (text)); offset+=n;
   }
-  klog_puts("[GPUDBG] frozen flight recorder end\n");
+  kprintf("%s", ("[GPUDBG] frozen flight recorder end\n"));
   gpu_diag_drain_serial(0,started);
 }
 unsigned int gpu_diag_control(unsigned int size, const unsigned char *buffer) {
@@ -261,8 +261,8 @@ unsigned int gpu_diag_control(unsigned int size, const unsigned char *buffer) {
     __atomic_store_n(&resource_left,next==3?1024:0,__ATOMIC_RELAXED);
   __atomic_store_n(&level,next,__ATOMIC_RELAXED);
   spinlock_release(&diag_lock);
-  klog_puts(next==4?"[GPUDBG] rolling resources; freezes on GPUVM fault/timeout (changes timing)\n":next==3?"[GPUDBG] armed 1024 resource events (changes timing)\n":next==2?"[GPUDBG] armed 64 pixel checks (changes timing)\n":
-            next==1?"[GPUDBG] recording metadata\n":"[GPUDBG] recording frozen/stopped\n");
+  kprintf("%s", (next==4?"[GPUDBG] rolling resources; freezes on GPUVM fault/timeout (changes timing)\n":next==3?"[GPUDBG] armed 1024 resource events (changes timing)\n":next==2?"[GPUDBG] armed 64 pixel checks (changes timing)\n":
+            next==1?"[GPUDBG] recording metadata\n":"[GPUDBG] recording frozen/stopped\n"));
   return original_size;
 }
 

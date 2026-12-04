@@ -495,10 +495,10 @@ static int __init kpi_dmabuf_testdev_init(void) {
   int ret = asc_vfs_register_devnode("kpi_dmabuf", kpi_dmabuf_dev_open);
 
   if (ret) {
-    klogf("[WARN] LinuxKPI: /dev/kpi_dmabuf registration failed (%d)\n", ret);
+    kprintf("[WARN] LinuxKPI: /dev/kpi_dmabuf registration failed (%d)\n", ret);
     return ret;
   }
-  klog_puts("[  OK  ] LinuxKPI: /dev/kpi_dmabuf ready\n");
+  kprintf("%s", ("[  OK  ] LinuxKPI: /dev/kpi_dmabuf ready\n"));
   return 0;
 }
 module_init(kpi_dmabuf_testdev_init);

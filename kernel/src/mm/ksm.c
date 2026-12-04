@@ -313,15 +313,15 @@ uint64_t ksm_scan_pass(void) {
   ksm_global_stats.scan_cycles++;
 
   if (freed_pages > 0) {
-    klog_puts("[KSM] scan pass: merged ");
-    klog_uint64(freed_pages);
-    klog_puts(" pages (");
-    klog_uint64((freed_pages * 4) / 1024);
-    klog_puts(" MB RAM freed, zero=");
-    klog_uint64(ksm_global_stats.zero_pages_merged);
-    klog_puts(" sharing=");
-    klog_uint64(ksm_global_stats.pages_sharing);
-    klog_puts(")\n");
+    kprintf("%s", ("[KSM] scan pass: merged "));
+    kprintf("%llu", (unsigned long long)(freed_pages));
+    kprintf("%s", (" pages ("));
+    kprintf("%llu", (unsigned long long)((freed_pages * 4) / 1024));
+    kprintf("%s", (" MB RAM freed, zero="));
+    kprintf("%llu", (unsigned long long)(ksm_global_stats.zero_pages_merged));
+    kprintf("%s", (" sharing="));
+    kprintf("%llu", (unsigned long long)(ksm_global_stats.pages_sharing));
+    kprintf("%s", (")\n"));
   }
 
   __atomic_store_n(&ksm_scan_active, 0, __ATOMIC_RELEASE);
@@ -339,9 +339,9 @@ static void ksm_worker(void) {
 
     if (low_memory != idle_mode) {
       idle_mode = low_memory;
-      klog_puts(low_memory
+      kprintf("%s", (low_memory
           ? "[KSM] memory pressure: eager scan mode (1.5 s base, max 60 s)\n"
-          : "[KSM] plenty of RAM: background dedup (60 s base, max 2 min)\n");
+          : "[KSM] plenty of RAM: background dedup (60 s base, max 2 min)\n"));
       interval = low_memory ? KSM_EAGER_INTERVAL : KSM_IDLE_INTERVAL;
     }
 
@@ -382,7 +382,7 @@ void ksm_init(void) {
       bool start = s == kernel_boot_cmdline || s[-1] == ' ';
       bool end = s[5] == '\0' || s[5] == ' ';
       if (start && end) {
-        klog_puts("[KSM] disabled by ksm=0\n");
+        kprintf("%s", ("[KSM] disabled by ksm=0\n"));
         return;
       }
       s += 5;
@@ -390,7 +390,7 @@ void ksm_init(void) {
   }
   ksm_node_pool = kmalloc(KSM_MAX_NODES * sizeof(struct ksm_node));
   if (!ksm_node_pool) {
-    klog_puts("[KSM] ERROR: failed to allocate node pool\n");
+    kprintf("%s", ("[KSM] ERROR: failed to allocate node pool\n"));
     return;
   }
   memset(ksm_buckets, 0, sizeof(ksm_buckets));
@@ -401,9 +401,9 @@ void ksm_init(void) {
   if (ksm_thread) {
     strcpy(ksm_thread->comm, "ksmd");
     sched_set_priority(ksm_thread, SCHED_PRIORITY_BACKGROUND, 19);
-    klog_puts("[KSM] Kernel Samepage Merging daemon (ksmd) initialized.\n");
+    kprintf("%s", ("[KSM] Kernel Samepage Merging daemon (ksmd) initialized.\n"));
   } else {
-    klog_puts("[KSM] Kernel Samepage Merging initialized (manual scan mode).\n");
+    kprintf("%s", ("[KSM] Kernel Samepage Merging initialized (manual scan mode).\n"));
   }
 }
 

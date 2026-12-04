@@ -39,12 +39,12 @@ static int p5d_power_ok;
 static struct pci_dev *p5d_probed;
 
 static void p5d_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: devmodel %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: devmodel %s\n", what);
 }
 
 static void p5d_fail(const char *what, long v) {
   p5d_failures++;
-  klogf("[FAIL] LinuxKPI: devmodel %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: devmodel %s (%ld)\n", what, v);
 }
 
 /* ── PM callbacks (amdgpu-shaped dev_pm_ops) ────────────────────────────── */
@@ -314,12 +314,12 @@ void linuxkpi_test_phase5_devmodel(void) {
   p5d_runtime_calls = 0;
   p5d_power_ok = 0;
   p5d_probed = NULL;
-  klog_puts("[LINUXKPI] Phase 5 devmodel self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 devmodel self-test\n"));
   p5d_test_devres();
 
   edu = pci_get_device(P5D_VENDOR, P5D_DEVICE, NULL);
   if (!edu) {
-    klog_puts("[SKIP] LinuxKPI: devmodel suite (no edu device)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: devmodel suite (no edu device)\n"));
     return;
   }
 
@@ -385,7 +385,7 @@ void linuxkpi_test_phase5_devmodel(void) {
   pci_dev_put(edu);
 
   if (p5d_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: devmodel suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: devmodel suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: devmodel suite had %d failure(s)\n", p5d_failures);
+    kprintf("[FAIL] LinuxKPI: devmodel suite had %d failure(s)\n", p5d_failures);
 }

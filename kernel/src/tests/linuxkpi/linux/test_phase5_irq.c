@@ -37,12 +37,12 @@
 static int p5i_failures;
 
 static void p5i_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: irq %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: irq %s\n", what);
 }
 
 static void p5i_fail(const char *what, long v) {
   p5i_failures++;
-  klogf("[FAIL] LinuxKPI: irq %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: irq %s (%ld)\n", what, v);
 }
 
 struct p5i_ctx {
@@ -107,11 +107,11 @@ void linuxkpi_test_phase5_irq(void) {
   p5i_failures = 0;
   memset(&p5i_ctx_a, 0, sizeof(p5i_ctx_a));
   memset(&p5i_ctx_b, 0, sizeof(p5i_ctx_b));
-  klog_puts("[LINUXKPI] Phase 5 IRQ self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 IRQ self-test\n"));
 
   edu = pci_get_device(P5I_EDU_VENDOR, P5I_EDU_DEVICE, NULL);
   if (!edu) {
-    klog_puts("[SKIP] LinuxKPI: irq suite (no edu device)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: irq suite (no edu device)\n"));
     return;
   }
 
@@ -129,7 +129,7 @@ void linuxkpi_test_phase5_irq(void) {
 
   msix_count = pci_msix_vec_count(edu);
   msi_count = pci_msi_vec_count(edu);
-  klogf("[INFO] LinuxKPI: irq edu msi=%d msix=%d\n", msi_count, msix_count);
+  kprintf("[INFO] LinuxKPI: irq edu msi=%d msix=%d\n", msi_count, msix_count);
   if (msi_count < 1)
     p5i_fail("pci_msi_vec_count", msi_count);
   else
@@ -148,7 +148,7 @@ void linuxkpi_test_phase5_irq(void) {
     goto out_unmap;
   }
   p5i_ok("pci_alloc_irq_vectors + pci_irq_vector");
-  klogf("[INFO] LinuxKPI: irq MSI vector=%d cap=%d\n", irq, edu->msi_cap);
+  kprintf("[INFO] LinuxKPI: irq MSI vector=%d cap=%d\n", irq, edu->msi_cap);
 
   if (request_irq((unsigned int)irq, p5i_handler, IRQF_SHARED, "p5irq-a",
                   &p5i_ctx_a) != 0) {
@@ -165,12 +165,12 @@ void linuxkpi_test_phase5_irq(void) {
     pci_read_config_dword(edu, cap + 4, &addr);
     pci_read_config_dword(edu, cap + 8, &hi);
     pci_read_config_word(edu, cap + 12, &data);
-    klogf("[INFO] LinuxKPI: irq MSI mc=0x%04x addr=0x%08x hi=0x%08x data=0x%04x\n",
+    kprintf("[INFO] LinuxKPI: irq MSI mc=0x%04x addr=0x%08x hi=0x%08x data=0x%04x\n",
           mc, addr, hi, data);
   }
 
   p5i_raise();
-  klogf("[INFO] LinuxKPI: irq status after raise=0x%x\n",
+  kprintf("[INFO] LinuxKPI: irq status after raise=0x%x\n",
         readl(p5i_ctx_a.mmio + P5I_EDU_IRQ_STATUS));
   if (p5i_wait(&p5i_ctx_a.count, 1, 100) && p5i_ctx_a.hard_in_irq == 0)
     p5i_ok("MSI interrupt delivered to the handler");
@@ -229,7 +229,7 @@ void linuxkpi_test_phase5_irq(void) {
       pci_free_irq_vectors(edu);
     }
   } else {
-    klogf("[SKIP] LinuxKPI: irq INTx fallback (irq line %u)\n", edu->irq);
+    kprintf("[SKIP] LinuxKPI: irq INTx fallback (irq line %u)\n", edu->irq);
   }
 
   /* 4: threaded handler. */
@@ -342,7 +342,7 @@ void linuxkpi_test_phase5_irq(void) {
     if (asc_pmm_get_free_pages() + 2 >= pmm_before)
       p5i_ok("IRQ stress PMM stable");
     else
-      klogf("[FAIL] LinuxKPI: irq PMM baseline=%lu final=%lu\n", pmm_before,
+      kprintf("[FAIL] LinuxKPI: irq PMM baseline=%lu final=%lu\n", pmm_before,
             asc_pmm_get_free_pages());
   } else {
     p5i_fail("stress allocation", ret);
@@ -390,7 +390,7 @@ out_put:
   pci_dev_put(edu);
 
   if (p5i_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: irq suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: irq suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: irq suite had %d failure(s)\n", p5i_failures);
+    kprintf("[FAIL] LinuxKPI: irq suite had %d failure(s)\n", p5i_failures);
 }

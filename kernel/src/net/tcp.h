@@ -54,6 +54,10 @@
 enum tcp_state { TCP_CLOSED, TCP_LISTEN, TCP_SYN_SENT, TCP_SYN_RECEIVED, TCP_ESTABLISHED, TCP_FIN_WAIT_1,
   TCP_FIN_WAIT_2, TCP_CLOSE_WAIT, TCP_LAST_ACK, TCP_TIME_WAIT, TCP_RESET };
 
+static inline bool tcp_has_connected_peer(enum tcp_state state) {
+  return state >= TCP_ESTABLISHED && state <= TCP_TIME_WAIT;
+}
+
 struct tcp_tcb {
   bool used;
   enum tcp_state state;
@@ -109,7 +113,8 @@ struct tcp_tcb {
   bool peer_closed;
   int error;
   uint8_t unacked_packets;       /* in-order segments since last ACK */
-  uint8_t ooo_ack_count;         /* duplicate ACKs sent for the current gap */
+  uint8_t ooo_ack_count;         /* duplicate ACKs in the current window */
+  uint64_t ooo_ack_window;       /* start of the duplicate-ACK rate window */
 
   void *wait_queue;
   void *vfs_node;

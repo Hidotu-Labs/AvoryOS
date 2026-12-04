@@ -3,12 +3,13 @@
 #include "../acpi/acpi.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../cpu/gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/fpu.h"
 #include "../cpu/msr.h"
 #include "../drivers/storage/nvme.h"
 #include "../drivers/net/e1000.h"
 #include "../drivers/timer/rtc.h"
+#include "../fs/cgroupfs.h"
 #include "../hal/hal.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"
@@ -18,6 +19,7 @@
 #include "../mm/vma.h"
 #include "../mm/vmm.h"
 
+#include "../sched/jobctl.h"
 #include "../sched/sched.h"
 #include "../sched/namespace.h"
 #include "../sched/pid_namespace.h"
@@ -94,6 +96,11 @@ void process_do_exit(uint64_t status) {
   }
 
   if (current) {
+    /* Before children are reparented: groups this exit leaves orphaned with
+     * stopped members get SIGHUP + SIGCONT. Once per process (the leader
+     * exits last on exit_group). */
+    if (current->tid == current->tgid)
+      jobctl_exit_orphan_check(current);
     pid_namespace_exit(current);
     sched_reparent_children(current);
   }
@@ -105,7 +112,7 @@ void process_do_exit(uint64_t status) {
     if (current->tid == current->tgid &&
         (status != 0 || strncmp(current->comm, "Daedaluz", 8) == 0) &&
         current->last_stderr[0]) {
-      klogf("[EXIT] comm=%s pid=%u status=%lld stderr=%s\n",
+      kprintf("[EXIT] comm=%s pid=%u status=%lld stderr=%s\n",
             current->comm, current->tid, (long long)(int64_t)status,
             current->last_stderr);
     }
@@ -232,6 +239,8 @@ void process_do_exit(uint64_t status) {
         current->sibling_next = NULL;
       }
       spinlock_release(&tid_lock);
+      if (current->tid == current->tgid)
+        cgroupfs_process_exit(current);
       klog_debug_puts("[EXITDBG] exit state published\n");
       ptrace_tracee_exit(current);
       /* Anyone waiting on a pidfd for this process (poll or waitid(P_PIDFD))

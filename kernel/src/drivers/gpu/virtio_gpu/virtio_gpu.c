@@ -5,6 +5,7 @@
 #include "../../../fb/framebuffer.h"
 #include "apic/lapic_timer.h"
 #include "cpu/irq.h"
+#include "smp/cpu.h"
 #include "sched/sched.h"
 #include "sched/wait.h"
 #include "console/klog.h"
@@ -16,6 +17,7 @@
 #include "lib/string.h"
 #include "lib/tsc.h"
 #include "mm/pmm.h"
+#include "mm/vmm.h"
 #include "socket/af_netlink.h"
 #include "fs/sysfs.h"
 #include "fs/vfs.h"
@@ -176,9 +178,19 @@ static struct {
     struct drm_file *file;
     struct vfs_node *node;
     uint32_t crtc, head;
-    uint64_t cookie;
+    uint64_t cookie, submit_ns;
     bool event;
 } gpu_async_flip;
+static uint64_t gpu_last_flip_event_ns;
+/* Frame-stall watcher inputs: the compositor thread that issues PAGE_FLIP and
+ * the gap before the latest flip event (streaming when well under 40 ms). */
+static uint32_t gpu_flip_owner_tid;
+static uint64_t gpu_last_flip_interval_ns;
+static inline void gpu_stat_add(uint64_t *total, uint64_t *max, uint64_t ns) {
+    __atomic_add_fetch(total, ns, __ATOMIC_RELAXED);
+    if (max && ns > __atomic_load_n(max, __ATOMIC_RELAXED))
+        __atomic_store_n(max, ns, __ATOMIC_RELAXED);
+}
 static void virtio_gpu_flip_worker(void);
 static bool gpu_irq_installed;
 enum gpu_irq_mode { GPU_IRQ_POLL, GPU_IRQ_INTX, GPU_IRQ_MSIX };
@@ -841,16 +853,16 @@ static bool virtio_gpu_restore_host_resources(void) {
     for (uint32_t i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
         if (i == 0 || scanout_heads[i].current || scanout_heads[i].pending ||
             scanout_heads[i].selected_id) {
-            klogf("[VIRTIO-GPU] S3 recovery: restoring head %u selected=%u\n",
+            kprintf("[VIRTIO-GPU] S3 recovery: restoring head %u selected=%u\n",
                   i, scanout_heads[i].selected_id);
         }
         if (!vgpu_scanout_restore(&scanout_heads[i], &scanout_ops, i)) {
-            klogf("[VIRTIO-GPU] S3 recovery: failed to restore retained scanout %u\n",
+            kprintf("[VIRTIO-GPU] S3 recovery: failed to restore retained scanout %u\n",
                   i);
             return false;
         }
         if (i == 0)
-            klog_puts("[VIRTIO-GPU] S3 recovery: head 0 resources restored\n");
+            kprintf("%s", ("[VIRTIO-GPU] S3 recovery: head 0 resources restored\n"));
     }
 
     /* The device reset clears every host resource, including Virgl textures.
@@ -858,20 +870,20 @@ static bool virtio_gpu_restore_host_resources(void) {
      * selection as the authority before deciding whether console fallback is
      * needed. */
     if (!gpu.head_resource[0]) {
-        klog_puts("[VIRTIO-GPU] S3 recovery: head 0 resource was not retained; restoring console fallback\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 recovery: head 0 resource was not retained; restoring console fallback\n"));
         if (fbcon_scanout_id && gpu.scanout_dma &&
             (!create_2d(fbcon_scanout_id, gpu.scanout_width, gpu.scanout_height) ||
              !attach_backing(fbcon_scanout_id, gpu.scanout_dma->phys,
                              gpu.scanout_width * gpu.scanout_height * 4U))) {
-            klog_puts("[VIRTIO-GPU] S3 recovery: failed to recreate console resource\n");
+            kprintf("%s", ("[VIRTIO-GPU] S3 recovery: failed to recreate console resource\n"));
             return false;
         }
         if (!virtio_gpu_restore_console_scanout_locked()) {
-            klog_puts("[VIRTIO-GPU] S3 recovery: console upload or scanout command failed\n");
+            kprintf("%s", ("[VIRTIO-GPU] S3 recovery: console upload or scanout command failed\n"));
             return false;
         }
         if (!fbcon_scanout_id || gpu.head_resource[0] != fbcon_scanout_id) {
-            klog_puts("[VIRTIO-GPU] S3 recovery: console scanout could not be selected\n");
+            kprintf("%s", ("[VIRTIO-GPU] S3 recovery: console scanout could not be selected\n"));
             return false;
         }
         scanout_heads[0].selected_id = fbcon_scanout_id;
@@ -886,9 +898,9 @@ static bool virtio_gpu_restore_host_resources(void) {
  * SET_SCANOUT bookkeeping to detect a missing output and fall back to fbcon. */
 static bool virtio_gpu_ensure_visible_scanout(void) {
     if (!gpu.head_resource[0]) {
-        klog_puts("[VIRTIO-GPU] S3 recovery: no selected resource on head 0; restoring console\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 recovery: no selected resource on head 0; restoring console\n"));
         if (!virtio_gpu_restore_console_scanout_locked()) {
-            klog_puts("[VIRTIO-GPU] S3 recovery: console scanout fallback failed\n");
+            kprintf("%s", ("[VIRTIO-GPU] S3 recovery: console scanout fallback failed\n"));
             return false;
         }
         scanout_heads[0].selected_id = fbcon_scanout_id;
@@ -897,11 +909,11 @@ static bool virtio_gpu_ensure_visible_scanout(void) {
     }
 
     if (!gpu.head_resource[0]) {
-        klog_puts("[VIRTIO-GPU] S3 recovery: head 0 has no selected resource\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 recovery: head 0 has no selected resource\n"));
         return false;
     }
 
-    klogf("[VIRTIO-GPU] S3 recovery: head 0 resource %u selected\n",
+    kprintf("[VIRTIO-GPU] S3 recovery: head 0 resource %u selected\n",
           gpu.head_resource[0]);
     return true;
 }
@@ -912,7 +924,7 @@ static bool virtio_gpu_restart_after_reset(void) {
                             VIRTIO_GPU_F_CONTEXT_INIT;
     if (!virtio_pci_negotiate(&gpu.transport, wanted, VIRTIO_F_VERSION_1,
                               &gpu.negotiated_features)) {
-        klog_puts("[VIRTIO-GPU] S3 recovery: feature negotiation failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 recovery: feature negotiation failed\n"));
         return false;
     }
 
@@ -920,20 +932,20 @@ static bool virtio_gpu_restart_after_reset(void) {
     virtq_destroy(&gpu.cursorq);
     if (!virtio_pci_setup_queue(&gpu.transport, GPU_CONTROLQ, &gpu.controlq) ||
         !virtio_pci_setup_queue(&gpu.transport, GPU_CURSORQ, &gpu.cursorq)) {
-        klog_puts("[VIRTIO-GPU] S3 recovery: queue setup failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 recovery: queue setup failed\n"));
         return false;
     }
-    klog_puts("[VIRTIO-GPU] S3 recovery: queues rebuilt\n");
+    kprintf("%s", ("[VIRTIO-GPU] S3 recovery: queues rebuilt\n"));
     if (!virtio_gpu_restore_msix_routes()) {
-        klog_puts("[VIRTIO-GPU] S3 recovery: MSI-X route restore failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 recovery: MSI-X route restore failed\n"));
         return false;
     }
-    klog_puts("[VIRTIO-GPU] S3 recovery: MSI-X routes restored\n");
+    kprintf("%s", ("[VIRTIO-GPU] S3 recovery: MSI-X routes restored\n"));
     if (!virtio_pci_set_driver_ok(&gpu.transport)) {
-        klog_puts("[VIRTIO-GPU] S3 recovery: DRIVER_OK was rejected\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 recovery: DRIVER_OK was rejected\n"));
         return false;
     }
-    klog_puts("[VIRTIO-GPU] S3 recovery: DRIVER_OK restored\n");
+    kprintf("%s", ("[VIRTIO-GPU] S3 recovery: DRIVER_OK restored\n"));
 
     /* All queues and status bits are live now. Clear pre-S3 failure/inflight
      * state and resume the command path before querying display configuration
@@ -952,15 +964,15 @@ static bool virtio_gpu_restart_after_reset(void) {
     __atomic_store_n(&gpu_pm_quiescing, false, __ATOMIC_RELEASE);
     gpu.config = (volatile struct virtio_gpu_config *)gpu.transport.device_cfg;
     read_config();
-    klog_puts("[VIRTIO-GPU] S3 recovery: device config read\n");
+    kprintf("%s", ("[VIRTIO-GPU] S3 recovery: device config read\n"));
     if ((gpu.negotiated_features & VIRTIO_GPU_F_VIRGL) &&
         virtio_gpu_virgl_restore_after_reset(gpu.negotiated_features,
                                              gpu.num_capsets) != 0) {
-        klog_puts("[VIRTIO-GPU] S3 recovery: Virgl context/resource restore failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 recovery: Virgl context/resource restore failed\n"));
     }
     if (!virtio_gpu_restore_host_resources())
         return false;
-    klog_puts("[VIRTIO-GPU] S3 recovery: host scanouts restored\n");
+    kprintf("%s", ("[VIRTIO-GPU] S3 recovery: host scanouts restored\n"));
     if (!virtio_gpu_ensure_visible_scanout())
         return false;
 
@@ -985,12 +997,12 @@ bool virtio_gpu_init(void) {
     wait_queue_init(&gpu_command_wait);
     struct pci_device *pci = find_gpu();
     if (!pci) {
-        klog_puts("[VIRTIO-GPU] Modern PCI device 1af4:1050 not found\n");
+        kprintf("%s", ("[VIRTIO-GPU] Modern PCI device 1af4:1050 not found\n"));
         return false;
     }
-    klog_puts("[VIRTIO-GPU] Found PCI device\n");
+    kprintf("%s", ("[VIRTIO-GPU] Found PCI device\n"));
     if (!virtio_pci_init(&gpu.transport, pci) || !gpu.transport.device_cfg) {
-        klog_puts("[VIRTIO-GPU] Transport capabilities unavailable\n");
+        kprintf("%s", ("[VIRTIO-GPU] Transport capabilities unavailable\n"));
         return false;
     }
     gpu.config = (volatile struct virtio_gpu_config *)gpu.transport.device_cfg;
@@ -999,19 +1011,19 @@ bool virtio_gpu_init(void) {
                       VIRTIO_GPU_F_CONTEXT_INIT;
     if (!virtio_pci_negotiate(
             &gpu.transport, wanted, VIRTIO_F_VERSION_1, &gpu.negotiated_features)) {
-        klog_puts("[VIRTIO-GPU] Feature negotiation failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] Feature negotiation failed\n"));
         return false;
     }
     if (!virtio_pci_setup_queue(&gpu.transport, GPU_CONTROLQ, &gpu.controlq) ||
         !virtio_pci_setup_queue(&gpu.transport, GPU_CURSORQ, &gpu.cursorq)) {
-        klog_puts("[VIRTIO-GPU] Queue setup failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] Queue setup failed\n"));
         virtio_pci_set_failed(&gpu.transport);
         return false;
     }
     gpu.command_dma = dma_alloc(RESP_OFF + RESP_CAP, DMA_FLAG_32BIT);
     gpu.present_dma = dma_alloc(PAGE_SIZE, DMA_FLAG_32BIT);
     if (!gpu.command_dma || !gpu.present_dma) {
-        klog_puts("[VIRTIO-GPU] Command DMA allocation failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] Command DMA allocation failed\n"));
         virtio_pci_set_failed(&gpu.transport);
         return false;
     }
@@ -1020,7 +1032,7 @@ bool virtio_gpu_init(void) {
     virtio_gpu_setup_irq();
     read_config();
     if (!virtio_pci_set_driver_ok(&gpu.transport)) {
-        klog_puts("[VIRTIO-GPU] DRIVER_OK rejected\n");
+        kprintf("%s", ("[VIRTIO-GPU] DRIVER_OK rejected\n"));
         virtio_pci_set_failed(&gpu.transport);
         return false;
     }
@@ -1036,66 +1048,66 @@ bool virtio_gpu_init(void) {
         (batch_option == kernel_boot_cmdline || batch_option[-1] == ' ') &&
         (batch_option[batch_length] == 0 || batch_option[batch_length] == ' ');
     if (gpu_present_batch_enabled)
-        klog_puts("[VIRTIO-GPU] Batched scanout commands enabled; immutable DMA staging retained\n");
+        kprintf("%s", ("[VIRTIO-GPU] Batched scanout commands enabled; immutable DMA staging retained\n"));
     if (!gpu_refresh_displays()) {
-        klog_puts("[VIRTIO-GPU] GET_DISPLAY_INFO failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] GET_DISPLAY_INFO failed\n"));
         virtio_pci_set_failed(&gpu.transport);
         gpu.initialized = false;
         return false;
     }
-    klog_puts("[VIRTIO-GPU] Ready: scanouts=");
-    klog_uint64(gpu.num_scanouts);
-    klog_puts(" capsets=");
-    klog_uint64(gpu.num_capsets);
-    klog_puts(" EDID=");
-    klog_putchar((gpu.negotiated_features & VIRTIO_GPU_F_EDID) ? 49 : 48);
-    klog_puts(" blob=");
-    klog_putchar((gpu.negotiated_features & VIRTIO_GPU_F_RESOURCE_BLOB) ? 49 : 48);
-    klog_puts(" ctx_init=");
-    klog_putchar((gpu.negotiated_features & VIRTIO_GPU_F_CONTEXT_INIT) ? 49 : 48);
+    kprintf("%s", ("[VIRTIO-GPU] Ready: scanouts="));
+    kprintf("%llu", (unsigned long long)(gpu.num_scanouts));
+    kprintf("%s", (" capsets="));
+    kprintf("%llu", (unsigned long long)(gpu.num_capsets));
+    kprintf("%s", (" EDID="));
+    kprintf("%c", ((gpu.negotiated_features & VIRTIO_GPU_F_EDID) ? 49 : 48));
+    kprintf("%s", (" blob="));
+    kprintf("%c", ((gpu.negotiated_features & VIRTIO_GPU_F_RESOURCE_BLOB) ? 49 : 48));
+    kprintf("%s", (" ctx_init="));
+    kprintf("%c", ((gpu.negotiated_features & VIRTIO_GPU_F_CONTEXT_INIT) ? 49 : 48));
     if (gpu.transport.shm_present) {
-        klog_puts(" shm_size=");
-        klog_hex64(gpu.transport.shm_size);
+        kprintf("%s", (" shm_size="));
+        kprintf("0x%016llX", (unsigned long long)(gpu.transport.shm_size));
     }
-    klog_puts("\n");
+    kprintf("%s", ("\n"));
     for (uint32_t i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
         struct virtio_gpu_display_one *m = &gpu.display_info.pmodes[i];
         if (!m->enabled)
             continue;
-        klog_puts("[VIRTIO-GPU] scanout ");
-        klog_uint64(i);
-        klog_puts(": ");
-        klog_uint64(m->r.width);
-        klog_putchar(120);
-        klog_uint64(m->r.height);
-        klog_puts("\n");
+        kprintf("%s", ("[VIRTIO-GPU] scanout "));
+        kprintf("%llu", (unsigned long long)(i));
+        kprintf("%s", (": "));
+        kprintf("%llu", (unsigned long long)(m->r.width));
+        kprintf("%c", (120));
+        kprintf("%llu", (unsigned long long)(m->r.height));
+        kprintf("%s", ("\n"));
     }
     dm_register_driver(&virtio_gpu_pm_driver);
     if (pci->kernel_device && pci->kernel_device->driver != &virtio_gpu_pm_driver &&
         pci->kernel_device->state == DEVICE_UNBOUND)
         (void)dm_bind_device(pci->kernel_device, &virtio_gpu_pm_driver);
     if (pci->kernel_device && pci->kernel_device->driver == &virtio_gpu_pm_driver)
-        klog_puts("[VIRTIO-GPU] S3 suspend owner registered\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 suspend owner registered\n"));
     else {
         if (pci->kernel_device)
             (void)dm_claim_external_device(pci->kernel_device, "virtio-gpu");
-        klog_puts("[VIRTIO-GPU] S3 suspend owner registration failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 suspend owner registration failed\n"));
     }
     return true;
 }
 bool virtio_gpu_phase2_stress_test(uint32_t iterations) {
     if (!gpu.initialized || !iterations)
         return false;
-    klog_puts("[VIRTIO-GPU] Phase 2 command stress starting: iterations=");
-    klog_uint64(iterations);
-    klog_puts("\n");
+    kprintf("%s", ("[VIRTIO-GPU] Phase 2 command stress starting: iterations="));
+    kprintf("%llu", (unsigned long long)(iterations));
+    kprintf("%s", ("\n"));
     for (uint32_t i = 0; i < iterations; i++) {
         struct virtio_gpu_resp_display_info r;
         if (!virtio_gpu_get_display_info(&r) || !r.pmodes[0].enabled || !r.pmodes[0].r.width ||
             !r.pmodes[0].r.height) {
-            klog_puts("[VIRTIO-GPU] FAIL: display-info iteration ");
-            klog_uint64(i);
-            klog_puts("\n");
+            kprintf("%s", ("[VIRTIO-GPU] FAIL: display-info iteration "));
+            kprintf("%llu", (unsigned long long)(i));
+            kprintf("%s", ("\n"));
             return false;
         }
     }
@@ -1105,12 +1117,12 @@ bool virtio_gpu_phase2_stress_test(uint32_t iterations) {
     uint32_t type = 0;
     if (!gpu_command(&bad, sizeof(bad), &answer, sizeof(answer), &type) ||
         type < VIRTIO_GPU_RESP_ERR_UNSPEC) {
-        klog_puts("[VIRTIO-GPU] FAIL: invalid command response\n");
+        kprintf("%s", ("[VIRTIO-GPU] FAIL: invalid command response\n"));
         return false;
     }
     struct virtio_gpu_resp_display_info recovery;
     if (!virtio_gpu_get_display_info(&recovery)) {
-        klog_puts("[VIRTIO-GPU] FAIL: host-error recovery\n");
+        kprintf("%s", ("[VIRTIO-GPU] FAIL: host-error recovery\n"));
         return false;
     }
     struct virtq_stats qs;
@@ -1119,10 +1131,10 @@ bool virtio_gpu_phase2_stress_test(uint32_t iterations) {
         gpu.stats.commands_submitted != gpu.stats.commands_completed ||
         gpu.stats.commands_timed_out || gpu.stats.invalid_responses ||
         qs.submitted != qs.completed) {
-        klog_puts("[VIRTIO-GPU] FAIL: final counters mismatch\n");
+        kprintf("%s", ("[VIRTIO-GPU] FAIL: final counters mismatch\n"));
         return false;
     }
-    klog_puts("[VIRTIO-GPU] PASS: 100000 display queries, host-error recovery, idle queue\n");
+    kprintf("%s", ("[VIRTIO-GPU] PASS: 100000 display queries, host-error recovery, idle queue\n"));
     return true;
 }
 static void init_hdr(struct virtio_gpu_ctrl_hdr *h, uint32_t type) {
@@ -1159,6 +1171,51 @@ static bool attach_backing(uint32_t id, uint64_t phys, uint32_t len) {
     r.entry.addr = phys;
     r.entry.length = len;
     return nodata(&r, sizeof(r));
+}
+static bool attach_scanout_backing(uint32_t id,
+                                   const struct vgpu_scanout_image *image,
+                                   uint32_t bytes) {
+    if (image->contiguous)
+        return attach_backing(id, image->contiguous->phys, bytes);
+
+    /* QEMU's RESOURCE_ATTACH_BACKING entry limit. Merge adjacent pages
+     * in virtual order (the host interprets the list as a byte stream). */
+    const uint32_t max_entries = 16384;
+    uint32_t capacity = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (capacity > max_entries)
+        capacity = max_entries;
+    size_t size = sizeof(struct virtio_gpu_resource_attach_backing) +
+                  (capacity - 1) * sizeof(struct virtio_gpu_mem_entry);
+    struct virtio_gpu_resource_attach_backing *req = kmalloc_fallback(size);
+    if (!req)
+        return false;
+
+    memset(req, 0, sizeof(*req));
+    init_hdr(&req->hdr, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
+    req->resource_id = id;
+    struct virtio_gpu_mem_entry *entries = &req->entry;
+    uint64_t *pml4 = vmm_get_kernel_pml4();
+    bool ok = false;
+    for (uint32_t offset = 0; offset < bytes; offset += PAGE_SIZE) {
+        uint64_t phys = vmm_virt_to_phys(pml4, (uint64_t)image->pixels + offset);
+        if (!phys)
+            goto out;
+        uint32_t length = bytes - offset < PAGE_SIZE ? bytes - offset : PAGE_SIZE;
+        uint32_t count = req->nr_entries;
+        if (count && entries[count - 1].addr + entries[count - 1].length == phys) {
+            entries[count - 1].length += length;
+        } else {
+            if (count == capacity)
+                goto out;
+            entries[count] = (struct virtio_gpu_mem_entry){ .addr = phys, .length = length };
+            req->nr_entries++;
+        }
+    }
+    size = sizeof(*req) + (req->nr_entries - 1) * sizeof(*entries);
+    ok = nodata(req, size);
+out:
+    kfree(req);
+    return ok;
 }
 static bool detach_backing(uint32_t id) {
     struct virtio_gpu_resource_detach_backing r;
@@ -1317,7 +1374,7 @@ static int scanout_present_batch(uint32_t head, uint32_t id, uint32_t width,
 }
 static const struct vgpu_scanout_ops scanout_ops = {
     .ready = gpu_control_ready, .resource_id = scanout_resource_id,
-    .create = create_2d, .attach = attach_backing, .destroy = scanout_destroy,
+    .create = create_2d, .attach = attach_scanout_backing, .destroy = scanout_destroy,
     .transfer = transfer_2d, .select = scanout_select, .flush = flush_resource,
     .transfer_rect = transfer_2d_rect, .flush_rect = flush_rect,
     .present_batch = scanout_present_batch,
@@ -1351,7 +1408,7 @@ bool virtio_gpu_phase3_init_scanout(void) {
         return false;
     gpu.scanout_dma = dma_alloc((size_t)bytes, DMA_FLAG_32BIT);
     if (!gpu.scanout_dma) {
-        klog_puts("[VIRTIO-GPU] Phase 3 framebuffer allocation failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] Phase 3 framebuffer allocation failed\n"));
         return false;
     }
     gpu.scanout_width = m->r.width;
@@ -1361,14 +1418,14 @@ bool virtio_gpu_phase3_init_scanout(void) {
         !attach_backing(id, gpu.scanout_dma->phys, (uint32_t)bytes)) {
         if (gpu.resources_live)
             unref_resource(id);
-        klog_puts("[VIRTIO-GPU] Phase 3 resource setup failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] Phase 3 resource setup failed\n"));
         return false;
     }
     draw_pattern(0);
     if (!transfer_2d(id, gpu.scanout_width, gpu.scanout_height) ||
         !set_scanout(0, id, gpu.scanout_width, gpu.scanout_height) ||
         !flush_resource(id, gpu.scanout_width, gpu.scanout_height)) {
-        klog_puts("[VIRTIO-GPU] Phase 3 native scanout commit failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] Phase 3 native scanout commit failed\n"));
         return false;
     }
     gpu.scanout_resource_id = id;
@@ -1377,30 +1434,30 @@ bool virtio_gpu_phase3_init_scanout(void) {
     gpu.queued_head_resource[0] = id;
     gpu.owns_scanout = true;
     fbcon_scanout_id = id;
-    klog_puts("[VIRTIO-GPU] Native scanout active: resource=");
-    klog_uint64(id);
-    klog_puts(" size=");
-    klog_uint64(gpu.scanout_width);
-    klog_putchar(120);
-    klog_uint64(gpu.scanout_height);
-    klog_puts("\n");
+    kprintf("%s", ("[VIRTIO-GPU] Native scanout active: resource="));
+    kprintf("%llu", (unsigned long long)(id));
+    kprintf("%s", (" size="));
+    kprintf("%llu", (unsigned long long)(gpu.scanout_width));
+    kprintf("%c", (120));
+    kprintf("%llu", (unsigned long long)(gpu.scanout_height));
+    kprintf("%s", ("\n"));
     return true;
 }
 bool virtio_gpu_phase3_stress_test(uint32_t cycles, uint32_t frames) {
     if (!gpu.owns_scanout || !cycles || !frames)
         return false;
-    klog_puts("[VIRTIO-GPU] Phase 3 stress: resource cycles=");
-    klog_uint64(cycles);
-    klog_puts(" frames=");
-    klog_uint64(frames);
-    klog_puts("\n");
+    kprintf("%s", ("[VIRTIO-GPU] Phase 3 stress: resource cycles="));
+    kprintf("%llu", (unsigned long long)(cycles));
+    kprintf("%s", (" frames="));
+    kprintf("%llu", (unsigned long long)(frames));
+    kprintf("%s", ("\n"));
     for (uint32_t i = 0; i < cycles; i++) {
         uint32_t id = __atomic_add_fetch(&gpu.next_resource_id, 1, __ATOMIC_RELAXED);
         if (!create_2d(id, 64, 64) || !attach_backing(id, gpu.scanout_dma->phys, 64U * 64U * 4U) ||
             !transfer_2d(id, 64, 64) || !detach_backing(id) || !unref_resource(id)) {
-            klog_puts("[VIRTIO-GPU] FAIL: resource lifecycle at ");
-            klog_uint64(i);
-            klog_puts("\n");
+            kprintf("%s", ("[VIRTIO-GPU] FAIL: resource lifecycle at "));
+            kprintf("%llu", (unsigned long long)(i));
+            kprintf("%s", ("\n"));
             return false;
         }
     }
@@ -1409,9 +1466,9 @@ bool virtio_gpu_phase3_stress_test(uint32_t cycles, uint32_t frames) {
         if (!transfer_2d(gpu.scanout_resource_id, gpu.scanout_width, gpu.scanout_height) ||
             !set_scanout(0, gpu.scanout_resource_id, gpu.scanout_width, gpu.scanout_height) ||
             !flush_resource(gpu.scanout_resource_id, gpu.scanout_width, gpu.scanout_height)) {
-            klog_puts("[VIRTIO-GPU] FAIL: frame stress at ");
-            klog_uint64(i);
-            klog_puts("\n");
+            kprintf("%s", ("[VIRTIO-GPU] FAIL: frame stress at "));
+            kprintf("%llu", (unsigned long long)(i));
+            kprintf("%s", ("\n"));
             return false;
         }
     }
@@ -1421,11 +1478,11 @@ bool virtio_gpu_phase3_stress_test(uint32_t cycles, uint32_t frames) {
         gpu.stats.commands_submitted != gpu.stats.commands_completed ||
         gpu.stats.commands_timed_out || gpu.stats.invalid_responses ||
         qs.submitted != qs.completed) {
-        klog_puts("[VIRTIO-GPU] FAIL: Phase 3 final state mismatch\n");
+        kprintf("%s", ("[VIRTIO-GPU] FAIL: Phase 3 final state mismatch\n"));
         return false;
     }
-    klog_puts(
-        "[VIRTIO-GPU] PASS: native scanout, 10000 resource lifecycles, fenced frame transfers\n");
+    kprintf("%s", (
+        "[VIRTIO-GPU] PASS: native scanout, 10000 resource lifecycles, fenced frame transfers\n"));
     return true;
 }
 #define GPU_CURSOR_SLOTS       16U
@@ -1563,8 +1620,8 @@ static void gpu_drain_cursor_completions(void) {
             gpu.stats.cursor_failures == 0 &&
             gpu.stats.cursor_commands == gpu.stats.cursor_completions + cursor_in_flight) {
             cursor_phase7_reported = true;
-            klog_puts("[VIRTIO-GPU] PASS: Phase 7 10000000 cursor moves, shape/hotspot churn, "
-                      "independent cursorq\n");
+            kprintf("%s", ("[VIRTIO-GPU] PASS: Phase 7 10000000 cursor moves, shape/hotspot churn, "
+                      "independent cursorq\n"));
         }
         LOCKDIAG_SPOT_UNLOCK(LOCKDIAG_SPOT_GPU_CURSOR, &gpu_cursor_lock);
     }
@@ -1597,7 +1654,7 @@ static int virtio_gpu_pm_suspend(struct device *dev) {
     __atomic_store_n(&gpu_pm_quiescing, true, __ATOMIC_RELEASE);
     if (!gpu_gate_try_acquire(&gpu_command_owner)) {
         __atomic_store_n(&gpu_pm_quiescing, false, __ATOMIC_RELEASE);
-        klog_puts("[VIRTIO-GPU] S3 refused: a control command is still owned\n");
+        kprintf("%s", ("[VIRTIO-GPU] S3 refused: a control command is still owned\n"));
         return -16;
     }
     gpu_pm_command_gate_held = true;
@@ -1615,13 +1672,13 @@ static int virtio_gpu_pm_suspend(struct device *dev) {
                 gpu.transport.pci->bus, gpu.transport.pci->slot,
                 gpu.transport.pci->func, 0x04);
             gpu_pm_suspended = true;
-            klog_puts("[VIRTIO-GPU] queues drained for S3\n");
+            kprintf("%s", ("[VIRTIO-GPU] queues drained for S3\n"));
             return 0;
         }
         if (lapic_timer_get_ms() >= deadline) {
             gpu_pm_release_command_gate();
             __atomic_store_n(&gpu_pm_quiescing, false, __ATOMIC_RELEASE);
-            klog_puts("[VIRTIO-GPU] S3 refused: command queues did not drain\n");
+            kprintf("%s", ("[VIRTIO-GPU] S3 refused: command queues did not drain\n"));
             return -16;
         }
         hal_cpu_relax();
@@ -1651,22 +1708,22 @@ static int virtio_gpu_pm_resume(struct device *dev) {
     }
     gpu.config = (volatile struct virtio_gpu_config *)gpu.transport.device_cfg;
     if (!(virtio_pci_get_status(&gpu.transport) & VIRTIO_STATUS_DRIVER_OK)) {
-        klog_puts("[VIRTIO-GPU] device lost DRIVER_OK across S3; rebuilding transport\n");
+        kprintf("%s", ("[VIRTIO-GPU] device lost DRIVER_OK across S3; rebuilding transport\n"));
         __atomic_store_n(&gpu_pm_quiescing, true, __ATOMIC_RELEASE);
         if (!virtio_gpu_restart_after_reset()) {
             gpu_pm_release_command_gate();
             gpu.initialized = false;
             gpu_pm_suspended = false;
             __atomic_store_n(&gpu_pm_quiescing, false, __ATOMIC_RELEASE);
-            klog_puts("[VIRTIO-GPU] failed to restore device after S3\n");
+            kprintf("%s", ("[VIRTIO-GPU] failed to restore device after S3\n"));
             return -5;
         }
         gpu_pm_suspended = false;
         __atomic_store_n(&gpu_pm_quiescing, false, __ATOMIC_RELEASE);
-        klog_puts("[VIRTIO-GPU] transport and scanout restored after S3\n");
+        kprintf("%s", ("[VIRTIO-GPU] transport and scanout restored after S3\n"));
     } else {
         if (!virtio_gpu_restore_msix_routes()) {
-            klog_puts("[VIRTIO-GPU] S3 recovery: MSI-X route restore failed\n");
+            kprintf("%s", ("[VIRTIO-GPU] S3 recovery: MSI-X route restore failed\n"));
         }
         gpu_pm_release_command_gate();
         __atomic_store_n(&gpu_pm_quiescing, false, __ATOMIC_RELEASE);
@@ -1683,7 +1740,7 @@ static int virtio_gpu_pm_resume(struct device *dev) {
             cursor_pending_move = true;
     }
     LOCKDIAG_SPOT_UNLOCK(LOCKDIAG_SPOT_GPU_CURSOR, &gpu_cursor_lock);
-    klog_puts("[VIRTIO-GPU] resumed after S3\n");
+    kprintf("%s", ("[VIRTIO-GPU] resumed after S3\n"));
     return 0;
 }
 
@@ -1766,9 +1823,9 @@ static void gpu_handle_config_event(bool force_refresh) {
         gpu_phase8_reported = true;
         bool pass = gpu.stats.present_failures == 0 && gpu.stats.commands_timed_out == 0 &&
                     gpu.stats.invalid_responses == 0;
-        klog_puts(pass ? "[VIRTIO-GPU] PASS: Phase 8 one-hour resize/hotplug stress, live "
+        kprintf("%s", (pass ? "[VIRTIO-GPU] PASS: Phase 8 one-hour resize/hotplug stress, live "
                          "EDID/DRM/sysfs synchronization\n"
-                       : "[VIRTIO-GPU] FAIL: Phase 8 runtime stress counters\n");
+                       : "[VIRTIO-GPU] FAIL: Phase 8 runtime stress counters\n"));
     }
 }
 
@@ -1780,10 +1837,10 @@ static void gpu_restore_cursor_after_resume(void) {
         !attach_backing(cursor_resource_id, cursor_shape_dma->phys,
                         GPU_CURSOR_IMAGE_BYTES) ||
         !transfer_2d(cursor_resource_id, 64, 64)) {
-        klog_puts("[VIRTIO-GPU] deferred cursor restore failed after S3\n");
+        kprintf("%s", ("[VIRTIO-GPU] deferred cursor restore failed after S3\n"));
         return;
     }
-    klog_puts("[VIRTIO-GPU] cursor resource restored after S3\n");
+    kprintf("%s", ("[VIRTIO-GPU] cursor resource restored after S3\n"));
 }
 
 static void virtio_gpu_worker(void) {
@@ -1827,6 +1884,213 @@ static void virtio_gpu_worker(void) {
     }
 }
 
+/* ---- Frame-stall watcher (/proc/drmstalls) --------------------------------
+ * A compositor streaming frames every ~17 ms that suddenly delivers none for
+ * 50 ms+ is a visible hitch. Averages hide it, and a single snapshot rarely
+ * lands inside one, so this thread notices the gap while it is happening and
+ * samples, every 5 ms until frames resume, what the flip-submitting thread is
+ * doing and whether the present worker is still busy with the last flip:
+ *   user/kern  - the compositor is running (its own code / inside a syscall)
+ *   ready      - runnable but not on a CPU (scheduler)
+ *   blocked    - asleep; the syscall numbers say in what (271 ppoll = idle
+ *                waiting for input/events, 202 futex, 16 ioctl, ...)
+ *   worker     - the present worker was still presenting (host GPU/QEMU)
+ * A gap that is all "blocked in 271" with the worker idle is just the user
+ * pausing, not a stall. */
+#define GPU_STALL_REPORTS 8
+#define GPU_STALL_SYSCALLS 4
+struct gpu_stall_report {
+    uint64_t start_ms, dur_ms;
+    uint32_t samples, user, kern, ready, blocked, other, worker_busy;
+    uint32_t render_pending_max;
+    uint32_t syscall_nr[GPU_STALL_SYSCALLS], syscall_count[GPU_STALL_SYSCALLS];
+    uint64_t input_start;      /* evdev_input_events when the gap began */
+    uint64_t irq_start, report_start;
+    uint32_t xhci_irqs;        /* xHCI interrupts during the gap */
+    uint32_t mouse_reports;    /* USB mouse reports completed during the gap */
+    uint32_t inputs;           /* evdev events delivered during the gap */
+    uint32_t render_busy;      /* samples with host GPU work outstanding */
+    /* What the BSP -- the only CPU xHCI interrupts are routed to -- ran:
+     * idle samples, then the two busiest thread names and their last
+     * syscall (0xFFFF = not in a syscall: user code or a fault). */
+    uint32_t cpu0_idle;
+    char cpu0_comm[2][16];
+    uint32_t cpu0_count[2];
+    uint32_t cpu0_sys[2];
+    uint32_t input_gap_max_ms; /* longest stretch without input inside it */
+};
+extern uint64_t evdev_input_events;
+extern uint64_t evdev_last_input_ns;
+extern uint64_t xhci_irq_total;
+extern uint64_t usb_mouse_reports_total;
+static struct gpu_stall_report gpu_stalls[GPU_STALL_REPORTS];
+static uint32_t gpu_stall_next;
+static struct sched_thread_snapshot gpu_stall_snap; /* watcher thread only */
+
+static void gpu_stall_sample(struct gpu_stall_report *r, uint32_t tid) {
+    r->samples++;
+    {
+        struct cpu_info *bsp = cpu_get_bsp();
+        struct thread *t = bsp ? __atomic_load_n(&bsp->current_thread, __ATOMIC_ACQUIRE) : NULL;
+        if (!t || t->is_idle) {
+            r->cpu0_idle++;
+        } else {
+            char comm[16];
+            memcpy(comm, t->comm, sizeof(comm));
+            comm[15] = 0;
+            uint32_t sys = __atomic_load_n(&t->in_syscall, __ATOMIC_RELAXED)
+                               ? (uint32_t)t->last_syscall_num : 0xFFFFu;
+            for (uint32_t k = 0; k < 2; k++) {
+                if (r->cpu0_count[k] && !strncmp(r->cpu0_comm[k], comm, 16)) {
+                    r->cpu0_count[k]++;
+                    r->cpu0_sys[k] = sys;
+                    break;
+                }
+                if (!r->cpu0_count[k]) {
+                    memcpy(r->cpu0_comm[k], comm, 16);
+                    r->cpu0_count[k] = 1;
+                    r->cpu0_sys[k] = sys;
+                    break;
+                }
+            }
+        }
+    }
+    {
+        uint64_t now = lapic_timer_get_ns();
+        uint64_t last_in = __atomic_load_n(&evdev_last_input_ns, __ATOMIC_RELAXED);
+        uint64_t since = last_in && now > last_in ? (now - last_in) / 1000000ULL : 0;
+        uint64_t into = now / 1000000ULL > r->start_ms ? now / 1000000ULL - r->start_ms : 0;
+        if (since > into)
+            since = into; /* only count the part inside this gap */
+        if (since > r->input_gap_max_ms)
+            r->input_gap_max_ms = (uint32_t)since;
+    }
+    if (__atomic_load_n(&gpu_async_flip_state, __ATOMIC_RELAXED) != 0)
+        r->worker_busy++;
+    uint32_t pending = __atomic_load_n(&gpu_render_pending, __ATOMIC_RELAXED);
+    if (pending > r->render_pending_max)
+        r->render_pending_max = pending;
+    if (pending)
+        r->render_busy++;
+    if (!tid || !sched_get_thread_snapshot(tid, &gpu_stall_snap)) {
+        r->other++;
+        return;
+    }
+    struct sched_thread_snapshot *s = &gpu_stall_snap;
+    if (s->on_cpu) {
+        if (s->in_syscall) r->kern++;
+        else r->user++;
+    } else if (s->state == THREAD_RUNNING || s->state == THREAD_READY) {
+        r->ready++;
+    } else if (s->state == THREAD_BLOCKED || s->state == THREAD_SLEEPING) {
+        r->blocked++;
+        uint32_t nr = s->in_syscall ? (uint32_t)s->last_syscall_num : 0xFFFFu;
+        for (uint32_t i = 0; i < GPU_STALL_SYSCALLS; i++) {
+            if (r->syscall_count[i] && r->syscall_nr[i] == nr) {
+                r->syscall_count[i]++;
+                return;
+            }
+            if (!r->syscall_count[i]) {
+                r->syscall_nr[i] = nr;
+                r->syscall_count[i] = 1;
+                return;
+            }
+        }
+    } else {
+        r->other++;
+    }
+}
+
+static void virtio_gpu_stall_watcher(void) {
+    struct thread *self = sched_get_current();
+    struct gpu_stall_report cur;
+    bool in_stall = false;
+    uint64_t stall_last = 0, reported_last = 0;
+    for (;;) {
+        self->wakeup_ticks = lapic_timer_get_ms() + 5;
+        self->state = THREAD_SLEEPING;
+        sched_yield();
+        self->wakeup_ticks = 0;
+
+        uint64_t now = lapic_timer_get_ns();
+        uint64_t last = __atomic_load_n(&gpu_last_flip_event_ns, __ATOMIC_RELAXED);
+        if (!in_stall) {
+            uint64_t interval = __atomic_load_n(&gpu_last_flip_interval_ns, __ATOMIC_RELAXED);
+            if (last && last != reported_last && interval && interval < 40000000ULL &&
+                now - last > 50000000ULL) {
+                memset(&cur, 0, sizeof(cur));
+                cur.start_ms = last / 1000000ULL;
+                cur.input_start = __atomic_load_n(&evdev_input_events, __ATOMIC_RELAXED);
+                cur.irq_start = __atomic_load_n(&xhci_irq_total, __ATOMIC_RELAXED);
+                cur.report_start = __atomic_load_n(&usb_mouse_reports_total, __ATOMIC_RELAXED);
+                stall_last = last;
+                reported_last = last;
+                in_stall = true;
+            } else {
+                continue;
+            }
+        }
+        if (last != stall_last || now - stall_last > 3000000000ULL) {
+            /* Frames resumed (or the gap became a real pause): file it. */
+            uint64_t end = last != stall_last ? last : now;
+            cur.dur_ms = (end - stall_last) / 1000000ULL;
+            cur.inputs = (uint32_t)(__atomic_load_n(&evdev_input_events, __ATOMIC_RELAXED) -
+                                    cur.input_start);
+            cur.xhci_irqs = (uint32_t)(__atomic_load_n(&xhci_irq_total, __ATOMIC_RELAXED) -
+                                       cur.irq_start);
+            cur.mouse_reports = (uint32_t)(__atomic_load_n(&usb_mouse_reports_total,
+                                                           __ATOMIC_RELAXED) - cur.report_start);
+            gpu_stalls[gpu_stall_next % GPU_STALL_REPORTS] = cur;
+            __atomic_store_n(&gpu_stall_next, gpu_stall_next + 1, __ATOMIC_RELEASE);
+            in_stall = false;
+            continue;
+        }
+        gpu_stall_sample(&cur, __atomic_load_n(&gpu_flip_owner_tid, __ATOMIC_RELAXED));
+    }
+}
+
+int virtio_gpu_stall_format(char *buf, int cap) {
+    int len = snprintf(buf, (size_t)cap,
+        "# each row: one gap of 50ms+ after frames were streaming, sampled every 5ms\n"
+        "# user/kern=compositor running, ready=waiting for CPU, blocked=asleep (syscalls nr:samples),\n"
+        "# worker=present worker still busy with the previous flip (host GPU/QEMU)\n"
+        "# inputs=evdev events delivered during the gap, in_gap=longest ms with no input in it\n"
+        "# gpubusy=samples with virgl work still outstanding on the host\n"
+        "# irqs=xHCI interrupts in the gap, reports=USB mouse reports completed in it\n"
+        "# cpu0 = what the boot CPU (where xHCI interrupts land) ran: name:samples(last syscall, -1=none)\n"
+        "%10s %7s %5s %5s %5s %5s %7s %6s %6s %7s %7s %7s %6s %5s %7s  %s\n", "start_ms",
+        "dur_ms", "samp", "user", "kern", "ready", "blocked", "other", "worker", "render",
+        "gpubusy", "inputs", "in_gap", "irqs", "reports", "blocked_in");
+    uint32_t next = __atomic_load_n(&gpu_stall_next, __ATOMIC_ACQUIRE);
+    uint32_t count = next < GPU_STALL_REPORTS ? next : GPU_STALL_REPORTS;
+    for (uint32_t i = 0; i < count && len > 0 && len < cap - 320; i++) {
+        const struct gpu_stall_report *r = &gpu_stalls[(next - count + i) % GPU_STALL_REPORTS];
+        len += snprintf(buf + len, (size_t)(cap - len),
+            "%10llu %7llu %5u %5u %5u %5u %7u %6u %6u %7u %7u %7u %6u %5u %7u ",
+            (unsigned long long)r->start_ms, (unsigned long long)r->dur_ms, r->samples,
+            r->user, r->kern, r->ready, r->blocked, r->other, r->worker_busy,
+            r->render_pending_max, r->render_busy, r->inputs, r->input_gap_max_ms,
+            r->xhci_irqs, r->mouse_reports);
+        for (uint32_t k = 0; k < GPU_STALL_SYSCALLS && r->syscall_count[k]; k++) {
+            if (r->syscall_nr[k] == 0xFFFFu)
+                len += snprintf(buf + len, (size_t)(cap - len), " fault/kernel:%u",
+                                r->syscall_count[k]);
+            else
+                len += snprintf(buf + len, (size_t)(cap - len), " %u:%u",
+                                r->syscall_nr[k], r->syscall_count[k]);
+        }
+        len += snprintf(buf + len, (size_t)(cap - len), "  | cpu0 idle:%u", r->cpu0_idle);
+        for (uint32_t k = 0; k < 2 && r->cpu0_count[k]; k++)
+            len += snprintf(buf + len, (size_t)(cap - len), " %s:%u(sys %d)",
+                            r->cpu0_comm[k], r->cpu0_count[k],
+                            r->cpu0_sys[k] == 0xFFFFu ? -1 : (int)r->cpu0_sys[k]);
+        len += snprintf(buf + len, (size_t)(cap - len), "\n");
+    }
+    if (len >= cap)
+        len = cap - 1;
+    return len < 0 ? 0 : len;
+}
+
 bool virtio_gpu_phase6_start(void) {
     virtio_gpu_setup_irq();
     struct thread *worker = sched_create_kernel_thread(virtio_gpu_worker, NULL, true);
@@ -1840,12 +2104,15 @@ bool virtio_gpu_phase6_start(void) {
         return false;
     strcpy(presenter->comm, "virtio-present");
     gpu_flip_worker_started = true;
+    struct thread *watcher = sched_create_kernel_thread(virtio_gpu_stall_watcher, NULL, true);
+    if (watcher)
+        strcpy(watcher->comm, "gpu-stallwatch");
     if (gpu_irq_mode == GPU_IRQ_MSIX)
-        klog_puts("[VIRTIO-GPU] Phase 6: MSI-X control/cursor/config, scanout-owned frame pairs\n");
+        kprintf("%s", ("[VIRTIO-GPU] Phase 6: MSI-X control/cursor/config, scanout-owned frame pairs\n"));
     else if (gpu_irq_mode == GPU_IRQ_INTX)
-        klog_puts("[VIRTIO-GPU] Phase 6: INTx control/cursor/config, scanout-owned frame pairs\n");
+        kprintf("%s", ("[VIRTIO-GPU] Phase 6: INTx control/cursor/config, scanout-owned frame pairs\n"));
     else
-        klog_puts("[VIRTIO-GPU] Phase 6: polling control/cursor/config, scanout-owned frame pairs\n");
+        kprintf("%s", ("[VIRTIO-GPU] Phase 6: polling control/cursor/config, scanout-owned frame pairs\n"));
     return true;
 }
 
@@ -1862,20 +2129,44 @@ static void virtio_gpu_cursor_update(uint32_t crtc_id,
     if (!cursor_resource_id)
         return;
     /* A compositor may render a cursor into a host texture too. Read it
-     * back before acquiring the IRQ-saving shape lock. */
-    if (gem && virtio_gpu_virgl_readback(gem)) {
-        gpu.stats.cursor_failures++;
-        return;
+     * back before acquiring the IRQ-saving shape lock -- but only when the
+     * shape will actually be re-uploaded. The readback is a render-fence
+     * wait plus a synchronous TRANSFER_FROM_HOST_3D round trip; doing it on
+     * every MOVE stalled legacy-KMS compositors (Muffin/Cinnamon issue
+     * cursor ioctls from their main thread) once per mouse event, and every
+     * atomic commit re-syncs the cursor too. A move never reads pixels. */
+    bool read_back = false;
+    uint32_t head = ascentdrm_crtc_scanout_id(crtc_id);
+    if (head >= VIRTIO_GPU_MAX_SCANOUTS)
+        head = 0;
+    bool shape;
+retry:
+    if (gem && !read_back && virtio_gpu_virgl_resource_id(gem)) {
+        /* Unlocked hint; re-checked under the lock below. */
+        bool want = (flags & DRM_MODE_CURSOR_BO) || gem != cursor_last_gem ||
+                    head != cursor_last_head || width != cursor_last_width ||
+                    height != cursor_last_height || pitch != cursor_last_pitch ||
+                    hot_x != cursor_last_hot_x || hot_y != cursor_last_hot_y;
+        if (want) {
+            if (virtio_gpu_virgl_readback(gem)) {
+                gpu.stats.cursor_failures++;
+                return;
+            }
+            read_back = true;
+        }
     }
     LOCKDIAG_SPOT_LOCK(LOCKDIAG_SPOT_GPU_SHAPE, &gpu_cursor_shape_lock);
-    cursor_active_head = ascentdrm_crtc_scanout_id(crtc_id);
-    if (cursor_active_head >= VIRTIO_GPU_MAX_SCANOUTS)
-        cursor_active_head = 0;
-    bool shape = (flags & DRM_MODE_CURSOR_BO) || gem != cursor_last_gem ||
-                 cursor_active_head != cursor_last_head ||
-                 width != cursor_last_width || height != cursor_last_height ||
-                 pitch != cursor_last_pitch || hot_x != cursor_last_hot_x ||
-                 hot_y != cursor_last_hot_y;
+    cursor_active_head = head;
+    shape = (flags & DRM_MODE_CURSOR_BO) || gem != cursor_last_gem ||
+            cursor_active_head != cursor_last_head ||
+            width != cursor_last_width || height != cursor_last_height ||
+            pitch != cursor_last_pitch || hot_x != cursor_last_hot_x ||
+            hot_y != cursor_last_hot_y;
+    if (shape && gem && !read_back && virtio_gpu_virgl_resource_id(gem)) {
+        /* Another update changed the cached shape since the hint. */
+        LOCKDIAG_SPOT_UNLOCK(LOCKDIAG_SPOT_GPU_SHAPE, &gpu_cursor_shape_lock);
+        goto retry;
+    }
     if (!gem) {
         if (cursor_visible || (flags & DRM_MODE_CURSOR_BO))
             cursor_submit_important(VIRTIO_GPU_CMD_UPDATE_CURSOR, 0, x, y, hot_x, hot_y);
@@ -1911,13 +2202,13 @@ static void virtio_gpu_cursor_update(uint32_t crtc_id,
                 if (pixels[col] >> 24) visible_pixels++;
         }
         if (cursor_shape_reports++ < 4) {
-            klog_puts("[VIRTIO-GPU] cursor upload: head=");
-            klog_uint64(cursor_active_head);
-            klog_puts(" visible_pixels=");
-            klog_uint64(visible_pixels);
-            klog_puts(" resource=");
-            klog_uint64(cursor_resource_id);
-            klog_puts("\n");
+            kprintf("%s", ("[VIRTIO-GPU] cursor upload: head="));
+            kprintf("%llu", (unsigned long long)(cursor_active_head));
+            kprintf("%s", (" visible_pixels="));
+            kprintf("%llu", (unsigned long long)(visible_pixels));
+            kprintf("%s", (" resource="));
+            kprintf("%llu", (unsigned long long)(cursor_resource_id));
+            kprintf("%s", ("\n"));
         }
         if (!transfer_2d(cursor_resource_id, 64, 64)) {
             gpu.stats.cursor_failures++;
@@ -1953,7 +2244,7 @@ bool virtio_gpu_phase7_start(void) {
      * USB enumeration precedes this initialization. */
     if (!mouse_has_absolute_axes()) {
         ascentdrm_register_cursor_backend(NULL);
-        klog_puts("[VIRTIO-GPU] Relative pointer: framebuffer cursor required\n");
+        kprintf("%s", ("[VIRTIO-GPU] Relative pointer: framebuffer cursor required\n"));
         return true;
     }
     cursor_shape_dma = dma_alloc(GPU_CURSOR_IMAGE_BYTES, DMA_FLAG_32BIT);
@@ -1980,8 +2271,8 @@ bool virtio_gpu_phase7_start(void) {
     }
     cursor_phase7_started_ms = lapic_timer_get_ms();
     ascentdrm_register_cursor_backend(virtio_gpu_cursor_update);
-    klog_puts("[VIRTIO-GPU] Phase 7 hardware cursor active: 64x64 ARGB, fenced uploads, "
-              "independent cursorq\n");
+    kprintf("%s", ("[VIRTIO-GPU] Phase 7 hardware cursor active: 64x64 ARGB, fenced uploads, "
+              "independent cursorq\n"));
     return true;
 }
 
@@ -2008,14 +2299,14 @@ bool virtio_gpu_phase8_start(void) {
     uint32_t pending = __atomic_load_n(&gpu.config->events_read, __ATOMIC_ACQUIRE);
     if (pending & VIRTIO_GPU_EVENT_DISPLAY)
         gpu_handle_config_event(false);
-    klog_puts("[VIRTIO-GPU] Phase 8 display management active: EDID modes, config hotplug, "
-              "multihead connectors\n");
+    kprintf("%s", ("[VIRTIO-GPU] Phase 8 display management active: EDID modes, config hotplug, "
+              "multihead connectors\n"));
     for (uint32_t i = 0; i < gpu.num_scanouts && i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
-        klog_puts("[VIRTIO-GPU] head ");
-        klog_uint64(i);
-        klog_puts(gpu.scanouts[i].enabled ? " connected modes=" : " disconnected modes=");
-        klog_uint64(gpu.scanouts[i].mode_count);
-        klog_puts(gpu.scanouts[i].edid_valid ? " EDID=valid\n" : " EDID=fallback\n");
+        kprintf("%s", ("[VIRTIO-GPU] head "));
+        kprintf("%llu", (unsigned long long)(i));
+        kprintf("%s", (gpu.scanouts[i].enabled ? " connected modes=" : " disconnected modes="));
+        kprintf("%llu", (unsigned long long)(gpu.scanouts[i].mode_count));
+        kprintf("%s", (gpu.scanouts[i].edid_valid ? " EDID=valid\n" : " EDID=fallback\n"));
     }
     return true;
 }
@@ -2081,15 +2372,15 @@ static bool virtio_gpu_restore_console_scanout_locked(void) {
                (size_t)w * 4);
     __asm__ volatile("" ::: "memory");
     if (!transfer_2d(fbcon_scanout_id, sw, sh)) {
-        klog_puts("[VIRTIO-GPU] console restore: transfer-to-host failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] console restore: transfer-to-host failed\n"));
         return false;
     }
     if (!set_scanout(0, fbcon_scanout_id, sw, sh)) {
-        klog_puts("[VIRTIO-GPU] console restore: SET_SCANOUT failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] console restore: SET_SCANOUT failed\n"));
         return false;
     }
     if (!flush_resource(fbcon_scanout_id, sw, sh)) {
-        klog_puts("[VIRTIO-GPU] console restore: resource flush failed\n");
+        kprintf("%s", ("[VIRTIO-GPU] console restore: resource flush failed\n"));
         return false;
     }
     gpu.head_resource[0] = fbcon_scanout_id;
@@ -2218,7 +2509,7 @@ bool virtio_gpu_direct_begin(unsigned int *w, unsigned int *h,
                 }
             }
         }
-        if (image && image->storage && image->storage->virt &&
+        if (image && image->pixels &&
             image->width && image->height) {
             ld_vgpu_res_id = image->resource_id;
             ld_vgpu_w = image->width;
@@ -2227,7 +2518,7 @@ bool virtio_gpu_direct_begin(unsigned int *w, unsigned int *h,
             if (w) *w = image->width;
             if (h) *h = image->height;
             if (pitch) *pitch = image->width * 4u;
-            if (vaddr_out) *vaddr_out = image->storage->virt;
+            if (vaddr_out) *vaddr_out = image->pixels;
             return true;
         }
     }
@@ -2475,6 +2766,7 @@ static struct {
     struct vfs_node *node;
     uint64_t user_data;
     uint32_t crtc_id;
+    uint32_t target_vblank;
 } pending_flips[VGPU_PENDING_FLIPS];
 static uint32_t pending_flip_count;
 
@@ -2498,6 +2790,7 @@ static void virtio_gpu_send_flip_event(struct drm_file *file, struct vfs_node *n
 static void virtio_gpu_queue_flip(
     struct drm_file *file, struct vfs_node *node, uint32_t crtc, uint32_t fb, uint64_t user_data) {
     (void)fb;
+    uint32_t target = vblank_sequence() + 1;
     bool overflow = false;
     struct drm_file *old_file = NULL;
     struct vfs_node *old_node = NULL;
@@ -2519,6 +2812,7 @@ static void virtio_gpu_queue_flip(
     pending_flips[pending_flip_count].node = node;
     pending_flips[pending_flip_count].user_data = user_data;
     pending_flips[pending_flip_count].crtc_id = crtc;
+    pending_flips[pending_flip_count].target_vblank = target;
     pending_flip_count++;
     gpu.pending_flip = true;
     LOCKDIAG_SPOT_UNLOCK(LOCKDIAG_SPOT_GPU_PRESENT, &gpu_present_lock);
@@ -2547,10 +2841,21 @@ static void virtio_gpu_complete_flip(uint32_t head) {
     LOCKDIAG_SPOT_UNLOCK(LOCKDIAG_SPOT_GPU_PRESENT, &gpu_present_lock);
     if (!ndone)
         return;
-    /* Deliver on the next vblank boundary after the immutable upload
-     * finished. Runs in the commit (ioctl) context with no locks held. */
-    vblank_wait_next();
+    /* Pace the completion to the first vblank after submission. If upload
+     * already crossed that boundary, waiting again adds a whole refresh
+     * interval and delays KWin's next frame. */
+    uint32_t target = done[0].target_vblank;
+    for (uint32_t i = 1; i < ndone; i++) {
+        if ((int32_t)(done[i].target_vblank - target) > 0)
+            target = done[i].target_vblank;
+    }
     uint32_t sequence = vblank_sequence();
+    if ((int32_t)(target - sequence) > 0) {
+        vblank_wait_for(target);
+        sequence = vblank_sequence();
+    } else {
+        __atomic_add_fetch(&gpu.stats.atomic_vblank_elapsed, ndone, __ATOMIC_RELAXED);
+    }
     for (uint32_t i = 0; i < ndone; i++)
         virtio_gpu_send_flip_event(done[i].file, done[i].node,
                                    done[i].crtc_id, done[i].user_data, sequence);
@@ -2591,8 +2896,13 @@ static bool virtio_gpu_present_virgl(uint32_t head, struct drm_framebuffer *fb,
         return false;
     /* The frontend blits from a different GL context. Finish this texture's
      * producer before exposing it, even though other render batches can queue. */
+    uint64_t wait_start = lapic_timer_get_ns();
     if (virtio_gpu_render_wait(&fb->gem_obj, 1, 0))
         return false;
+    uint64_t wait_end = lapic_timer_get_ns();
+    __atomic_add_fetch(&gpu.stats.virgl_presents, 1, __ATOMIC_RELAXED);
+    gpu_stat_add(&gpu.stats.virgl_render_wait_ns, &gpu.stats.virgl_render_wait_max_ns,
+                 wait_end - wait_start);
     struct vgpu_scanout_head *state = &scanout_heads[head];
     bool ok;
     uint64_t flushed_pixels;
@@ -2612,7 +2922,11 @@ static bool virtio_gpu_present_virgl(uint32_t head, struct drm_framebuffer *fb,
         /* Both commands are ordered on controlq. Publish them with one kick
          * and wait for both fenced replies, rather than parking the caller
          * between selecting the texture and flushing it to the frontend. */
-        if (!gpu_command_batch(requests, lengths, 2)) {
+        bool batched = gpu_command_batch(requests, lengths, 2);
+        __atomic_add_fetch(&gpu.stats.virgl_selects, 1, __ATOMIC_RELAXED);
+        gpu_stat_add(&gpu.stats.virgl_select_ns, &gpu.stats.virgl_select_max_ns,
+                     lapic_timer_get_ns() - wait_end);
+        if (!batched) {
             state->selection_unknown = true;
             return false;
         }
@@ -2628,11 +2942,14 @@ static bool virtio_gpu_present_virgl(uint32_t head, struct drm_framebuffer *fb,
         if (!flush || !flush->width || !flush->height)
             flush = view;
         ok = flush_rect(id, flush->x, flush->y, flush->width, flush->height);
+        __atomic_add_fetch(&gpu.stats.virgl_flushes, 1, __ATOMIC_RELAXED);
+        gpu_stat_add(&gpu.stats.virgl_flush_ns, &gpu.stats.virgl_flush_max_ns,
+                     lapic_timer_get_ns() - wait_end);
         flushed_pixels = (uint64_t)flush->width * flush->height;
     }
     if (ok && !announced) {
         announced = true;
-        klog_puts("[VIRTIO-GPU] Direct virgl host-texture scanout active\n");
+        kprintf("%s", ("[VIRTIO-GPU] Direct virgl host-texture scanout active\n"));
     }
     LOCKDIAG_SPOT_LOCK(LOCKDIAG_SPOT_GPU_POLL, &gpu_poll_lock);
     if (ok) {
@@ -2775,6 +3092,11 @@ static int virtio_gpu_submit_flip(struct drm_file *file, struct vfs_node *node,
                                   uint64_t cookie, bool event) {
     if (!gpu_flip_worker_started || !framebuffer || !framebuffer->gem_obj)
         return -95;
+    {
+        struct thread *submitter = sched_get_current();
+        if (submitter)
+            __atomic_store_n(&gpu_flip_owner_tid, submitter->tid, __ATOMIC_RELAXED);
+    }
     uint32_t head = ascentdrm_crtc_scanout_id(crtc);
     struct vgpu_scanout_source source = {
         .pixels = framebuffer->gem_obj->virt_addr, .size = framebuffer->gem_obj->size,
@@ -2782,13 +3104,19 @@ static int virtio_gpu_submit_flip(struct drm_file *file, struct vfs_node *node,
         .height = framebuffer->height, .pitch = framebuffer->pitch,
         .view_width = framebuffer->width, .view_height = framebuffer->height,
     };
+    /* A virgl framebuffer is presented as its host texture: the worker never
+     * reads guest pixels, so it needs no CPU mapping to be flippable. */
+    bool virgl = virtio_gpu_virgl_resource_id(framebuffer->gem_obj) != 0;
     if (head >= gpu.num_scanouts || head >= VIRTIO_GPU_MAX_SCANOUTS ||
-        framebuffer->bpp != 32 || !vgpu_scanout_source_valid(&source))
+        framebuffer->bpp != 32 || (!virgl && !vgpu_scanout_source_valid(&source)))
         return -22;
     uint32_t available = 0;
     if (!__atomic_compare_exchange_n(&gpu_async_flip_state, &available, 3, false,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        __atomic_add_fetch(&gpu.stats.flip_busy, 1, __ATOMIC_RELAXED);
         return -16;
+    }
+    gpu_async_flip.submit_ns = lapic_timer_get_ns();
     gpu_async_flip.framebuffer = *framebuffer;
     ascentdrm_gem_get(framebuffer->gem_obj);
     vfs_node_ref(node);
@@ -2856,16 +3184,41 @@ static void virtio_gpu_flip_worker(void) {
         gpu_scanout_release();
         struct drm_event_vblank event = {0};
         if (published && flip.event) {
-            vblank_wait_next();
+            /* Hardware latches a flip at the first vblank after it is queued.
+             * Pace the event to that boundary, measured from submission, not
+             * from when the present finished: the render-fence wait and host
+             * round trip above otherwise push every event a full extra frame,
+             * and a compositor's frame clock drops to every other vblank. If
+             * the present already ran past the boundary, deliver now. */
+            uint64_t vb_start = lapic_timer_get_ns();
+            uint32_t target = vblank_sequence_at(flip.submit_ns) + 1;
+            if (vblank_sequence() < target)
+                vblank_wait_for(target);
+            uint64_t now = lapic_timer_get_ns();
+            __atomic_add_fetch(&gpu.stats.flip_events, 1, __ATOMIC_RELAXED);
+            gpu_stat_add(&gpu.stats.flip_vblank_wait_ns, NULL, now - vb_start);
+            gpu_stat_add(&gpu.stats.flip_latency_ns, &gpu.stats.flip_latency_max_ns,
+                         now - flip.submit_ns);
+            if (gpu_last_flip_event_ns) {
+                uint64_t interval = now - gpu_last_flip_event_ns;
+                __atomic_store_n(&gpu_last_flip_interval_ns, interval, __ATOMIC_RELAXED);
+                /* Count gaps only while frames stream (under 250 ms apart). */
+                if (interval < 250000000ULL) {
+                    gpu_stat_add(&gpu.stats.flip_interval_ns, NULL, interval);
+                    if (interval > vblank_period_ns() * 3 / 2)
+                        __atomic_add_fetch(&gpu.stats.flip_interval_slow, 1, __ATOMIC_RELAXED);
+                }
+            }
+            gpu_last_flip_event_ns = now;
             event.base.type = DRM_EVENT_FLIP_COMPLETE;
             event.base.length = sizeof(event);
             event.user_data = flip.cookie;
-            event.sequence = vblank_sequence();
+            event.sequence = target;
             vblank_timestamp(event.sequence, &event.tv_sec, &event.tv_usec);
             event.crtc_id = flip.crtc;
         }
         if (!published)
-            klog_puts("[FAIL] VirtIO asynchronous flip publication failed\n");
+            kprintf("%s", ("[FAIL] VirtIO asynchronous flip publication failed\n"));
         if (ascentdrm_gem_put_last(object))
             ascentdrm_gem_object_free(flip.file->dev, object);
         /* Publish queue availability before waking the event reader. After
@@ -2971,7 +3324,7 @@ bool virtio_gpu_phase4_bind_drm(void) {
                                  virtio_gpu_get_modes,
                                  virtio_gpu_queue_flip);
     ascentdrm_register_async_flip(virtio_gpu_submit_flip);
-    klog_puts("[VIRTIO-GPU] Phase 4 DRM/GEM backend bound; GOP retained until first KMS commit\n");
+    kprintf("%s", ("[VIRTIO-GPU] Phase 4 DRM/GEM backend bound; GOP retained until first KMS commit\n"));
     return true;
 }
 bool virtio_gpu_phase4_stress_test(uint32_t cycles, uint32_t damages) {
@@ -3002,8 +3355,8 @@ bool virtio_gpu_phase4_stress_test(uint32_t cycles, uint32_t damages) {
     ok = vgpu_scanout_detach(&scanout_heads[0], &scanout_ops, 0) && ok;
     gpu_scanout_release();
     ascentdrm_gem_object_free(&global_ascentdrm_dev, obj);
-    klog_puts(ok ? "[VIRTIO-GPU] PASS: source GEM lifetimes, immutable full-frame publication and teardown\n"
-                : "[VIRTIO-GPU] FAIL: scanout engine stress\n");
+    kprintf("%s", (ok ? "[VIRTIO-GPU] PASS: source GEM lifetimes, immutable full-frame publication and teardown\n"
+                : "[VIRTIO-GPU] FAIL: scanout engine stress\n"));
     return ok;
 }
 

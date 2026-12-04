@@ -115,9 +115,9 @@ static uint32_t fifo_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint
             spinlock_release(&fifo->lock);
             return (uint32_t)-11; // -EAGAIN
         }
-        if (t && (t->pending_signals & ~t->signal_mask)) {
+        if (thread_has_pending_signal(t)) {
             spinlock_release(&fifo->lock);
-            return (uint32_t)-4; // -EINTR
+            return (uint32_t)-512; // -ERESTARTSYS
         }
 
         wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
@@ -201,9 +201,9 @@ static uint32_t fifo_write(vfs_node_t *node, uint32_t offset, uint32_t size, uin
             if (t) t->pending_signals |= (1ULL << (SIGPIPE - 1));
             return (uint32_t)-32;
         }
-        if (t && (t->pending_signals & ~t->signal_mask)) {
+        if (thread_has_pending_signal(t)) {
             spinlock_release(&fifo->lock);
-            return (uint32_t)-4; // -EINTR
+            return (uint32_t)-512; // -ERESTARTSYS
         }
 
         wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
@@ -454,13 +454,13 @@ int fifo_open(vfs_node_t *node, uint64_t flags, vfs_node_t **out_node) {
         if (!nonblock) {
             while (fifo->writers == 0 && fifo->total_writers == start_writers) {
                 struct thread *t = sched_get_current();
-                if (t && (t->pending_signals & ~t->signal_mask)) {
+                if (thread_has_pending_signal(t)) {
                     fifo->readers--;
                     spinlock_release(&fifo->lock);
                     spinlock_acquire(&fifo_init_lock);
                     fifo->refcount--;
                     spinlock_release(&fifo_init_lock);
-                    return -4; // EINTR
+                    return -512; // ERESTARTSYS
                 }
                 wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
                 t->state = THREAD_BLOCKED;
@@ -488,13 +488,13 @@ int fifo_open(vfs_node_t *node, uint64_t flags, vfs_node_t **out_node) {
         if (!nonblock) {
             while (fifo->readers == 0 && fifo->total_readers == start_readers) {
                 struct thread *t = sched_get_current();
-                if (t && (t->pending_signals & ~t->signal_mask)) {
+                if (thread_has_pending_signal(t)) {
                     fifo->writers--;
                     spinlock_release(&fifo->lock);
                     spinlock_acquire(&fifo_init_lock);
                     fifo->refcount--;
                     spinlock_release(&fifo_init_lock);
-                    return -4; // EINTR
+                    return -512; // ERESTARTSYS
                 }
                 wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
                 t->state = THREAD_BLOCKED;

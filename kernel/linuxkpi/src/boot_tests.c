@@ -104,8 +104,8 @@ void linuxkpi_run_boot_tests(void) {
   struct task_struct *task =
       kthread_run(linuxkpi_boot_tests_thread, NULL, "kpi/tests");
   if (IS_ERR(task)) {
-    klog_puts("[WARN] LinuxKPI: could not create the boot-test thread; "
-              "running the suites inline (blocking may misbehave)\n");
+    kprintf("%s", "[WARN] LinuxKPI: could not create the boot-test thread; "
+            "running the suites inline (blocking may misbehave)\n");
     linuxkpi_test_phase1_libs();
     linuxkpi_test_phase1_mem();
     linuxkpi_test_phase1_time();
@@ -118,7 +118,7 @@ void linuxkpi_run_boot_tests(void) {
 
   /* Bounded wait: a wedged suite must not hold up the boot. */
   if (wait_for_completion_timeout(&boot_tests_done, 60000) == 0) {
-    klog_puts("[WARN] LinuxKPI: boot self-tests timed out\n");
+    kprintf("%s", ("[WARN] LinuxKPI: boot self-tests timed out\n"));
   } else {
     /* The thread signals the completion on its last line, then returns and
      * runs thread_exit().  Join it so its kthread control block is released
@@ -134,7 +134,7 @@ void linuxkpi_run_boot_tests(void) {
    * delta; this catches allocations that only show once the test thread
    * exits or the device teardown runs). */
   unsigned long free_after = asc_pmm_get_free_pages_total();
-  klogf("[INFO] LinuxKPI: boot self-tests PMM delta=%ld pages "
+  kprintf("[INFO] LinuxKPI: boot self-tests PMM delta=%ld pages "
         "(free=%lu)\n",
         (long)free_after - (long)free_before, free_after);
 }

@@ -1,5 +1,5 @@
-#ifndef VIRTIO_VIRTIO_H
-#define VIRTIO_VIRTIO_H
+#ifndef ASCENSION_DRIVERS_VIRTIO_VIRTIO_H
+#define ASCENSION_DRIVERS_VIRTIO_VIRTIO_H
 
 #include "lock/spinlock.h"
 

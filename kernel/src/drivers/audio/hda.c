@@ -3,7 +3,7 @@
 #include "hal/hal.h"
 #include "arch/uaccess.h"
 #include "lock/spinlock.h"
-#include "../../apic/ioapic.h"
+#include <ascension/apic/ioapic.h>
 #include "../../apic/lapic.h"
 #include "../../apic/lapic_timer.h"
 #include "../../console/console.h"
@@ -13,7 +13,7 @@
 #include "../../fb/framebuffer.h"
 #include "../../fs/vfs.h"
 #include "../../fs/sysfs_pci.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/heap.h"
 #include "../../mm/pmm.h"
@@ -524,7 +524,7 @@ static void hda_isr(struct registers *regs) {
 static bool hda_setup_codec(void) {
     uint16_t statests = hda_read16(HDA_REG_STATESTS);
     if (!statests) {
-        klog_puts("[HDA] No codecs detected on STATESTS.\n");
+        kprintf("%s", ("[HDA] No codecs detected on STATESTS.\n"));
         return false;
     }
 
@@ -604,9 +604,9 @@ static bool hda_setup_codec(void) {
         pcm_caps = (1U << 17); // assume 16-bit
     }
     active_dac_pcm_caps = pcm_caps;
-    klog_puts("[HDA] DAC PCM caps: ");
-    klog_hex32(active_dac_pcm_caps);
-    klog_puts("\n");
+    kprintf("%s", ("[HDA] DAC PCM caps: "));
+    kprintf("0x%08X", (unsigned)(active_dac_pcm_caps));
+    kprintf("%s", ("\n"));
 
     // Configure Pin Complex: Enable Output + EAPD + 0dB Gain
     hda_exec_verb(active_codec, active_pin_nid, HDA_VERB_SET_PIN_WIDGET_CTRL, 0x40); // Pin Out Enable
@@ -764,7 +764,7 @@ int hda_resume_from_s3(void) {
 
 failed:
     hda_s3_failed = true;
-    klog_puts("[HDA] S3 resume failed; audio controller left quiesced.\n");
+    kprintf("%s", ("[HDA] S3 resume failed; audio controller left quiesced.\n"));
     return -5;
 }
 
@@ -786,7 +786,7 @@ static int hda_dm_resume(struct device *dev) {
 
 // Initialize Intel HDA Hardware
 void hda_init(void) {
-    klog_puts("[HDA] Probing for High Definition Audio controller...\n");
+    kprintf("%s", ("[HDA] Probing for High Definition Audio controller...\n"));
 
     hda_pci = pci_find_device_by_id(0x8086, 0x2668); // ICH6
     if (!hda_pci) hda_pci = pci_find_device_by_id(0x8086, 0x27D8); // ICH7 / QEMU
@@ -796,19 +796,19 @@ void hda_init(void) {
     if (!hda_pci) hda_pci = pci_find_device(0x04, 0x03);          // Audio Controller Class
 
     if (!hda_pci) {
-        klog_puts("[HDA] No Intel HDA device found.\n");
+        kprintf("%s", ("[HDA] No Intel HDA device found.\n"));
         return;
     }
 
     hda_device_driver.bus = asc_pci_bus_type();
 
-    klog_puts("[HDA] Controller found at PCI ");
-    klog_uint64(hda_pci->bus);
-    klog_putchar(':');
-    klog_uint64(hda_pci->slot);
-    klog_putchar('.');
-    klog_uint64(hda_pci->func);
-    klog_puts("\n");
+    kprintf("%s", ("[HDA] Controller found at PCI "));
+    kprintf("%llu", (unsigned long long)(hda_pci->bus));
+    kprintf("%c", (':'));
+    kprintf("%llu", (unsigned long long)(hda_pci->slot));
+    kprintf("%c", ('.'));
+    kprintf("%llu", (unsigned long long)(hda_pci->func));
+    kprintf("%s", ("\n"));
 
     pci_enable_bus_mastering(hda_pci);
     uint16_t cmd = pci_config_read16(hda_pci->bus, hda_pci->slot, hda_pci->func, 0x04);
@@ -816,7 +816,7 @@ void hda_init(void) {
 
     void *mapped = pci_map_bar(hda_pci, 0, NULL);
     if (!mapped) {
-        klog_puts("[HDA] Failed to map BAR0!\n");
+        kprintf("%s", ("[HDA] Failed to map BAR0!\n"));
         return;
     }
     hda_base = (volatile uint8_t *)mapped;
@@ -834,11 +834,12 @@ void hda_init(void) {
     while (!(hda_read32(HDA_REG_GCTL) & HDA_GCTL_CRST) && --timeout) io_wait();
 
     if (timeout <= 0) {
-        klog_puts("[HDA] Controller reset failed!\n");
+        kprintf("%s", ("[HDA] Controller reset failed!\n"));
         return;
     }
 
-    for (int i = 0; i < 2000; i++) io_wait();
+    /* HDA spec requires waiting at least 521 us after CRST=1 before codec access. */
+    lapic_timer_sleep(1);
 
     uint16_t gcap = hda_read16(HDA_REG_GCAP);
     hda_iss = (gcap >> 8) & 0x0F;
@@ -846,7 +847,7 @@ void hda_init(void) {
     hda_stream_offset = HDA_SD_BASE + (hda_iss * HDA_SD_SIZE);
 
     if (!hda_setup_codec()) {
-        klog_puts("[HDA] Codec setup failed.\n");
+        kprintf("%s", ("[HDA] Codec setup failed.\n"));
         return;
     }
 
@@ -902,7 +903,7 @@ void hda_init(void) {
     hda_sd_write8(HDA_SD_CTL, HDA_SD_CTL_IOCE | HDA_SD_CTL_FEIE | HDA_SD_CTL_DEIE);
 
     hda_present = true;
-    klog_puts("[OK] Intel High Definition Audio (HDA) Initialized.\n");
+    kprintf("%s", ("[OK] Intel High Definition Audio (HDA) Initialized.\n"));
 
     dm_register_driver(&hda_device_driver);
     sysfs_pci_driver_registered(&hda_device_driver);
@@ -910,7 +911,7 @@ void hda_init(void) {
         hda_pci->kernel_device->driver == &hda_device_driver) {
         sysfs_pci_device_bound(hda_pci->kernel_device);
     } else {
-        klog_puts("[HDA] Device-manager binding failed; S3 will remain disabled.\n");
+        kprintf("%s", ("[HDA] Device-manager binding failed; S3 will remain disabled.\n"));
     }
 }
 

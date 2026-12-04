@@ -1,5 +1,5 @@
 #include "pcspeaker.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 
 // Play sound using built-in speaker
 void pcspeaker_play_sound(uint32_t nFrequence) {

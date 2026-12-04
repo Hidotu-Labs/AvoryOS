@@ -23,8 +23,8 @@ static int g_smep_smap_fail = 0;
 #define SMEP_SMAP_ASSERT(expr)                                                 \
   do {                                                                         \
     if (!(expr)) {                                                             \
-      klog_puts(KLOG_CLR_RED "[SMEP/SMAP TEST] FAIL: " #expr KLOG_CLR_RESET    \
-                             "\n");                                            \
+      kprintf("%s", (KLOG_CLR_RED "[SMEP/SMAP TEST] FAIL: " #expr KLOG_CLR_RESET    \
+                             "\n"));                                            \
       g_smep_smap_fail = 1;                                                    \
       goto cleanup;                                                            \
     }                                                                          \
@@ -38,16 +38,16 @@ static uint64_t smep_smap_read_cr4(void) {
 
 static void smep_smap_print_feature(const char *name, bool supported,
                                     bool enabled) {
-  klog_puts("  [SMEP/SMAP] ");
-  klog_puts(name);
-  klog_puts(": ");
+  kprintf("%s", ("  [SMEP/SMAP] "));
+  kprintf("%s", (name));
+  kprintf("%s", (": "));
   if (!supported) {
-    klog_puts("not supported by CPU (checks skipped)\n");
+    kprintf("%s", ("not supported by CPU (checks skipped)\n"));
   } else if (enabled) {
-    klog_puts(KLOG_CLR_GREEN "enabled" KLOG_CLR_RESET " in CR4\n");
+    kprintf("%s", (KLOG_CLR_GREEN "enabled" KLOG_CLR_RESET " in CR4\n"));
   } else {
-    klog_puts(KLOG_CLR_RED "supported but NOT enabled in CR4" KLOG_CLR_RESET
-                           "\n");
+    kprintf("%s", (KLOG_CLR_RED "supported but NOT enabled in CR4" KLOG_CLR_RESET
+                           "\n"));
   }
 }
 
@@ -62,8 +62,8 @@ void test_smep_smap(void) {
   uint64_t copy_src = 0;
   uint64_t copy_dst = 0xDEADBEEFCAFEF00DULL;
 
-  klog_puts(KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET
-                          " Running SMEP/SMAP Test Suite...\n");
+  kprintf("%s", (KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET
+                          " Running SMEP/SMAP Test Suite...\n"));
   g_smep_smap_fail = 0;
 
   has_smep = cpu_has_smep();
@@ -100,7 +100,7 @@ void test_smep_smap(void) {
                                 sizeof(copy_dst)) == 0);
   SMEP_SMAP_ASSERT(*(uint64_t *)(kva + 16) == copy_dst);
   SMEP_SMAP_ASSERT(!ac_flag_set());
-  klog_puts("  [SMEP/SMAP] copy_{to,from}_user against a user page verified\n");
+  kprintf("%s", ("  [SMEP/SMAP] copy_{to,from}_user against a user page verified\n"));
 
   /* 3. SMAP: a raw supervisor read of the mapped user page must fault while AC
    *    is clear, and succeed once stac sets AC. */
@@ -113,8 +113,8 @@ void test_smep_smap(void) {
                          (const void *)(SMEP_SMAP_TEST_VA + 8)) ==
                      (long)SMEP_SMAP_MAGIC);
     SMEP_SMAP_ASSERT(!ac_flag_set());
-    klog_puts("  [SMEP/SMAP] SMAP fault without AC and stac override "
-              "verified\n");
+    kprintf("%s", ("  [SMEP/SMAP] SMAP fault without AC and stac override "
+              "verified\n"));
   } else {
     SMEP_SMAP_ASSERT(smap_probe_read((const void *)(SMEP_SMAP_TEST_VA + 8)) ==
                      (long)SMEP_SMAP_MAGIC);
@@ -126,7 +126,7 @@ void test_smep_smap(void) {
     SMEP_SMAP_ASSERT((cr4 & (1ULL << 20)) != 0);
     SMEP_SMAP_ASSERT(smep_probe_exec((void *)SMEP_SMAP_TEST_VA) == 0);
     SMEP_SMAP_ASSERT(!ac_flag_set());
-    klog_puts("  [SMEP/SMAP] SMEP kernel-execution trap verified\n");
+    kprintf("%s", ("  [SMEP/SMAP] SMEP kernel-execution trap verified\n"));
   } else {
     SMEP_SMAP_ASSERT(smep_probe_exec((void *)SMEP_SMAP_TEST_VA) == 1);
   }
@@ -141,11 +141,11 @@ cleanup:
     pmm_free_page(phys);
 
   if (g_smep_smap_fail) {
-    klog_puts(KLOG_CLR_RED "[FAIL]" KLOG_CLR_RESET
-                            " SMEP/SMAP tests FAILED!\n\n");
+    kprintf("%s", (KLOG_CLR_RED "[FAIL]" KLOG_CLR_RESET
+                            " SMEP/SMAP tests FAILED!\n\n"));
     return;
   }
 
-  klog_puts(KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET
-                            " SMEP/SMAP tests PASSED successfully!\n\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET
+                            " SMEP/SMAP tests PASSED successfully!\n\n"));
 }

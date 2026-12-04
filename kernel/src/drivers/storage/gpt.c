@@ -375,7 +375,7 @@ int gpt_scan_partitions(struct block_device *dev) {
   // Check Protective MBR and warn if Hybrid MBR is detected
   enum pmbr_type pmbr = gpt_check_pmbr(dev, sector_size);
   if (pmbr == PMBR_HYBRID) {
-    klogf("[WARN] %s: Hybrid MBR detected! MBR and GPT partition tables may conflict.\n",
+    kprintf("[WARN] %s: Hybrid MBR detected! MBR and GPT partition tables may conflict.\n",
           dev->name);
   }
 
@@ -412,8 +412,8 @@ int gpt_scan_partitions(struct block_device *dev) {
                                      dev->total_sectors, &active_hdr)) {
           entries = gpt_read_entries_rust(dev, &active_hdr, sector_size);
           if (entries && primary_corrupt) {
-            klog_puts("[WARN] Primary GPT corrupted. Recovered partition table "
-                      "from Backup GPT!\n");
+            kprintf("%s", ("[WARN] Primary GPT corrupted. Recovered partition table "
+                      "from Backup GPT!\n"));
           }
         }
       }
@@ -424,7 +424,7 @@ int gpt_scan_partitions(struct block_device *dev) {
 
   if (!entries) {
     if (is_gpt) {
-      klog_puts("[FAIL] Both primary and backup GPT tables are corrupted!\n");
+      kprintf("%s", ("[FAIL] Both primary and backup GPT tables are corrupted!\n"));
     }
     return 0;
   }
@@ -457,7 +457,7 @@ int gpt_scan_partitions(struct block_device *dev) {
       }
     }
     if (overlap) {
-      klog_puts("[WARN] GPT partition overlap detected, skipping entry\n");
+      kprintf("%s", ("[WARN] GPT partition overlap detected, skipping entry\n"));
       continue;
     }
 
@@ -475,7 +475,7 @@ int gpt_scan_partitions(struct block_device *dev) {
         ranges[range_count].end = pe.ending_lba;
         range_count++;
       }
-      klogf("[  OK  ] %s: GPT part %u: \"%s\" [PARTUUID=%s] (%s)\n",
+      kprintf("[  OK  ] %s: GPT part %u: \"%s\" [PARTUUID=%s] (%s)\n",
             dev->name, i + 1,
             pe.partlabel[0] ? pe.partlabel : "(unlabeled)",
             pe.partuuid, gpt_partition_type_str(pe.partition_type));
@@ -523,8 +523,8 @@ int gpt_scan_partitions(struct block_device *dev) {
           if (entries) {
             memcpy(&active_hdr, backup, sizeof(active_hdr));
             if (primary_corrupt) {
-              klog_puts("[WARN] Primary GPT corrupted. Recovered partition table "
-                        "from Backup GPT!\n");
+              kprintf("%s", ("[WARN] Primary GPT corrupted. Recovered partition table "
+                        "from Backup GPT!\n"));
             }
           }
         }
@@ -537,7 +537,7 @@ int gpt_scan_partitions(struct block_device *dev) {
   // If not a GPT disk or both headers corrupted, return 0 to allow fallback to MBR
   if (!entries) {
     if (is_gpt) {
-      klog_puts("[FAIL] Both primary and backup GPT tables are corrupted!\n");
+      kprintf("%s", ("[FAIL] Both primary and backup GPT tables are corrupted!\n"));
     }
     return 0;
   }
@@ -576,7 +576,7 @@ int gpt_scan_partitions(struct block_device *dev) {
       }
     }
     if (overlap) {
-      klog_puts("[WARN] GPT partition overlap detected, skipping entry\n");
+      kprintf("%s", ("[WARN] GPT partition overlap detected, skipping entry\n"));
       continue;
     }
 
@@ -602,7 +602,7 @@ int gpt_scan_partitions(struct block_device *dev) {
         ranges[range_count].end = entry->ending_lba;
         range_count++;
       }
-      klogf("[  OK  ] %s: GPT part %u: \"%s\" [PARTUUID=%s] (%s)\n",
+      kprintf("[  OK  ] %s: GPT part %u: \"%s\" [PARTUUID=%s] (%s)\n",
             dev->name, i + 1, partlabel[0] ? partlabel : "(unlabeled)",
             partuuid, gpt_partition_type_str(ptype));
       count++;

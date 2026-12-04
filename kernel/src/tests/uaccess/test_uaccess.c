@@ -22,16 +22,16 @@ static int g_uaccess_fail = 0;
 #define UACCESS_ASSERT(expr)                                                   \
   do {                                                                         \
     if (!(expr)) {                                                             \
-      klog_puts(KLOG_CLR_RED "[UACCESS TEST] FAIL: " #expr KLOG_CLR_RESET       \
-                             "\n");                                            \
+      kprintf("%s", (KLOG_CLR_RED "[UACCESS TEST] FAIL: " #expr KLOG_CLR_RESET       \
+                             "\n"));                                            \
       g_uaccess_fail = 1;                                                      \
       goto cleanup;                                                            \
     }                                                                          \
   } while (0)
 
 void test_uaccess(void) {
-  klog_puts(KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET
-                          " Running Fast Word-at-a-time uaccess Test Suite...\n");
+  kprintf("%s", (KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET
+                          " Running Fast Word-at-a-time uaccess Test Suite...\n"));
   g_uaccess_fail = 0;
 
   uint64_t *pml4 = vmm_get_active_pml4();
@@ -76,7 +76,7 @@ void test_uaccess(void) {
       UACCESS_ASSERT(slen == (len + 1));
     }
   }
-  klog_puts("  [UACCESS] strncpy_from_user & strnlen_user alignment/length verified (1032 cases)\n");
+  kprintf("%s", ("  [UACCESS] strncpy_from_user & strnlen_user alignment/length verified (1032 cases)\n"));
 
   // 2. Truncation when count < strlen
   memset(kva, 0, 64);
@@ -86,7 +86,7 @@ void test_uaccess(void) {
       strncpy_from_user(dst_buf, (const char *)(UACCESS_TEST_VA + 64), 10);
   UACCESS_ASSERT(trunc_res == 10);
   UACCESS_ASSERT(memcmp(dst_buf, "0123456789", 10) == 0);
-  klog_puts("  [UACCESS] String truncation bounds verified\n");
+  kprintf("%s", ("  [UACCESS] String truncation bounds verified\n"));
 
   // 3. Exception bounds check (-EFAULT on out of range)
   long fault_res = strncpy_from_user(dst_buf, (const char *)0xFFFF800000000000ULL, 64);
@@ -95,7 +95,7 @@ void test_uaccess(void) {
   UACCESS_ASSERT(copy_to_user((void *)0xFFFF800000000000ULL, dst_buf, 8) == 8);
   extern unsigned long clear_user(void *to, unsigned long n);
   UACCESS_ASSERT(clear_user((void *)0xFFFF800000000000ULL, 8) == 8);
-  klog_puts("  [UACCESS] Canonical user space bounds protection verified\n");
+  kprintf("%s", ("  [UACCESS] Canonical user space bounds protection verified\n"));
 
   // 4. copy_from_user correctness across sizes 0..128 and alignments 0..7
   for (int len = 0; len <= 128; len++) {
@@ -113,7 +113,7 @@ void test_uaccess(void) {
       }
     }
   }
-  klog_puts("  [UACCESS] copy_from_user correctness across all sizes/alignments verified (1032 cases)\n");
+  kprintf("%s", ("  [UACCESS] copy_from_user correctness across all sizes/alignments verified (1032 cases)\n"));
 
   // 5. copy_to_user correctness across sizes 0..128 and alignments 0..7
   char src_buf[512];
@@ -132,7 +132,7 @@ void test_uaccess(void) {
       }
     }
   }
-  klog_puts("  [UACCESS] copy_to_user correctness across all sizes/alignments verified (1032 cases)\n");
+  kprintf("%s", ("  [UACCESS] copy_to_user correctness across all sizes/alignments verified (1032 cases)\n"));
 
   // 6. clear_user correctness across sizes 0..128 and alignments 0..7
   for (int len = 0; len <= 128; len++) {
@@ -148,7 +148,7 @@ void test_uaccess(void) {
       UACCESS_ASSERT(user_dst[len] == 0xCC);
     }
   }
-  klog_puts("  [UACCESS] clear_user correctness across all sizes/alignments verified (1032 cases)\n");
+  kprintf("%s", ("  [UACCESS] clear_user correctness across all sizes/alignments verified (1032 cases)\n"));
 
   // 7. Performance Benchmarks: 10,000 iterations for small copy sizes
   const int iterations = 10000;
@@ -205,15 +205,15 @@ void test_uaccess(void) {
   t1 = rdtsc_fence();
   uint64_t cycles_cfu64 = (t1 - t0) / iterations;
 
-  klog_puts("  [UACCESS BENCH] copy_from_user:\n");
-  klogf("            4-byte:  %llu cycles/op\n", (unsigned long long)cycles_cfu4);
-  klogf("            8-byte:  %llu cycles/op\n", (unsigned long long)cycles_cfu8);
-  klogf("            16-byte: %llu cycles/op\n", (unsigned long long)cycles_cfu16);
-  klogf("            64-byte: %llu cycles/op\n", (unsigned long long)cycles_cfu64);
+  kprintf("%s", ("  [UACCESS BENCH] copy_from_user:\n"));
+  kprintf("            4-byte:  %llu cycles/op\n", (unsigned long long)cycles_cfu4);
+  kprintf("            8-byte:  %llu cycles/op\n", (unsigned long long)cycles_cfu8);
+  kprintf("            16-byte: %llu cycles/op\n", (unsigned long long)cycles_cfu16);
+  kprintf("            64-byte: %llu cycles/op\n", (unsigned long long)cycles_cfu64);
 
-  klog_puts("  [UACCESS BENCH] copy_to_user:\n");
-  klogf("            4-byte:  %llu cycles/op\n", (unsigned long long)cycles_ctu4);
-  klogf("            8-byte:  %llu cycles/op\n", (unsigned long long)cycles_ctu8);
+  kprintf("%s", ("  [UACCESS BENCH] copy_to_user:\n"));
+  kprintf("            4-byte:  %llu cycles/op\n", (unsigned long long)cycles_ctu4);
+  kprintf("            8-byte:  %llu cycles/op\n", (unsigned long long)cycles_ctu8);
 
   // 8. Path string copy benchmark (128 bytes)
   memset(kva + 256, 'x', 127);
@@ -229,7 +229,7 @@ void test_uaccess(void) {
   uint64_t total_cycles = t1 - t0;
   uint64_t avg_cycles = total_cycles / iterations;
 
-  klogf("  [UACCESS BENCH] 128-byte path strncpy: %llu cycles/path\n",
+  kprintf("  [UACCESS BENCH] 128-byte path strncpy: %llu cycles/path\n",
         (unsigned long long)avg_cycles);
 
 cleanup:
@@ -242,11 +242,11 @@ cleanup:
     pmm_free_page(phys);
 
   if (g_uaccess_fail) {
-    klog_puts(KLOG_CLR_RED "[FAIL]" KLOG_CLR_RESET
-                            " Fast Word-at-a-time uaccess tests FAILED!\n\n");
+    kprintf("%s", (KLOG_CLR_RED "[FAIL]" KLOG_CLR_RESET
+                            " Fast Word-at-a-time uaccess tests FAILED!\n\n"));
     return;
   }
 
-  klog_puts(KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET
-                            " Fast Word-at-a-time uaccess tests PASSED successfully!\n\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET
+                            " Fast Word-at-a-time uaccess tests PASSED successfully!\n\n"));
 }

@@ -1,7 +1,7 @@
 #ifndef DRIVERS_GPU_VIRTIO_GPU_H
 #define DRIVERS_GPU_VIRTIO_GPU_H
 #include "drivers/gpu/virtio_gpu/virtio_gpu_proto.h"
-#include "drivers/virtio/virtio.h"
+#include <ascension/drivers/virtio/virtio.h>
 #include "drivers/virtio/virtio_pci.h"
 #include "mm/dma_alloc.h"
 #include <stdbool.h>
@@ -40,6 +40,13 @@ struct virtio_gpu_stats {
     uint64_t config_events, display_refreshes, hotplug_events;
     uint64_t edid_reads, edid_failures, edid_modes;
     uint64_t pending_flip, async_flip_state;
+    /* Per-stage cost of the virgl page-flip path (nanoseconds). */
+    uint64_t virgl_presents, virgl_render_wait_ns, virgl_render_wait_max_ns;
+    uint64_t virgl_selects, virgl_select_ns, virgl_select_max_ns;
+    uint64_t virgl_flushes, virgl_flush_ns, virgl_flush_max_ns;
+    uint64_t flip_events, flip_latency_ns, flip_latency_max_ns, flip_vblank_wait_ns;
+    uint64_t flip_interval_ns, flip_interval_slow, flip_busy;
+    uint64_t atomic_vblank_elapsed;
 };
 
 struct virtio_gpu_device {
@@ -112,6 +119,10 @@ int virtio_gpu_virgl_ioctl(struct drm_file *, uint32_t request, uint64_t arg);
 void virtio_gpu_virgl_close(struct drm_file *);
 int virtio_gpu_virgl_readback(struct drm_gem_object *);
 uint32_t virtio_gpu_virgl_resource_id(struct drm_gem_object *);
+/* Per-ioctl timing table for /proc/virglstats; returns bytes written. */
+int virtio_gpu_virgl_stats_format(char *buf, int cap);
+/* Frame-stall reports for /proc/drmstalls; returns bytes written. */
+int virtio_gpu_stall_format(char *buf, int cap);
 /* Venus wire protocol (Phase 2). Not yet exported through DRM uapi. */
 bool virtio_gpu_blob_supported(void);
 uint64_t virtio_gpu_shm_size(void);

@@ -76,12 +76,12 @@ static struct p5c4_fake p5c4_numbered;
 static struct p5c4_ddc p5c4_ddc;
 
 static void p5c4_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: i2c %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: i2c %s\n", what);
 }
 
 static void p5c4_fail(const char *what, long v) {
   p5c4_failures++;
-  klogf("[FAIL] LinuxKPI: i2c %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: i2c %s (%ld)\n", what, v);
 }
 
 /* ── scripted backends ──────────────────────────────────────────────────── */
@@ -269,7 +269,7 @@ void linuxkpi_test_phase5_i2c(void) {
   memset(&p5c4_numbered, 0, sizeof(p5c4_numbered));
   memset(&p5c4_ddc, 0, sizeof(p5c4_ddc));
   memset(rbuf, 0, sizeof(rbuf));
-  klog_puts("[LINUXKPI] Phase 5 i2c self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 i2c self-test\n"));
 
   /* Pick a numbered bus no other adapter has taken.  With CONFIG_DRM_AMD_DC
    * live the boot has already registered the amdgpu DM DDC buses, so a fixed
@@ -521,7 +521,7 @@ void linuxkpi_test_phase5_i2c(void) {
     if (asc_pmm_get_free_pages() + 2 >= pmm_before)
       p5c4_ok("adapter lifecycle PMM stable");
     else
-      klogf("[FAIL] LinuxKPI: i2c PMM baseline=%lu final=%lu\n", pmm_before,
+      kprintf("[FAIL] LinuxKPI: i2c PMM baseline=%lu final=%lu\n", pmm_before,
             asc_pmm_get_free_pages());
   }
 
@@ -582,7 +582,7 @@ void linuxkpi_test_phase5_i2c(void) {
   i2c_del_adapter(&p5c4_general.adap);
 
   if (p5c4_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: i2c suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: i2c suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: i2c suite had %d failure(s)\n", p5c4_failures);
+    kprintf("[FAIL] LinuxKPI: i2c suite had %d failure(s)\n", p5c4_failures);
 }

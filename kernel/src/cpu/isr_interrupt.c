@@ -3,8 +3,8 @@
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
 #include "../smp/cpu.h"
-#include "apic/lapic.h"
-#include "pic.h"
+#include <ascension/apic/lapic.h>
+#include <ascension/cpu/pic.h> 
 
 static isr_t interrupt_handlers[256] = {0};
 static bool apic_mode = false;
@@ -42,6 +42,10 @@ int interrupt_vector_alloc(isr_t handler) {
     }
   }
   return -1;
+}
+
+isr_t interrupt_vector_handler(uint8_t vector) {
+  return interrupt_handlers[vector];
 }
 
 void interrupt_vector_free(uint8_t vector) {

@@ -1,6 +1,6 @@
 #include "drivers/virtio/virtio_pci.h"
 #include "hal/hal.h"
-#include "drivers/virtio/virtio.h"
+#include <ascension/drivers/virtio/virtio.h>
 #include "drivers/pci/pci.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
@@ -75,11 +75,11 @@ static uint64_t map_bar(struct pci_device *pci, int bar_idx, uint64_t *out_size)
   if (!mapped)
     return 0;
 
-  klog_puts("[VIRTIO-PCI] BAR");
-  klog_putchar('0' + bar_idx);
-  klog_puts(" mapped at virt=");
-  klog_hex64((uint64_t)mapped);
-  klog_puts("\n");
+  kprintf("%s", ("[VIRTIO-PCI] BAR"));
+  kprintf("%c", ('0' + bar_idx));
+  kprintf("%s", (" mapped at virt="));
+  kprintf("0x%016llX", (unsigned long long)((uint64_t)mapped));
+  kprintf("%s", ("\n"));
 
   return (uint64_t)mapped;
 }
@@ -124,7 +124,7 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
   // Walk PCI capabilities
   uint32_t status = pci_config_read32(pci->bus, pci->slot, pci->func, 0x04);
   if (!((status >> 16) & (1 << 4))) {
-    klog_puts("[VIRTIO-PCI] No capabilities list\n");
+    kprintf("%s", ("[VIRTIO-PCI] No capabilities list\n"));
     return false;
   }
 
@@ -156,7 +156,7 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
         uint64_t shm_length = ((uint64_t)length_hi << 32) | cap.length;
         uint64_t bar_phys = (cap.bar < 6) ? pci_bar_phys(pci, cap.bar) : 0;
 
-        klogf("[VIRTIO-PCI] Found SHARED_MEMORY_CFG id=%u BAR%u+0x%llx "
+        kprintf("[VIRTIO-PCI] Found SHARED_MEMORY_CFG id=%u BAR%u+0x%llx "
               "size=0x%llx bar_phys=0x%llx\n",
               cap.id, cap.bar, (unsigned long long)shm_offset,
               (unsigned long long)shm_length, (unsigned long long)bar_phys);
@@ -172,12 +172,12 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
             vdev->shm_bar = cap.bar;
             vdev->shm_id = cap.id;
             vdev->shm_present = true;
-            klogf("[VIRTIO-PCI] Mapped shm window id=%u phys=0x%llx "
+            kprintf("[VIRTIO-PCI] Mapped shm window id=%u phys=0x%llx "
                   "size=0x%llx virt=%p\n",
                   cap.id, (unsigned long long)shm_phys,
                   (unsigned long long)shm_length, mapped);
           } else {
-            klogf("[VIRTIO-PCI] Failed to map shm window id=%u phys=0x%llx "
+            kprintf("[VIRTIO-PCI] Failed to map shm window id=%u phys=0x%llx "
                   "size=0x%llx\n",
                   cap.id, (unsigned long long)shm_phys,
                   (unsigned long long)shm_length);
@@ -203,11 +203,11 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
         vdev->common = (volatile struct virtio_pci_common_cfg *)(base +
                                                                   cap.offset);
         found_common = true;
-        klog_puts("[VIRTIO-PCI] Found COMMON_CFG at BAR");
-        klog_putchar('0' + cap.bar);
-        klog_puts("+");
-        klog_hex32(cap.offset);
-        klog_puts("\n");
+        kprintf("%s", ("[VIRTIO-PCI] Found COMMON_CFG at BAR"));
+        kprintf("%c", ('0' + cap.bar));
+        kprintf("%s", ("+"));
+        kprintf("0x%08X", (unsigned)(cap.offset));
+        kprintf("%s", ("\n"));
         break;
 
       case VIRTIO_PCI_CAP_NOTIFY_CFG:
@@ -216,28 +216,28 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
         vdev->notify_off_multiplier = pci_config_read32(
             pci->bus, pci->slot, pci->func, cap_off + 16);
         found_notify = true;
-        klog_puts("[VIRTIO-PCI] Found NOTIFY_CFG at BAR");
-        klog_putchar('0' + cap.bar);
-        klog_puts("+");
-        klog_hex32(cap.offset);
-        klog_puts(" mult=");
-        klog_hex32(vdev->notify_off_multiplier);
-        klog_puts("\n");
+        kprintf("%s", ("[VIRTIO-PCI] Found NOTIFY_CFG at BAR"));
+        kprintf("%c", ('0' + cap.bar));
+        kprintf("%s", ("+"));
+        kprintf("0x%08X", (unsigned)(cap.offset));
+        kprintf("%s", (" mult="));
+        kprintf("0x%08X", (unsigned)(vdev->notify_off_multiplier));
+        kprintf("%s", ("\n"));
         break;
 
       case VIRTIO_PCI_CAP_ISR_CFG:
         vdev->isr = (volatile uint8_t *)(base + cap.offset);
         found_isr = true;
-        klog_puts("[VIRTIO-PCI] Found ISR_CFG\n");
+        kprintf("%s", ("[VIRTIO-PCI] Found ISR_CFG\n"));
         break;
 
       case VIRTIO_PCI_CAP_DEVICE_CFG:
         vdev->device_cfg = (volatile uint8_t *)(base + cap.offset);
-        klog_puts("[VIRTIO-PCI] Found DEVICE_CFG at BAR");
-        klog_putchar('0' + cap.bar);
-        klog_puts("+");
-        klog_hex32(cap.offset);
-        klog_puts("\n");
+        kprintf("%s", ("[VIRTIO-PCI] Found DEVICE_CFG at BAR"));
+        kprintf("%c", ('0' + cap.bar));
+        kprintf("%s", ("+"));
+        kprintf("0x%08X", (unsigned)(cap.offset));
+        kprintf("%s", ("\n"));
         break;
 
       default:
@@ -249,13 +249,13 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
   }
 
   if (!found_common || !found_notify || !found_isr) {
-    klog_puts("[VIRTIO-PCI] Missing required capabilities (common=");
-    klog_putchar(found_common ? '1' : '0');
-    klog_puts(" notify=");
-    klog_putchar(found_notify ? '1' : '0');
-    klog_puts(" isr=");
-    klog_putchar(found_isr ? '1' : '0');
-    klog_puts(")\n");
+    kprintf("%s", ("[VIRTIO-PCI] Missing required capabilities (common="));
+    kprintf("%c", (found_common ? '1' : '0'));
+    kprintf("%s", (" notify="));
+    kprintf("%c", (found_notify ? '1' : '0'));
+    kprintf("%s", (" isr="));
+    kprintf("%c", (found_isr ? '1' : '0'));
+    kprintf("%s", (")\n"));
     return false;
   }
 
@@ -372,9 +372,9 @@ bool virtio_pci_setup_queue(struct virtio_pci_device *vdev,
   // Read the maximum queue size
   uint16_t max_size = cfg->queue_size;
   if (max_size == 0) {
-    klog_puts("[VIRTIO-PCI] Queue ");
-    klog_uint64(queue_index);
-    klog_puts(" not available (size=0)\n");
+    kprintf("%s", ("[VIRTIO-PCI] Queue "));
+    kprintf("%llu", (unsigned long long)(queue_index));
+    kprintf("%s", (" not available (size=0)\n"));
     return false;
   }
 
@@ -385,7 +385,7 @@ bool virtio_pci_setup_queue(struct virtio_pci_device *vdev,
 
   // Initialize the virtqueue memory
   if (!virtq_init(vq, qsz)) {
-    klog_puts("[VIRTIO-PCI] Failed to allocate virtqueue memory\n");
+    kprintf("%s", ("[VIRTIO-PCI] Failed to allocate virtqueue memory\n"));
     return false;
   }
 
@@ -416,13 +416,13 @@ bool virtio_pci_setup_queue(struct virtio_pci_device *vdev,
   cfg->queue_enable = 1;
   __asm__ volatile("" ::: "memory");
 
-  klog_puts("[VIRTIO-PCI] Queue ");
-  klog_uint64(queue_index);
-  klog_puts(" initialized: size=");
-  klog_uint64(qsz);
-  klog_puts(" desc=");
-  klog_hex64(vq->desc_phys);
-  klog_puts("\n");
+  kprintf("%s", ("[VIRTIO-PCI] Queue "));
+  kprintf("%llu", (unsigned long long)(queue_index));
+  kprintf("%s", (" initialized: size="));
+  kprintf("%llu", (unsigned long long)(qsz));
+  kprintf("%s", (" desc="));
+  kprintf("0x%016llX", (unsigned long long)(vq->desc_phys));
+  kprintf("%s", ("\n"));
 
   return true;
 }

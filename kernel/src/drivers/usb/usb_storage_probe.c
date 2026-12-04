@@ -13,6 +13,7 @@
  * Any other device class is ignored. */
 #include "usb.h"
 #include "../../console/klog.h"
+#include "../../lib/kprintf.h"
 #include "../../lib/string.h"
 #include "../../mm/dma_alloc.h"
 
@@ -58,15 +59,6 @@ static void st_put32(uint8_t *p, uint32_t v) {
   p[1] = (uint8_t)(v >> 8);
   p[2] = (uint8_t)(v >> 16);
   p[3] = (uint8_t)(v >> 24);
-}
-
-static void st_log_int(int v) {
-  if (v < 0) {
-    klog_puts("-");
-    klog_uint64((uint64_t)(-(int64_t)v));
-  } else {
-    klog_uint64((uint64_t)v);
-  }
 }
 
 static bool st_fail(struct st_ctx *c, int step, const char *detail) {
@@ -268,11 +260,11 @@ static bool st_run(struct st_ctx *c) {
     return st_fail(c, 1, "INQUIRY transfer");
   /* BOT case Hi > Di: the device may end with a short packet or pad with
    * fill data up to the host length, so anything from 36..255 is valid. */
-  klog_puts("[USB-STORAGE-PROBE] INQUIRY actual=");
-  klog_uint64(actual);
-  klog_puts(" csw_status=");
-  klog_uint64(c->status);
-  klog_puts("\n");
+  kprintf("%s", ("[USB-STORAGE-PROBE] INQUIRY actual="));
+  kprintf("%llu", (unsigned long long)(actual));
+  kprintf("%s", (" csw_status="));
+  kprintf("%llu", (unsigned long long)(c->status));
+  kprintf("%s", ("\n"));
   if (actual < 36 || actual > 255 || c->status != 0)
     return st_fail(c, 1, "INQUIRY short read or CSW status");
 
@@ -323,8 +315,8 @@ static bool st_run(struct st_ctx *c) {
   c->last_rc = r;
   /* Real devices NAK here (timeout); QEMU usb-msd STALLs an IN token while
    * waiting for a CBW.  Either must leave the pipe recoverable. */
-  klog_puts(r == USB_BULK_TIMEOUT ? "[USB-STORAGE-PROBE] idle IN: timeout\n"
-                                  : "[USB-STORAGE-PROBE] idle IN: stall\n");
+  kprintf("%s", (r == USB_BULK_TIMEOUT ? "[USB-STORAGE-PROBE] idle IN: timeout\n"
+                                  : "[USB-STORAGE-PROBE] idle IN: stall\n"));
   if (r == USB_BULK_STALL) {
     if (usb_clear_halt(c->in) != USB_BULK_OK)
       return st_fail(c, 4, "clear halt on IN after idle stall");
@@ -344,7 +336,7 @@ void usb_storage_probe_smoke(struct usb_device *dev) {
   if (!st_find_bot(dev, &iface, &cfg_value, &in, &out))
     return;
 
-  klog_puts("[USB-STORAGE-PROBE] BBB interface found; running bulk self-test\n");
+  kprintf("%s", ("[USB-STORAGE-PROBE] BBB interface found; running bulk self-test\n"));
   struct usb_control_request set_cfg = {
       .request_type = 0x00,
       .request = USB_REQ_SET_CONFIGURATION,
@@ -353,7 +345,7 @@ void usb_storage_probe_smoke(struct usb_device *dev) {
       .length = 0,
   };
   if (usb_control_transfer(dev, &set_cfg, NULL, 0) < 0) {
-    klog_puts("USB bulk selftest: FAIL step 0 SET_CONFIGURATION\n");
+    kprintf("%s", ("USB bulk selftest: FAIL step 0 SET_CONFIGURATION\n"));
     return;
   }
   dev->configured = true;
@@ -367,17 +359,12 @@ void usb_storage_probe_smoke(struct usb_device *dev) {
   c.cmd = dma_alloc(ST_CSW_OFFSET + ST_CSW_LEN, DMA_FLAG_32BIT);
   c.data = dma_alloc(ST_DATA_BYTES, DMA_FLAG_32BIT);
   if (!c.in || !c.out || !c.cmd || !c.data) {
-    klog_puts("USB bulk selftest: FAIL step 0 open or DMA allocation\n");
+    kprintf("%s", ("USB bulk selftest: FAIL step 0 open or DMA allocation\n"));
   } else if (st_run(&c)) {
-    klog_puts("USB bulk selftest: PASS\n");
+    kprintf("%s", ("USB bulk selftest: PASS\n"));
   } else {
-    klog_puts("USB bulk selftest: FAIL step ");
-    st_log_int(c.failed_step);
-    klog_puts(" ");
-    klog_puts(c.detail);
-    klog_puts(" rc=");
-    st_log_int(c.last_rc);
-    klog_puts("\n");
+    kprintf("USB bulk selftest: FAIL step %d %s rc=%d\n", c.failed_step,
+            c.detail, c.last_rc);
   }
 
   usb_bulk_close(c.in);

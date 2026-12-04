@@ -116,7 +116,7 @@ static int kpi_request_firmware(const struct firmware **firmware_p, const char *
     /* Phase 6 C4 relies on this line to list every blob a driver asked for
      * and did not find (the amdgpu early-init requests included). */
     if (warn)
-      klogf("[INFO] LinuxKPI: firmware '%s' not found\n", name);
+      kprintf("[INFO] LinuxKPI: firmware '%s' not found\n", name);
     return -ENOENT;
   }
 
@@ -164,7 +164,7 @@ static int kpi_request_firmware(const struct firmware **firmware_p, const char *
   firmware->priv = NULL;
   *firmware_p = firmware;
   __atomic_add_fetch(&firmware_load_count, 1, __ATOMIC_RELEASE);
-  klogf("[INFO] LinuxKPI: firmware '%s' loaded %u bytes\n", name, size);
+  kprintf("[INFO] LinuxKPI: firmware '%s' loaded %u bytes\n", name, size);
   return 0;
 }
 

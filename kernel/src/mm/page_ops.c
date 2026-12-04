@@ -61,9 +61,9 @@ void page_ops_init(void) {
     page_zero_batch = page_zero_nt_batch;
   }
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Page Operations Engine: ");
-  klog_puts(page_ops_engine_name(active_engine));
-  klog_puts(" (Sync) | AVX2/NT Streaming (Batch Pool)\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Page Operations Engine: "));
+  kprintf("%s", (page_ops_engine_name(active_engine)));
+  kprintf("%s", (" (Sync) | AVX2/NT Streaming (Batch Pool)\n"));
 }
 
 void page_zero_huge(void *page) {

@@ -457,6 +457,6 @@ void rfkill_init(void) {
    * how open("/dev/rfkill") reaches the per-open factory. */
   fb_register_device_node("rfkill", &g_rfkill_node);
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
-            " rfkill core initialized (/dev/rfkill)\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
+            " rfkill core initialized (/dev/rfkill)\n"));
 }

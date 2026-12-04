@@ -1,5 +1,5 @@
 #include "dma.h"
-#include "../io/io.h"
+#include <ascension/io/io.h>
 
 void dma_start(uint8_t channel, uint8_t mode, uint32_t buf_phys, uint32_t length) {
     if (channel < 4) {

@@ -526,7 +526,7 @@ int ext2_create_impl(vfs_node_t *node, char *name, uint16_t permission) {
 
   uint32_t new_ino = ext2_alloc_inode(mnt);
   if (!new_ino) {
-    klogf("[EXT2] create '%s': no free inode (parent ino=%u)\n", name,
+    kprintf("[EXT2] create '%s': no free inode (parent ino=%u)\n", name,
           node->inode);
     ext3_journal_stop(mnt);
     return -28; /* ENOSPC */
@@ -555,13 +555,13 @@ int ext2_create_impl(vfs_node_t *node, char *name, uint16_t permission) {
     ext4_extent_init_inode(&new_inode);
 
   if (ext2_write_inode(mnt, new_ino, &new_inode)) {
-    klogf("[EXT2] create '%s': inode %u write failed\n", name, new_ino);
+    kprintf("[EXT2] create '%s': inode %u write failed\n", name, new_ino);
     ext3_journal_stop(mnt);
     return -5; /* EIO */
   }
 
   if (ext2_add_dir_entry(mnt, node->inode, new_ino, name, EXT2_FT_REG_FILE)) {
-    klogf("[EXT2] create '%s': directory entry insert failed (parent ino=%u)\n",
+    kprintf("[EXT2] create '%s': directory entry insert failed (parent ino=%u)\n",
           name, node->inode);
     ext3_journal_stop(mnt);
     return -28; /* ENOSPC: directory could not grow, or the write failed */

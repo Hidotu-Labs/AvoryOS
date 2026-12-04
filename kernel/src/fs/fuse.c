@@ -9,7 +9,9 @@
 #include "../sched/wait.h"
 #include "../socket/epoll.h"
 
-/* Initial native implementation: read-only, immutable user filesystems.
+/* Native FUSE: lookup/read plus write-through data and namespace operations
+ * (WRITE, CREATE, MKNOD, MKDIR, UNLINK, RMDIR, RENAME, LINK, SYMLINK, SETATTR).
+ * There is no FUSE page cache: every write goes straight to the daemon.
  * Userspace sees the real FUSE protocol on /dev/fuse, not extracted files.
  * Never hold the connection lock over user copies, allocation or RPC waits. */
 #define FUSE_CHUNK 65536u
@@ -29,16 +31,26 @@ struct fuse_connection {
   wait_queue_t readers, changed;
   struct fuse_request *requests, *tail;
   uint64_t next_unique, mount_flags;
-  uint32_t refs, queued, nodes, uid, gid, max_read;
+  uint32_t refs, queued, nodes, uid, gid, max_read, minor, max_write;
   bool mounted, disconnected, initialized, allow_other, detached;
   vfs_node_t *device;
+};
+/* Handle 0 is opened O_RDONLY for reads/readdir; handle 1 is opened for
+ * writing on first write (O_RDWR, falling back to O_WRONLY). */
+#define FUSE_HANDLE_READ 0
+#define FUSE_HANDLE_WRITE 1
+struct fuse_handle {
+  uint64_t fh;
+  uint32_t flags;
+  bool opening, opened;
 };
 struct fuse_inode {
   uint32_t magic;
   struct fuse_connection *conn;
-  uint64_t nodeid, fh;
+  uint64_t nodeid;
+  struct fuse_handle h[2];
   uint32_t nlink;
-  bool lookup, opening, opened, attrs_valid;
+  bool lookup, attrs_valid, written;
 };
 static const char *find_byte(const void *data, int byte, size_t length) {
   const unsigned char *p = data;
@@ -96,11 +108,11 @@ static void disconnect(struct fuse_connection *c) {
  * lock so a reply/disconnect cannot be lost between checking and sleeping. */
 static int sleep_locked(struct fuse_connection *c, wait_queue_t *wq) {
   struct thread *t = sched_get_current();
-  if (!t || (t->pending_signals & ~t->signal_mask)) return -4;
+  if (!t || thread_has_pending_signal(t)) return -4;
   wait_queue_entry_t entry = {.thread = t};
   wait_queue_add(wq, &entry);
   t->state = THREAD_BLOCKED;
-  if (t->pending_signals & ~t->signal_mask) {
+  if (thread_has_pending_signal(t)) {
     t->state = THREAD_RUNNING;
     wait_queue_remove(wq, &entry);
     return -4;
@@ -248,8 +260,17 @@ static uint32_t device_write(vfs_node_t *node, uint32_t off, uint32_t size, uint
     if (r->opcode == AFUSE_INIT) {
       struct afuse_init_out init = {0};
       if (r->out_len >= 24) memcpy(&init, r->out, r->out_len < sizeof(init) ? r->out_len : sizeof(init));
-      if (h.error || r->out_len < 24 || init.major != 7 || init.minor < 9 || init.minor > 26) abort = true;
-      else c->initialized = true;
+      if (h.error || r->out_len < 24 || init.major != 7 || init.minor < 9) abort = true;
+      else {
+        /* A newer daemon speaks our minor (7.26) back to us. */
+        c->minor = init.minor < 26 ? init.minor : 26;
+        uint32_t max_write = r->out_len >= 24 ? init.max_write : 4096;
+        if (max_write < 4096) max_write = 4096;
+        if (max_write > FUSE_CHUNK - sizeof(struct afuse_write_in))
+          max_write = FUSE_CHUNK - sizeof(struct afuse_write_in);
+        c->max_write = max_write;
+        c->initialized = true;
+      }
     }
     r->done = true;
     if (r->background) { remove_locked(c, r); drop = true; }
@@ -294,34 +315,53 @@ static struct fuse_inode *inode_data(vfs_node_t *node) {
   struct fuse_inode *n = node ? node->device : NULL;
   return n && n->magic == FUSE_INODE_MAGIC ? n : NULL;
 }
-static int inode_open(vfs_node_t *node) {
+static int inode_open_handle(vfs_node_t *node, int which) {
   struct fuse_inode *n = inode_data(node);
   struct fuse_connection *c = n->conn;
+  struct fuse_handle *h = &n->h[which];
   int err = ready(c); if (err) return err;
   spinlock_acquire(&c->lock);
-  while (n->opening && !c->disconnected) {
+  while (h->opening && !c->disconnected) {
     err = sleep_locked(c, &c->changed); if (err) break;
   }
-  if (err || c->disconnected || n->opened) {
+  if (err || c->disconnected || h->opened) {
     if (c->disconnected) err = -107;
     spinlock_release(&c->lock); return err;
   }
-  n->opening = true; spinlock_release(&c->lock);
-  struct afuse_open_in in = {0}; struct afuse_open_out out;
+  h->opening = true; spinlock_release(&c->lock);
+  struct afuse_open_out out;
   bool dir = (node->flags & FS_TYPE_MASK) == FS_DIRECTORY;
+  /* O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2 on the wire (Linux values). */
+  uint32_t flags = which == FUSE_HANDLE_WRITE ? 2u : 0u;
+  struct afuse_open_in in = {.flags = flags};
   err = rpc(c, dir ? AFUSE_OPENDIR : AFUSE_OPEN, n->nodeid, &in, sizeof(in), &out, sizeof(out));
+  if (which == FUSE_HANDLE_WRITE && (err == -13 || err == -1)) {
+    in.flags = flags = 1u; /* write-only file: retry without read access */
+    err = rpc(c, AFUSE_OPEN, n->nodeid, &in, sizeof(in), &out, sizeof(out));
+  }
   spinlock_acquire(&c->lock);
-  if (err == sizeof(out)) { n->fh = out.fh; n->opened = true; err = 0; }
+  if (err == sizeof(out)) { h->fh = out.fh; h->flags = flags; h->opened = true; err = 0; }
   else if (err >= 0) err = -5;
-  n->opening = false; spinlock_release(&c->lock);
+  h->opening = false; spinlock_release(&c->lock);
   wait_queue_wake_all(&c->changed); return err;
+}
+static int inode_open(vfs_node_t *node) {
+  return inode_open_handle(node, FUSE_HANDLE_READ);
 }
 static void inode_close(vfs_node_t *node) {
   struct fuse_inode *n = inode_data(node);
   if (!n) return;
-  if (n->opened) {
-    struct afuse_release_in in = {.fh = n->fh};
-    background(n->conn, (node->flags & FS_TYPE_MASK) == FS_DIRECTORY ? AFUSE_RELEASEDIR : AFUSE_RELEASE,
+  bool dir = (node->flags & FS_TYPE_MASK) == FS_DIRECTORY;
+  for (int i = 0; i < 2; i++) {
+    struct fuse_handle *h = &n->h[i];
+    if (!h->opened) continue;
+    /* Daemons such as sshfs commit buffered data on FLUSH (close(2)). */
+    if (i == FUSE_HANDLE_WRITE && n->written) {
+      struct afuse_flush_in flush = {.fh = h->fh};
+      background(n->conn, AFUSE_FLUSH, n->nodeid, &flush, sizeof(flush), false);
+    }
+    struct afuse_release_in in = {.fh = h->fh, .flags = h->flags};
+    background(n->conn, dir ? AFUSE_RELEASEDIR : AFUSE_RELEASE,
                  n->nodeid, &in, sizeof(in), false);
   }
   if (n->lookup) {
@@ -361,7 +401,7 @@ static uint32_t file_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint
   while (done < size) {
     uint32_t count = size - done;
     if (count > n->conn->max_read) count = n->conn->max_read;
-    struct afuse_read_in in = {.fh = n->fh, .offset = (uint64_t)offset + done, .size = count};
+    struct afuse_read_in in = {.fh = n->h[FUSE_HANDLE_READ].fh, .offset = (uint64_t)offset + done, .size = count};
     err = rpc(n->conn, AFUSE_READ, n->nodeid, &in, sizeof(in), scratch, count);
     if (err <= 0) break;
     unsigned long failed = 0;
@@ -407,7 +447,7 @@ static struct dirent *readdir(vfs_node_t *node, uint64_t index) {
   struct dirent *result = NULL;
   uint32_t seen = 0;
   for (;;) {
-    struct afuse_read_in in = {.fh = n->fh, .offset = cookie, .size = 8192};
+    struct afuse_read_in in = {.fh = n->h[FUSE_HANDLE_READ].fh, .offset = cookie, .size = 8192};
     int got = rpc(n->conn, AFUSE_READDIR, n->nodeid, &in, sizeof(in), data, 8192);
     if (got <= 0) break;
     uint32_t pos = 0; uint64_t previous = cookie;
@@ -443,6 +483,200 @@ static int statfs(vfs_node_t *node, struct statfs_buf *out) {
   out->f_files = st.files; out->f_ffree = st.ffree; out->f_namelen = st.namelen; out->f_flags = n->conn->mount_flags & 15;
   return 0;
 }
+/* ---- write side ------------------------------------------------------- */
+static int name_length(const char *name, size_t *out) {
+  size_t len = name ? strlen(name) : 0;
+  if (!len || strchr(name, '/')) return -22;
+  if (len > 127) return -36; /* vfs_node_t names, as in finddir */
+  *out = len; return 0;
+}
+/* Build `head` followed by NUL-terminated names into one request payload. */
+static uint8_t *payload(const void *head, uint32_t head_len, const char *a,
+                        const char *b, uint32_t *out_len) {
+  size_t la = a ? strlen(a) + 1 : 0, lb = b ? strlen(b) + 1 : 0;
+  size_t total = head_len + la + lb;
+  if (total > FUSE_CHUNK - sizeof(struct afuse_in_header)) return NULL;
+  uint8_t *buf = kmalloc(total ? total : 1);
+  if (!buf) return NULL;
+  if (head_len) memcpy(buf, head, head_len);
+  if (la) memcpy(buf + head_len, a, la);
+  if (lb) memcpy(buf + head_len + la, b, lb);
+  *out_len = (uint32_t)total; return buf;
+}
+static void forget(struct fuse_connection *c, uint64_t nodeid) {
+  if (!nodeid) return;
+  struct afuse_forget_in in = {.nlookup = 1};
+  background(c, AFUSE_FORGET, nodeid, &in, sizeof(in), true);
+}
+/* Requests answered with fuse_entry_out. The VFS looks the name up again, so
+ * the lookup reference the daemon handed out here is returned immediately. */
+static int entry_rpc(struct fuse_connection *c, uint32_t opcode, uint64_t dir,
+                     const void *head, uint32_t head_len, const char *a, const char *b) {
+  uint32_t len;
+  uint8_t *in = payload(head, head_len, a, b, &len);
+  if (!in) return -12;
+  struct afuse_entry_out out;
+  int got = rpc(c, opcode, dir, in, len, &out, sizeof(out));
+  kfree(in);
+  if (got < 0) return got;
+  if (got != sizeof(out)) return -5;
+  forget(c, out.nodeid);
+  return 0;
+}
+static uint32_t file_write(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
+  struct fuse_inode *n = inode_data(node);
+  struct fuse_connection *c = n->conn;
+  if (size > UINT32_MAX - offset) return (uint32_t)-27;
+  int err = inode_open_handle(node, FUSE_HANDLE_WRITE);
+  if (err) return (uint32_t)err;
+  uint32_t chunk = c->max_write ? c->max_write : 4096;
+  uint32_t first = size < chunk ? size : chunk;
+  uint8_t *req = kmalloc(sizeof(struct afuse_write_in) + first);
+  if (!req) return (uint32_t)-12;
+  uint32_t done = 0;
+  n->written = true;
+  while (done < size) {
+    uint32_t count = size - done;
+    if (count > chunk) count = chunk;
+    struct afuse_write_in in = {.fh = n->h[FUSE_HANDLE_WRITE].fh,
+                                .offset = (uint64_t)offset + done, .size = count};
+    memcpy(req, &in, sizeof(in));
+    uint8_t *data = req + sizeof(in);
+    if (is_user_ptr((uint64_t)buffer)) {
+      if (copy_from_user(data, buffer + done, count)) { err = -14; break; }
+    } else memcpy(data, buffer + done, count);
+    struct afuse_write_out out;
+    err = rpc(c, AFUSE_WRITE, n->nodeid, req, sizeof(in) + count, &out, sizeof(out));
+    if (err < 0) break;
+    if (err != sizeof(out) || out.size > count) { err = -5; break; }
+    err = 0;
+    done += out.size;
+    if (offset + done > node->length) node->length = offset + done;
+    if (out.size < count) break;
+  }
+  kfree(req);
+  return done ? done : err < 0 ? (uint32_t)err : 0;
+}
+static void apply_attr(vfs_node_t *node, const struct afuse_attr *a) {
+  if (a->size <= UINT32_MAX) node->length = (uint32_t)a->size;
+  node->mask = a->mode & 07777; node->uid = a->uid; node->gid = a->gid;
+  node->atime = a->atime; node->mtime = a->mtime; node->ctime = a->ctime;
+  struct fuse_inode *n = inode_data(node);
+  if (n) n->nlink = a->nlink;
+}
+static int setattr(vfs_node_t *node, struct afuse_setattr_in *in) {
+  struct fuse_inode *n = inode_data(node);
+  int err = ready(n->conn); if (err) return err;
+  struct fuse_handle *w = &n->h[FUSE_HANDLE_WRITE];
+  if ((in->valid & AFATTR_SIZE) && w->opened) { in->valid |= AFATTR_FH; in->fh = w->fh; }
+  struct afuse_attr_out out;
+  err = rpc(n->conn, AFUSE_SETATTR, n->nodeid, in, sizeof(*in), &out, sizeof(out));
+  if (err < 0) return err;
+  if (err != sizeof(out)) return -5;
+  apply_attr(node, &out.attr);
+  return 0;
+}
+static int file_truncate(vfs_node_t *node, uint32_t size) {
+  struct afuse_setattr_in in = {.valid = AFATTR_SIZE, .size = size};
+  int err = setattr(node, &in);
+  if (!err) node->length = size;
+  return err;
+}
+static int inode_chmod(vfs_node_t *node, uint16_t mode) {
+  struct afuse_setattr_in in = {.valid = AFATTR_MODE, .mode = mode & 07777};
+  return setattr(node, &in);
+}
+static int inode_chown(vfs_node_t *node, uint32_t uid, uint32_t gid) {
+  struct afuse_setattr_in in = {0};
+  if (uid != UINT32_MAX && uid != node->uid) { in.valid |= AFATTR_UID; in.uid = uid; }
+  if (gid != UINT32_MAX && gid != node->gid) { in.valid |= AFATTR_GID; in.gid = gid; }
+  return in.valid ? setattr(node, &in) : 0;
+}
+static int dir_create(vfs_node_t *dir, char *name, uint16_t mode) {
+  struct fuse_inode *n = inode_data(dir);
+  struct fuse_connection *c = n->conn;
+  size_t len; int err = name_length(name, &len); if (err) return err;
+  if ((err = ready(c))) return err;
+  /* O_WRONLY|O_CREAT|O_EXCL: the VFS already established the name is free. */
+  struct afuse_create_in in = {.flags = 01 | 0100 | 0200, .mode = 0100000 | (mode & 07777)};
+  uint32_t head = c->minor < 12 ? 8 : sizeof(in), plen;
+  uint8_t *req = payload(&in, head, name, NULL, &plen);
+  if (!req) return -12;
+  struct { struct afuse_entry_out entry; struct afuse_open_out open; } out;
+  int got = rpc(c, AFUSE_CREATE, n->nodeid, req, plen, &out, sizeof(out));
+  kfree(req);
+  if (got == sizeof(out)) {
+    struct afuse_release_in rel = {.fh = out.open.fh, .flags = in.flags};
+    background(c, AFUSE_RELEASE, out.entry.nodeid, &rel, sizeof(rel), false);
+    forget(c, out.entry.nodeid);
+    return 0;
+  }
+  if (got >= 0) return -5;
+  if (got != -38) return got;
+  /* No CREATE in this daemon: Linux falls back to MKNOD(S_IFREG). */
+  struct afuse_mknod_in mk = {.mode = 0100000 | (mode & 07777)};
+  return entry_rpc(c, AFUSE_MKNOD, n->nodeid, &mk, c->minor < 12 ? 8 : sizeof(mk), name, NULL);
+}
+static int dir_mkdir(vfs_node_t *dir, char *name, uint16_t mode) {
+  struct fuse_inode *n = inode_data(dir);
+  size_t len; int err = name_length(name, &len); if (err) return err;
+  if ((err = ready(n->conn))) return err;
+  struct afuse_mkdir_in in = {.mode = 0040000 | (mode & 07777)};
+  return entry_rpc(n->conn, AFUSE_MKDIR, n->nodeid, &in, sizeof(in), name, NULL);
+}
+static int name_rpc(vfs_node_t *dir, uint32_t opcode, char *name) {
+  struct fuse_inode *n = inode_data(dir);
+  size_t len; int err = name_length(name, &len); if (err) return err;
+  if ((err = ready(n->conn))) return err;
+  err = rpc(n->conn, opcode, n->nodeid, name, (uint32_t)len + 1, NULL, 0);
+  return err < 0 ? err : 0;
+}
+static int dir_unlink(vfs_node_t *dir, char *name) { return name_rpc(dir, AFUSE_UNLINK, name); }
+static int dir_rmdir(vfs_node_t *dir, char *name) { return name_rpc(dir, AFUSE_RMDIR, name); }
+static int dir_symlink(vfs_node_t *dir, char *name, char *target) {
+  struct fuse_inode *n = inode_data(dir);
+  size_t len; int err = name_length(name, &len); if (err) return err;
+  if (!target || !*target || strlen(target) >= 4096) return -22;
+  if ((err = ready(n->conn))) return err;
+  return entry_rpc(n->conn, AFUSE_SYMLINK, n->nodeid, NULL, 0, name, target);
+}
+static int dir_link(vfs_node_t *dir, char *name, vfs_node_t *target) {
+  struct fuse_inode *n = inode_data(dir);
+  struct fuse_inode *t = inode_data(vfs_backing_node(target));
+  if (!t || t->conn != n->conn) return -18;
+  size_t len; int err = name_length(name, &len); if (err) return err;
+  if ((err = ready(n->conn))) return err;
+  struct afuse_link_in in = {.oldnodeid = t->nodeid};
+  return entry_rpc(n->conn, AFUSE_LINK, n->nodeid, &in, sizeof(in), name, NULL);
+}
+int fuse_rename_cross(vfs_node_t *old_dir, char *old_name, vfs_node_t *new_dir, char *new_name) {
+  struct fuse_inode *o = inode_data(vfs_backing_node(old_dir));
+  struct fuse_inode *d = inode_data(vfs_backing_node(new_dir));
+  if (!o || !d || o->conn != d->conn) return -18;
+  size_t len; int err = name_length(old_name, &len); if (err) return err;
+  if ((err = name_length(new_name, &len))) return err;
+  if ((err = ready(o->conn))) return err;
+  struct afuse_rename_in in = {.newdir = d->nodeid};
+  uint32_t plen;
+  uint8_t *req = payload(&in, sizeof(in), old_name, new_name, &plen);
+  if (!req) return -12;
+  err = rpc(o->conn, AFUSE_RENAME, o->nodeid, req, plen, NULL, 0);
+  kfree(req);
+  return err < 0 ? err : 0;
+}
+static int dir_rename(vfs_node_t *dir, char *old_name, char *new_name) {
+  return fuse_rename_cross(dir, old_name, dir, new_name);
+}
+bool fuse_is_inode(vfs_node_t *node) {
+  node = vfs_backing_node(node);
+  return node && node->close == inode_close && inode_data(node);
+}
+int fuse_set_times(vfs_node_t *node, uint32_t atime, uint32_t mtime) {
+  node = vfs_backing_node(node);
+  if (!fuse_is_inode(node)) return -22;
+  struct afuse_setattr_in in = {.valid = AFATTR_ATIME | AFATTR_MTIME, .atime = atime, .mtime = mtime};
+  return setattr(node, &in);
+}
 static vfs_node_t *make_inode(struct fuse_connection *c, uint64_t id,
                                const struct afuse_attr *attr, bool lookup, const char *name) {
   uint32_t type = attr->mode & 0170000;
@@ -454,7 +688,8 @@ static vfs_node_t *make_inode(struct fuse_connection *c, uint64_t id,
   n->magic = FUSE_INODE_MAGIC; n->conn = c; n->nodeid = id; n->lookup = lookup; n->attrs_valid = lookup; n->nlink = attr->nlink;
   conn_get(c); __atomic_add_fetch(&c->nodes, 1, __ATOMIC_RELAXED);
   vfs_node_init(node); strncpy(node->name, name, 127);
-  node->flags = FS_READONLY | FS_DENTRY_NOCACHE |
+  bool writable = !(c->mount_flags & 1);
+  node->flags = (writable ? 0 : FS_READONLY) | FS_DENTRY_NOCACHE |
       (type == 0040000 ? FS_DIRECTORY : type == 0120000 ? FS_SYMLINK : FS_FILE);
   node->filesystem_mount_flags = c->mount_flags & 15;
   node->inode = attr->ino; node->mask = attr->mode & 07777;
@@ -464,6 +699,15 @@ static vfs_node_t *make_inode(struct fuse_connection *c, uint64_t id,
   if (type == 0100000) node->read = file_read;
   if (type == 0040000) { node->finddir = finddir; node->readdir = readdir; }
   if (type == 0120000) node->readlink = readlink;
+  if (writable) {
+    node->chmod = inode_chmod; node->chown = inode_chown;
+    if (type == 0100000) { node->write = file_write; node->truncate = file_truncate; }
+    if (type == 0040000) {
+      node->create = dir_create; node->mkdir = dir_mkdir; node->unlink = dir_unlink;
+      node->rmdir = dir_rmdir; node->symlink = dir_symlink; node->link = dir_link;
+      node->rename = dir_rename;
+    }
+  }
   return node;
 }
 static int option_number(const char *s, size_t len, uint32_t base, uint32_t *out) {
@@ -480,7 +724,6 @@ int fuse_mount_at(vfs_node_t *point, const char *source, const char *type,
                     const char *path, uint64_t flags, const char *options) {
   if (vfs_namespace_active()) return -95;
   if (!options || (point->flags & FS_TYPE_MASK) != FS_DIRECTORY) return -22;
-  if (!(flags & 1)) return -30; /* Writable mounts are not implemented. */
   uint32_t fd = UINT32_MAX, uid = UINT32_MAX, gid = UINT32_MAX, rootmode = 0040755, max_read = FUSE_CHUNK;
   bool allow_other = false;
   for (const char *p = options; *p;) {
@@ -520,7 +763,8 @@ int fuse_mount_at(vfs_node_t *point, const char *source, const char *type,
   if (err) { vfs_close(dev); return err; }
   struct afuse_attr attr = {.ino = 1, .mode = 0040755, .nlink = 2, .uid = uid, .gid = gid};
   vfs_node_t *root = make_inode(c, 1, &attr, false, "fuse-root");
-  struct afuse_init_in init = {.major = 7, .minor = 26, .max_readahead = FUSE_CHUNK};
+  struct afuse_init_in init = {.major = 7, .minor = 26, .max_readahead = FUSE_CHUNK,
+                               .flags = AFUSE_BIG_WRITES};
   struct fuse_request *request = request_new(AFUSE_INIT, 1, &init, sizeof(init), sizeof(struct afuse_init_out));
   if (!root || !request) err = -12;
   else { request->background = true; err = submit(c, request); if (!err) request = NULL; }

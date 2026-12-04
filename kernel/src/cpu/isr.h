@@ -14,6 +14,8 @@ struct registers {
 typedef void (*isr_t)(struct registers *);
 void register_interrupt_handler(uint8_t n, isr_t handler);
 int interrupt_vector_alloc(isr_t handler);
+/* The handler currently installed for a vector (diagnostics). */
+isr_t interrupt_vector_handler(uint8_t vector);
 void interrupt_vector_free(uint8_t vector);
 
 /* Number of interrupt deliveries for a CPU and IDT vector. */

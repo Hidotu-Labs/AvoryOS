@@ -94,18 +94,18 @@ void ext2_unregister_mount(ext2_mount_t *mnt) {
 ext2_mount_t *ext2_init_mount(struct block_device *dev) {
   uint32_t dev_ss = dev->sector_size ? dev->sector_size : 512;
   if (dev_ss != 512) {
-    klog_puts("[EXT2] Unsupported device sector size.\n");
+    kprintf("%s", ("[EXT2] Unsupported device sector size.\n"));
     return NULL;
   }
   uint8_t sb_buf[1024];
   if (dev->read_sectors(dev, 2, 2, sb_buf)) {
-    klog_puts("[EXT2] Failed to read superblock sectors.\n");
+    kprintf("%s", ("[EXT2] Failed to read superblock sectors.\n"));
     return NULL;
   }
 
   ext2_superblock_t *sb = (ext2_superblock_t *)sb_buf;
   if (sb->s_magic != EXT2_MAGIC) {
-    klog_puts("[EXT2] Invalid magic number. Not an ext2 filesystem.\n");
+    kprintf("%s", ("[EXT2] Invalid magic number. Not an ext2 filesystem.\n"));
     return NULL;
   }
 
@@ -146,7 +146,7 @@ ext2_mount_t *ext2_init_mount(struct block_device *dev) {
       !mnt->inodes_per_group || mnt->inodes_per_group > bitmap_capacity ||
       (!has_64bit && (mnt->sb.s_blocks_per_group > UINT16_MAX ||
                       mnt->inodes_per_group > UINT16_MAX))) {
-    klog_puts("[EXT2] Invalid group geometry for descriptor format.\n");
+    kprintf("%s", ("[EXT2] Invalid group geometry for descriptor format.\n"));
     kfree(mnt);
     return NULL;
   }
@@ -159,15 +159,15 @@ ext2_mount_t *ext2_init_mount(struct block_device *dev) {
   }
   mnt->groups_count = (uint32_t)groups_count;
 
-  klog_puts("[EXT2] Superblock validated:\n");
-  klog_puts("       Block size:   "); klog_uint64(mnt->block_size);  klog_puts(" bytes\n");
-  klog_puts("       Total blocks: "); klog_uint64(mnt->blocks_count); klog_puts("\n");
-  klog_puts("       Total inodes: "); klog_uint64(mnt->sb.s_inodes_count); klog_puts("\n");
-  klog_puts("       Block groups: "); klog_uint64(mnt->groups_count); klog_puts("\n");
-  klog_puts("       Inode size:   "); klog_uint64(mnt->inode_size);  klog_puts(" bytes\n");
+  kprintf("%s", ("[EXT2] Superblock validated:\n"));
+  kprintf("%s", ("       Block size:   ")); kprintf("%llu", (unsigned long long)(mnt->block_size));  kprintf("%s", (" bytes\n"));
+  kprintf("%s", ("       Total blocks: ")); kprintf("%llu", (unsigned long long)(mnt->blocks_count)); kprintf("%s", ("\n"));
+  kprintf("%s", ("       Total inodes: ")); kprintf("%llu", (unsigned long long)(mnt->sb.s_inodes_count)); kprintf("%s", ("\n"));
+  kprintf("%s", ("       Block groups: ")); kprintf("%llu", (unsigned long long)(mnt->groups_count)); kprintf("%s", ("\n"));
+  kprintf("%s", ("       Inode size:   ")); kprintf("%llu", (unsigned long long)(mnt->inode_size));  kprintf("%s", (" bytes\n"));
 
   if (ext2_load_bgdt(mnt) != 0) {
-    klog_puts("[EXT2] Failed to read BGDT.\n");
+    kprintf("%s", ("[EXT2] Failed to read BGDT.\n"));
     kfree(mnt);
     return NULL;
   }
@@ -176,13 +176,13 @@ ext2_mount_t *ext2_init_mount(struct block_device *dev) {
    * callbacks. A read-only fallback never replays a dirty journal because
    * doing so would write to a filesystem mounted read-only. */
   if (ext3_init_journal(mnt) != 0) {
-    klog_puts("[EXT2] Journal setup/recovery failed; refusing mount.\n");
+    kprintf("%s", ("[EXT2] Journal setup/recovery failed; refusing mount.\n"));
     ext2_free_bgdt(mnt);
     kfree(mnt);
     return NULL;
   }
 
-  klog_puts("[EXT2] Block Group Descriptor Table loaded.\n");
+  kprintf("%s", ("[EXT2] Block Group Descriptor Table loaded.\n"));
   return mnt;
 }
 
@@ -216,9 +216,9 @@ int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   if (!dev || !mountpoint)
     return -1;
 
-  klog_puts("[EXT2] Probing block device '");
-  klog_puts(dev->name);
-  klog_puts("' for ext2 filesystem...\n");
+  kprintf("%s", ("[EXT2] Probing block device '"));
+  kprintf("%s", (dev->name));
+  kprintf("%s", ("' for ext2 filesystem...\n"));
 
   ext2_mount_t *mnt = ext2_init_mount(dev);
   if (!mnt)
@@ -226,14 +226,14 @@ int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint) {
 
   ext2_inode_t root_inode;
   if (ext2_read_inode(mnt, EXT2_ROOT_INODE, &root_inode)) {
-    klog_puts("[EXT2] Failed to read root inode.\n");
+    kprintf("%s", ("[EXT2] Failed to read root inode.\n"));
     ext2_free_bgdt(mnt);
     kfree(mnt);
     return -1;
   }
 
   if ((root_inode.i_mode & 0xF000) != EXT2_S_IFDIR) {
-    klog_puts("[EXT2] Root inode is not a directory!\n");
+    kprintf("%s", ("[EXT2] Root inode is not a directory!\n"));
     ext2_free_bgdt(mnt);
     kfree(mnt);
     return -1;
@@ -276,9 +276,9 @@ int ext2_mount_root(struct block_device *dev) {
   if (!dev)
     return -1;
 
-  klog_puts("[EXT2] Probing block device '");
-  klog_puts(dev->name);
-  klog_puts("' for ext2 filesystem (as root)...\n");
+  kprintf("%s", ("[EXT2] Probing block device '"));
+  kprintf("%s", (dev->name));
+  kprintf("%s", ("' for ext2 filesystem (as root)...\n"));
 
   ext2_mount_t *mnt = ext2_init_mount(dev);
   if (!mnt)
@@ -286,14 +286,14 @@ int ext2_mount_root(struct block_device *dev) {
 
   ext2_inode_t root_inode;
   if (ext2_read_inode(mnt, EXT2_ROOT_INODE, &root_inode)) {
-    klog_puts("[EXT2] Failed to read root inode.\n");
+    kprintf("%s", ("[EXT2] Failed to read root inode.\n"));
     ext2_free_bgdt(mnt);
     kfree(mnt);
     return -1;
   }
 
   if ((root_inode.i_mode & 0xF000) != EXT2_S_IFDIR) {
-    klog_puts("[EXT2] Root inode is not a directory!\n");
+    kprintf("%s", ("[EXT2] Root inode is not a directory!\n"));
     ext2_free_bgdt(mnt);
     kfree(mnt);
     return -1;
@@ -314,11 +314,11 @@ int ext2_mount_root(struct block_device *dev) {
   fs_root = root_vfs;
 
   if (vfs_mount_ex(NULL, root_vfs, dev->name, "ext2", "/") != 0)
-    klog_puts("[WARN] Failed to register ext2 root mount metadata.\n");
+    kprintf("%s", ("[WARN] Failed to register ext2 root mount metadata.\n"));
 
   ext2_register_mount(mnt);
 
-  klog_puts("[OK] Ext2/3 filesystem mounted as root (/)\n");
+  kprintf("%s", ("[OK] Ext2/3 filesystem mounted as root (/)\n"));
   return 0;
 }
 

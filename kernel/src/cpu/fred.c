@@ -2,7 +2,7 @@
 #include "../console/klog.h"
 #include "../smp/cpu.h"
 #include "features.h"
-#include "gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "msr.h"
 
 extern void fred_entry_user(void);
@@ -35,6 +35,6 @@ void fred_init_cpu(void) {
 
   if (cpu_id == 0) {
     __atomic_store_n(&cpu_has_fred_flag, true, __ATOMIC_RELEASE);
-    klog_puts("[  OK  ] Intel FRED enabled on BSP.\n");
+    kprintf("%s", ("[  OK  ] Intel FRED enabled on BSP.\n"));
   }
 }

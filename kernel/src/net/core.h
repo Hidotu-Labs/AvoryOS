@@ -69,6 +69,8 @@ void net_core_init(void);
 void net_core_start_worker(void);
 void net_core_start_timer(void);
 int net_device_register(struct net_device *);
+int net_device_register_early(struct net_device *);
+bool net_rx_dispatch_polled(struct net_device *, const void *, size_t);
 /* Activate registered NICs and select a working default; boot-thread only. */
 bool net_devices_start(void);
 /* Synchronous device-reference grace period: process context only, not from

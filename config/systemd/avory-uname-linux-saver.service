@@ -1,0 +1,15 @@
+# Periodic save of the adaptive uname list. Stops before avory-uname-linux.service,
+# whose ExecStop writes the final state.
+[Unit]
+Description=AvoryOS adaptive uname saver
+DefaultDependencies=no
+After=avory-uname-linux.service
+Requires=avory-uname-linux.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/avory-uname-linux watch
+Restart=on-failure
+
+[Install]
+WantedBy=sysinit.target

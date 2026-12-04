@@ -156,7 +156,7 @@ static int inet_connect(socket_t *sock, struct sockaddr *addr, int addrlen) {
              * for, bounded so a retry loop cannot flood the log. */
             static volatile uint32_t connect_fail_logs;
             if (__atomic_fetch_add(&connect_fail_logs, 1, __ATOMIC_RELAXED) < 64)
-                klogf("[INET] connect failed r=%d dst=%u.%u.%u.%u:%u\n", r,
+                kprintf("[INET] connect failed r=%d dst=%u.%u.%u.%u:%u\n", r,
                       (sa_addr(sin) >> 24) & 0xff, (sa_addr(sin) >> 16) & 0xff,
                       (sa_addr(sin) >> 8) & 0xff, sa_addr(sin) & 0xff,
                       (unsigned)sa_port(sin));
@@ -435,7 +435,12 @@ static int inet_getpeername(socket_t *sock, struct sockaddr *addr, int *addrlen)
     if (!addr || !addrlen || *addrlen < (int)sizeof(struct sockaddr_in)) return -22;
     inet_sock_t *isk = sock->sk;
     if (!isk) return -107;
-    if (isk->tcp && isk->tcp->remote_ip) fill_sin((struct sockaddr_in *)addr,isk->tcp->remote_ip,isk->tcp->remote_port);
+    if (isk->tcp) {
+        if (!tcp_has_connected_peer(isk->tcp->state) || !isk->tcp->remote_port)
+            return -107; /* ENOTCONN */
+        fill_sin((struct sockaddr_in *)addr, isk->tcp->remote_ip,
+                 isk->tcp->remote_port);
+    }
     else if (isk->raw && isk->raw->connected) fill_sin((struct sockaddr_in *)addr, isk->raw->remote_ip, 0);
     else if (isk->udp && isk->udp->connected) fill_sin((struct sockaddr_in *)addr, isk->udp->remote_ip, isk->udp->remote_port);
     else return -107;
@@ -844,5 +849,5 @@ void af_inet_init(void) {
     ipv4_set_udp_handler(udp_deliver);
     ipv4_set_icmp_handler(raw_icmp_deliver);
     ipv4_set_tcp_handler(tcp_input_ipv4);
-    klog_puts("[OK] AF_INET registered (UDP, TCP, and raw ICMP)\n");
+    kprintf("%s", ("[OK] AF_INET registered (UDP, TCP, and raw ICMP)\n"));
 }

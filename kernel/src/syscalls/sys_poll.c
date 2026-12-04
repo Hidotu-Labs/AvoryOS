@@ -88,8 +88,40 @@ static int poll_check_fds(struct pollfd *fds, uint64_t nfds, struct thread *t) {
   return ready;
 }
 
-static uint64_t do_poll(struct pollfd *fds, uint64_t nfds,
-                        uint64_t timeout_ms) {
+static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
+                             uint64_t timeout_ms);
+
+/* Every poll/ppoll/select wait goes through here, so its real sleep time, the
+ * requested timeout and the fd that ended it land in the caller's poll_hist
+ * (/proc/PID/task/TID/pollhist). */
+static uint64_t do_poll(struct pollfd *fds, uint64_t nfds, uint64_t timeout_ms) {
+  uint64_t start_ns = lapic_timer_get_ns();
+  uint64_t result = do_poll_wait(fds, nfds, timeout_ms);
+  struct thread *t = sched_get_current();
+  if (t) {
+    uint64_t end_ns = lapic_timer_get_ns();
+    int16_t wake_fd = -1;
+    for (uint64_t i = 0; fds && i < nfds; i++)
+      if (fds[i].fd >= 0 && fds[i].revents) {
+        wake_fd = (int16_t)fds[i].fd;
+        break;
+      }
+    uint64_t slept = (end_ns - start_ns) / 1000ULL;
+    uint32_t slot = t->poll_hist_next % THREAD_POLL_HIST;
+    t->poll_hist[slot].end_us = end_ns / 1000ULL;
+    t->poll_hist[slot].slept_us = slept > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)slept;
+    t->poll_hist[slot].timeout_ms =
+        timeout_ms == (uint64_t)-1 ? -1
+        : timeout_ms > 0x7FFFFFFFULL ? 0x7FFFFFFF : (int32_t)timeout_ms;
+    t->poll_hist[slot].result = (int16_t)(int64_t)result;
+    t->poll_hist[slot].wake_fd = wake_fd;
+    __atomic_store_n(&t->poll_hist_next, t->poll_hist_next + 1, __ATOMIC_RELAXED);
+  }
+  return result;
+}
+
+static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
+                             uint64_t timeout_ms) {
   struct thread *t = sched_get_current();
   if (!t)
     return (uint64_t)-1;
@@ -556,5 +588,5 @@ void syscall_register_poll(void) {
   syscall_register(SYS_PSELECT6, sys_pselect6);
   syscall_register(SYS_SELECT, sys_select);
 
-  klog_puts("[OK] Poll/Select syscalls registered\n");
+  kprintf("%s", ("[OK] Poll/Select syscalls registered\n"));
 }

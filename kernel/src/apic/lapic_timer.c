@@ -13,7 +13,7 @@
 #include "../lib/string.h"
 #include "../lib/tsc.h"
 #include "../drivers/usb/xhci.h"
-#include "../io/io.h"
+#include <ascension/io/io.h>
 #include "../lock/lockdiag.h"
 #include "../sched/sched.h"
 #include "../smp/cpu.h"
@@ -26,6 +26,11 @@
 #define PIT_DATA_PORT0 0x40
 #define PIT_BASE_FREQ  1193182  // PIT oscillator frequency in Hz
 #define CALIBRATION_MS 10       // How long to measure (10 ms)
+
+/* Upper bounds for the calibration waits, so a stalled reference clock cannot
+ * hang boot.  See tsc.c for the sizing rationale. */
+#define PIT_MAX_LATCH_POLLS     200000U
+#define HPET_CAL_MAX_TSC_CYCLES 1000000000ULL
 
 #define IA32_TSC_DEADLINE 0x6E0U
 
@@ -142,7 +147,7 @@ static void pit_calibration_sleep_ms(uint32_t ms) {
     // In mode 0, counter counts from `divisor` down to 0 and then stops.
     // We detect completion when the counter has reached a very low value.
     uint16_t prev = (uint16_t)divisor;
-    for (;;) {
+    for (uint32_t polls = 0; polls < PIT_MAX_LATCH_POLLS; polls++) {
         // Latch channel 0 counter (command byte: channel 0, latch count)
         outb(PIT_CMD_PORT, 0x00);
         uint8_t lo = inb(PIT_DATA_PORT0);
@@ -204,7 +209,7 @@ static uint32_t calibrate_lapic_timer_hpet(void) {
     uint64_t h0 = hpet_read_counter();
     uint64_t guard = rdtsc();
     while ((hpet_read_counter() - h0) < wait) {
-        if (rdtsc() - guard > 100000000000ULL)
+        if (rdtsc() - guard > HPET_CAL_MAX_TSC_CYCLES)
             break;
         hal_cpu_relax();
     }
@@ -234,7 +239,23 @@ static bool lapic_rate_plausible(uint32_t ticks) {
 }
 
 void lapic_timer_init(void) {
-    klog_puts("[INFO] Calibrating LAPIC timer...\n");
+    if (cpu_has_tsc_deadline() && tsc_get_freq_khz() > 0) {
+        use_tsc_deadline = true;
+        ticks_per_ms = 0;
+        boot_tsc = rdtsc();
+        boot_mono_ms = 0;
+        boot_mono_ns = 0;
+        register_interrupt_handler(LAPIC_TIMER_VECTOR, lapic_timer_handler);
+        lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_TSC | LAPIC_TIMER_VECTOR);
+        __asm__ volatile("mfence" ::: "memory");
+        kprintf("[OK] LAPIC Timer started: TSC-deadline (vector %llu)\n",
+                (unsigned long long)LAPIC_TIMER_VECTOR);
+        lapic_timer_arm_at(monotonic_ms() + LAPIC_SCHED_QUANTUM_MS);
+        vmm_update_vdso_data();
+        return;
+    }
+
+    kprintf("%s", ("[INFO] Calibrating LAPIC timer...\n"));
 
     /* Prefer the HPET: it is a free-running clock with a well-defined rate,
      * while the PIT channel-0 latch read is unreliable on some chipsets.
@@ -276,7 +297,7 @@ void lapic_timer_init(void) {
                          hpet_ticks, pit_ticks);
         }
         if (n > 0)
-            klog_puts(line);
+            kprintf("%s", (line));
     }
 
     if (!ref)
@@ -289,15 +310,15 @@ void lapic_timer_init(void) {
         use_tsc_deadline = true;
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_TSC | LAPIC_TIMER_VECTOR);
         __asm__ volatile("mfence" ::: "memory");
-        klog_puts("[OK] LAPIC Timer started: TSC-deadline (vector ");
+        kprintf("%s", ("[OK] LAPIC Timer started: TSC-deadline (vector "));
     } else {
         // One-shot mode; scheduler and timer users arm the earliest deadline.
         lapic_write(LAPIC_TIMER_DIV, LAPIC_TIMER_DIV_16);
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_ONESHOT | LAPIC_TIMER_VECTOR);
-        klog_puts("[OK] LAPIC Timer started: one-shot (vector ");
+        kprintf("%s", ("[OK] LAPIC Timer started: one-shot (vector "));
     }
-    klog_uint64(LAPIC_TIMER_VECTOR);
-    klog_puts(")\n");
+    kprintf("%llu", (unsigned long long)(LAPIC_TIMER_VECTOR));
+    kprintf("%s", (")\n"));
     lapic_timer_arm_at(monotonic_ms() + LAPIC_SCHED_QUANTUM_MS);
     DBG("[TMR] timer armed: ticks/ms=%u\n", ticks_per_ms);
     vmm_update_vdso_data();
@@ -394,6 +415,10 @@ uint64_t lapic_timer_get_boot_tsc(void) {
     return boot_tsc;
 }
 
+uint64_t lapic_timer_get_boot_mono_ns(void) {
+    return boot_mono_ns;
+}
+
 
 static void lapic_timer_arm_local(struct cpu_info *cpu, uint64_t deadline_ms) {
     if (cpu) cpu->timer_deadline_ms = deadline_ms;
@@ -442,7 +467,7 @@ void lapic_timer_sleep(uint32_t ms) {
     /* If the LAPIC timer never calibrated (or the TSC timebase is missing),
      * the halt loop below would never see monotonic_ms() advance and would
      * sleep forever.  Fall back to a bounded busy-wait in that case. */
-    if (tsc_get_freq_khz() == 0 || ticks_per_ms == 0) {
+    if (tsc_get_freq_khz() == 0 || (!use_tsc_deadline && ticks_per_ms == 0)) {
         for (uint64_t i = 0; i < (uint64_t)ms * 100000; i++)
             hal_cpu_relax();
         return;

@@ -43,7 +43,7 @@ static uint64_t sys_arch_prctl(uint64_t code, uint64_t addr, uint64_t a2,
   switch (code) {
   case ARCH_SET_FS:
     if (!is_canonical_user_addr(addr)) {
-      klogf("[ARCH_PRCTL] Reject non-canonical SET_FS = %llu\n",
+      kprintf("[ARCH_PRCTL] Reject non-canonical SET_FS = %llu\n",
             (unsigned long long)addr);
       return (uint64_t)-22; // -EINVAL
     }
@@ -61,7 +61,7 @@ static uint64_t sys_arch_prctl(uint64_t code, uint64_t addr, uint64_t a2,
       if (setfs_dumps < 4) {
         setfs_dumps++;
         struct thread *cur2 = sched_get_current();
-        klogf("[ARCH_PRCTL] SET_FS = %llu (MSR readback=0x%016llX, "
+        kprintf("[ARCH_PRCTL] SET_FS = %llu (MSR readback=0x%016llX, "
               "thread->fs_base=0x%016llX)\n",
               (unsigned long long)addr,
               (unsigned long long)rdmsr(IA32_FS_BASE),
@@ -83,9 +83,9 @@ static uint64_t sys_arch_prctl(uint64_t code, uint64_t addr, uint64_t a2,
 
   case ARCH_SET_GS:
     if (!is_canonical_user_addr(addr)) {
-      klog_puts("[ARCH_PRCTL] Reject non-canonical SET_GS = ");
-      klog_uint64(addr);
-      klog_puts("\n");
+      kprintf("%s", ("[ARCH_PRCTL] Reject non-canonical SET_GS = "));
+      kprintf("%llu", (unsigned long long)(addr));
+      kprintf("%s", ("\n"));
       return (uint64_t)-22; // -EINVAL
     }
     // For user GS, we write to KERNEL_GS_BASE (swapgs swaps it in/out).
@@ -109,7 +109,7 @@ static uint64_t sys_arch_prctl(uint64_t code, uint64_t addr, uint64_t a2,
     return 0;
 
   case 0x5002: // ARCH_SHSTK_DISABLE (20482)
-    klog_puts("[ARCH_PRCTL] ARCH_SHSTK_DISABLE handled\n");
+    kprintf("%s", ("[ARCH_PRCTL] ARCH_SHSTK_DISABLE handled\n"));
     return 0;
 
   case 0x5005: // ARCH_SHSTK_STATUS
@@ -122,9 +122,9 @@ static uint64_t sys_arch_prctl(uint64_t code, uint64_t addr, uint64_t a2,
     return (uint64_t)-14;
 
   default:
-    klog_puts("[ARCH_PRCTL] Unknown code: ");
-    klog_uint64(code);
-    klog_puts("\n");
+    kprintf("%s", ("[ARCH_PRCTL] Unknown code: "));
+    kprintf("%llu", (unsigned long long)(code));
+    kprintf("%s", ("\n"));
     return (uint64_t)-22; // -EINVAL
   }
 }

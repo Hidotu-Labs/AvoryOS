@@ -142,25 +142,25 @@ static bool test_gpuva_lifetime(void) {
 
 void linuxkpi_test_nouveau_compat(void) {
   if (test_maple_ranges())
-    klogf("[  OK  ] LinuxKPI: nouveau maple splits, gaps, erase and teardown\n");
+    kprintf("[  OK  ] LinuxKPI: nouveau maple splits, gaps, erase and teardown\n");
   else
-    klogf("[FAIL] LinuxKPI: nouveau maple range semantics\n");
+    kprintf("[FAIL] LinuxKPI: nouveau maple range semantics\n");
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
   if (test_gpuva_lifetime())
-    klogf("[  OK  ] LinuxKPI: nouveau GPUVA overlap, reservations and VM/GEM lifetime\n");
+    kprintf("[  OK  ] LinuxKPI: nouveau GPUVA overlap, reservations and VM/GEM lifetime\n");
   else
-    klogf("[FAIL] LinuxKPI: nouveau GPUVA semantics/lifetime\n");
+    kprintf("[FAIL] LinuxKPI: nouveau GPUVA semantics/lifetime\n");
 #else
-  klogf("[SKIP] LinuxKPI: nouveau GPUVA test requires the selected 6.12 API\n");
+  kprintf("[SKIP] LinuxKPI: nouveau GPUVA test requires the selected 6.12 API\n");
 #endif
   if (!linuxkpi_pci_driver_registered("nouveau")) {
-    klogf("[SKIP] LinuxKPI: nouveau driver not linked\n");
+    kprintf("[SKIP] LinuxKPI: nouveau driver not linked\n");
   } else if (!linuxkpi_pci_nouveau_gate()) {
     if (linuxkpi_pci_nouveau_probe_attempted())
-      klogf("[FAIL] LinuxKPI: nouveau probe ran with hardware gate closed\n");
+      kprintf("[FAIL] LinuxKPI: nouveau probe ran with hardware gate closed\n");
     else
-      klogf("[  OK  ] LinuxKPI: nouveau driver registered with hardware gate closed, zero probes\n");
+      kprintf("[  OK  ] LinuxKPI: nouveau driver registered with hardware gate closed, zero probes\n");
   } else {
-    klogf("[INFO] LinuxKPI: nouveau driver registered with explicit hardware opt-in\n");
+    kprintf("[INFO] LinuxKPI: nouveau driver registered with explicit hardware opt-in\n");
   }
 }

@@ -133,37 +133,6 @@ static int usb_rust_block_flush(struct block_device *dev) {
   return ret;
 }
 
-/* Disk index to its Linux name: 0 -> sda, 25 -> sdz, 26 -> sdaa, 701 -> sdzz,
- * 702 -> sdaaa.  The suffix is bijective base 26 (no zero digit). */
-static void usb_rust_disk_name(uint32_t index, char name[16]) {
-  char suffix[8];
-  int len = 0;
-  uint32_t n = index + 1;
-  while (n > 0 && len < (int)sizeof(suffix)) {
-    n--;
-    suffix[len++] = (char)('a' + n % 26);
-    n /= 26;
-  }
-  name[0] = 's';
-  name[1] = 'd';
-  for (int i = 0; i < len; i++)
-    name[2 + i] = suffix[len - 1 - i];
-  name[2 + len] = '\0';
-}
-
-/* First sdX name not in use.  Registration is single-threaded per driver, so
- * no reservation is needed between the check and block_register().  At most
- * BLOCK_MAX_DEVICES names can be taken, so one of the first
- * BLOCK_MAX_DEVICES + 1 is free whenever the registry has room. */
-static bool usb_rust_pick_name(char name[16]) {
-  for (uint32_t i = 0; i <= BLOCK_MAX_DEVICES; i++) {
-    usb_rust_disk_name(i, name);
-    if (!block_name_in_use(name))
-      return true;
-  }
-  return false;
-}
-
 /* Last reference gone: no I/O can reach the driver any more. */
 static void usb_rust_disk_release(struct block_device *dev) {
   kfree(dev->driver_data);
@@ -187,7 +156,7 @@ void *usb_rust_block_register(void *usb_dev, uint32_t sector_size,
   memset(d, 0, sizeof(*d));
   memset(dev, 0, sizeof(*dev));
 
-  if (!usb_rust_pick_name(dev->name)) {
+  if (!block_pick_sd_name(dev->name)) {
     kfree(d);
     kfree(dev);
     return NULL;

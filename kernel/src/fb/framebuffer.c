@@ -13,6 +13,8 @@
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
 #include "../sched/sched.h"
+#include "../sched/jobctl.h"
+#include "../sched/pid_namespace.h"
 #include "../sched/wait.h"
 #include "../socket/epoll.h"
 #include "../include/arch/uaccess.h"
@@ -39,11 +41,40 @@ extern int fb_dev_poll(struct vfs_node *node, int events);
 
 /* ── Console VFS Node Implementation ───────────────────────────────────────── */
 
+extern uint32_t console_foreground_pgid;
+
+static bool console_signal_char(char c, bool echo) {
+    extern void signal_send_pgid(uint32_t pgid, int sig);
+    if (!c || !(console_termios.c_lflag & 1))
+        return false;
+    int signal = c == console_termios.c_cc[0] ? SIGINT :
+                 c == console_termios.c_cc[1] ? SIGQUIT :
+                 c == console_termios.c_cc[10] ? SIGTSTP : 0;
+    if (!signal)
+        return false;
+    struct thread *current = sched_get_current();
+    uint32_t group = __atomic_load_n(&console_foreground_pgid, __ATOMIC_ACQUIRE);
+    if (!group && current)
+        group = current->pgid;
+    if (echo) {
+        char message[] = {'^', c + '@', '\r', '\n'};
+        console_write_batch(message, sizeof(message));
+    }
+    if (group)
+        signal_send_pgid(group, signal);
+    return true;
+}
+
 static uint32_t console_dev_read(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
-    (void)node;
     (void)offset;
     if (!buffer || !size)
         return 0;
+
+    /* A background job reading its controlling console is stopped. */
+    int job_access = jobctl_tty_check(
+        node, __atomic_load_n(&console_foreground_pgid, __ATOMIC_ACQUIRE), SIGTTIN);
+    if (job_access)
+        return (uint32_t)job_access;
 
     /* Prompts and the last newline may still be in the deferred backbuffer.
      * Present them before waiting for input, without depending on a later
@@ -58,6 +89,8 @@ static uint32_t console_dev_read(struct vfs_node *node, uint32_t offset, uint32_
     if (!canonical) {
         /* Non-canonical (raw) mode */
         char c = keyboard_get_char();
+        if (console_signal_char(c, echo))
+            return (uint32_t)-512; // ERESTARTSYS: restarted unless a handler says otherwise
         if (c == '\r' && icrnl)
             c = '\n';
 
@@ -73,6 +106,8 @@ static uint32_t console_dev_read(struct vfs_node *node, uint32_t offset, uint32_
     uint32_t count = 0;
     while (count < size) {
         char c = keyboard_get_char();
+        if (console_signal_char(c, echo))
+            return (uint32_t)-512; // ERESTARTSYS: restarted unless a handler says otherwise
 
         if (c == '\r' && icrnl)
             c = '\n';
@@ -87,15 +122,7 @@ static uint32_t console_dev_read(struct vfs_node *node, uint32_t offset, uint32_
             continue;
         }
 
-        if (c == 0x03) { // Ctrl-C (VINTR)
-            if (echo) {
-                console_write_batch("^C\r\n", 4);
-            }
-            buffer[0] = 0x03;
-            return 1;
-        }
-
-        if (c == 0x04) { // Ctrl-D (VEOF)
+        if (c && c == console_termios.c_cc[4]) { // VEOF
             if (count == 0)
                 return 0; // EOF
             break;
@@ -120,10 +147,16 @@ static uint32_t console_dev_read(struct vfs_node *node, uint32_t offset, uint32_
 }
 
 static uint32_t console_dev_write(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
-    (void)node;
     (void)offset;
     if (!buffer || !size)
         return 0;
+
+    if (console_termios.c_lflag & TOSTOP) {
+        int job_access = jobctl_tty_check(
+            node, __atomic_load_n(&console_foreground_pgid, __ATOMIC_ACQUIRE), SIGTTOU);
+        if (job_access)
+            return (uint32_t)job_access;
+    }
 
     console_write_batch((const char *)buffer, size);
     return size;
@@ -138,6 +171,21 @@ static int console_dev_poll(struct vfs_node *node, int events) {
 }
 
 static int console_dev_ioctl(struct vfs_node *node, uint32_t cmd, uint64_t arg) {
+    /* Terminal-changing requests from a background job raise SIGTTOU. */
+    switch (cmd) {
+    case TCSETS: case TCSETSW: case TCSETSF:
+    case TCSETS2: case TCSETSW2: case TCSETSF2:
+    case TIOCSPGRP: case TCFLSH: {
+        int job_access = jobctl_tty_check(
+            node, __atomic_load_n(&console_foreground_pgid, __ATOMIC_ACQUIRE), SIGTTOU);
+        if (job_access)
+            return job_access;
+        break;
+    }
+    default:
+        break;
+    }
+
     switch (cmd) {
     case 0x540C: // TIOCEXCL
     case 0x540D: // TIOCNXCL — exclusive mode is advisory; systemd clears it
@@ -149,6 +197,9 @@ static int console_dev_ioctl(struct vfs_node *node, uint32_t cmd, uint64_t arg) 
         if (t->sid != t->tgid || (t->ctty && t->ctty != node))
             return -1; // EPERM: requires a session leader without another ctty
         t->ctty = node;
+        /* As on Linux, acquiring the terminal makes the caller's process
+         * group its foreground group. */
+        __atomic_store_n(&console_foreground_pgid, t->pgid, __ATOMIC_RELEASE);
         return 0;
     }
     case 0x5422: { // TIOCNOTTY — detach this controlling console
@@ -242,12 +293,21 @@ static int console_dev_ioctl(struct vfs_node *node, uint32_t cmd, uint64_t arg) 
         if (!arg || !is_user_range((const void *)arg, sizeof(int)))
             return -14;
         struct thread *t = sched_get_current();
-        int pgrp = t ? (int)t->pgid : 1;
+        uint32_t fg = __atomic_load_n(&console_foreground_pgid, __ATOMIC_ACQUIRE);
+        if (!fg)
+            fg = t ? t->pgid : 1;
+        int pgrp = (int)pid_namespace_visible(t, fg);
         return copy_to_user((void *)arg, &pgrp, sizeof(pgrp)) ? -14 : 0;
     }
     case TIOCSPGRP: {
-        if (!arg || !is_user_range((const void *)arg, sizeof(int)))
+        int requested;
+        if (!arg || copy_from_user(&requested, (const void *)arg, sizeof(requested)))
             return -14;
+        uint32_t pgid;
+        int valid = jobctl_tty_validate_pgrp(requested, &pgid);
+        if (valid)
+            return valid;
+        __atomic_store_n(&console_foreground_pgid, pgid, __ATOMIC_RELEASE);
         return 0;
     }
     case KDSETMODE: {
@@ -497,17 +557,17 @@ void fb_map_wc(void) {
 
     for (size_t i = 0; i < pages; i++) {
         if (!vmm_map_page(pml4, va + i * 0x1000, phys + i * 0x1000, flags)) {
-            klog_puts("[FB] Warning: WC remap stopped at page ");
-            klog_uint64(i);
-            klog_puts("; earlier pages stay write-combining\n");
+            kprintf("%s", ("[FB] Warning: WC remap stopped at page "));
+            kprintf("%llu", (unsigned long long)(i));
+            kprintf("%s", ("; earlier pages stay write-combining\n"));
             return;
         }
     }
 
     fb_wc_mapped = true;
-    klog_puts("[FB] Framebuffer aperture remapped write-combining: ");
-    klog_uint64(pages);
-    klog_puts(" pages\n");
+    kprintf("%s", ("[FB] Framebuffer aperture remapped write-combining: "));
+    kprintf("%llu", (unsigned long long)(pages));
+    kprintf("%s", (" pages\n"));
 }
 
 /* ── Backbuffer Management ───────────────────────────────────────────────── */
@@ -701,7 +761,7 @@ void fb_register_vfs(void) {
     fb_register_device_node("tty6", &console_vfs_node);
     fb_register_device_node("tty", &tty_vfs_node);
 
-    klog_puts("[FB] Registered /dev/fb0, /dev/fb, /dev/console, /dev/tty0-tty6, and /dev/tty devices\n");
+    kprintf("%s", ("[FB] Registered /dev/fb0, /dev/fb, /dev/console, /dev/tty0-tty6, and /dev/tty devices\n"));
 }
 
 /* ── DRM Backend Detection ───────────────────────────────────────────────── */
@@ -710,13 +770,13 @@ void fb_detect_drm_backend(void) {
     if (fb_global.var.xres == 0 || fb_global.var.yres == 0)
         return;
 
-    klog_puts("[FB] Linux fbdev subsystem initialized: ");
-    klog_uint64(fb_global.var.xres);
-    klog_puts("x");
-    klog_uint64(fb_global.var.yres);
-    klog_puts(" @ ");
-    klog_uint64(fb_global.var.bits_per_pixel);
-    klog_puts("bpp, pitch=");
-    klog_uint64(fb_global.fix.line_length);
-    klog_puts(" bytes\n");
+    kprintf("%s", ("[FB] Linux fbdev subsystem initialized: "));
+    kprintf("%llu", (unsigned long long)(fb_global.var.xres));
+    kprintf("%s", ("x"));
+    kprintf("%llu", (unsigned long long)(fb_global.var.yres));
+    kprintf("%s", (" @ "));
+    kprintf("%llu", (unsigned long long)(fb_global.var.bits_per_pixel));
+    kprintf("%s", ("bpp, pitch="));
+    kprintf("%llu", (unsigned long long)(fb_global.fix.line_length));
+    kprintf("%s", (" bytes\n"));
 }

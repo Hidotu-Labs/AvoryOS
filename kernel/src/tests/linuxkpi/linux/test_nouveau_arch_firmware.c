@@ -42,7 +42,7 @@ static int test_gsp_chip(const char *chip_name, bool use_fmc) {
   ret = use_fmc ? gh100_gsp_load(gsp, 0, &fwif)
                 : tu102_gsp_load(gsp, 1, &fwif);
   if (ret) {
-    klogf("[FAIL] LinuxKPI: nouveau %s 570.144 load failed (%d)\n", chip_name, ret);
+    kprintf("[FAIL] LinuxKPI: nouveau %s 570.144 load failed (%d)\n", chip_name, ret);
     goto out_dtor;
   }
 
@@ -50,7 +50,7 @@ static int test_gsp_chip(const char *chip_name, bool use_fmc) {
       (use_fmc ? (!gsp->fws.fmc || gsp->fws.fmc->size < 4 ||
                   memcmp(gsp->fws.fmc->data, "\x7f" "ELF", 4) != 0)
                : (!gsp->fws.booter.load || !gsp->fws.booter.unload))) {
-    klogf("[FAIL] LinuxKPI: nouveau %s 570.144 incomplete firmware set\n", chip_name);
+    kprintf("[FAIL] LinuxKPI: nouveau %s 570.144 incomplete firmware set\n", chip_name);
     ret = -EINVAL;
     goto out_dtor;
   }
@@ -59,12 +59,12 @@ static int test_gsp_chip(const char *chip_name, bool use_fmc) {
   linuxkpi_firmware_usage(&after);
   if (memcmp(&before, &after, sizeof(before)) ||
       maps != linuxkpi_vmap_live_areas()) {
-    klogf("[FAIL] LinuxKPI: nouveau %s 570.144 leaked firmware/vmap\n", chip_name);
+    kprintf("[FAIL] LinuxKPI: nouveau %s 570.144 leaked firmware/vmap\n", chip_name);
     ret = -EBUSY;
     goto out;
   }
 
-  klogf("[  OK  ] LinuxKPI: nouveau %s 570.144 %s firmware load/unload\n",
+  kprintf("[  OK  ] LinuxKPI: nouveau %s 570.144 %s firmware load/unload\n",
         chip_name, use_fmc ? "FMC" : "booter");
   ret = 0;
   goto out;
@@ -95,7 +95,7 @@ static int test_legacy_fw(const char *chip_name, const char *fwname, bool check_
 
   ret = nvkm_firmware_get(subdev, fwname, 0, &fw);
   if (ret || !fw || !fw->size) {
-    klogf("[FAIL] LinuxKPI: nouveau %s/%s load failed (%d)\n",
+    kprintf("[FAIL] LinuxKPI: nouveau %s/%s load failed (%d)\n",
           chip_name, fwname, ret);
     ret = ret ? ret : -EINVAL;
     goto out;
@@ -104,14 +104,14 @@ static int test_legacy_fw(const char *chip_name, const char *fwname, bool check_
   if (check_bin_hdr) {
     const struct nvfw_bin_hdr *hdr = nvfw_bin_hdr(subdev, fw->data);
     if (!hdr || hdr->bin_magic != 0x10de || hdr->bin_size > fw->size) {
-      klogf("[FAIL] LinuxKPI: nouveau %s/%s invalid nvfw_bin_hdr\n",
+      kprintf("[FAIL] LinuxKPI: nouveau %s/%s invalid nvfw_bin_hdr\n",
             chip_name, fwname);
       ret = -EINVAL;
       goto out_put;
     }
   }
 
-  klogf("[  OK  ] LinuxKPI: nouveau %s/%s (%zu bytes)\n",
+  kprintf("[  OK  ] LinuxKPI: nouveau %s/%s (%zu bytes)\n",
         chip_name, fwname, fw->size);
   ret = 0;
 
@@ -162,9 +162,9 @@ void linuxkpi_test_nouveau_arch_firmware(void) {
   }
 
   if (failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: nouveau multi-arch firmware suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: nouveau multi-arch firmware suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: nouveau multi-arch firmware suite had %d failure(s)\n", failures);
+    kprintf("[FAIL] LinuxKPI: nouveau multi-arch firmware suite had %d failure(s)\n", failures);
 }
 #else
 void linuxkpi_test_nouveau_arch_firmware(void) { }

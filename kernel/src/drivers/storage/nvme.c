@@ -402,18 +402,18 @@ static void nvme_fail_stop(struct nvme_controller *ctrl, const char *reason) {
   ctrl->failed = true;
   ctrl->io_ready = false;
   ctrl->started = false;
-  klogf("[NVMe] %s fail-stop: %s\n", ctrl->name, reason);
+  kprintf("[NVMe] %s fail-stop: %s\n", ctrl->name, reason);
   /* Clearing CC.EN stops the controller from touching DMA buffers.  Waiting
    * for RDY=0 before returning is what lets a timed-out I/O free its bounce
    * buffer: the device has acknowledged that no transfer is in flight. */
   if (!nvme_controller_disable(ctrl))
-    klogf("[NVMe] %s did not quiesce after fail-stop; DMA pages retained\n",
+    kprintf("[NVMe] %s did not quiesce after fail-stop; DMA pages retained\n",
           ctrl->name);
 }
 
 static void nvme_log_controller(const struct nvme_controller *ctrl) {
   const struct pci_device *pci = ctrl->pdev;
-  klogf("[  OK  ] NVMe: %02x:%02x.%u %s VS=%u.%u CAP{mqes=%u cqr=%u to=%u "
+  kprintf("[  OK  ] NVMe: %02x:%02x.%u %s VS=%u.%u CAP{mqes=%u cqr=%u to=%u "
         "dstrd=%u css=%02x mpsmin=%u mpsmax=%u}\n",
         pci->bus, pci->slot, pci->func, ctrl->name,
         (unsigned)((ctrl->vs >> 16) & 0xFFFFu),
@@ -575,7 +575,7 @@ static int nvme_admin_submit_locked(struct nvme_controller *ctrl,
         *result = res;
 
       if (cqe_cid != cid) {
-        klogf("[NVMe] %s admin completion CID mismatch: got %u want %u\n",
+        kprintf("[NVMe] %s admin completion CID mismatch: got %u want %u\n",
               ctrl->name, cqe_cid, cid);
         return -1;
       }
@@ -583,14 +583,14 @@ static int nvme_admin_submit_locked(struct nvme_controller *ctrl,
     }
 
     if (nvme_read32(ctrl, NVME_REG_CSTS) & NVME_CSTS_CFS) {
-      klogf("[NVMe] %s admin command: CSTS.CFS set\n", ctrl->name);
+      kprintf("[NVMe] %s admin command: CSTS.CFS set\n", ctrl->name);
       nvme_fail_stop(ctrl, "admin CSTS.CFS");
       if (status)
         *status = 0x7F;
       return -1;
     }
     if (lapic_timer_get_ms() >= deadline) {
-      klogf("[NVMe] %s admin command timeout cid=%u tail=%u head=%u\n",
+      kprintf("[NVMe] %s admin command timeout cid=%u tail=%u head=%u\n",
             ctrl->name, cid, q->tail, q->head);
       nvme_fail_stop(ctrl, "admin command timeout");
       if (status)
@@ -657,7 +657,7 @@ static int nvme_create_io_queue(struct nvme_controller *ctrl, unsigned index) {
       NVME_CQ_PC | (ctrl->irq_active ? NVME_CQ_IEN : 0u) | NVME_CQ_IV(iv);
   int rc = nvme_admin_cmd(ctrl, &cmd, NULL, &sc);
   if (rc != 0 || sc != NVME_SC_SUCCESS) {
-    klogf("[NVMe] %s create I/O CQ qid=%u failed (rc=%d sc=%02x)\n", ctrl->name,
+    kprintf("[NVMe] %s create I/O CQ qid=%u failed (rc=%d sc=%02x)\n", ctrl->name,
           qid, rc, sc);
     return -1;
   }
@@ -669,7 +669,7 @@ static int nvme_create_io_queue(struct nvme_controller *ctrl, unsigned index) {
   cmd.cdw11 = NVME_SQ_PC | NVME_SQ_QPRIO(0) | NVME_SQ_CQID(qid);
   rc = nvme_admin_cmd(ctrl, &cmd, NULL, &sc);
   if (rc != 0 || sc != NVME_SC_SUCCESS) {
-    klogf("[NVMe] %s create I/O SQ qid=%u failed (rc=%d sc=%02x)\n", ctrl->name,
+    kprintf("[NVMe] %s create I/O SQ qid=%u failed (rc=%d sc=%02x)\n", ctrl->name,
           qid, rc, sc);
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADMIN_DELETE_CQ;
@@ -771,13 +771,13 @@ static void nvme_dbbuf_setup(struct nvme_controller *ctrl) {
   cmd.prp2 = ctrl->dbbuf_eis_phys;
   uint16_t sc = 0;
   if (nvme_admin_cmd(ctrl, &cmd, NULL, &sc) != 0 || sc != NVME_SC_SUCCESS) {
-    klogf("[NVMe] %s Doorbell Buffer Config failed (sc=%02x); using MMIO "
+    kprintf("[NVMe] %s Doorbell Buffer Config failed (sc=%02x); using MMIO "
           "doorbells\n", ctrl->name, sc);
     return;
   }
   ctrl->dbbuf_enabled = true;
   if (!ctrl->logged_dbbuf) {
-    klogf("[  OK  ] NVMe: %s shadow doorbells enabled\n", ctrl->name);
+    kprintf("[  OK  ] NVMe: %s shadow doorbells enabled\n", ctrl->name);
     ctrl->logged_dbbuf = true;
   }
 }
@@ -802,7 +802,7 @@ static unsigned nvme_negotiate_io_queues(struct nvme_controller *ctrl) {
   uint16_t sc = 0;
   if (nvme_admin_cmd(ctrl, &cmd, &result, &sc) != 0 ||
       sc != NVME_SC_SUCCESS) {
-    klogf("[NVMe] %s Number of Queues negotiation failed (sc=%02x); "
+    kprintf("[NVMe] %s Number of Queues negotiation failed (sc=%02x); "
           "using one I/O queue\n",
           ctrl->name, sc);
     return 1;
@@ -816,7 +816,7 @@ static unsigned nvme_negotiate_io_queues(struct nvme_controller *ctrl) {
   if (granted == 0)
     granted = 1;
 
-  klogf("[NVMe] %s allocated %u/%u requested I/O queue pairs\n", ctrl->name,
+  kprintf("[NVMe] %s allocated %u/%u requested I/O queue pairs\n", ctrl->name,
         granted, wanted);
   return granted;
 }
@@ -837,7 +837,7 @@ static int nvme_create_io_queues(struct nvme_controller *ctrl,
     if (!ctrl->io[i].q.valid &&
         !nvme_queue_alloc(&ctrl->io[i].q, (uint16_t)(i + 1), depth,
                           ctrl->dstrd)) {
-      klogf("[NVMe] %s I/O queue %u allocation failed\n", ctrl->name, i);
+      kprintf("[NVMe] %s I/O queue %u allocation failed\n", ctrl->name, i);
       break;
     }
     /* The CQ's interrupt vector must be known before the Create CQ command:
@@ -860,7 +860,7 @@ static int nvme_create_io_queues(struct nvme_controller *ctrl,
   }
 
   if (created == 0) {
-    klogf("[NVMe] %s no I/O queue pair could be created\n", ctrl->name);
+    kprintf("[NVMe] %s no I/O queue pair could be created\n", ctrl->name);
     return -1;
   }
   ctrl->io_queue_count = created;
@@ -956,7 +956,7 @@ static void nvme_parse_controller(struct nvme_controller *ctrl) {
   ctrl->max_transfer = nvme_max_transfer_for(ctrl->mdts);
 
   if (!ctrl->logged) {
-    klogf("[  OK  ] NVMe: %s SN=\"%s\" MN=\"%s\" FR=\"%s\" NN=%u MDTS=%u "
+    kprintf("[  OK  ] NVMe: %s SN=\"%s\" MN=\"%s\" FR=\"%s\" NN=%u MDTS=%u "
           "max_xfer=%u\n",
           ctrl->name, ctrl->sn, ctrl->mn, ctrl->fr, ctrl->nn, ctrl->mdts,
           ctrl->max_transfer);
@@ -1009,7 +1009,7 @@ static bool nvme_parse_namespace(struct nvme_controller *ctrl, uint32_t nsid) {
   if (nsze == 0)
     return false;
   if ((flbas & 0x10u) || lbaf_idx > nlbaf) {
-    klogf("[NVMe] %s nsid=%u unsupported FLBAS=%02x NLBAF=%u\n", ctrl->name,
+    kprintf("[NVMe] %s nsid=%u unsupported FLBAS=%02x NLBAF=%u\n", ctrl->name,
           nsid, flbas, nlbaf);
     return false;
   }
@@ -1018,12 +1018,12 @@ static bool nvme_parse_namespace(struct nvme_controller *ctrl, uint32_t nsid) {
   uint8_t lbads = NVME_LBAF_LBADS(lbaf);
   uint16_t ms = NVME_LBAF_MS(lbaf);
   if (lbads == 0) {
-    klogf("[NVMe] %s nsid=%u LBAF[%u] has no valid LBA size\n", ctrl->name,
+    kprintf("[NVMe] %s nsid=%u LBAF[%u] has no valid LBA size\n", ctrl->name,
           nsid, lbaf_idx);
     return false;
   }
   if (lbads < NVME_MIN_LBA_SHIFT || lbads > NVME_MAX_LBA_SHIFT || ms != 0) {
-    klogf("[NVMe] %s nsid=%u LBA format LBADS=%u MS=%u unsupported "
+    kprintf("[NVMe] %s nsid=%u LBA format LBADS=%u MS=%u unsupported "
           "(accepted: 512..4096-byte LBAs, no metadata)\n",
           ctrl->name, nsid, lbads, ms);
     return false;
@@ -1031,14 +1031,14 @@ static bool nvme_parse_namespace(struct nvme_controller *ctrl, uint32_t nsid) {
 
   struct nvme_namespace *ns = nvme_ns_slot(ctrl, nsid);
   if (!ns) {
-    klogf("[NVMe] %s namespace table full, skipping nsid=%u\n", ctrl->name,
+    kprintf("[NVMe] %s namespace table full, skipping nsid=%u\n", ctrl->name,
           nsid);
     return false;
   }
 
   uint64_t total_sectors = 0;
   if (!nvme_ns_geometry(nsze, lbads, ms, &total_sectors)) {
-    klogf("[NVMe] %s nsid=%u NSZE=%llu LBADS=%u overflows the virtual sector "
+    kprintf("[NVMe] %s nsid=%u NSZE=%llu LBADS=%u overflows the virtual sector "
           "count\n",
           ctrl->name, nsid, (unsigned long long)nsze, lbads);
     return false;
@@ -1057,7 +1057,7 @@ static bool nvme_parse_namespace(struct nvme_controller *ctrl, uint32_t nsid) {
     ns->rmw_buf =
         dma_alloc_page_flags(DMA_FLAG_ANYWHERE, &ns->rmw_phys);
     if (!ns->rmw_buf) {
-      klogf("[NVMe] %s nsid=%u RMW bounce allocation failed\n", ctrl->name,
+      kprintf("[NVMe] %s nsid=%u RMW bounce allocation failed\n", ctrl->name,
             nsid);
       ns->present = false;
       return false;
@@ -1068,7 +1068,7 @@ static bool nvme_parse_namespace(struct nvme_controller *ctrl, uint32_t nsid) {
   }
 
   if (!ns->blkdev.read_sectors)
-    klogf("[  OK  ] NVMe: %s nsid=%u NSZE=%llu LBADS=%u (%u-byte LBAs, "
+    kprintf("[  OK  ] NVMe: %s nsid=%u NSZE=%llu LBADS=%u (%u-byte LBAs, "
           "%llu sectors)\n",
           ctrl->name, nsid, (unsigned long long)nsze, lbads, ns->lba_size,
           (unsigned long long)ns->total_sectors);
@@ -1185,7 +1185,7 @@ static void nvme_register_namespaces(struct nvme_controller *ctrl) {
     ns->blkdev.driver_data = ns;
 
     if (block_register(&ns->blkdev) != 0)
-      klogf("[NVMe] %s registration failed for %s\n", ctrl->name, ns->name);
+      kprintf("[NVMe] %s registration failed for %s\n", ctrl->name, ns->name);
   }
 }
 
@@ -1207,13 +1207,13 @@ static bool nvme_controller_enable_admin(struct nvme_controller *ctrl) {
   ctrl->dma_quiesced = false;
 
   if (!nvme_wait_csts(ctrl, NVME_CSTS_RDY, NVME_CSTS_RDY, NVME_TIMEOUT_MS)) {
-    klogf("[NVMe] %s CC.EN=1 never reached CSTS.RDY (CC=%08x CSTS=%08x)\n",
+    kprintf("[NVMe] %s CC.EN=1 never reached CSTS.RDY (CC=%08x CSTS=%08x)\n",
           ctrl->name, nvme_read32(ctrl, NVME_REG_CC),
           nvme_read32(ctrl, NVME_REG_CSTS));
     return false;
   }
   if (nvme_read32(ctrl, NVME_REG_CSTS) & NVME_CSTS_CFS) {
-    klogf("[NVMe] %s controller fatal status after enable\n", ctrl->name);
+    kprintf("[NVMe] %s controller fatal status after enable\n", ctrl->name);
     return false;
   }
 
@@ -1253,7 +1253,7 @@ static int nvme_controller_start(struct nvme_controller *ctrl) {
     ctrl->id_virt =
         dma_alloc_page_flags(DMA_FLAG_ANYWHERE, &ctrl->id_phys);
     if (!ctrl->id_virt) {
-      klogf("[NVMe] %s identify buffer allocation failed\n", ctrl->name);
+      kprintf("[NVMe] %s identify buffer allocation failed\n", ctrl->name);
       return -1;
     }
   }
@@ -1263,12 +1263,12 @@ static int nvme_controller_start(struct nvme_controller *ctrl) {
 
   if (!ctrl->admin.valid &&
       !nvme_queue_alloc(&ctrl->admin, 0, depth, ctrl->dstrd)) {
-    klogf("[NVMe] %s admin queue allocation failed\n", ctrl->name);
+    kprintf("[NVMe] %s admin queue allocation failed\n", ctrl->name);
     return -1;
   }
 
   if (!nvme_controller_disable(ctrl)) {
-    klogf("[NVMe] %s did not quiesce before enable\n", ctrl->name);
+    kprintf("[NVMe] %s did not quiesce before enable\n", ctrl->name);
     return -1;
   }
   if (!nvme_controller_enable_admin(ctrl)) {
@@ -1279,7 +1279,7 @@ static int nvme_controller_start(struct nvme_controller *ctrl) {
   ctrl->admin_cid = 0;
 
   if (nvme_identify(ctrl, 0, NVME_ID_CNS_CONTROLLER, NULL) != 0) {
-    klogf("[NVMe] %s Identify Controller failed\n", ctrl->name);
+    kprintf("[NVMe] %s Identify Controller failed\n", ctrl->name);
     nvme_controller_disable(ctrl);
     return -1;
   }
@@ -1342,7 +1342,7 @@ static bool nvme_controller_shutdown(struct nvme_controller *ctrl) {
     acknowledged = nvme_wait_csts(ctrl, NVME_CSTS_SHST_MASK,
                                   NVME_CSTS_SHST_COMPLETE, 2000);
     if (!acknowledged)
-      klogf("[NVMe] %s CC.SHN did not complete; forcing disable\n",
+      kprintf("[NVMe] %s CC.SHN did not complete; forcing disable\n",
             ctrl->name);
   }
   nvme_controller_disable(ctrl);
@@ -1389,7 +1389,7 @@ static int nvme_pm_suspend(struct device *dev) {
                        0x04, ctrl->pm_saved_pci_command);
     int restarted = nvme_controller_start(ctrl);
     if (restarted != 0)
-      klogf("[NVMe] %s could not restart after S3 preparation failed\n",
+      kprintf("[NVMe] %s could not restart after S3 preparation failed\n",
             ctrl->name);
     /* If restart failed, started/io_ready remain false and new requests fail
      * before submitting DMA. Do not leave the namespace permanently PM-gated. */
@@ -1398,7 +1398,7 @@ static int nvme_pm_suspend(struct device *dev) {
   }
 
   ctrl->pm_suspended = true;
-  klogf("[NVMe] %s quiesced for S3\n", ctrl->name);
+  kprintf("[NVMe] %s quiesced for S3\n", ctrl->name);
   return 0;
 }
 
@@ -1425,14 +1425,14 @@ static int nvme_pm_resume(struct device *dev) {
     if (nvme_controller_start(ctrl) != 0) {
       ctrl->pm_suspended = false;
       __atomic_store_n(&ctrl->pm_quiescing, false, __ATOMIC_RELEASE);
-      klogf("[NVMe] %s failed to restart after S3\n", ctrl->name);
+      kprintf("[NVMe] %s failed to restart after S3\n", ctrl->name);
       return -5;
     }
   }
 
   ctrl->pm_suspended = false;
   __atomic_store_n(&ctrl->pm_quiescing, false, __ATOMIC_RELEASE);
-  klogf("[NVMe] %s resumed after S3\n", ctrl->name);
+  kprintf("[NVMe] %s resumed after S3\n", ctrl->name);
   return 0;
 }
 
@@ -1465,7 +1465,7 @@ void nvme_shutdown(void) {
     if (!(cc & NVME_CC_EN))
       continue;
     /* Phase 6 diagnostics: how evenly the workload spread over queues. */
-    klogf("NVME-QSTAT-CPU: %s cpu_seen=%llx apic_seen=%llx hint_hits=%llu "
+    kprintf("NVME-QSTAT-CPU: %s cpu_seen=%llx apic_seen=%llx hint_hits=%llu "
           "multi=%llu none=%llu hints=%llu/%llu/%llu/%llu\n",
           ctrl->name, (unsigned long long)ctrl->cpu_seen,
           (unsigned long long)ctrl->apic_seen,
@@ -1477,16 +1477,16 @@ void nvme_shutdown(void) {
           (unsigned long long)ctrl->hint_cpu[2],
           (unsigned long long)ctrl->hint_cpu[3]);
     for (unsigned q = 0; q < ctrl->io_queue_count; q++)
-      klogf("NVME-QSTAT: %s qid=%u submitted=%llu\n", ctrl->name,
+      kprintf("NVME-QSTAT: %s qid=%u submitted=%llu\n", ctrl->name,
             ctrl->io[q].q.qid, (unsigned long long)ctrl->io[q].submitted);
-    klogf("NVME-QSTAT-WAIT: %s sleeps=%llu irqs=%llu/%llu/%llu/%llu\n",
+    kprintf("NVME-QSTAT-WAIT: %s sleeps=%llu irqs=%llu/%llu/%llu/%llu\n",
           ctrl->name, (unsigned long long)ctrl->wait_blocks,
           (unsigned long long)ctrl->vector_irqs[0],
           (unsigned long long)ctrl->vector_irqs[1],
           (unsigned long long)ctrl->vector_irqs[2],
           (unsigned long long)ctrl->vector_irqs[3]);
     bool ok = nvme_controller_shutdown(ctrl);
-    klogf("NVME-SHUTDOWN: %s SHST=%s\n", ctrl->name,
+    kprintf("NVME-SHUTDOWN: %s SHST=%s\n", ctrl->name,
           ok ? "complete" : "timeout");
   }
 }
@@ -1510,7 +1510,7 @@ static void nvme_controller_release(struct nvme_controller *ctrl) {
    * bounded by the number of failed controllers.
    */
   if (!stopped) {
-    klogf("[NVMe] %s refused to quiesce during release; DMA pages retained\n",
+    kprintf("[NVMe] %s refused to quiesce during release; DMA pages retained\n",
           ctrl->name);
     return;
   }
@@ -1680,12 +1680,12 @@ static bool nvme_irq_setup(struct nvme_controller *ctrl) {
                                      destinations, (uint16_t)want,
                                      PCI_IRQ_MODE_MSIX)) {
       ctrl->irq_active = true;
-      klogf("[  OK  ] NVMe: %s completions: MSI-X %u vectors (one per queue)\n",
+      kprintf("[  OK  ] NVMe: %s completions: MSI-X %u vectors (one per queue)\n",
             ctrl->name, ctrl->irq.vector_count);
-      klogf("NVME-IRQ: %s mode=msix vectors=%u queues=%u\n", ctrl->name,
+      kprintf("NVME-IRQ: %s mode=msix vectors=%u queues=%u\n", ctrl->name,
             ctrl->irq.vector_count, want);
       for (unsigned i = 0; i < want; i++)
-        klogf("NVME-IRQ-DEST: %s vec=%u apic=%u\n", ctrl->name,
+        kprintf("NVME-IRQ-DEST: %s vec=%u apic=%u\n", ctrl->name,
               pci_irq_vector(&ctrl->irq, i), destinations[i]);
       return true;
     }
@@ -1699,19 +1699,19 @@ static bool nvme_irq_setup(struct nvme_controller *ctrl) {
 
   ctrl->irq_active = true;
   if (ctrl->irq.mode == PCI_IRQ_MSIX) {
-    klogf("[  OK  ] NVMe: %s completions: MSI-X vector=%u\n", ctrl->name,
+    kprintf("[  OK  ] NVMe: %s completions: MSI-X vector=%u\n", ctrl->name,
           pci_irq_vector(&ctrl->irq, 0));
-    klogf("NVME-IRQ: %s mode=msix vector=%u\n", ctrl->name,
+    kprintf("NVME-IRQ: %s mode=msix vector=%u\n", ctrl->name,
           pci_irq_vector(&ctrl->irq, 0));
   } else if (ctrl->irq.mode == PCI_IRQ_MSI) {
-    klogf("[  OK  ] NVMe: %s completions: MSI vector=%u\n", ctrl->name,
+    kprintf("[  OK  ] NVMe: %s completions: MSI vector=%u\n", ctrl->name,
           pci_irq_vector(&ctrl->irq, 0));
-    klogf("NVME-IRQ: %s mode=msi vector=%u\n", ctrl->name,
+    kprintf("NVME-IRQ: %s mode=msi vector=%u\n", ctrl->name,
           pci_irq_vector(&ctrl->irq, 0));
   } else {
-    klogf("[  OK  ] NVMe: %s completions: INTx line=%u\n", ctrl->name,
+    kprintf("[  OK  ] NVMe: %s completions: INTx line=%u\n", ctrl->name,
           (unsigned)ctrl->pdev->irq_line);
-    klogf("NVME-IRQ: %s mode=intx line=%u\n", ctrl->name,
+    kprintf("NVME-IRQ: %s mode=intx line=%u\n", ctrl->name,
           (unsigned)ctrl->pdev->irq_line);
   }
   return true;
@@ -1729,7 +1729,7 @@ static bool nvme_irq_restore_after_s3(struct nvme_controller *ctrl) {
   if (ctrl->irq.mode == PCI_IRQ_MSIX) {
     if (!pci_msix_init(ctrl->pdev, &ctrl->irq.msix) ||
         ctrl->irq.msix.table_size < ctrl->irq.vector_count) {
-      klogf("[NVMe] %s could not restore MSI-X table; using polled I/O\n",
+      kprintf("[NVMe] %s could not restore MSI-X table; using polled I/O\n",
             ctrl->name);
       ctrl->irq_active = false;
       return false;
@@ -1743,7 +1743,7 @@ static bool nvme_irq_restore_after_s3(struct nvme_controller *ctrl) {
         destination = (uint8_t)ci->apic_id;
       if (!pci_msix_program(&ctrl->irq.msix, i, ctrl->irq.vectors[i],
                             destination)) {
-        klogf("[NVMe] %s could not restore MSI-X vector %u; using polled I/O\n",
+        kprintf("[NVMe] %s could not restore MSI-X vector %u; using polled I/O\n",
               ctrl->name, i);
         ctrl->irq_active = false;
         return false;
@@ -1751,12 +1751,12 @@ static bool nvme_irq_restore_after_s3(struct nvme_controller *ctrl) {
       pci_msix_mask(&ctrl->irq.msix, i, false);
     }
     if (!pci_msix_enable(&ctrl->irq.msix)) {
-      klogf("[NVMe] %s could not enable restored MSI-X; using polled I/O\n",
+      kprintf("[NVMe] %s could not enable restored MSI-X; using polled I/O\n",
             ctrl->name);
       ctrl->irq_active = false;
       return false;
     }
-    klogf("[NVMe] %s restored MSI-X routes (%u vectors)\n", ctrl->name,
+    kprintf("[NVMe] %s restored MSI-X routes (%u vectors)\n", ctrl->name,
           ctrl->irq.vector_count);
     return true;
   }
@@ -1764,11 +1764,11 @@ static bool nvme_irq_restore_after_s3(struct nvme_controller *ctrl) {
   if (ctrl->irq.mode == PCI_IRQ_MSI && ctrl->irq.vector_count) {
     if (!pci_msi_enable(ctrl->pdev, &ctrl->irq.msi, ctrl->irq.vectors[0],
                         (uint8_t)lapic_get_id())) {
-      klogf("[NVMe] %s could not restore MSI; using polled I/O\n", ctrl->name);
+      kprintf("[NVMe] %s could not restore MSI; using polled I/O\n", ctrl->name);
       ctrl->irq_active = false;
       return false;
     }
-    klogf("[NVMe] %s restored MSI route\n", ctrl->name);
+    kprintf("[NVMe] %s restored MSI route\n", ctrl->name);
   }
   return true;
 }
@@ -1826,7 +1826,7 @@ static bool nvme_recover(struct nvme_controller *ctrl) {
     return !ctrl->failed && ctrl->started && ctrl->io_ready;
   }
 
-  klogf("[NVMe] %s reset recovery after I/O transport failure\n", ctrl->name);
+  kprintf("[NVMe] %s reset recovery after I/O transport failure\n", ctrl->name);
   nvme_controller_stop(ctrl);
   bool ok = nvme_controller_start(ctrl) == 0;
   if (!ok)
@@ -1853,7 +1853,7 @@ static int nvme_io_wait(struct nvme_controller *ctrl, struct nvme_iovq *vq,
    * Keep IRQs enabled and never restart the budget after a wakeup. */
   uint64_t poll_start = rdtsc();
   uint64_t mhz = tsc_get_mhz();
-  uint64_t poll_cycles = mhz ? mhz * 20 : 100000;
+  uint64_t poll_cycles = mhz ? mhz * 250 : 1000000;
 
   for (;;) {
     /* A reset discarded every outstanding command; this CID's verdict will
@@ -1879,7 +1879,7 @@ static int nvme_io_wait(struct nvme_controller *ctrl, struct nvme_iovq *vq,
     }
 
     if (lapic_timer_get_ms() >= deadline) {
-      klogf("[NVMe] %s I/O timeout qid=%u cid=%u tail=%u head=%u phase=%u\n",
+      kprintf("[NVMe] %s I/O timeout qid=%u cid=%u tail=%u head=%u phase=%u\n",
             ctrl->name, vq->q.qid, cid, vq->q.tail, vq->q.head, vq->q.phase);
       nvme_fail_stop(ctrl, "I/O command timeout");
       return -2;
@@ -1958,7 +1958,7 @@ static int nvme_io_wait_many(struct nvme_controller *ctrl, struct nvme_iovq *vq,
    * device completes promptly returns without a scheduler handoff. */
   uint64_t poll_start = rdtsc();
   uint64_t mhz = tsc_get_mhz();
-  uint64_t poll_cycles = mhz ? mhz * 20 : 100000;
+  uint64_t poll_cycles = mhz ? mhz * 250 : 1000000;
   unsigned remaining = n;
   bool status_error = false;
 
@@ -1986,7 +1986,7 @@ static int nvme_io_wait_many(struct nvme_controller *ctrl, struct nvme_iovq *vq,
     }
 
     if (lapic_timer_get_ms() >= deadline) {
-      klogf("[NVMe] %s I/O timeout qid=%u outstanding=%u/%u head=%u phase=%u\n",
+      kprintf("[NVMe] %s I/O timeout qid=%u outstanding=%u/%u head=%u phase=%u\n",
             ctrl->name, vq->q.qid, remaining, n, vq->q.head, vq->q.phase);
       nvme_fail_stop(ctrl, "I/O command timeout");
       return -2;
@@ -2147,7 +2147,7 @@ static int nvme_alloc_cid(struct nvme_controller *ctrl, struct nvme_iovq *vq) {
 
     nvme_drain_cq(ctrl, vq, true);
     if (lapic_timer_get_ms() >= deadline) {
-      klogf("[NVMe] %s CID exhaustion qid=%u depth=%u in_use=%llx\n",
+      kprintf("[NVMe] %s CID exhaustion qid=%u depth=%u in_use=%llx\n",
             ctrl->name, vq->q.qid, vq->q.depth,
             (unsigned long long)in_use);
       nvme_fail_stop(ctrl, "CID exhaustion");
@@ -2249,7 +2249,7 @@ static int nvme_io_direct_once(struct nvme_controller *ctrl,
       nvme_free_cid(vq, (uint32_t)cid);
     static uint32_t prp_fail;
     if (__atomic_add_fetch(&prp_fail, 1, __ATOMIC_RELAXED) <= 8)
-      klogf("[NVMe] %s PRP build failed: va=%llx bytes=%u\n", ctrl->name,
+      kprintf("[NVMe] %s PRP build failed: va=%llx bytes=%u\n", ctrl->name,
             (unsigned long long)va, bytes);
     return -1;
   }
@@ -2319,7 +2319,7 @@ static int nvme_io_bounce(struct nvme_controller *ctrl,
     uint32_t failures =
         __atomic_add_fetch(&bounce_alloc_failures, 1, __ATOMIC_RELAXED);
     if (failures <= 8 || (failures & (failures - 1)) == 0)
-      klogf("[NVMe] %s bounce allocation failed (%u bytes), failures=%u\n",
+      kprintf("[NVMe] %s bounce allocation failed (%u bytes), failures=%u\n",
             ctrl->name, chunk_bytes, failures);
     return -1;
   }
@@ -2928,7 +2928,7 @@ static int nvme_ns_flush(struct block_device *dev) {
 
 static int nvme_probe(struct device *dev) {
   if (nvme_count >= NVME_MAX_CONTROLLERS) {
-    klogf("[NVMe] too many controllers, ignoring %s\n", dev->name);
+    kprintf("[NVMe] too many controllers, ignoring %s\n", dev->name);
     return -1;
   }
 
@@ -2938,7 +2938,7 @@ static int nvme_probe(struct device *dev) {
 
   uint64_t bar_phys = nvme_bar0_phys(pci);
   if (!bar_phys) {
-    klogf("[NVMe] %s has no usable BAR0\n", dev->name);
+    kprintf("[NVMe] %s has no usable BAR0\n", dev->name);
     return -1;
   }
 
@@ -2947,7 +2947,7 @@ static int nvme_probe(struct device *dev) {
     bar_size = NVME_BAR_MIN_SIZE;
 
   if (!nvme_map_mmio(bar_phys, bar_size)) {
-    klogf("[NVMe] MMIO map failed for %s\n", dev->name);
+    kprintf("[NVMe] MMIO map failed for %s\n", dev->name);
     return -1;
   }
 
@@ -2986,12 +2986,12 @@ static int nvme_probe(struct device *dev) {
   ctrl->dstrd = (uint8_t)NVME_CAP_DSTRD(ctrl->cap);
 
   if (!(NVME_CAP_CSS(ctrl->cap) & 1u)) {
-    klogf("[NVMe] %s lacks the NVM command set (CSS=%02x), skipping\n",
+    kprintf("[NVMe] %s lacks the NVM command set (CSS=%02x), skipping\n",
           ctrl->name, (unsigned)NVME_CAP_CSS(ctrl->cap));
     return -1;
   }
   if (NVME_CAP_MPSMIN(ctrl->cap) > 0) {
-    klogf("[NVMe] %s needs >4K host pages (MPSMIN=%u), unsupported\n",
+    kprintf("[NVMe] %s needs >4K host pages (MPSMIN=%u), unsupported\n",
           ctrl->name, (unsigned)NVME_CAP_MPSMIN(ctrl->cap));
     return -1;
   }
@@ -3005,7 +3005,7 @@ static int nvme_probe(struct device *dev) {
                                 ~(1u << 10)));
 
   if (!nvme_controller_disable(ctrl)) {
-    klogf("[NVMe] %s did not quiesce (CC=%08x CSTS=%08x); not usable\n",
+    kprintf("[NVMe] %s did not quiesce (CC=%08x CSTS=%08x); not usable\n",
           ctrl->name, nvme_read32(ctrl, NVME_REG_CC),
           nvme_read32(ctrl, NVME_REG_CSTS));
     return -1;
@@ -3018,22 +3018,22 @@ static int nvme_probe(struct device *dev) {
     command = pci_config_read16(pci->bus, pci->slot, pci->func, 0x04);
     pci_config_write16(pci->bus, pci->slot, pci->func, 0x04,
                        (uint16_t)(command | (1u << 10)));
-    klogf("[ INFO ] NVMe: %s no usable interrupt; polled completions\n",
+    kprintf("[ INFO ] NVMe: %s no usable interrupt; polled completions\n",
           ctrl->name);
-    klogf("NVME-IRQ: %s mode=poll\n", ctrl->name);
+    kprintf("NVME-IRQ: %s mode=poll\n", ctrl->name);
   }
 
   if (nvme_controller_start(ctrl) != 0) {
-    klogf("[NVMe] %s bring-up failed; controller left disabled\n", ctrl->name);
+    kprintf("[NVMe] %s bring-up failed; controller left disabled\n", ctrl->name);
     nvme_controller_release(ctrl);
     return -1;
   }
 
   nvme_log_controller(ctrl);
-  klogf("[  OK  ] NVMe: %s %u I/O queue(s), %u completion vector(s)\n",
+  kprintf("[  OK  ] NVMe: %s %u I/O queue(s), %u completion vector(s)\n",
         ctrl->name, ctrl->io_queue_count,
         ctrl->irq_active ? ctrl->irq.vector_count : 0);
-  klogf("NVME-QUEUES: %s io=%u vectors=%u wanted=%u\n", ctrl->name,
+  kprintf("NVME-QUEUES: %s io=%u vectors=%u wanted=%u\n", ctrl->name,
         ctrl->io_queue_count, ctrl->irq_active ? ctrl->irq.vector_count : 0,
         ctrl->wanted_queues);
   nvme_register_namespaces(ctrl);
@@ -3064,7 +3064,7 @@ int nvme_init(void) {
                            " NVMe: no controllers found.\n");
   } else {
     unsigned namespaces = nvme_namespace_count();
-    klogf("[  OK  ] NVMe: %u controller(s), %u namespace(s) initialized.\n",
+    kprintf("[  OK  ] NVMe: %u controller(s), %u namespace(s) initialized.\n",
           nvme_count, namespaces);
   }
   nvme_runtime = true;
@@ -3103,7 +3103,7 @@ static int nvme_test_identify_ops_on(struct nvme_controller *ctrl,
     uint16_t sc = 0;
     if (nvme_identify(ctrl, nsid, cns, &sc) != 0 || sc != NVME_SC_SUCCESS) {
       if (failures < 4)
-        klogf("[NVMe] %s identify stress failed op=%u cns=%u sc=%02x\n",
+        kprintf("[NVMe] %s identify stress failed op=%u cns=%u sc=%02x\n",
               ctrl->name, i, cns, sc);
       failures++;
     }
@@ -3135,7 +3135,7 @@ static int nvme_test_fault_timeout_on(struct nvme_controller *ctrl) {
   if (!ns)
     return 0; /* no namespace: nothing to flush */
 
-  klogf("[NVMe] %s fault-timeout test: wedging one Flush\n", ctrl->name);
+  kprintf("[NVMe] %s fault-timeout test: wedging one Flush\n", ctrl->name);
 #ifdef NVME_RESET_RECOVERY
   uint32_t generation = ctrl->generation;
 #endif
@@ -3147,45 +3147,45 @@ static int nvme_test_fault_timeout_on(struct nvme_controller *ctrl) {
   /* With recovery compiled in, the timeout resets the controller and the
    * retried Flush must succeed on the fresh generation. */
   if (rc != 0) {
-    klogf("[NVMe] %s fault-timeout test: wedged Flush not recovered (rc=%d)\n",
+    kprintf("[NVMe] %s fault-timeout test: wedged Flush not recovered (rc=%d)\n",
           ctrl->name, rc);
     return 1;
   }
   if (ctrl->failed || !ctrl->io_ready ||
       ctrl->generation == generation) {
-    klogf("[NVMe] %s fault-timeout test: recovery state wrong "
+    kprintf("[NVMe] %s fault-timeout test: recovery state wrong "
           "(failed=%d started=%d gen=%u/%u)\n",
           ctrl->name, (int)ctrl->failed, (int)ctrl->started,
           ctrl->generation, generation);
     return 1;
   }
-  klogf("[  OK  ] NVMe: %s fault-timeout test: timeout recovered by reset\n",
+  kprintf("[  OK  ] NVMe: %s fault-timeout test: timeout recovered by reset\n",
         ctrl->name);
   return 0;
 #else
   if (rc == 0) {
-    klogf("[NVMe] %s fault-timeout test: wedged command unexpectedly succeeded\n",
+    kprintf("[NVMe] %s fault-timeout test: wedged command unexpectedly succeeded\n",
           ctrl->name);
     return 1;
   }
   if (!ctrl->failed) {
-    klogf("[NVMe] %s fault-timeout test: controller was not fail-stopped\n",
+    kprintf("[NVMe] %s fault-timeout test: controller was not fail-stopped\n",
           ctrl->name);
     return 1;
   }
   if (nvme_read32(ctrl, NVME_REG_CSTS) & NVME_CSTS_RDY) {
-    klogf("[NVMe] %s fault-timeout test: CSTS.RDY still set after timeout\n",
+    kprintf("[NVMe] %s fault-timeout test: CSTS.RDY still set after timeout\n",
           ctrl->name);
     return 1;
   }
 
   nvme_controller_stop(ctrl);
   if (nvme_controller_start(ctrl) != 0) {
-    klogf("[NVMe] %s fault-timeout test: restart after fail-stop failed\n",
+    kprintf("[NVMe] %s fault-timeout test: restart after fail-stop failed\n",
           ctrl->name);
     return 1;
   }
-  klogf("[  OK  ] NVMe: %s fault-timeout test: clean fail-stop verified\n",
+  kprintf("[  OK  ] NVMe: %s fault-timeout test: clean fail-stop verified\n",
         ctrl->name);
   return 0;
 #endif
@@ -3200,13 +3200,13 @@ int nvme_test_admin_cycles(unsigned cycles, unsigned identify_ops) {
       struct nvme_controller *ctrl = &controllers[c];
       nvme_controller_stop(ctrl);
       if (nvme_controller_start(ctrl) != 0) {
-        klogf("[NVMe] %s restart failed at cycle %u\n", ctrl->name, cycle);
+        kprintf("[NVMe] %s restart failed at cycle %u\n", ctrl->name, cycle);
         failures++;
         continue;
       }
       if (!ctrl->started || !ctrl->io_ready || ctrl->io_queue_count == 0 ||
           ctrl->io[0].q.depth < 2) {
-        klogf("[NVMe] %s inconsistent state after cycle %u\n", ctrl->name,
+        kprintf("[NVMe] %s inconsistent state after cycle %u\n", ctrl->name,
               cycle);
         failures++;
       }
@@ -3243,7 +3243,7 @@ int nvme_test_admin_cycles(unsigned cycles, unsigned identify_ops) {
         continue;
       struct nvme_controller *peer = &controllers[j];
       if (!peer->started || !peer->io_ready || peer->failed) {
-        klogf("[NVMe] fault isolation: %s disturbed by %s fail-stop\n",
+        kprintf("[NVMe] fault isolation: %s disturbed by %s fail-stop\n",
               peer->name, ctrl->name);
         failures++;
       }
@@ -3279,7 +3279,7 @@ static bool nvme_test_check(const uint8_t *buf, size_t bytes, uint8_t seed,
   for (size_t i = 0; i < bytes; i++) {
     uint8_t expect = (uint8_t)(seed + (uint8_t)(i * 7u) + (uint8_t)(i >> 8));
     if (buf[i] != expect) {
-      klogf("[NVMe] %s %s: mismatch at byte %zu (got %02x want %02x)\n", name,
+      kprintf("[NVMe] %s %s: mismatch at byte %zu (got %02x want %02x)\n", name,
             what, i, buf[i], expect);
       return false;
     }
@@ -3298,7 +3298,7 @@ static int nvme_test_prp_chain_on(struct nvme_controller *ctrl) {
   const uint32_t pages = bytes / NVME_PAGE_SIZE;
   void *buf_phys = pmm_alloc_pages(pages);
   if (!buf_phys) {
-    klogf("[NVMe] %s PRP chain test: %u-page allocation failed\n", ctrl->name,
+    kprintf("[NVMe] %s PRP chain test: %u-page allocation failed\n", ctrl->name,
           pages);
     return 1;
   }
@@ -3312,10 +3312,10 @@ static int nvme_test_prp_chain_on(struct nvme_controller *ctrl) {
   uint64_t prp1 = 0, prp2 = 0;
 
   if (!nvme_build_prp(vq, 0, va, bytes - 512, &prp1, &prp2)) {
-    klogf("[NVMe] %s PRP chain test: build failed\n", ctrl->name);
+    kprintf("[NVMe] %s PRP chain test: build failed\n", ctrl->name);
     failures++;
   } else if (prp1 != phys + 512) {
-    klogf("[NVMe] %s PRP chain test: PRP1=%llx want %llx\n", ctrl->name,
+    kprintf("[NVMe] %s PRP chain test: PRP1=%llx want %llx\n", ctrl->name,
           (unsigned long long)prp1, (unsigned long long)(phys + 512));
     failures++;
   } else {
@@ -3334,7 +3334,7 @@ static int nvme_test_prp_chain_on(struct nvme_controller *ctrl) {
         uint64_t link = list[slot];
         if (!(link & 1u) || page_idx + 1 >= NVME_PRP_PAGES ||
             (link & ~1ull) != vq->prp[0].phys[page_idx + 1]) {
-          klogf("[NVMe] %s PRP chain test: bad link at page %u\n", ctrl->name,
+          kprintf("[NVMe] %s PRP chain test: bad link at page %u\n", ctrl->name,
                 page_idx);
           failures++;
           break;
@@ -3349,7 +3349,7 @@ static int nvme_test_prp_chain_on(struct nvme_controller *ctrl) {
         continue;
       }
       if (list[slot] != expect) {
-        klogf("[NVMe] %s PRP chain test: entry %u=%llx want %llx\n", ctrl->name,
+        kprintf("[NVMe] %s PRP chain test: entry %u=%llx want %llx\n", ctrl->name,
               seen, (unsigned long long)list[slot],
               (unsigned long long)expect);
         failures++;
@@ -3360,7 +3360,7 @@ static int nvme_test_prp_chain_on(struct nvme_controller *ctrl) {
       slot++;
     }
     if (failures == 0)
-      klogf("[  OK  ] NVMe: %s PRP chain: %u entries over %u list page(s)\n",
+      kprintf("[  OK  ] NVMe: %s PRP chain: %u entries over %u list page(s)\n",
             ctrl->name, entries, page_idx + 1);
   }
 
@@ -3399,20 +3399,20 @@ int nvme_test_shutdown_cycle(void) {
       continue;
     }
     if (!nvme_controller_shutdown(ctrl)) {
-      klogf("[NVMe] %s SHN test: CSTS.SHST never completed\n", ctrl->name);
+      kprintf("[NVMe] %s SHN test: CSTS.SHST never completed\n", ctrl->name);
       failures++;
     }
     if (nvme_read32(ctrl, NVME_REG_CSTS) & NVME_CSTS_RDY) {
-      klogf("[NVMe] %s SHN test: CSTS.RDY set after shutdown\n", ctrl->name);
+      kprintf("[NVMe] %s SHN test: CSTS.RDY set after shutdown\n", ctrl->name);
       failures++;
     }
     if (nvme_controller_start(ctrl) != 0 || !ctrl->io_ready || !ctrl->started) {
-      klogf("[NVMe] %s SHN test: re-enable failed\n", ctrl->name);
+      kprintf("[NVMe] %s SHN test: re-enable failed\n", ctrl->name);
       failures++;
     }
   }
   if (failures == 0)
-    klogf("[  OK  ] NVMe: graceful CC.SHN verified on %u controller(s)\n",
+    kprintf("[  OK  ] NVMe: graceful CC.SHN verified on %u controller(s)\n",
           nvme_count);
   return failures;
 }
@@ -3437,7 +3437,7 @@ static int nvme_test_4kn_ns(struct nvme_namespace *ns) {
   if (!save || !work) {
     kfree(save);
     kfree(work);
-    klogf("[NVMe] %s 4Kn test: buffer allocation failed\n", ctrl->name);
+    kprintf("[NVMe] %s 4Kn test: buffer allocation failed\n", ctrl->name);
     return 1;
   }
 
@@ -3560,7 +3560,7 @@ int nvme_test_multi_ns(void) {
         continue;
       nvme_test_fill(buf, 512, (uint8_t)(0x40 + idx));
       if (ns->blkdev.write_sectors(&ns->blkdev, 0, 1, buf) != 0) {
-        klogf("[NVMe] %s nsid=%u multi-NS write failed\n", ctrl->name, ns->nsid);
+        kprintf("[NVMe] %s nsid=%u multi-NS write failed\n", ctrl->name, ns->nsid);
         failures++;
       }
       idx++;
@@ -3582,7 +3582,7 @@ int nvme_test_multi_ns(void) {
   }
   kfree(buf);
   if (failures == 0)
-    klogf("[  OK  ] NVMe: multi-namespace isolation verified (%u namespaces)\n",
+    kprintf("[  OK  ] NVMe: multi-namespace isolation verified (%u namespaces)\n",
           count);
   return failures;
 #else
@@ -3633,7 +3633,7 @@ int nvme_test_recovery(void) {
 
     nvme_test_fill(buf, 512, 0x77);
     uint32_t generation = ctrl->generation;
-    klogf("[NVMe] %s recovery test: wedging one write at vsector %llu\n",
+    kprintf("[NVMe] %s recovery test: wedging one write at vsector %llu\n",
           ctrl->name, (unsigned long long)vs);
     nvme_fault_wedge = 1;
     rc = ns->blkdev.write_sectors(&ns->blkdev, vs, 1, buf);
@@ -3641,7 +3641,7 @@ int nvme_test_recovery(void) {
 
     if (rc != 0 || ctrl->failed || !ctrl->io_ready ||
         ctrl->generation == generation) {
-      klogf("[NVMe] %s recovery test: write not recovered "
+      kprintf("[NVMe] %s recovery test: write not recovered "
             "(rc=%d failed=%d gen=%u/%u)\n",
             ctrl->name, rc, (int)ctrl->failed, ctrl->generation, generation);
       failures++;
@@ -3707,13 +3707,13 @@ static int nvme_test_audit_on(struct nvme_controller *ctrl) {
     bool ok = nvme_ns_geometry(geometry[i].nsze, geometry[i].lbads,
                                geometry[i].ms, &sectors);
     if (ok != geometry[i].ok) {
-      klogf("[NVMe] %s audit: geometry case %zu ok=%d want %d\n", ctrl->name, i,
+      kprintf("[NVMe] %s audit: geometry case %zu ok=%d want %d\n", ctrl->name, i,
             (int)ok, (int)geometry[i].ok);
       failures++;
       continue;
     }
     if (ok && sectors != (geometry[i].nsze << (geometry[i].lbads - 9u))) {
-      klogf("[NVMe] %s audit: geometry case %zu sectors=%llu\n", ctrl->name, i,
+      kprintf("[NVMe] %s audit: geometry case %zu sectors=%llu\n", ctrl->name, i,
             (unsigned long long)sectors);
       failures++;
     }
@@ -3727,7 +3727,7 @@ static int nvme_test_audit_on(struct nvme_controller *ctrl) {
       nvme_max_transfer_for(12) != NVME_MAX_TRANSFER ||
       nvme_max_transfer_for(64) != NVME_MAX_TRANSFER ||
       nvme_max_transfer_for(255) != NVME_MAX_TRANSFER) {
-    klogf("[NVMe] %s audit: MDTS clamp failed (0=%u 9=%u 255=%u)\n",
+    kprintf("[NVMe] %s audit: MDTS clamp failed (0=%u 9=%u 255=%u)\n",
           ctrl->name, nvme_max_transfer_for(0), nvme_max_transfer_for(9),
           nvme_max_transfer_for(255));
     failures++;
@@ -3743,29 +3743,29 @@ static int nvme_test_audit_on(struct nvme_controller *ctrl) {
     if (!ns->present || !ns->blkdev.read_sectors)
       continue;
     if (ns->total_sectors > NVME_MAX_SECTORS) {
-      klogf("[NVMe] %s nsid=%u audit: sector count above the cap\n",
+      kprintf("[NVMe] %s nsid=%u audit: sector count above the cap\n",
             ctrl->name, ns->nsid);
       failures++;
       continue;
     }
     if (nvme_io(ns, ns->total_sectors, 1, probe, false, false) != -1) {
-      klogf("[NVMe] %s nsid=%u audit: past-end read not rejected\n",
+      kprintf("[NVMe] %s nsid=%u audit: past-end read not rejected\n",
             ctrl->name, ns->nsid);
       failures++;
     }
     if (nvme_io(ns, 0, 0, probe, false, false) != 0) {
-      klogf("[NVMe] %s nsid=%u audit: zero-count request not a no-op\n",
+      kprintf("[NVMe] %s nsid=%u audit: zero-count request not a no-op\n",
             ctrl->name, ns->nsid);
       failures++;
     }
     if ((uint64_t)UINT32_MAX > ns->total_sectors &&
         nvme_io(ns, 0, UINT32_MAX, probe, false, false) != -1) {
-      klogf("[NVMe] %s nsid=%u audit: count overflow not rejected\n",
+      kprintf("[NVMe] %s nsid=%u audit: count overflow not rejected\n",
             ctrl->name, ns->nsid);
       failures++;
     }
     if (nvme_io(ns, 0, 1, NULL, false, false) != -1) {
-      klogf("[NVMe] %s nsid=%u audit: NULL buffer not rejected\n", ctrl->name,
+      kprintf("[NVMe] %s nsid=%u audit: NULL buffer not rejected\n", ctrl->name,
             ns->nsid);
       failures++;
     }
@@ -3789,12 +3789,12 @@ static int nvme_test_audit_on(struct nvme_controller *ctrl) {
     vq->cid_in_use = saved;
     spinlock_release(&vq->lock);
     if (!full_detected) {
-      klogf("[NVMe] %s audit: CID exhaustion not detected (%u/%u)\n",
+      kprintf("[NVMe] %s audit: CID exhaustion not detected (%u/%u)\n",
             ctrl->name, claimed, vq->q.depth);
       failures++;
     }
     if (reused < 0) {
-      klogf("[NVMe] %s audit: CID reuse after free failed\n", ctrl->name);
+      kprintf("[NVMe] %s audit: CID reuse after free failed\n", ctrl->name);
       failures++;
     }
   }
@@ -3807,14 +3807,14 @@ static int nvme_test_audit_on(struct nvme_controller *ctrl) {
         nvme_build_prp(vq, 0, (uint64_t)ctrl->id_virt,
                        NVME_MAX_TRANSFER + NVME_PAGE_SIZE, &prp1, &prp2) ||
         nvme_build_prp(vq, 0, 0, 512, &prp1, &prp2)) {
-      klogf("[NVMe] %s audit: PRP builder accepted an invalid request\n",
+      kprintf("[NVMe] %s audit: PRP builder accepted an invalid request\n",
             ctrl->name);
       failures++;
     }
   }
 
   if (failures == 0)
-    klogf("[  OK  ] NVMe: %s hardening audit: geometry, MDTS, bounds, CID "
+    kprintf("[  OK  ] NVMe: %s hardening audit: geometry, MDTS, bounds, CID "
           "and PRP limits verified\n",
           ctrl->name);
   return failures;

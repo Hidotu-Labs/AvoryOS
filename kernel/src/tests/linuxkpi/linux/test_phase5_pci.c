@@ -27,12 +27,12 @@
 static int p5p_failures;
 
 static void p5p_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: pci5 %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: pci5 %s\n", what);
 }
 
 static void p5p_fail(const char *what, long v) {
   p5p_failures++;
-  klogf("[FAIL] LinuxKPI: pci5 %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: pci5 %s (%ld)\n", what, v);
 }
 
 /* ── config state save/restore ──────────────────────────────────────────── */
@@ -110,7 +110,7 @@ static void p5p_test_rom(void) {
   int i;
 
   if (!dev) {
-    klog_puts("[SKIP] LinuxKPI: pci5 ROM test (no virtio-vga)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: pci5 ROM test (no virtio-vga)\n"));
     return;
   }
 
@@ -122,7 +122,7 @@ static void p5p_test_rom(void) {
       return;
     }
     if (size < 512 || readb(rom) != 0x55 || readb(rom + 1) != 0xAA) {
-      klogf("[FAIL] LinuxKPI: pci5 ROM signature size=%zu b0=0x%02x b1=0x%02x\n",
+      kprintf("[FAIL] LinuxKPI: pci5 ROM signature size=%zu b0=0x%02x b1=0x%02x\n",
             size, readb(rom), readb(rom + 1));
       p5p_failures++;
       pci_unmap_rom(dev, rom);
@@ -131,7 +131,7 @@ static void p5p_test_rom(void) {
     pci_unmap_rom(dev, rom);
   }
   p5p_ok("map_rom size + 55AA signature (4 cycles)");
-  klogf("[INFO] LinuxKPI: pci5 ROM %s size=%zu at 0x%llx\n", pci_name(dev),
+  kprintf("[INFO] LinuxKPI: pci5 ROM %s size=%zu at 0x%llx\n", pci_name(dev),
         size, (unsigned long long)pci_resource_start(dev, PCI_ROM_RESOURCE));
   pci_dev_put(dev);
 }
@@ -155,7 +155,7 @@ static void p5p_test_pcie_helpers(void) {
 
     chosen = 1;
     p5p_ok("pcie speed/width caps");
-    klogf("[INFO] LinuxKPI: pci5 %s pcie type=%d speed=%d width=%d\n",
+    kprintf("[INFO] LinuxKPI: pci5 %s pcie type=%d speed=%d width=%d\n",
           pci_name(dev), pci_pcie_type(dev), (int)speed, (int)width);
     pcie_print_link_status(dev);
 
@@ -179,7 +179,7 @@ static void p5p_test_pcie_helpers(void) {
   }
 
   if (!chosen)
-    klog_puts("[SKIP] LinuxKPI: pci5 PCIe helpers (no PCIe device with caps)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: pci5 PCIe helpers (no PCIe device with caps)\n"));
 }
 
 /* ── resource release ───────────────────────────────────────────────────── */
@@ -199,7 +199,7 @@ void linuxkpi_test_phase5_pci(void) {
   struct pci_dev *edu;
 
   p5p_failures = 0;
-  klog_puts("[LINUXKPI] Phase 5 PCI self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 PCI self-test\n"));
 
   edu = pci_get_device(P5P_EDU_VENDOR, P5P_EDU_DEVICE, NULL);
   if (edu) {
@@ -207,14 +207,14 @@ void linuxkpi_test_phase5_pci(void) {
     p5p_test_release_resource(edu);
     pci_dev_put(edu);
   } else {
-    klog_puts("[SKIP] LinuxKPI: pci5 EDU state tests (no edu device)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: pci5 EDU state tests (no edu device)\n"));
   }
 
   p5p_test_rom();
   p5p_test_pcie_helpers();
 
   if (p5p_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: pci5 suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: pci5 suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: pci5 suite had %d failure(s)\n", p5p_failures);
+    kprintf("[FAIL] LinuxKPI: pci5 suite had %d failure(s)\n", p5p_failures);
 }

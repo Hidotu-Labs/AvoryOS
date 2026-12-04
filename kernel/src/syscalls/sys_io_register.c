@@ -39,7 +39,8 @@ void syscall_register_io(void) {
     console_termios.c_cc[1] = 0x1C; // VQUIT
     console_termios.c_cc[2] = 0x7F; // VERASE
     console_termios.c_cc[3] = 0x15; // VKILL
+    console_termios.c_cc[10] = 0x1a; // VSUSP
     console_termios.c_cc[4] = 0x04; // VEOF
 
-    klog_puts("[OK] I/O syscalls registered.\n");
+    kprintf("%s", ("[OK] I/O syscalls registered.\n"));
 }

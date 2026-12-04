@@ -1,0 +1,12 @@
+[SddmGreeterTheme]
+Name=AvoryOS
+Description=AvoryOS login: clock, user carousel, session bar
+Author=AvoryOS
+License=CC-BY-SA
+Type=sddm-theme
+Version=1.0
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=avory
+Theme-API=2.0
+QtVersion=6

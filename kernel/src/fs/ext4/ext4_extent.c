@@ -760,11 +760,11 @@ retry:
     if (leaf->eh_magic != EXT4_EXT_MAGIC || leaf->eh_depth != 0 ||
         leaf->eh_entries > leaf->eh_max ||
         leaf->eh_max > ext4_extent_block_max(mnt)) {
-        klog_puts("[EXT4] invalid extent leaf block=");
-        klog_uint64(leaf_phys);
-        klog_puts(" magic=");
-        klog_uint64(leaf->eh_magic);
-        klog_puts(" - reinitializing corrupt leaf\n");
+        kprintf("%s", ("[EXT4] invalid extent leaf block="));
+        kprintf("%llu", (unsigned long long)(leaf_phys));
+        kprintf("%s", (" magic="));
+        kprintf("%llu", (unsigned long long)(leaf->eh_magic));
+        kprintf("%s", (" - reinitializing corrupt leaf\n"));
         memset(buf, 0, mnt->block_size);
         leaf->eh_magic = EXT4_EXT_MAGIC;
         leaf->eh_entries = 0;
@@ -847,17 +847,17 @@ int ext4_alloc_extent(ext2_mount_t *mnt, ext2_inode_t *inode,
 
 done:
     if (result != 0) {
-        klog_puts("[EXT4] alloc_extent FAILED inode=");
-        klog_uint64(inode_num);
-        klog_puts(" logical=");
-        klog_uint64(logical_block);
-        klog_puts(" reason=");
-        klog_uint64(fail_reason);
+        kprintf("%s", ("[EXT4] alloc_extent FAILED inode="));
+        kprintf("%llu", (unsigned long long)(inode_num));
+        kprintf("%s", (" logical="));
+        kprintf("%llu", (unsigned long long)(logical_block));
+        kprintf("%s", (" reason="));
+        kprintf("%llu", (unsigned long long)(fail_reason));
         if (fail_reason == 2) {
-            klog_puts(" fs_free=");
-            klog_uint64(mnt->free_blocks_count);
+            kprintf("%s", (" fs_free="));
+            kprintf("%llu", (unsigned long long)(mnt->free_blocks_count));
         }
-        klog_puts("\n");
+        kprintf("%s", ("\n"));
         for (uint32_t i = 0; i < count; i++)
             ext2_free_block(mnt, first + i);
     }

@@ -4,7 +4,7 @@
 #include "ohci.h"
 #include "../../console/klog.h"
 #include "../../cpu/irq.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../mm/dma_alloc.h"
 #include "../../mm/pmm.h"
 #include "../../mm/vmm.h"
@@ -138,7 +138,7 @@ struct ohci_int_pipe *ohci_setup_int_in(struct ohci_controller *hc,
   pipe->td[1] = ohci_alloc_int_td(hc, &pipe->td_phys[1]);
 
   if (!pipe->ed || !pipe->td[0] || !pipe->td[1]) {
-    klog_puts("[OHCI] Failed to allocate interrupt pipe resources\n");
+    kprintf("%s", ("[OHCI] Failed to allocate interrupt pipe resources\n"));
     pipe->active = false;
     return NULL;
   }
@@ -183,13 +183,13 @@ struct ohci_int_pipe *ohci_setup_int_in(struct ohci_controller *hc,
 
   int_pipe_count++;
 
-  klog_puts("[OHCI] Interrupt IN pipe: addr=");
-  klog_uint64(dev_addr);
-  klog_puts(", ep=");
-  klog_uint64(ep_num);
-  klog_puts(", mps=");
-  klog_uint64(max_packet);
-  klog_puts("\n");
+  kprintf("%s", ("[OHCI] Interrupt IN pipe: addr="));
+  kprintf("%llu", (unsigned long long)(dev_addr));
+  kprintf("%s", (", ep="));
+  kprintf("%llu", (unsigned long long)(ep_num));
+  kprintf("%s", (", mps="));
+  kprintf("%llu", (unsigned long long)(max_packet));
+  kprintf("%s", ("\n"));
 
   return pipe;
 }
@@ -286,10 +286,10 @@ static void ohci_probe_ports(struct ohci_controller *hc) {
       ohci_write32(hc, reg, changes);
 
     if (status & OHCI_PORT_CCS) {
-      klog_puts("[OHCI] Device detected on port ");
-      klog_uint64(i + 1);
+      kprintf("%s", ("[OHCI] Device detected on port "));
+      kprintf("%llu", (unsigned long long)(i + 1));
       bool low_speed = (status & OHCI_PORT_LSDA) != 0;
-      klog_puts(low_speed ? " (Low-Speed)\n" : " (Full-Speed)\n");
+      kprintf("%s", (low_speed ? " (Low-Speed)\n" : " (Full-Speed)\n"));
 
       ohci_reset_port(hc, i);
       status = ohci_read32(hc, reg);
@@ -298,11 +298,11 @@ static void ohci_probe_ports(struct ohci_controller *hc) {
         usb_device_discovered(&hc->hcd, i,
                               low_speed ? USB_SPEED_LOW : USB_SPEED_FULL);
       } else {
-        klog_puts("[OHCI] Port ");
-        klog_uint64(i + 1);
-        klog_puts(" reset failed (status=");
-        klog_hex32(status);
-        klog_puts(")\n");
+        kprintf("%s", ("[OHCI] Port "));
+        kprintf("%llu", (unsigned long long)(i + 1));
+        kprintf("%s", (" reset failed (status="));
+        kprintf("0x%08X", (unsigned)(status));
+        kprintf("%s", (")\n"));
       }
     }
   }
@@ -425,18 +425,18 @@ static int ohci_control_transfer(struct ohci_controller *hc, uint8_t addr,
 
   if (timed_out || setup_cc != 0 || (data_td && data_cc != 0) ||
       status_cc_final != 0) {
-    klog_puts("[OHCI] Xfer fail:");
+    kprintf("%s", ("[OHCI] Xfer fail:"));
     if (timed_out)
-      klog_puts(" TIMEOUT");
-    klog_puts(" SETUP_CC=");
-    klog_uint64(setup_cc);
+      kprintf("%s", (" TIMEOUT"));
+    kprintf("%s", (" SETUP_CC="));
+    kprintf("%llu", (unsigned long long)(setup_cc));
     if (data_td) {
-      klog_puts(" DATA_CC=");
-      klog_uint64(data_cc);
+      kprintf("%s", (" DATA_CC="));
+      kprintf("%llu", (unsigned long long)(data_cc));
     }
-    klog_puts(" STATUS_CC=");
-    klog_uint64(status_cc_final);
-    klog_puts("\n");
+    kprintf("%s", (" STATUS_CC="));
+    kprintf("%llu", (unsigned long long)(status_cc_final));
+    kprintf("%s", ("\n"));
     return -2;
   }
 
@@ -482,12 +482,12 @@ static void ohci_irq_handler(struct registers *regs) {
     }
 
     if (status & OHCI_INTR_RHSC) {
-      klog_puts("[OHCI] Root Hub Status Change detected\n");
+      kprintf("%s", ("[OHCI] Root Hub Status Change detected\n"));
       ohci_write32(hc, OHCI_REG_INTERRUPT_STATUS, OHCI_INTR_RHSC);
     }
 
     if (status & OHCI_INTR_UE) {
-      klog_puts("[OHCI] Unrecoverable Error!\n");
+      kprintf("%s", ("[OHCI] Unrecoverable Error!\n"));
     }
   }
 }
@@ -497,7 +497,7 @@ static void ohci_irq_handler(struct registers *regs) {
 static void ohci_silence(struct ohci_controller *hc) {
   uint32_t control = ohci_read32(hc, OHCI_REG_CONTROL);
   if ((control & OHCI_CTRL_HCFS_MASK) != OHCI_CTRL_HCFS_RESET) {
-    klog_puts("[OHCI] Stopping running controller...\n");
+    kprintf("%s", ("[OHCI] Stopping running controller...\n"));
     ohci_write32(hc, OHCI_REG_INTERRUPT_DISABLE, OHCI_INTR_MIE);
     ohci_write32(hc, OHCI_REG_CONTROL, OHCI_CTRL_HCFS_RESET);
   }
@@ -536,13 +536,13 @@ static bool ohci_probe_pci_device(struct pci_device *pci) {
   uint32_t descA = ohci_read32(hc, OHCI_REG_RH_DESCRIPTOR_A);
   hc->num_ports = descA & OHCI_RHA_NDP_MASK;
 
-  klog_puts("[OHCI] Initializing Controller: Rev=");
-  klog_hex32(rev & 0xFF);
-  klog_puts(", Ports=");
-  klog_uint64(hc->num_ports);
-  klog_puts(", IRQ=");
-  klog_uint64(hc->irq_line);
-  klog_puts("\n");
+  kprintf("%s", ("[OHCI] Initializing Controller: Rev="));
+  kprintf("0x%08X", (unsigned)(rev & 0xFF));
+  kprintf("%s", (", Ports="));
+  kprintf("%llu", (unsigned long long)(hc->num_ports));
+  kprintf("%s", (", IRQ="));
+  kprintf("%llu", (unsigned long long)(hc->irq_line));
+  kprintf("%s", ("\n"));
 
   // DMA Resource Allocation
   uint64_t phys;
@@ -621,7 +621,7 @@ static bool ohci_probe_pci_device(struct pci_device *pci) {
       io_wait();
   }
 
-  klog_puts("[OHCI] Controller Operational.\n");
+  kprintf("%s", ("[OHCI] Controller Operational.\n"));
   controller_count++;
 
   // Probe root hub ports
@@ -637,7 +637,7 @@ static bool ohci_probe_pci_device(struct pci_device *pci) {
 void ohci_init(void) {
   controller_count = 0;
   int_pipe_count = 0;
-  klog_puts("[OHCI] Initializing controllers...\n");
+  kprintf("%s", ("[OHCI] Initializing controllers...\n"));
 
   uint32_t pci_count = pci_get_device_count();
   for (uint32_t i = 0; i < pci_count; i++) {

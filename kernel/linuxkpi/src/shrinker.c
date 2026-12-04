@@ -184,7 +184,7 @@ struct shrinker *shrinker_alloc(unsigned int flags, const char *fmt, ...) {
 
 void shrinker_register(struct shrinker *s) {
   if (register_shrinker(s, NULL))
-    klogf("[WARN] LinuxKPI: shrinker registry full; registration failed\n");
+    kprintf("[WARN] LinuxKPI: shrinker registry full; registration failed\n");
 }
 
 void shrinker_free(struct shrinker *s) {

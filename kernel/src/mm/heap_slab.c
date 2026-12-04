@@ -92,7 +92,7 @@ void heap_slab_init(void) {
     int idx = heap_cache_index(s);
     if (idx < 0 || (size_t)idx >= CACHE_COUNT || s > heap_caches[idx].obj_size ||
         (idx > 0 && s <= heap_caches[idx - 1].obj_size)) {
-      klogf("[FATAL] heap_cache_index error for size %zu: got %d\n", s, idx);
+      kprintf("[FATAL] heap_cache_index error for size %zu: got %d\n", s, idx);
     }
   }
 }
@@ -107,9 +107,9 @@ void heap_slab_dbg_reset(void) {
 }
 
 void heap_slab_dbg_dump(const char *tag) {
-  klogf("[INFO] heap slab dbg (%s)\n", tag);
-  klog_puts("[INFO]  size | a_pcpu a_slab a_new | f_park f_slab |  new_pg  "
-            "|  part full free | net live\n");
+  kprintf("[INFO] heap slab dbg (%s)\n", tag);
+  kprintf("%s", ("[INFO]  size | a_pcpu a_slab a_new | f_park f_slab |  new_pg  "
+            "|  part full free | net live\n"));
   for (size_t i = 0; i < CACHE_COUNT; i++) {
     struct slab_cache *c = &heap_caches[i];
     struct heap_slab_dbg *d = &heap_slab_dbg[i];
@@ -123,7 +123,7 @@ void heap_slab_dbg_dump(const char *tag) {
     for (struct slab *s = c->free; s; s = s->next) n_free++;
     spinlock_release(&c->lock);
 
-    klogf("[INFO]  %4zu | %6lu %6lu %5lu | %6lu %6lu | %8lu | %5zu %4zu "
+    kprintf("[INFO]  %4zu | %6lu %6lu %5lu | %6lu %6lu | %8lu | %5zu %4zu "
           "%4zu | %+ld\n",
           c->obj_size, d->alloc_pcpu, d->alloc_slab, d->alloc_new,
           d->free_park, d->free_slab, d->new_slabs, n_partial, n_full,
@@ -195,7 +195,13 @@ size_t heap_shrink_empty(void) {
 
 // Single bounded reclaim pass run after a first PMM failure, before one
 // retry. Never loops: caller retries exactly once.
+extern size_t ramdisk_reclaim_pages(size_t target_pages) __attribute__((weak));
+
 void heap_oom_reclaim(void) {
+  /* Clean decoded live-root chunks are the cheapest memory to give back:
+   * no I/O, no filesystem re-entry, decoded again on demand. */
+  if (ramdisk_reclaim_pages)
+    ramdisk_reclaim_pages(8192); /* up to 32 MiB */
   if (kmem_cache_shrink_all)
     kmem_cache_shrink_all();
   heap_shrink_empty();
@@ -329,19 +335,19 @@ static void slab_free_to_cache_locked(struct slab_cache *c, struct slab *s, void
   uint64_t page_base = (uint64_t)s;
   uint64_t object_base = page_base + sizeof(struct slab);
   if ((uint64_t)ptr < object_base) {
-    klogf("[WARN] kfree: pointer inside slab metadata ptr=0x%016llX\n",
+    kprintf("[WARN] kfree: pointer inside slab metadata ptr=0x%016llX\n",
           (unsigned long long)(uintptr_t)ptr);
     return;
   }
   uint64_t offset = (uint64_t)ptr - object_base;
   if ((offset & (c->obj_size - 1)) != 0) {
-    klogf("[WARN] kfree: pointer is not slab-object aligned ptr=0x%016llX\n",
+    kprintf("[WARN] kfree: pointer is not slab-object aligned ptr=0x%016llX\n",
           (unsigned long long)(uintptr_t)ptr);
     return;
   }
   uint32_t idx = offset / c->obj_size;
   if (idx >= s->total_count) {
-    klogf("[WARN] kfree: slab object index out of range ptr=0x%016llX\n",
+    kprintf("[WARN] kfree: slab object index out of range ptr=0x%016llX\n",
           (unsigned long long)(uintptr_t)ptr);
     return;
   }
@@ -495,7 +501,7 @@ bool heap_slab_free(void *ptr, uint64_t page_base) {
 
   if (cache_addr < cache_start || cache_addr >= cache_end ||
       (cache_addr - cache_start) % sizeof(heap_caches[0]) != 0) {
-    klogf("[WARN] kfree: slab points outside the generic caches ptr=0x%016llX\n",
+    kprintf("[WARN] kfree: slab points outside the generic caches ptr=0x%016llX\n",
           (unsigned long long)(uintptr_t)ptr);
     return false;
   }
@@ -505,19 +511,19 @@ bool heap_slab_free(void *ptr, uint64_t page_base) {
   if (cache_idx < HEAP_PCPU_CLASSES && heap_initialized) {
     uint64_t object_base = page_base + sizeof(struct slab);
     if (__builtin_expect((uint64_t)ptr < object_base, 0)) {
-      klogf("[WARN] kfree: pointer inside slab metadata ptr=0x%016llX\n",
+      kprintf("[WARN] kfree: pointer inside slab metadata ptr=0x%016llX\n",
             (unsigned long long)(uintptr_t)ptr);
       return false;
     }
     uint64_t offset = (uint64_t)ptr - object_base;
     if (__builtin_expect((offset & (c->obj_size - 1)) != 0, 0)) {
-      klogf("[WARN] kfree: pointer is not slab-object aligned ptr=0x%016llX\n",
+      kprintf("[WARN] kfree: pointer is not slab-object aligned ptr=0x%016llX\n",
             (unsigned long long)(uintptr_t)ptr);
       return false;
     }
     uint32_t idx = offset / c->obj_size;
     if (__builtin_expect(idx >= s->total_count, 0)) {
-      klogf("[WARN] kfree: slab object index out of range ptr=0x%016llX\n",
+      kprintf("[WARN] kfree: slab object index out of range ptr=0x%016llX\n",
             (unsigned long long)(uintptr_t)ptr);
       return false;
     }

@@ -3,7 +3,7 @@
 #include "../acpi/acpi.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../cpu/gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/fpu.h"
 #include "../cpu/msr.h"
 #include "../drivers/storage/nvme.h"
@@ -19,6 +19,7 @@
 #include "../mm/vmm.h"
 
 #include "../sched/sched.h"
+#include "../sched/jobctl.h"
 #include "../sched/namespace.h"
 #include "../sched/pid_namespace.h"
 #include "../sched/seccomp.h"
@@ -44,6 +45,8 @@ extern spinlock_t tid_lock;
 extern struct thread *global_thread_list;
 
 #define WNOHANG 1
+#define WUNTRACED 2
+#define WCONTINUED 8
 #define __WNOTHREAD 0x20000000
 
 static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
@@ -101,6 +104,22 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
 
         if (matches) {
           has_matching_children = true;
+          /* Job-control state changes are reported once each, without
+           * reaping: WIFSTOPPED (sig << 8 | 0x7f), WIFCONTINUED (0xffff). */
+          bool live = t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD;
+          if ((options & WUNTRACED) && live && t->job_stop_signal &&
+              !t->job_stop_reported) {
+            stopped_tid = pid_namespace_tid(current, t);
+            stopped_status = (t->job_stop_signal << 8) | 0x7f;
+            t->job_stop_reported = true;
+            break;
+          }
+          if ((options & WCONTINUED) && live && t->job_continued) {
+            stopped_tid = pid_namespace_tid(current, t);
+            stopped_status = 0xffff;
+            t->job_continued = false;
+            break;
+          }
           if (t->state == THREAD_ZOMBIE &&
               (!t->tracer_tid || t->tracer_tid == current->tid)) {
             zombie = t;
@@ -122,13 +141,13 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
         t = t->sibling_next;
       }
 
-      if (zombie || (options & __WNOTHREAD))
+      if (zombie || stopped_tid || (options & __WNOTHREAD))
         break;
       owner = owner->global_next;
     }
     /* A ptrace tracer may wait for a tracee that is not its child. These
      * reports are stop events: they never unlink or reap the target. */
-    if (!zombie) {
+    if (!zombie && !stopped_tid) {
       for (struct thread *t = global_thread_list; t; t = t->global_next) {
         if (t->tracer_tid != current->tid)
           continue;
@@ -320,8 +339,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
       return (uint64_t)-9; // EBADF
   }
 
-  /* At least one of WEXITED/WSTOPPED must be requested */
-  if (!(options & (WEXITED | WSTOPPED)))
+  /* At least one of WEXITED/WSTOPPED/WCONTINUED must be requested */
+  if (!(options & (WEXITED | WSTOPPED | WCONTINUED)))
     return (uint64_t)-22; // EINVAL
 
   while (1) {
@@ -330,6 +349,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
     struct thread *zombie_owner = NULL;
     struct thread *ptrace_stopped = NULL;
     struct thread *tracee_parent_wake = NULL;
+    uint32_t job_pid = 0, job_uid = 0;
+    int job_code = 0, job_status = 0;
     uint32_t ptrace_pid = 0, ptrace_uid = 0;
     int ptrace_signal = 0;
     bool ptrace_exited = false;
@@ -349,6 +370,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
         continue;
 
       for (struct thread *t = owner->children; t; t = t->sibling_next) {
+        if (t->tgid == current->tgid)
+          continue; /* Threads in this group are not waitable children. */
         bool matches = false;
         switch (idtype) {
         case P_ALL:   matches = true; break;
@@ -365,7 +388,28 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
 
         has_matching_children = true;
 
-        if (t->state == THREAD_ZOMBIE &&
+        bool live = t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD;
+        if ((options & WSTOPPED) && live && t->job_stop_signal &&
+            !t->job_stop_reported) {
+          job_code = CLD_STOPPED;
+          job_status = t->job_stop_signal;
+        } else if ((options & WCONTINUED) && live && t->job_continued) {
+          job_code = CLD_CONTINUED;
+          job_status = SIGCONT;
+        }
+        if (job_code) {
+          job_pid = pid_namespace_tid(current, t);
+          job_uid = t->uid;
+          if (!(options & WNOWAIT)) {
+            if (job_code == CLD_STOPPED)
+              t->job_stop_reported = true;
+            else
+              t->job_continued = false;
+          }
+          break;
+        }
+
+        if ((options & WEXITED) && t->state == THREAD_ZOMBIE &&
             (!t->tracer_tid || t->tracer_tid == current->tid)) {
           zombie = t;
           zombie_owner = owner;
@@ -385,11 +429,11 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
           break;
         }
       }
-      if (zombie)
+      if (zombie || job_code)
         break;
     }
 
-    if (options & WSTOPPED) {
+    if ((options & WSTOPPED) && !job_code) {
       for (struct thread *t = global_thread_list; t; t = t->global_next) {
         if (t->tracer_tid != current->tid)
           continue;
@@ -420,7 +464,7 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
       }
     }
 
-    if ((options & WEXITED) && !ptrace_stopped) {
+    if ((options & WEXITED) && !ptrace_stopped && !job_code) {
       for (struct thread *t = global_thread_list; t; t = t->global_next) {
         if (t->tracer_tid != current->tid || t->ptrace_exit_waited ||
             (t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD))
@@ -455,22 +499,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
       }
     }
 
-    if (idtype == P_PIDFD && !has_matching_children) {
-      /* P_PIDFD can wait on non-child processes */
-      for (struct thread *t = global_thread_list; t; t = t->global_next) {
-        if (t->tid == target_pid || t->tgid == target_pid) {
-          has_matching_children = true;
-          if (t->state == THREAD_ZOMBIE || t->state == THREAD_DEAD) {
-            zombie = t;
-            zombie_owner = t->parent;
-          }
-          break;
-        }
-      }
-    }
-
     bool interrupted = thread_has_pending_signal(current);
-    if (!zombie && !ptrace_stopped && !ptrace_exited &&
+    if (!zombie && !ptrace_stopped && !ptrace_exited && !job_code &&
         has_matching_children && !(options & WNOHANG) && !interrupted) {
       current->waiting_for_child = true;
       current->state = THREAD_BLOCKED;
@@ -504,6 +534,24 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
 
       current->waiting_for_child = false;
       return 0; /* waitid returns 0 on success, not the pid */
+    }
+
+    if (job_code) {
+      if (infop_ptr) {
+        struct k_siginfo_child si;
+        memset(&si, 0, sizeof(si));
+        si.si_signo = SIGCHLD;
+        si.si_code = job_code;
+        si.si_pid = job_pid;
+        si.si_uid = job_uid;
+        si.si_status = job_status;
+        if (waitid_copy_siginfo(infop_ptr, &si) != 0) {
+          current->waiting_for_child = false;
+          return (uint64_t)-14;
+        }
+      }
+      current->waiting_for_child = false;
+      return 0;
     }
 
     if (ptrace_stopped) {
@@ -567,10 +615,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
       return (uint64_t)-512; // ERESTARTSYS
 
     if (should_block) {
-      /* A pidfd can name a process this one is not the parent of, so the
-       * parent-only wake above cannot be relied on here: queue on the shared
-       * pidfd wake-up, and keep a bounded fallback timer so a missed wake can
-       * never park the caller forever - the loop re-evaluates every round. */
+      /* Keep a bounded fallback for pidfd waiters in case the process exits
+       * before the waiter can register on the notification queue. */
       wait_queue_entry_t pidfd_entry;
       pidfd_entry.thread = current;
       pidfd_entry.next = NULL;

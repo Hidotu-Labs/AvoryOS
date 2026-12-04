@@ -3,7 +3,7 @@
 #include "../acpi/acpi.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../cpu/gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/features.h"
 #include "../cpu/fpu.h"
 #include "../cpu/msr.h"
@@ -130,12 +130,18 @@ static bool exec_vector_entry(const char **vector, int index,
  * so a whole exec needs a handful of allocations instead of one per string.
  * Strings added later (shebang interpreter words, script paths) are tracked in
  * `owned` and freed with the rest by exec_args_free(). */
-#define EXEC_STR_MAX 4096
+/* Linux limits: one string may be up to MAX_ARG_STRLEN (32 pages), and the
+ * strings plus their pointer slots may use up to a quarter of the default
+ * 8 MiB stack rlimit.  Java launchers (Prism, Gradle) routinely pass a
+ * classpath of tens of KiB as a single argument. */
+#define EXEC_STR_MAX (32 * 4096)
+#define EXEC_ARG_MAX (2UL * 1024 * 1024)
 #define EXEC_OWNED_MAX 16
 
 struct exec_strings {
   char *arena;
   size_t used, cap;
+  size_t ptr_bytes; /* argv/envp pointer slots, counted toward EXEC_ARG_MAX */
   void *owned[EXEC_OWNED_MAX];
   int nowned;
 };
@@ -166,13 +172,16 @@ static int exec_copy_user_vector(struct exec_strings *s, const char **user_vec,
                                  int *out_count) {
   int count = 0;
   if (user_vec) {
-    while (count < 4096) {
+    for (;;) {
       const char *entry = NULL;
       if (!exec_vector_entry(user_vec, count, compat32, &entry))
         return -14;
       if (!entry)
         break;
       count++;
+      s->ptr_bytes += sizeof(void *);
+      if (s->ptr_bytes > EXEC_ARG_MAX)
+        return -7; /* E2BIG */
     }
   }
   char **k_vec = kmalloc(((size_t)count + 1) * sizeof(char *));
@@ -185,9 +194,23 @@ static int exec_copy_user_vector(struct exec_strings *s, const char **user_vec,
       kfree(k_vec);
       return -14;
     }
-    if (s->cap - s->used < EXEC_STR_MAX) {
-      size_t ncap = s->cap ? s->cap * 2 : 2 * EXEC_STR_MAX;
-      while (ncap - s->used < EXEC_STR_MAX)
+    /* strnlen_user() refuses a scan window that crosses the end of user
+     * space, so clamp it for strings that sit near the top. */
+    uint64_t room = 0x800000000000ULL - (uint64_t)(uintptr_t)entry;
+    long scan = room < EXEC_STR_MAX + 1 ? (long)room : EXEC_STR_MAX + 1;
+    long size = strnlen_user(entry, scan); /* includes the NUL */
+    if (size <= 0) {
+      kfree(k_vec);
+      return -14;
+    }
+    if (size > EXEC_STR_MAX ||
+        s->used + (size_t)size + s->ptr_bytes > EXEC_ARG_MAX) {
+      kfree(k_vec);
+      return -7; /* E2BIG */
+    }
+    if (s->cap - s->used < (size_t)size) {
+      size_t ncap = s->cap ? s->cap * 2 : 8192;
+      while (ncap - s->used < (size_t)size)
         ncap *= 2;
       char *na = krealloc(s->arena, ncap);
       if (!na) {
@@ -197,11 +220,16 @@ static int exec_copy_user_vector(struct exec_strings *s, const char **user_vec,
       s->arena = na;
       s->cap = ncap;
     }
-    long len = strncpy_from_user(s->arena + s->used, entry, EXEC_STR_MAX);
-    if (len < 0 || len >= EXEC_STR_MAX) {
+    /* The string can change between the scan and the copy; a longer one is
+     * cut at `size` bytes and gets no NUL, so terminate it here. */
+    long len = strncpy_from_user(s->arena + s->used, entry, size);
+    if (len < 0) {
       kfree(k_vec);
-      return len < 0 ? -14 : -7; /* E2BIG */
+      return -14;
     }
+    if (len >= size)
+      len = size - 1;
+    s->arena[s->used + (size_t)len] = '\0';
     k_vec[i] = (char *)(uintptr_t)s->used;
     s->used += (size_t)len + 1;
   }
@@ -225,6 +253,13 @@ static bool exec_save_absolute_path(char *out, size_t capacity,
     return false;
   const char *base = (cwd && cwd[0] == '/') ? cwd : "/";
   size_t prefix = path[0] == '/' ? 0 : strlen(base);
+  /* /proc/self/exe exposes the executable path. Drop leading current-directory
+   * components from relative invocations such as "./program". */
+  while (path[0] == '.' && path[1] == '/') {
+    path += 2;
+    while (*path == '/')
+      path++;
+  }
   size_t length = strlen(path);
   bool slash = prefix && base[prefix - 1] != '/';
   if (prefix >= capacity || (size_t)slash >= capacity - prefix ||
@@ -328,11 +363,11 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
     if (exec_err) {
       if (exec_node) vfs_close(exec_node);
       if (KLOG_RATELIMITED("PROC execve failed")) {
-        klog_puts("[PROC] execve failed path=\"");
-        klog_puts(path);
-        klog_puts("\" errno=");
-        klog_uint64((uint64_t)exec_err);
-        klog_puts("\n");
+        kprintf("%s", ("[PROC] execve failed path=\""));
+        kprintf("%s", (path));
+        kprintf("%s", ("\" errno="));
+        kprintf("%llu", (unsigned long long)((uint64_t)exec_err));
+        kprintf("%s", ("\n"));
       }
       if (path != stack_path) kfree(path);
       exec_args_free(&strs, k_argv, k_envp);
@@ -553,9 +588,9 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
   TSC_BEGIN(execve_elf_load);
   if (!elf_load(exec_file, new_pml4, &elf_info)) {
     TSC_END(execve_elf_load);
-    klog_puts("[PROC] execve failed path=\"");
-    klog_puts(path);
-    klog_puts("\" errno=8 (elf_load)\n");
+    kprintf("%s", ("[PROC] execve failed path=\""));
+    kprintf("%s", (path));
+    kprintf("%s", ("\" errno=8 (elf_load)\n"));
     current->cr3 = old_cr3;
     cpu_set_active_cr3(current->cr3);
     __asm__ volatile("mov %0, %%cr3" ::"r"(current->cr3) : "memory");
@@ -598,7 +633,7 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
    * not while exec_close_cloexec() empties the fd table they share. */
   sched_exec_kill_siblings(current);
   if (current->tid != current->tgid)
-    klogf("[PROC] execve from non-leader tid=%u tgid=%u: leader kept\n",
+    kprintf("[PROC] execve from non-leader tid=%u tgid=%u: leader kept\n",
           current->tid, current->tgid);
 
   /* Unshare the fd table if shared with a non-thread parent (CLONE_FILES)

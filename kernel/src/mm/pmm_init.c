@@ -75,9 +75,9 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
   size_t total_metadata_size = pmm_bitmap_size * 2 + refcount_table_size;
   total_metadata_size = (total_metadata_size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
-  klog_puts("[PMM] Required Metadata Size: ");
-  klog_uint64(total_metadata_size / 1024);
-  klog_puts(" KB\n");
+  kprintf("%s", ("[PMM] Required Metadata Size: "));
+  kprintf("%llu", (unsigned long long)(total_metadata_size / 1024));
+  kprintf("%s", (" KB\n"));
 
   for (uint64_t i = 0; i < memmap->entry_count; i++) {
     struct limine_memmap_entry *entry = memmap->entries[i];
@@ -94,8 +94,8 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
   }
 
   if (pmm_bitmap == NULL) {
-    klog_puts("[PMM] FATAL: Could not find a large enough usable memory region "
-              "for PMM metadata!\n");
+    kprintf("%s", ("[PMM] FATAL: Could not find a large enough usable memory region "
+              "for PMM metadata!\n"));
     while (1)
       hal_cpu_halt();
   }
@@ -109,12 +109,12 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     pmm_kernel_range_count++;
   }
 
-  klog_puts("[PMM] Identified Physical Memory: ");
-  klog_uint64(pmm_total_memory / 1024 / 1024);
-  klog_puts(" MB\n");
-  klog_puts("[PMM] Metadata overhead (Bitmaps + Refcounts): ");
-  klog_uint64(total_metadata_size / 1024);
-  klog_puts(" KB\n");
+  kprintf("%s", ("[PMM] Identified Physical Memory: "));
+  kprintf("%llu", (unsigned long long)(pmm_total_memory / 1024 / 1024));
+  kprintf("%s", (" MB\n"));
+  kprintf("%s", ("[PMM] Metadata overhead (Bitmaps + Refcounts): "));
+  kprintf("%llu", (unsigned long long)(total_metadata_size / 1024));
+  kprintf("%s", (" KB\n"));
 
   for (uint64_t i = 0; i < memmap->entry_count; i++) {
     struct limine_memmap_entry *entry = memmap->entries[i];
@@ -177,9 +177,9 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     }
   }
 
-  klog_puts("[PMM] Initialized. Usable memory: ");
-  klog_uint64(pmm_usable_memory / 1024 / 1024);
-  klog_puts(" MB\n");
+  kprintf("%s", ("[PMM] Initialized. Usable memory: "));
+  kprintf("%llu", (unsigned long long)(pmm_usable_memory / 1024 / 1024));
+  kprintf("%s", (" MB\n"));
 
   // Allocate and permanently pin the shared zero page
   void *zp = pmm_alloc_page();

@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "../fs/mount_namespace.h"
+#include "../fs/fuse.h"
 #include "../sched/capability.h"
 #define fs_root vfs_task_root()
 
@@ -763,7 +764,8 @@ static uint64_t do_mknodat(vfs_node_t *dir, uint64_t pathname_ptr,
 
     uint32_t type;
     switch ((uint32_t)mode & 0170000u) {
-        case 0000000u: type = FS_FILE;     break; // regular
+        case 0000000u:                            // regular (type omitted)
+        case 0100000u: type = FS_FILE;     break; // S_IFREG: systemd file mount points
         case 0010000u: type = FS_PIPE;     break; // S_IFIFO
         case 0020000u: type = FS_CHARDEV;  break; // S_IFCHR
         case 0060000u: type = FS_BLOCKDEV; break; // S_IFBLK
@@ -788,7 +790,10 @@ static uint64_t do_mknodat(vfs_node_t *dir, uint64_t pathname_ptr,
     struct thread *t = sched_get_current();
     uint16_t permissions = (uint16_t)(mode & 07777);
     if (t) permissions &= ~t->umask;
-    int rc = vfs_mknod(parent, name, permissions, type, NULL);
+    /* A regular file is plain creation; every writable backend has create,
+     * not all of them implement mknod. */
+    int rc = type == FS_FILE ? vfs_create(parent, name, permissions)
+                             : vfs_mknod(parent, name, permissions, type, NULL);
     if (rc == 0) {
         vfs_node_t *created = vfs_finddir(parent, name);
         if (created) {
@@ -801,7 +806,7 @@ static uint64_t do_mknodat(vfs_node_t *dir, uint64_t pathname_ptr,
         }
     }
     vfs_close(parent);
-    return rc == 0 ? 0 : (uint64_t)-1;
+    return rc == 0 ? 0 : rc < -1 ? (uint64_t)(int64_t)rc : (uint64_t)-1;
 }
 
 static uint64_t sys_mknod(uint64_t pathname_ptr, uint64_t mode, uint64_t dev,
@@ -945,7 +950,8 @@ static int fs_try_native_link(vfs_node_t *parent, const char *name,
     vfs_node_t *bs = vfs_backing_node(src);
     if (!bp || !bs || !bp->link)
         return 1;
-    if (bp->device != bs->device)
+    /* FUSE inodes carry per-inode payloads; dir_link checks the connection. */
+    if (bp->device != bs->device && !(fuse_is_inode(bp) && fuse_is_inode(bs)))
         return -18; /* EXDEV */
     if (vfs_mount_readonly(parent))
         return -30;
@@ -1630,6 +1636,8 @@ static int vfs_set_node_times(vfs_node_t *node, uint32_t atime, uint32_t mtime) 
     node->mtime = mtime;
     node = vfs_backing_node(node);
     node->atime = atime; node->mtime = mtime;
+    if (fuse_is_inode(node))
+        return fuse_set_times(node, atime, mtime);
 
     extern int ext2_statfs_impl(vfs_node_t *, struct statfs_buf *);
     extern int ext4_statfs_impl(vfs_node_t *, struct statfs_buf *);
@@ -1947,9 +1955,8 @@ void syscall_register_fs(void) {
     syscall_register(SYS_UTIME,      sys_utime);
     syscall_register(SYS_NAME_TO_HANDLE_AT, sys_name_to_handle_at);
     syscall_register(SYS_OPEN_BY_HANDLE_AT, sys_open_by_handle_at);
-    syscall_register(SYS_OPEN_TREE,   sys_nosys_mount_api);
     syscall_register(SYS_FSPICK,      sys_nosys_mount_api);
-    syscall_register_mount_api(); /* fsopen/fsconfig/fsmount/move_mount */
+    syscall_register_mount_api(); /* fsopen/fsconfig/fsmount/move_mount/open_tree */
     syscall_register(SYS_QUOTACTL,    sys_quotactl);
     syscall_register(SYS_QUOTACTL_FD, sys_quotactl_fd);
 }

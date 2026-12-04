@@ -138,12 +138,12 @@ struct p4b_prop_set {
 static int p4b_failures;
 
 static void p4b_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: bochs %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: bochs %s\n", what);
 }
 
 static void p4b_fail(const char *what, long v) {
   p4b_failures++;
-  klogf("[FAIL] LinuxKPI: bochs %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: bochs %s (%ld)\n", what, v);
 }
 
 /* ── scratch / ioctl plumbing ───────────────────────────────────────────── */
@@ -532,7 +532,7 @@ static int p4b_gem_loop(void *node, struct p4b_scratch *s, struct drm_file *df,
   if (ret < 0)
     return -1;
 
-  klogf("[INFO] LinuxKPI: bochs GEM loop pass1 pmm %lu/%lu vram %llu/%llu, "
+  kprintf("[INFO] LinuxKPI: bochs GEM loop pass1 pmm %lu/%lu vram %llu/%llu, "
         "pass2 pmm %lu/%lu vram %llu/%llu\n",
         pmm1_imm, pmm1_after, vram1_imm, vram1_after,
         pmm2_imm, pmm2_after, vram2_imm, vram2_after);
@@ -567,17 +567,17 @@ void linuxkpi_test_phase4_bochs(void) {
   int ret, loop_ret = -1;
 
   p4b_failures = 0;
-  klog_puts("[LINUXKPI] Phase 4 bochs TTM canary test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 4 bochs TTM canary test\n"));
 
   node = p4b_find_bochs(&minor);
   if (!node) {
-    klog_puts("[SKIP] LinuxKPI: bochs TTM canary (card not present)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: bochs TTM canary (card not present)\n"));
     return;
   }
-  klogf("[INFO] LinuxKPI: bochs canary is /dev/dri/card%d\n", minor);
+  kprintf("[INFO] LinuxKPI: bochs canary is /dev/dri/card%d\n", minor);
 
   if (p4b_scratch_alloc(&s)) {
-    klog_puts("[FAIL] LinuxKPI: bochs scratch allocation failed\n");
+    kprintf("%s", ("[FAIL] LinuxKPI: bochs scratch allocation failed\n"));
     asc_vfs_kernel_close(node);
     return;
   }
@@ -621,7 +621,7 @@ void linuxkpi_test_phase4_bochs(void) {
                    : NULL;
 
     if (!pdev || !mmio || !fb || !vram_man) {
-      klog_puts("[FAIL] LinuxKPI: bochs BAR/VRAM manager unavailable\n");
+      kprintf("%s", ("[FAIL] LinuxKPI: bochs BAR/VRAM manager unavailable\n"));
       goto out;
     }
   }
@@ -685,7 +685,7 @@ void linuxkpi_test_phase4_bochs(void) {
     goto out;
   }
 
-  klogf("[  OK  ] LinuxKPI: bochs objects crtc=%u conn=%u plane=%u modes=%u "
+  kprintf("[  OK  ] LinuxKPI: bochs objects crtc=%u conn=%u plane=%u modes=%u "
         "(%ux%u)\n",
         crtc_id, connector_id, primary_plane, mode_count, mode.hdisplay,
         mode.vdisplay);
@@ -822,7 +822,7 @@ void linuxkpi_test_phase4_bochs(void) {
     uint16_t yres = p4b_dispi_read(mmio, P4B_VBE_INDEX_YRES);
     uint16_t enable = p4b_dispi_read(mmio, P4B_VBE_INDEX_ENABLE);
 
-    klogf("[INFO] LinuxKPI: bochs VBE xres=%u yres=%u enable=0x%x\n", xres,
+    kprintf("[INFO] LinuxKPI: bochs VBE xres=%u yres=%u enable=0x%x\n", xres,
           yres, enable);
     if (xres == mode.hdisplay && yres == mode.vdisplay &&
         (enable & P4B_VBE_ENABLED))
@@ -841,7 +841,7 @@ void linuxkpi_test_phase4_bochs(void) {
   } else {
     int mismatches = 0;
 
-    klogf("[INFO] LinuxKPI: bochs VRAM offset=0x%llx mem_type=%u\n",
+    kprintf("[INFO] LinuxKPI: bochs VRAM offset=0x%llx mem_type=%u\n",
           (unsigned long long)vram_offset,
           gbo->bo.resource ? gbo->bo.resource->mem_type : 0xFFFFu);
 
@@ -929,7 +929,7 @@ out:
   asc_vfs_kernel_close(node);
 
   if (p4b_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: bochs suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: bochs suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: bochs suite had %d failure(s)\n", p4b_failures);
+    kprintf("[FAIL] LinuxKPI: bochs suite had %d failure(s)\n", p4b_failures);
 }

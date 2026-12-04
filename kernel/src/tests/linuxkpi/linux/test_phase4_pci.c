@@ -31,12 +31,12 @@
 static int p4p_failures;
 
 static void p4p_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: pci %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: pci %s\n", what);
 }
 
 static void p4p_fail(const char *what, long v) {
   p4p_failures++;
-  klogf("[FAIL] LinuxKPI: pci %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: pci %s (%ld)\n", what, v);
 }
 
 /* ── test driver lifecycle ──────────────────────────────────────────────── */
@@ -142,11 +142,11 @@ void linuxkpi_test_phase4_pci(void) {
   p4p_failures = 0;
   p4p_probe_calls = 0;
   p4p_remove_calls = 0;
-  klog_puts("[LINUXKPI] Phase 4 PCI self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 4 PCI self-test\n"));
 
   edu = pci_get_device(P4P_EDU_VENDOR, P4P_EDU_DEVICE, NULL);
   if (!edu) {
-    klog_puts("[SKIP] LinuxKPI: pci EDU test (device not present)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: pci EDU test (device not present)\n"));
     return;
   }
 
@@ -159,7 +159,7 @@ void linuxkpi_test_phase4_pci(void) {
   else
     p4p_fail("EDU vendor/device", ((long)vendor << 16) | device);
 
-  klogf("[INFO] LinuxKPI: pci EDU class=0x%06x revision=0x%02x\n",
+  kprintf("[INFO] LinuxKPI: pci EDU class=0x%06x revision=0x%02x\n",
         edu->class, edu->revision);
 
   /* BAR0: 1 MB MMIO, decoded into struct resource. */
@@ -169,7 +169,7 @@ void linuxkpi_test_phase4_pci(void) {
       pci_resource_start(edu, 0) != 0)
     p4p_ok("BAR0 is 1 MB MMIO");
   else
-    klogf("[FAIL] LinuxKPI: pci BAR0 flags=0x%lx start=0x%llx len=%llu\n",
+    kprintf("[FAIL] LinuxKPI: pci BAR0 flags=0x%lx start=0x%llx len=%llu\n",
           pci_resource_flags(edu, 0),
           (unsigned long long)pci_resource_start(edu, 0),
           (unsigned long long)pci_resource_len(edu, 0));
@@ -205,7 +205,7 @@ void linuxkpi_test_phase4_pci(void) {
     p4p_fail("pci_iomap(BAR0)", 0);
   } else {
     id = readl(mmio + P4P_EDU_ID_REG);
-    klogf("[INFO] LinuxKPI: pci EDU BAR0 id register=0x%08x\n", id);
+    kprintf("[INFO] LinuxKPI: pci EDU BAR0 id register=0x%08x\n", id);
     if (id == 0x010000ed)
       p4p_ok("BAR0 mapping reads the EDU identification register");
     else
@@ -219,7 +219,7 @@ void linuxkpi_test_phase4_pci(void) {
   p4p_test_driver_lifecycle(edu);
 
   if (p4p_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: pci suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: pci suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: pci suite had %d failure(s)\n", p4p_failures);
+    kprintf("[FAIL] LinuxKPI: pci suite had %d failure(s)\n", p4p_failures);
 }

@@ -43,11 +43,18 @@ enum psi_resource {
 };
 
 struct cgroupfs_group *cgroupfs_group_create(struct cgroupfs_group *parent);
+/* Record the directory name (call before the group is visible). */
+void cgroupfs_group_set_name(struct cgroupfs_group *group, const char *name);
+/* Write tgid's cgroup path ("/system.slice/foo.service") NUL-terminated;
+ * returns its length. Processes in a hierarchy root report "/". */
+uint32_t cgroupfs_format_path(uint32_t tgid, char *buf, uint32_t cap);
 /* Fails (returns false) while the group still has live member processes. */
 bool cgroupfs_group_remove(struct cgroupfs_group *group);
 void cgroupfs_bind_file(vfs_node_t *file, struct cgroupfs_group *group,
                         enum cgroupfs_file kind);
 
+/* Notify watchers after the process leader's terminal state is published. */
+void cgroupfs_process_exit(struct thread *task);
 /* A new process starts in its parent's cgroup (Linux fork semantics). */
 void cgroupfs_fork(struct thread *parent, struct thread *child);
 /* clone3(CLONE_INTO_CGROUP): place the child in the cgroup dirfd names. */

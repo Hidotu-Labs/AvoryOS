@@ -350,7 +350,7 @@ void ascentdrm_file_send_event(struct drm_file *file, struct drm_event_vblank *e
     spinlock_release(&file->lock);
     static uint32_t dropped;
     if (__atomic_add_fetch(&dropped, 1, __ATOMIC_RELAXED) <= 8)
-      klogf("[DRM] event dropped: no memory and %u reserve slots in use "
+      kprintf("[DRM] event dropped: no memory and %u reserve slots in use "
             "(client not reading its DRM fd?)\n", DRM_EVENT_RESERVE);
     return;
   }

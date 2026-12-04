@@ -41,7 +41,7 @@ static const char *nvme_test_marker(int rc) {
 void nvme_selftest(void) {
   unsigned count = nvme_controller_count();
   if (count == 0) {
-    klog_puts("NVME-SELFTEST: SKIP (no controllers)\n");
+    kprintf("%s", ("NVME-SELFTEST: SKIP (no controllers)\n"));
     return;
   }
 
@@ -61,12 +61,12 @@ void nvme_selftest(void) {
   int multi = nvme_test_multi_ns();
   int recovery = nvme_test_recovery();
 
-  klogf("NVME-PRPCHAIN: %s\n", nvme_test_marker(prp));
-  klogf("NVME-SHN: %s\n", nvme_test_marker(shn));
-  klogf("NVME-AUDIT: %s\n", nvme_test_marker(audit));
-  klogf("NVME-4KN: %s\n", nvme_test_marker(four));
-  klogf("NVME-MULTINS: %s\n", nvme_test_marker(multi));
-  klogf("NVME-RECOVERY: %s\n", nvme_test_marker(recovery));
+  kprintf("NVME-PRPCHAIN: %s\n", nvme_test_marker(prp));
+  kprintf("NVME-SHN: %s\n", nvme_test_marker(shn));
+  kprintf("NVME-AUDIT: %s\n", nvme_test_marker(audit));
+  kprintf("NVME-4KN: %s\n", nvme_test_marker(four));
+  kprintf("NVME-MULTINS: %s\n", nvme_test_marker(multi));
+  kprintf("NVME-RECOVERY: %s\n", nvme_test_marker(recovery));
 
   unsigned failures = 0;
   failures += rc != 0 ? 1u : 0u;
@@ -77,14 +77,14 @@ void nvme_selftest(void) {
   failures += multi > 0 ? (unsigned)multi : 0u;
   failures += recovery > 0 ? (unsigned)recovery : 0u;
 
-  klogf("NVME-SELFTEST: %s (%u controller(s), %u namespace(s), %u cycle(s), "
+  kprintf("NVME-SELFTEST: %s (%u controller(s), %u namespace(s), %u cycle(s), "
         "%u identify op(s), %u failure(s))\n",
         failures == 0 ? "PASS" : "FAIL", count, namespaces,
         (unsigned)NVME_SELFTEST_CYCLES, (unsigned)NVME_SELFTEST_IDENTIFY_OPS,
         failures);
 
 #ifdef NVME_SELFTEST_FAULT_TIMEOUT
-  klogf("NVME-FAILSTOP: %s\n", failures == 0 ? "PASS" : "FAIL");
+  kprintf("NVME-FAILSTOP: %s\n", failures == 0 ? "PASS" : "FAIL");
 #endif
 }
 

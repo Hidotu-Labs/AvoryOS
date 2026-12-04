@@ -45,7 +45,7 @@ int amdgpu_ib_schedule(struct amdgpu_ring *ring, unsigned int num_ibs,
   static unsigned int logged_types;
   unsigned int bit = 1U << ring->funcs->type;
   if (!(__atomic_fetch_or(&logged_types, bit, __ATOMIC_RELAXED) & bit))
-    klogf("[INFO] LinuxKPI: Raphael GPU cache sync enabled ring=%s type=%u\n",
+    kprintf("[INFO] LinuxKPI: Raphael GPU cache sync enabled ring=%s type=%u\n",
           ring->name, ring->funcs->type);
   ret = linuxkpi_original_amdgpu_ib_schedule(ring, num_ibs, ibs, job, f);
   ibs[0].flags = flags;

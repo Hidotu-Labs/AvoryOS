@@ -13,7 +13,7 @@ signed long linuxkpi_nouveau_bind_wait_timeout(struct dma_fence *fence,
   signed long result = dma_fence_wait_timeout(fence, interruptible, timeout);
   if (result == -ERESTARTSYS && interruptible && timeout == MAX_SCHEDULE_TIMEOUT) {
     if (__atomic_add_fetch(&interrupted_waits, 1, __ATOMIC_RELAXED) <= 4)
-      klogf("[INFO] LinuxKPI: Nouveau synchronous VM_BIND interrupted; "
+      kprintf("[INFO] LinuxKPI: Nouveau synchronous VM_BIND interrupted; "
             "waiting for completion tgid=%lu\n", linuxkpi_current_tgid());
     /* Do not turn a submitted synchronous mapping into premature success.
      * Recheck periodically instead of hiding all progress behind an infinite
@@ -26,7 +26,7 @@ signed long linuxkpi_nouveau_bind_wait_timeout(struct dma_fence *fence,
       result = dma_fence_wait_timeout(fence, false, msecs_to_jiffies(1000));
       unsigned long long now = linuxkpi_monotonic_ms();
       if (result == 0 && now >= report_at) {
-        klogf("[WARN] LinuxKPI: Nouveau VM_BIND still pending tgid=%lu "
+        kprintf("[WARN] LinuxKPI: Nouveau VM_BIND still pending tgid=%lu "
               "context=%llu seqno=%llu flags=%lx wait_ms=%llu\n",
               linuxkpi_current_tgid(), (unsigned long long)fence->context,
               (unsigned long long)fence->seqno, READ_ONCE(fence->flags),
@@ -39,7 +39,7 @@ signed long linuxkpi_nouveau_bind_wait_timeout(struct dma_fence *fence,
     } while (result == 0);
     if (result > 0) {
       if (reported)
-        klogf("[INFO] LinuxKPI: Nouveau VM_BIND completed tgid=%lu "
+        kprintf("[INFO] LinuxKPI: Nouveau VM_BIND completed tgid=%lu "
               "context=%llu seqno=%llu wait_ms=%llu\n",
               linuxkpi_current_tgid(), (unsigned long long)fence->context,
               (unsigned long long)fence->seqno,

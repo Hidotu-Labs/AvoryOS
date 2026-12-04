@@ -3,7 +3,7 @@
 #include "console/klog.h"
 #include "drivers/manager/device.h"
 #include "drivers/pci/pcie.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include "lock/spinlock.h"
 #include "lib/string.h"
 #include "mm/pmm.h"
@@ -128,14 +128,13 @@ static void print_uint32(uint32_t num) {
   }
 }
 
-static uint64_t pci_probe_bar_size(uint8_t bus, uint8_t slot, uint8_t func,
-                                   uint8_t index, uint32_t raw) {
+static uint64_t pci_probe_bar_size_unlocked(uint8_t bus, uint8_t slot,
+                                            uint8_t func, uint8_t index,
+                                            uint32_t raw) {
   uint16_t reg = (uint16_t)(0x10 + index * 4);
   bool io = (raw & 1U) != 0;
   bool wide = !io && (((raw >> 1) & 3U) == 2U) && index < 5;
-  uint16_t command = pci_config_read16(bus, slot, func, 0x04);
   uint32_t high = wide ? pci_config_read32(bus, slot, func, reg + 4) : 0;
-  pci_config_write16(bus, slot, func, 0x04, command & ~3U);
   pci_config_write32(bus, slot, func, reg, 0xffffffffU);
   if (wide)
     pci_config_write32(bus, slot, func, reg + 4, 0xffffffffU);
@@ -145,7 +144,6 @@ static uint64_t pci_probe_bar_size(uint8_t bus, uint8_t slot, uint8_t func,
   pci_config_write32(bus, slot, func, reg, raw);
   if (wide)
     pci_config_write32(bus, slot, func, reg + 4, high);
-  pci_config_write16(bus, slot, func, 0x04, command);
   if (io) {
     uint32_t mask = mask_low & ~3U;
     return mask ? (uint64_t)(~mask + 1U) : 0;
@@ -157,7 +155,19 @@ static uint64_t pci_probe_bar_size(uint8_t bus, uint8_t slot, uint8_t func,
               : 0;
 }
 
+static uint64_t pci_probe_bar_size(uint8_t bus, uint8_t slot, uint8_t func,
+                                   uint8_t index, uint32_t raw) {
+  uint16_t command = pci_config_read16(bus, slot, func, 0x04);
+  pci_config_write16(bus, slot, func, 0x04, command & ~3U);
+  uint64_t size = pci_probe_bar_size_unlocked(bus, slot, func, index, raw);
+  pci_config_write16(bus, slot, func, 0x04, command);
+  return size;
+}
+
 // Device scanning
+
+static bool scanned_bus[256];
+static void pci_scan_bus(uint8_t bus);
 
 static void pci_check_function(uint8_t bus, uint8_t slot, uint8_t func) {
   uint32_t reg0 = pci_config_read32(bus, slot, func, 0x00);
@@ -209,27 +219,37 @@ static void pci_check_function(uint8_t bus, uint8_t slot, uint8_t func) {
   }
 
   if ((dev->header_type & 0x7F) == 0x00) {
-    for (int i = 0; i < 6; i++)
-      dev->bar[i] = pci_config_read32(bus, slot, func, 0x10 + i * 4);
+    bool any_bar = false;
     for (int i = 0; i < 6; i++) {
-      uint32_t bar = dev->bar[i];
-      if (!bar || bar == 0xffffffffU)
-        continue;
-      bool io = (bar & 1U) != 0;
-      bool wide = !io && (((bar >> 1) & 3U) == 2U) && i < 5;
-      uint64_t start = io ? (bar & ~3U) : (bar & ~0xfU);
-      if (wide)
-        start |= (uint64_t)dev->bar[i + 1] << 32;
-      uint64_t size = pci_probe_bar_size(bus, slot, func, (uint8_t)i, bar);
-      char name[8];
-      snprintf(name, sizeof(name), "bar%d", i);
-      device_add_resource(pci_node, io ? RES_IO : RES_MEM, name, start,
-                          size ? start + size - 1 : start);
-      dev->bar_size[i] = size;
-      if (wide) {
-        dev->bar_size[i + 1] = 0; /* high dword of a 64-bit BAR */
-        i++;
+      dev->bar[i] = pci_config_read32(bus, slot, func, 0x10 + i * 4);
+      if (dev->bar[i] && dev->bar[i] != 0xffffffffU)
+        any_bar = true;
+    }
+    if (any_bar) {
+      uint16_t command = pci_config_read16(bus, slot, func, 0x04);
+      pci_config_write16(bus, slot, func, 0x04, command & ~3U);
+      for (int i = 0; i < 6; i++) {
+        uint32_t bar = dev->bar[i];
+        if (!bar || bar == 0xffffffffU)
+          continue;
+        bool io = (bar & 1U) != 0;
+        bool wide = !io && (((bar >> 1) & 3U) == 2U) && i < 5;
+        uint64_t start = io ? (bar & ~3U) : (bar & ~0xfU);
+        if (wide)
+          start |= (uint64_t)dev->bar[i + 1] << 32;
+        uint64_t size =
+            pci_probe_bar_size_unlocked(bus, slot, func, (uint8_t)i, bar);
+        char name[8];
+        snprintf(name, sizeof(name), "bar%d", i);
+        device_add_resource(pci_node, io ? RES_IO : RES_MEM, name, start,
+                            size ? start + size - 1 : start);
+        dev->bar_size[i] = size;
+        if (wide) {
+          dev->bar_size[i + 1] = 0; /* high dword of a 64-bit BAR */
+          i++;
+        }
       }
+      pci_config_write16(bus, slot, func, 0x04, command);
     }
   }
   device_add_resource(pci_node, RES_IRQ, "irq", dev->irq_line, dev->irq_line);
@@ -237,6 +257,16 @@ static void pci_check_function(uint8_t bus, uint8_t slot, uint8_t func) {
   dm_probe_device(pci_node);
 
   device_count++;
+
+  if (dev->class_code == 0x06 && dev->subclass == 0x04) {
+    uint32_t buses = pci_config_read32(bus, slot, func, 0x18);
+    uint8_t secondary = (buses >> 8) & 0xFF;
+    uint8_t subordinate = (buses >> 16) & 0xFF;
+    if (secondary > 0 && subordinate >= secondary) {
+      for (uint16_t b = secondary; b <= subordinate; b++)
+        pci_scan_bus((uint8_t)b);
+    }
+  }
 }
 
 static void pci_check_device(uint8_t bus, uint8_t slot) {
@@ -257,6 +287,15 @@ static void pci_check_device(uint8_t bus, uint8_t slot) {
   }
 }
 
+static void pci_scan_bus(uint8_t bus) {
+  if (scanned_bus[bus])
+    return;
+  scanned_bus[bus] = true;
+  for (uint8_t slot = 0; slot < 32; slot++) {
+    pci_check_device(bus, slot);
+  }
+}
+
 // Public API
 
 void pci_init(void) {
@@ -270,12 +309,16 @@ void pci_init(void) {
 
   pcie_init();
   device_count = 0;
+  memset(scanned_bus, 0, sizeof(scanned_bus));
   console_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
                               " Scanning PCI bus...\n");
 
-  for (uint16_t bus = 0; bus < 256; bus++) {
-    for (uint8_t slot = 0; slot < 32; slot++) {
-      pci_check_device((uint8_t)bus, slot);
+  pci_scan_bus(0);
+  uint32_t root_reg3 = pci_config_read32(0, 0, 0, 0x0C);
+  if (((root_reg3 >> 16) & 0x80) != 0) {
+    for (uint8_t func = 1; func < 8; func++) {
+      if ((pci_config_read32(0, 0, func, 0x00) & 0xFFFF) != 0xFFFF)
+        pci_scan_bus(func);
     }
   }
 
@@ -377,7 +420,7 @@ bool pci_restore_bars(struct pci_device *dev) {
     }
     if (pci_config_read16(dev->bus, dev->slot, dev->func,
                           (uint16_t)pm_cap + 4) & 0x0003U) {
-      klogf("[PCI] could not return %04x:%02x:%02x.%x to D0\n",
+      kprintf("[PCI] could not return %04x:%02x:%02x.%x to D0\n",
             dev->vendor_id, dev->bus, dev->slot, dev->func);
       return false;
     }
@@ -398,7 +441,7 @@ bool pci_restore_bars(struct pci_device *dev) {
     bool is_64 = !is_io && (((saved >> 1) & 3U) == 2U) && i < 5;
 
     if (current != saved) {
-      klogf("[PCI] restoring %04x:%02x:%02x.%x BAR%u %08x -> %08x\n",
+      kprintf("[PCI] restoring %04x:%02x:%02x.%x BAR%u %08x -> %08x\n",
             dev->vendor_id, dev->bus, dev->slot, dev->func, i, current, saved);
       pci_config_write32(dev->bus, dev->slot, dev->func, offset, saved);
     }
@@ -428,7 +471,7 @@ bool pci_restore_bars(struct pci_device *dev) {
   }
 
   if (!ok)
-    klogf("[PCI] BAR restore failed for %04x:%02x:%02x.%x\n",
+    kprintf("[PCI] BAR restore failed for %04x:%02x:%02x.%x\n",
           dev->vendor_id, dev->bus, dev->slot, dev->func);
   return ok;
 }
@@ -485,7 +528,7 @@ static void pci_restore_reg32_if_changed(uint8_t bus, uint8_t slot, uint8_t func
                                          uint16_t offset, uint32_t saved) {
   uint32_t current = pci_config_read32(bus, slot, func, offset);
   if (current != saved) {
-    klogf("[PCI] restoring %02x:%02x.%x reg 0x%02x %08x -> %08x\n",
+    kprintf("[PCI] restoring %02x:%02x.%x reg 0x%02x %08x -> %08x\n",
           bus, slot, func, offset, current, saved);
     pci_config_write32(bus, slot, func, offset, saved);
   }
@@ -565,7 +608,7 @@ void pci_restore_platform_s3_state(void) {
                                  pci_platform_s3_state.amd_lpc_alt_wide_io_en);
     uint16_t cmd = pci_config_read16(0, 0x14, 3, 0x04);
     if (cmd != pci_platform_s3_state.amd_lpc_cmd) {
-      klogf("[PCI] restoring 00:14.3 reg 0x04 %04x -> %04x\n",
+      kprintf("[PCI] restoring 00:14.3 reg 0x04 %04x -> %04x\n",
             cmd, pci_platform_s3_state.amd_lpc_cmd);
       pci_config_write16(0, 0x14, 3, 0x04, pci_platform_s3_state.amd_lpc_cmd);
     }
@@ -602,7 +645,7 @@ void *pci_map_mmio(uint64_t phys, uint64_t length) {
     /* 4 KB fallback / boundary mapping */
     if (!vmm_virt_to_phys(pml4, virt) &&
         !vmm_map_page(pml4, virt, page, flags)) {
-      klogf("[PCI] Failed to map MMIO page phys=0x%llx virt=0x%llx\n",
+      kprintf("[PCI] Failed to map MMIO page phys=0x%llx virt=0x%llx\n",
             (unsigned long long)page, (unsigned long long)virt);
       return NULL;
     }
@@ -640,7 +683,7 @@ void *pci_map_bar(struct pci_device *dev, int bar_idx, uint64_t *out_size) {
 
   /* Cap absurd BAR sizes to prevent unbounded loops */
   if (size > (1024ULL * 1024 * 1024)) {
-    klogf("[PCI] Refusing unreasonable BAR%d size: 0x%llx\n",
+    kprintf("[PCI] Refusing unreasonable BAR%d size: 0x%llx\n",
           bar_idx, (unsigned long long)size);
     return NULL;
   }

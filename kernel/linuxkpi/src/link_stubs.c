@@ -107,7 +107,7 @@ __attribute__((weak)) int _printk(const char *fmt, ...) {
     fmt += 2;
 
   va_start(args, fmt);
-  vklogf(fmt, args);
+  vkprintf(fmt, args);
   va_end(args);
   return 0;
 }
@@ -117,7 +117,7 @@ __attribute__((weak)) int vprintk(const char *fmt, va_list args) {
   if (fmt && fmt[0] == '\001' && fmt[1] != '\0')
     fmt += 2;
 
-  vklogf(fmt, args);
+  vkprintf(fmt, args);
   return 0;
 }
 

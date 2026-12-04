@@ -31,16 +31,16 @@ static int g_zero_alias_fail = 0;
 #define ZERO_ALIAS_ASSERT(expr)                                                \
   do {                                                                         \
     if (!(expr)) {                                                             \
-      klog_puts(KLOG_CLR_RED "[ZERO ALIAS TEST] FAIL: " #expr KLOG_CLR_RESET  \
-                             "\n");                                            \
+      kprintf("%s", (KLOG_CLR_RED "[ZERO ALIAS TEST] FAIL: " #expr KLOG_CLR_RESET  \
+                             "\n"));                                            \
       g_zero_alias_fail = 1;                                                   \
       goto cleanup;                                                            \
     }                                                                          \
   } while (0)
 
 void test_zero_alias(void) {
-  klog_puts(KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET
-                           " Running Zero-Fill Neighbor Alias Test...\n");
+  kprintf("%s", (KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET
+                           " Running Zero-Fill Neighbor Alias Test...\n"));
   g_zero_alias_fail = 0;
 
   uint64_t *pml4 = vmm_create_pml4();
@@ -140,8 +140,8 @@ void test_zero_alias(void) {
                            (uint64_t)w));
     }
   }
-  klog_puts("  [VMM] 32 data pages stable across 32 neighboring zero fills; "
-            "present pages refused replacement\n");
+  kprintf("%s", ("  [VMM] 32 data pages stable across 32 neighboring zero fills; "
+            "present pages refused replacement\n"));
 
 cleanup:
   // Data frames drop their single reference here; shared zero-page holes
@@ -150,11 +150,11 @@ cleanup:
   vma_list_destroy(&vmas);
 
   if (g_zero_alias_fail) {
-    klog_puts(KLOG_CLR_RED "[FAIL]" KLOG_CLR_RESET
-                             " Zero-Fill Neighbor Alias test FAILED!\n\n");
+    kprintf("%s", (KLOG_CLR_RED "[FAIL]" KLOG_CLR_RESET
+                             " Zero-Fill Neighbor Alias test FAILED!\n\n"));
     return;
   }
 
-  klog_puts(KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET
-                             " Zero-Fill Neighbor Alias test PASSED!\n\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET
+                             " Zero-Fill Neighbor Alias test PASSED!\n\n"));
 }

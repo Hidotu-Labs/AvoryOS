@@ -39,6 +39,10 @@ uint64_t lapic_timer_get_ns(void);
 // Returns the TSC value recorded at boot calibration.
 uint64_t lapic_timer_get_boot_tsc(void);
 
+// Monotonic time at boot_tsc (0 at boot, rebased after S3). The vDSO computes
+// boot_mono_ns + (tsc - boot_tsc) / hz, exactly like lapic_timer_get_ns().
+uint64_t lapic_timer_get_boot_mono_ns(void);
+
 
 // Program the current CPU's one-shot timer with an absolute deadline.
 void lapic_timer_arm_at(uint64_t deadline_ms);

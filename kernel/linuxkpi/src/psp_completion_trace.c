@@ -29,7 +29,7 @@ void linuxkpi_psp_invalidate_hdp(struct amdgpu_device *adev,
    * a missing record alone therefore does not prove missing completion.
    * A matching fence is not a successful status or a hardware-stability claim.
    */
-  klogf("[INFO] LinuxKPI: PSP fence observed cmd=%x expected=%u observed=%u "
+  kprintf("[INFO] LinuxKPI: PSP fence observed cmd=%x expected=%u observed=%u "
         "status=%x fw_gpu=%llx\n", psp->cmd_buf_mem->cmd_id, expected,
         observed, psp->cmd_buf_mem->resp.status,
         ((unsigned long long)psp->cmd_buf_mem->resp.fw_addr_hi << 32) |

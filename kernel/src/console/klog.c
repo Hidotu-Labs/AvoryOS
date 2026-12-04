@@ -1,4 +1,5 @@
 #include "klog.h"
+#include "../lib/kprintf.h"
 #include "../drivers/serial.h"
 #include "../fb/framebuffer.h"
 #include "../font/font.h"
@@ -288,15 +289,15 @@ static void klog_write_dispatch(const char *s, size_t len) {
   }
 }
 
-/* Per-CPU line buffers.  Most call sites build one line from several
- * klog_puts/klog_uint64/klog_hex64 calls; sending each fragment straight to
- * the ring + serial costs a lock round trip apiece and lets other CPUs' output
- * splice into the middle of the line.  Fragments are collected here (IRQs off,
+/* Per-CPU line buffers. Most call sites build one line from several kprintf
+ * calls; sending each fragment straight to the ring + serial costs a lock
+ * round trip apiece and lets other CPUs' output splice into the middle of the
+ * line. Fragments are collected here (IRQs off,
  * so nothing on this CPU interleaves) and dispatched as one record on '\n'
  * or when the buffer fills.  Re-entry on the same CPU (a fault or NMI while
  * the buffer is busy) bypasses the buffer and writes directly.
  *
- * vklogf formats into the same per-CPU storage, which keeps its 1.5 KiB
+ * vkprintf formats into the same per-CPU storage, which keeps its 1.5 KiB
  * scratch buffer off the 16 KiB guard-less kernel stack. */
 #define KLOG_LINE_SIZE 512
 #define KLOG_FMT_SIZE 1536
@@ -404,79 +405,7 @@ void klog_flush(bool all_cpus) {
   }
 }
 
-void klog_putchar(char c) { klog_emit(&c, 1); }
-
-void klog_puts(const char *s) {
-  if (!s)
-    return;
-
-  size_t len = 0;
-  while (s[len])
-    len++;
-
-  klog_emit(s, len);
-}
-
-void klog_uint64(uint64_t num) {
-  char buf[24];
-  if (num == 0) {
-    buf[0] = '0';
-    buf[1] = '\0';
-    klog_emit(buf, 1);
-    return;
-  }
-
-  char tmp[24];
-  int i = 0;
-  while (num > 0) {
-    tmp[i++] = '0' + (num % 10);
-    num /= 10;
-  }
-  int len = 0;
-  while (i > 0) {
-    buf[len++] = tmp[--i];
-  }
-  buf[len] = '\0';
-
-  klog_emit(buf, (size_t)len);
-}
-
-void klog_int64(int64_t num) {
-  if (num < 0) {
-    klog_putchar('-');
-    klog_uint64((uint64_t)(-num));
-  } else {
-    klog_uint64((uint64_t)num);
-  }
-}
-
-void klog_hex64(uint64_t num) {
-  char buf[20];
-  const char *hex = "0123456789ABCDEF";
-  buf[0] = '0';
-  buf[1] = 'x';
-  for (int i = 0; i < 16; i++) {
-    buf[2 + i] = hex[(num >> (60 - i * 4)) & 0xF];
-  }
-  buf[18] = '\0';
-
-  klog_emit(buf, 18);
-}
-
-void klog_hex32(uint32_t num) {
-  char buf[12];
-  const char *hex = "0123456789ABCDEF";
-  buf[0] = '0';
-  buf[1] = 'x';
-  for (int i = 0; i < 8; i++) {
-    buf[2 + i] = hex[(num >> (28 - i * 4)) & 0xF];
-  }
-  buf[10] = '\0';
-
-  klog_emit(buf, 10);
-}
-
-void vklogf(const char *fmt, va_list ap) {
+void kprintf_vemit(const char *fmt, va_list ap) {
   if (!fmt)
     return;
 
@@ -499,21 +428,14 @@ void vklogf(const char *fmt, va_list ap) {
     if ((size_t)len >= sizeof(b->fmt))
       len = (int)sizeof(b->fmt) - 1;
     /* Release the claim first so klog_emit can append to the line buffer
-     * (keeping any pending klog_puts prefix in front of this text).  IRQs stay
-     * off, so b->fmt cannot be reused by this CPU before it is consumed. */
+    * (keeping any pending output prefix in front of this text). IRQs stay off,
+    * so b->fmt cannot be reused by this CPU before it is consumed. */
     b->busy = 0;
     klog_emit(b->fmt, (size_t)len);
     hal_irq_restore(flags);
     return;
   }
   klog_cpu_unclaim(b, flags);
-}
-
-void klogf(const char *fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  vklogf(fmt, ap);
-  va_end(ap);
 }
 
 extern uint64_t lapic_timer_get_ms(void);
@@ -532,7 +454,7 @@ bool klog_ratelimit_check(struct klog_ratelimit *rl, const char *tag,
       uint32_t missed = __atomic_exchange_n(&rl->missed, 0, __ATOMIC_RELAXED);
       __atomic_store_n(&rl->printed, 0, __ATOMIC_RELAXED);
       if (missed)
-        klogf("[klog] %s: %u messages suppressed\n", tag ? tag : "?", missed);
+        kprintf("[klog] %s: %u messages suppressed\n", tag ? tag : "?", missed);
     }
   }
 

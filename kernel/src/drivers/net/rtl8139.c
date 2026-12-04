@@ -4,7 +4,7 @@
 #include "drivers/pci/pci.h"
 #include "drivers/manager/device.h"
 #include "fs/sysfs_pci.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include "lib/string.h"
 #include "mm/pmm.h"
 #include "net/core.h"
@@ -69,7 +69,7 @@ static int rtl8139_dm_suspend(struct device *dev) {
     return -1;
   int result = rtl8139_pm_suspend();
   if (!result)
-    klog_puts("[RTL8139] Suspended for S3\n");
+    kprintf("%s", ("[RTL8139] Suspended for S3\n"));
   return result;
 }
 
@@ -78,7 +78,7 @@ static int rtl8139_dm_resume(struct device *dev) {
     return -1;
   int result = rtl8139_pm_resume();
   if (!result)
-    klog_puts("[RTL8139] Resumed after S3\n");
+    kprintf("%s", ("[RTL8139] Resumed after S3\n"));
   return result;
 }
 
@@ -151,12 +151,12 @@ bool rtl8139_phase1_init(void) {
   memset(&rtl, 0, sizeof(rtl));
   rtl.pci = pci_find_device_by_id(RTL_VENDOR, RTL_DEVICE);
   if (!rtl.pci) {
-    klog_puts("[RTL8139] no device found\n");
+    kprintf("%s", ("[RTL8139] no device found\n"));
     return false;
   }
   uint32_t bar0 = rtl.pci->bar[0];
   if (!(bar0 & 1) || (bar0 & ~3u) > 0xffffu) {
-    klog_puts("[RTL8139] initialization failed: invalid BAR0\n");
+    kprintf("%s", ("[RTL8139] initialization failed: invalid BAR0\n"));
     return false;
   }
   rtl.io = (uint16_t)(bar0 & ~3u);
@@ -173,7 +173,7 @@ bool rtl8139_phase1_init(void) {
   while ((inb(rtl.io + RTL_CR) & CR_RESET) && --timeout)
     hal_cpu_relax();
   if (!timeout) {
-    klog_puts("[RTL8139] initialization failed: reset timeout\n");
+    kprintf("%s", ("[RTL8139] initialization failed: reset timeout\n"));
     pci_config_write16(rtl.pci->bus, rtl.pci->slot, rtl.pci->func, 0x04,
                        old_command | (1u << 10));
     return false;
@@ -182,14 +182,14 @@ bool rtl8139_phase1_init(void) {
   for (int i = 0; i < 6; i++)
     rtl.netdev.mac[i] = inb(rtl.io + RTL_IDR0 + i);
   if (!valid_mac(rtl.netdev.mac)) {
-    klog_puts("[RTL8139] initialization failed: invalid MAC\n");
+    kprintf("%s", ("[RTL8139] initialization failed: invalid MAC\n"));
     disable_hardware();
     return false;
   }
   rtl.rx_phys = pmm_alloc_pages_constrained(RX_PAGES, UINT32_MAX);
   rtl.tx_phys = pmm_alloc_pages_constrained(TX_PAGES, UINT32_MAX);
   if (!rtl.rx_phys || !rtl.tx_phys) {
-    klog_puts("[RTL8139] initialization failed: low DMA allocation\n");
+    kprintf("%s", ("[RTL8139] initialization failed: low DMA allocation\n"));
     release_dma();
     disable_hardware();
     return false;
@@ -209,7 +209,7 @@ bool rtl8139_phase1_init(void) {
   rtl.netdev.driver_private = &rtl;
   rtl.initialized = true;
   if (net_device_register(&rtl.netdev)) {
-    klog_puts("[RTL8139] initialization failed: registration\n");
+    kprintf("%s", ("[RTL8139] initialization failed: registration\n"));
     stop(&rtl.netdev);
     pci_set_bus_mastering(rtl.pci, false);
     release_dma();
@@ -220,7 +220,7 @@ bool rtl8139_phase1_init(void) {
   sysfs_pci_driver_registered(&rtl8139_dm_driver);
   if (!rtl.pci->kernel_device ||
       rtl.pci->kernel_device->driver != &rtl8139_dm_driver) {
-    klog_puts("[RTL8139] initialization failed: device-model ownership\n");
+    kprintf("%s", ("[RTL8139] initialization failed: device-model ownership\n"));
     stop(&rtl.netdev);
     net_device_unregister(&rtl.netdev);
     pci_set_bus_mastering(rtl.pci, false);
@@ -228,7 +228,7 @@ bool rtl8139_phase1_init(void) {
     return false;
   }
   sysfs_pci_device_bound(rtl.pci->kernel_device);
-  klogf("[RTL8139] %s registered; RX/TX/INTx remain disabled\n", rtl.netdev.name);
+  kprintf("[RTL8139] %s registered; RX/TX/INTx remain disabled\n", rtl.netdev.name);
   return true;
 }
 

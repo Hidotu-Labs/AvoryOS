@@ -599,7 +599,7 @@ void zram_init(void) {
   if (limit_mb > ram / (2 * 1024 * 1024))
     limit_mb = ram / (2 * 1024 * 1024);
   if (!zram_store_init((uint32_t)(mb * 256), limit_mb * 1024 * 1024)) {
-    klog_puts("[ZRAM] Unable to initialize compressed swap\n");
+    kprintf("%s", ("[ZRAM] Unable to initialize compressed swap\n"));
     return;
   }
   low_pages = ram / (16 * PAGE_SIZE);
@@ -626,6 +626,6 @@ void zram_init(void) {
     sched_set_priority(daemon, SCHED_PRIORITY_DEFAULT, 0);
     __atomic_store_n(&daemon_thread, daemon, __ATOMIC_RELEASE);
   }
-  klogf("[ZRAM] Automatic LZ4 swap: %llu MiB logical, %llu MiB storage limit\n",
+  kprintf("[ZRAM] Automatic LZ4 swap: %llu MiB logical, %llu MiB storage limit\n",
         (unsigned long long)mb, (unsigned long long)limit_mb);
 }

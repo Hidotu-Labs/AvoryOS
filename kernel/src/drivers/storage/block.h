@@ -67,7 +67,7 @@ struct block_io_req {
 };
 
 struct block_device {
-    char name[16];              // e.g. "ata0", "ata1"
+    char name[16];              // e.g. "sda", "nvme0n1", "sda1"
     uint32_t sector_size;       // Usually 512
     uint64_t total_sectors;     // Total number of sectors on the device
     /* Linux-compatible major:minor for this device. Assigned once in
@@ -156,6 +156,8 @@ static inline bool block_device_gone(const struct block_device *dev) {
 
 // Register a block device. Returns 0 on success, -1 if full.  Emits a sysfs
 // "add" uevent when sysfs is already up (hot-plug), then scans partitions.
+// Register before VFS, sysfs, and partition discovery are available.
+int block_register_early(struct block_device *dev);
 int block_register(struct block_device *dev);
 
 // Remove a block device: partitions first, then /dev, sysfs (with a "remove"
@@ -247,6 +249,13 @@ bool block_is_partition(const struct block_device *dev);
 
 // True when a registered device has this name.  Takes no reference.
 bool block_name_in_use(const char *name);
+
+// Pick the first free Linux SCSI-style disk name (sda, sdb, ... sdaa).  Used by
+// every SCSI/ATA-class driver (AHCI, legacy ATA, USB mass storage) so the names
+// match what udev's persistent-storage rules expect: anything outside their
+// KERNEL== allowlist gets no /dev/disk/by-{uuid,label,partuuid} links, and a
+// UUID= fstab entry then times out in systemd.  False when every name is taken.
+bool block_pick_sd_name(char name[16]);
 
 // Raw I/O on a /dev block node at a 64-bit offset. Returns false, touching
 // nothing, when `node` is not a raw block device node.

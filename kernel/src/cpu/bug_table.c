@@ -74,14 +74,14 @@ bool asc_bug_handle_invalid_opcode(struct registers *regs) {
       }
       if (entry->flags & ASC_BUGFLAG_ONCE)
         bug_once_add(bug_addr);
-      klogf("\x1b[33mWARNING: at %s:%u (imported WARN)\x1b[0m\n", file,
+      kprintf("\x1b[33mWARNING: at %s:%u (imported WARN)\x1b[0m\n", file,
             entry->line);
       regs->rip += 2;
       return true;
     }
 
     /* BUG(): make the location visible before the panic dump. */
-    klogf("\x1b[31m[BUG] at %s:%u (imported BUG)\x1b[0m\n", file,
+    kprintf("\x1b[31m[BUG] at %s:%u (imported BUG)\x1b[0m\n", file,
           entry->line);
     return false;
   }

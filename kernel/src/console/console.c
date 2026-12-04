@@ -11,6 +11,7 @@
 #include "lib/string.h"
 #include "lock/spinlock.h"
 #include "../mm/heap.h"
+#include "../mm/pmm.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -153,6 +154,12 @@ static console_char_t fallback_row[COLS_MAX];
 static inline console_char_t *console_get_history_row(uint32_t row) {
   row %= HISTORY_MAX;
   if (!history_rows[row]) {
+    /* kprintf runs inside page-allocator critical sections (corruption and
+     * double-free reports).  Allocating there would spin forever on the zone
+     * lock this CPU holds; draw through the scratch row and allocate the
+     * scrollback row on a later line instead. */
+    if (pmm_zone_lock_held_here())
+      return fallback_row;
     uint32_t cols = (max_cols > 0 && max_cols <= COLS_MAX) ? max_cols : 80;
     history_rows[row] = kmalloc(cols * sizeof(console_char_t));
     if (history_rows[row]) {
@@ -339,7 +346,7 @@ void console_init(struct limine_framebuffer *framebuffer) {
 
   fb_clear(BG_COLOR);
   console_initialized = true;
-  klogf("[CONSOLE] build %s %s (scrollback: Shift+PgUp/PgDn, Shift+Up/Down, "
+  kprintf("[CONSOLE] build %s %s (scrollback: Shift+PgUp/PgDn, Shift+Up/Down, "
         "Shift+Home/End)\n",
         __DATE__, __TIME__);
 }
@@ -1505,7 +1512,10 @@ void console_putchar(char c) {
   if (fb_get_kd_mode() == KD_GRAPHICS)
     return;
   if (kernel_output_serial_only) {
-    serial_write(&c, 1);
+    if (console_initialized)
+      serial_enqueue(&c, 1);
+    else
+      serial_write(&c, 1);
     return;
   }
   spinlock_acquire(&console_lock);
@@ -1532,7 +1542,11 @@ void console_puts(const char *s) {
   if (fb_get_kd_mode() == KD_GRAPHICS)
     return;
   if (kernel_output_serial_only) {
-    serial_write(s, strlen(s));
+    size_t len = strlen(s);
+    if (console_initialized)
+      serial_enqueue(s, len);
+    else
+      serial_write(s, len);
     return;
   }
 

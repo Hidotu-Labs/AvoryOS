@@ -45,6 +45,8 @@ unsigned long linuxkpi_native_net_rx_batch(
 int linuxkpi_native_net_transmit(struct linuxkpi_native_net *, const void *,
                                  unsigned long length);
 void linuxkpi_native_net_tx_wake(struct linuxkpi_native_net *);
+/* Carrier changed; any context. Publishes RTM_NEWLINK from the net worker. */
+void linuxkpi_native_net_link_changed(struct linuxkpi_native_net *);
 void linuxkpi_native_net_stats(struct linuxkpi_native_net *,
                                unsigned long long *rx_packets,
                                unsigned long long *tx_packets,

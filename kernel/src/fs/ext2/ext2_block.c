@@ -245,7 +245,7 @@ read_retry:
     if (__atomic_add_fetch(&err_count, 1, __ATOMIC_RELAXED) <= 8) {
       union { uint32_t u; char s[4]; } alias = { .u = (uint32_t)block_num };
       struct thread *ct = sched_get_current();
-      klogf("[EXT2] block %llu read failed: lba=%llu sectors=%u err=%d"
+      kprintf("[EXT2] block %llu read failed: lba=%llu sectors=%u err=%d"
             " ascii='%c%c%c%c' bs=%u nblocks=%llu comm='%s' tid=%u tgid=%u\n",
             (unsigned long long)block_num, (unsigned long long)lba, sectors, err,
             alias.s[0] >= 32 && alias.s[0] < 127 ? alias.s[0] : '.',
@@ -869,7 +869,7 @@ uint64_t ext2_get_block_num(ext2_mount_t *mnt, ext2_inode_t *inode,
     if (result != 0 && result >= mnt->blocks_count) {
       union { uint32_t u; char s[4]; } alias = { .u = result };
       struct thread *ct = sched_get_current();
-      klogf("[EXT2] bad direct block: logical=%u result=%u ascii='%c%c%c%c'"
+      kprintf("[EXT2] bad direct block: logical=%u result=%u ascii='%c%c%c%c'"
             " i_block0=%u i_block1=%u nblocks=%llu comm='%s' tid=%u\n",
             logical_block, result,
             alias.s[0] >= 32 && alias.s[0] < 127 ? alias.s[0] : '.',
@@ -1341,7 +1341,7 @@ int ext2_free_block(ext2_mount_t *mnt, uint64_t block_num) {
      * disk, so e2fsck then saw groups "with 65473 free" and full bitmaps. */
     static uint32_t double_frees;
     if (__atomic_add_fetch(&double_frees, 1, __ATOMIC_RELAXED) <= 16)
-      klogf("[EXT2] double free of block %llu (group %u) caller=%p\n",
+      kprintf("[EXT2] double free of block %llu (group %u) caller=%p\n",
             (unsigned long long)block_num, group,
             __builtin_return_address(0));
     ext3_journal_stop(mnt);
@@ -1404,7 +1404,7 @@ int ext2_free_inode(ext2_mount_t *mnt, uint32_t inode_num) {
     /* Same counter-inflation hazard as a double block free. */
     static uint32_t double_frees;
     if (__atomic_add_fetch(&double_frees, 1, __ATOMIC_RELAXED) <= 16)
-      klogf("[EXT2] double free of inode %u caller=%p\n", inode_num,
+      kprintf("[EXT2] double free of inode %u caller=%p\n", inode_num,
             __builtin_return_address(0));
     ext3_journal_stop(mnt);
     kfree(bitmap);

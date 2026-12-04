@@ -281,49 +281,32 @@ void sched_release_files(struct thread *t) {
   fd_table_destroy(files, debug_forked);
 }
 
-void sched_share_files(struct thread *child, struct thread *parent) {
+bool sched_share_files(struct thread *child, struct thread *parent) {
   if (!child || !parent || !parent->files)
-    return;
+    return false;
+
+  struct fd_table *files = parent->files;
+  spinlock_acquire(&files->lock);
+  /* Threads cache the array pointers. Ensure the table can never need to
+   * move once multiple threads have attached to it. */
+  if (files->capacity < MAX_FDS &&
+      !fd_table_expand_locked(files, MAX_FDS - 1)) {
+    spinlock_release(&files->lock);
+    return false;
+  }
+  files->ref_count++;
+  thread_set_files(parent, files);
+  spinlock_release(&files->lock);
 
   sched_release_files(child);
-  spinlock_acquire(&parent->files->lock);
-  parent->files->ref_count++;
-  /* Every thread caches this table's array pointers (t->fds, t->fd_offsets,
-   * ...), but fd_table_expand_locked() can only refresh the caller's copy
-   * before freeing the old buffer. Siblings then read and write freed memory
-   * (stale descriptors, scribbles into recycled heap). Size a shared table to
-   * its maximum once, here, so it never has to be reallocated while shared. */
-  if (parent->files->capacity < MAX_FDS)
-    fd_table_expand_locked(parent->files, MAX_FDS - 1);
-  spinlock_release(&parent->files->lock);
-  thread_set_files(parent, parent->files);
-  thread_set_files(child, parent->files);
+  thread_set_files(child, files);
+  return true;
 }
 
-static void fd_table_copy_locked(struct fd_table *dst, struct fd_table *src,
-                                 vfs_node_t **stack_nodes, int stack_cap,
-                                 vfs_node_t ***dyn_nodes_out,
-                                 int *pinned_count_out) {
+/* The destination is private and large enough for the locked source. */
+static void fd_table_copy_locked(struct fd_table *dst, struct fd_table *src) {
   dst->next_fd = src->next_fd;
-  uint32_t cap = src->capacity;
-
-  int total_open = 0;
-  for (uint32_t fd = 0; fd < cap; fd++) {
-    if (src->fds[fd] && src->fds[fd] != (vfs_node_t *)-1)
-      total_open++;
-  }
-
-  vfs_node_t **dyn_nodes = NULL;
-  vfs_node_t **nodes_to_open = stack_nodes;
-  if (total_open > stack_cap) {
-    dyn_nodes = kmalloc((size_t)total_open * sizeof(vfs_node_t *));
-    if (dyn_nodes)
-      nodes_to_open = dyn_nodes;
-  }
-
-  int pinned_count = 0;
-  int max_pins = dyn_nodes ? total_open : stack_cap;
-  for (uint32_t fd = 0; fd < cap; fd++) {
+  for (uint32_t fd = 0; fd < src->capacity; fd++) {
     vfs_node_t *node = src->fds[fd];
     if (!node || node == (vfs_node_t *)-1)
       continue;
@@ -335,55 +318,52 @@ static void fd_table_copy_locked(struct fd_table *dst, struct fd_table *src,
         ? __atomic_load_n(&desc->offset, __ATOMIC_RELAXED)
         : src->fd_offsets[fd];
     dst->fd_flags[fd] = src->fd_flags[fd];
-    if (fd < dst->capacity)
-      dst->description_ids[fd] = fd_table_description_id_locked(src, (int)fd);
+    dst->description_ids[fd] = fd_table_description_id_locked(src, (int)fd);
     if (desc)
       __atomic_add_fetch(&desc->ref_count, 1, __ATOMIC_RELAXED);
     dst->fd_paths[fd] = desc;
-
-    if (pinned_count < max_pins)
-      nodes_to_open[pinned_count++] = node;
   }
-
-  *dyn_nodes_out = dyn_nodes;
-  *pinned_count_out = pinned_count;
 }
 
-static void fd_table_finish_copy(vfs_node_t **stack_nodes,
-                                 vfs_node_t **dyn_nodes, int pinned_count) {
-  vfs_node_t **nodes_to_open = dyn_nodes ? dyn_nodes : stack_nodes;
-  for (int i = 0; i < pinned_count; i++) {
-    vfs_node_t *node = nodes_to_open[i];
+/* The copied slots already hold pins, so finishing the copy needs no scratch
+ * allocation and can invoke filesystem callbacks outside the source lock. */
+static void fd_table_finish_copy(struct fd_table *dst) {
+  for (uint32_t fd = 0; fd < dst->capacity; fd++) {
+    vfs_node_t *node = dst->fds[fd];
+    if (!node)
+      continue;
     vfs_open(node);
-    vfs_close(node); /* release snapshot pin after new table owns the open */
+    vfs_close(node);
   }
-  if (dyn_nodes)
-    kfree(dyn_nodes);
 }
 
-/* The child has a private, empty table and is not runnable yet. Snapshot each
- * descriptor, including its identity, while close/reuse is excluded. */
-void sched_copy_files(struct thread *child, struct thread *parent) {
+bool sched_copy_files(struct thread *child, struct thread *parent) {
   if (!child || !parent || !parent->files || !child->files)
-    return;
+    return false;
 
-  if (child->files->capacity < parent->files->capacity) {
-    spinlock_acquire(&child->files->lock);
-    fd_table_expand_locked(child->files, parent->files->capacity - 1);
-    spinlock_release(&child->files->lock);
-    thread_set_files(child, child->files);
+  struct fd_table *src = parent->files;
+  struct fd_table *dst = child->files;
+  for (;;) {
+    spinlock_acquire(&src->lock);
+    uint32_t required = src->capacity;
+    if (dst->capacity >= required) {
+      fd_table_copy_locked(dst, src);
+      spinlock_release(&src->lock);
+      break;
+    }
+    spinlock_release(&src->lock);
+
+    spinlock_acquire(&dst->lock);
+    bool expanded = fd_table_expand_locked(dst, required - 1);
+    if (expanded)
+      thread_set_files(child, dst);
+    spinlock_release(&dst->lock);
+    if (!expanded)
+      return false;
   }
 
-  vfs_node_t *pinned_nodes[64];
-  vfs_node_t **dyn_nodes = NULL;
-  int pinned_count = 0;
-
-  spinlock_acquire(&parent->files->lock);
-  fd_table_copy_locked(child->files, parent->files, pinned_nodes, 64,
-                       &dyn_nodes, &pinned_count);
-  spinlock_release(&parent->files->lock);
-
-  fd_table_finish_copy(pinned_nodes, dyn_nodes, pinned_count);
+  fd_table_finish_copy(dst);
+  return true;
 }
 
 bool sched_unshare_files(struct thread *t) {
@@ -402,9 +382,6 @@ bool sched_unshare_files(struct thread *t) {
   if (!new_files)
     return false;
 
-  vfs_node_t *pinned_nodes[64];
-  vfs_node_t **dyn_nodes = NULL;
-  int pinned_count = 0;
   struct fd_table *old_files = NULL;
 
   for (;;) {
@@ -427,13 +404,12 @@ bool sched_unshare_files(struct thread *t) {
       continue;
     }
 
-    fd_table_copy_locked(new_files, old_files, pinned_nodes, 64,
-                         &dyn_nodes, &pinned_count);
+    fd_table_copy_locked(new_files, old_files);
     spinlock_release(&old_files->lock);
     break;
   }
 
-  fd_table_finish_copy(pinned_nodes, dyn_nodes, pinned_count);
+  fd_table_finish_copy(new_files);
 
   spinlock_acquire(&tid_lock);
   thread_set_files(t, new_files);

@@ -127,15 +127,15 @@ static void cache_report_invalid_value(const void *value) {
   if (count > 8)
     return;
 
-  klog_puts(KLOG_CLR_YELLOW
+  kprintf("%s", (KLOG_CLR_YELLOW
             "[VFS] WARNING: page cache tree holds an invalid entry "
-            KLOG_CLR_RESET);
-  klog_hex64((uint64_t)value);
+            KLOG_CLR_RESET));
+  kprintf("0x%016llX", (unsigned long long)((uint64_t)value));
 
   uint64_t free_caller = 0;
   if (heap_last_free_caller(value, &free_caller)) {
-    klog_puts(" freed-from=");
-    klog_hex64(free_caller);
+    kprintf("%s", (" freed-from="));
+    kprintf("0x%016llX", (unsigned long long)(free_caller));
   }
 
   /* Only dereference a pointer that is aligned and inside managed RAM: a
@@ -145,15 +145,15 @@ static void cache_report_invalid_value(const void *value) {
   if (value && ((uint64_t)value & 7) == 0 &&
       pmm_kernel_ptr_is_managed(value)) {
     const uint32_t *raw = (const uint32_t *)value;
-    klog_puts(" magic=");
-    klog_hex64(raw[1]);
-    klog_puts(" flags=");
-    klog_hex64(((const uint8_t *)value)[0x10] |
+    kprintf("%s", (" magic="));
+    kprintf("0x%016llX", (unsigned long long)(raw[1]));
+    kprintf("%s", (" flags="));
+    kprintf("0x%016llX", (unsigned long long)(((const uint8_t *)value)[0x10] |
                ((uint64_t)((const uint8_t *)value)[0x11] << 8) |
                ((uint64_t)((const uint8_t *)value)[0x12] << 16) |
-               ((uint64_t)((const uint8_t *)value)[0x13] << 24));
+               ((uint64_t)((const uint8_t *)value)[0x13] << 24)));
   }
-  klog_puts("\n");
+  kprintf("%s", ("\n"));
 }
 
 size_t vfs_cache_page_count(void) {
@@ -430,7 +430,7 @@ retry:
         __atomic_add_fetch(&retry_deadlines, 1, __ATOMIC_RELAXED);
     if (vfs_should_log_failure(count)) {
       struct thread *current = sched_get_current();
-      klogf("[VFS] page fill retry deadline exceeded node='%s' inode=%u "
+      kprintf("[VFS] page fill retry deadline exceeded node='%s' inode=%u "
             "page_off=%u waited_ms=%u comm='%s' tid=%u\n",
             node->name, node->inode, offset, VFS_PAGE_LOAD_MAX_WAIT_MS,
             (current && current->comm[0]) ? current->comm : "?",
@@ -465,7 +465,7 @@ retry:
                                                __ATOMIC_RELAXED);
           if (vfs_should_log_failure(count)) {
             struct thread *current = sched_get_current();
-            klogf("[VFS] page fill wait timed out node='%s' inode=%u "
+            kprintf("[VFS] page fill wait timed out node='%s' inode=%u "
                   "page_off=%u waited_ms=%llu loading=%u refs=%u "
                   "comm='%s' tid=%u\n",
                   node->name, node->inode, offset,
@@ -498,7 +498,7 @@ retry:
     uint32_t count =
         __atomic_add_fetch(&frame_oom_failures, 1, __ATOMIC_RELAXED);
     if (vfs_should_log_failure(count)) {
-      klogf("[VFS] page fill OOM (frame) node='%s' off=%u free=%llu pcp=%llu\n",
+      kprintf("[VFS] page fill OOM (frame) node='%s' off=%u free=%llu pcp=%llu\n",
             node->name, offset,
             (unsigned long long)pmm_get_free_pages(),
             (unsigned long long)pmm_get_free_pages_including_pcp());
@@ -513,7 +513,7 @@ retry:
     uint32_t count =
         __atomic_add_fetch(&meta_oom_failures, 1, __ATOMIC_RELAXED);
     if (vfs_should_log_failure(count)) {
-      klogf("[VFS] page fill OOM (meta) node='%s' off=%u free=%llu pcp=%llu\n",
+      kprintf("[VFS] page fill OOM (meta) node='%s' off=%u free=%llu pcp=%llu\n",
             node->name, offset,
             (unsigned long long)pmm_get_free_pages(),
             (unsigned long long)pmm_get_free_pages_including_pcp());
@@ -554,7 +554,7 @@ retry:
       uint32_t count =
           __atomic_add_fetch(&tree_oom_failures, 1, __ATOMIC_RELAXED);
       if (vfs_should_log_failure(count)) {
-        klogf("[VFS] page fill OOM (radix) node='%s' off=%u free=%llu pcp=%llu\n",
+        kprintf("[VFS] page fill OOM (radix) node='%s' off=%u free=%llu pcp=%llu\n",
               node->name, offset,
               (unsigned long long)pmm_get_free_pages(),
               (unsigned long long)pmm_get_free_pages_including_pcp());
@@ -582,7 +582,7 @@ retry:
                                                __ATOMIC_RELAXED);
           if (vfs_should_log_failure(count)) {
             struct thread *current = sched_get_current();
-            klogf("[VFS] page fill wait timed out node='%s' inode=%u "
+            kprintf("[VFS] page fill wait timed out node='%s' inode=%u "
                   "page_off=%u waited_ms=%llu loading=%u refs=%u "
                   "comm='%s' tid=%u\n",
                   node->name, node->inode, offset,
@@ -633,7 +633,7 @@ retry:
         __atomic_add_fetch(&page_fill_failures, 1, __ATOMIC_RELAXED);
     if (vfs_should_log_failure(failure_count)) {
       struct thread *current = sched_get_current();
-      klogf("[VFS] page fill failed node='%s' inode=%u type=0x%x flags=0x%x "
+      kprintf("[VFS] page fill failed node='%s' inode=%u type=0x%x flags=0x%x "
             "page_off=%u node_size=%u requested=%u got=%u read_cb=%u "
             "comm='%s' tid=%u\n",
             node->name, node->inode, node->flags & FS_TYPE_MASK, node->flags,
@@ -672,7 +672,7 @@ static void vfs_readahead_warn_short(uint32_t off, uint32_t got,
                                      uint32_t want) {
   static uint32_t warned;
   if (__atomic_add_fetch(&warned, 1, __ATOMIC_RELAXED) <= 4)
-    klogf("[VFS] readahead short read: off=%u got=%u want=%u (pages dropped)\n",
+    kprintf("[VFS] readahead short read: off=%u got=%u want=%u (pages dropped)\n",
           off, got, want);
 }
 
@@ -1335,7 +1335,7 @@ uint32_t vfs_cache_read(vfs_node_t *node, uint32_t offset, uint32_t size,
         uint64_t request_end = (uint64_t)offset + requested_size;
         uint64_t cached_pages =
             __atomic_load_n(&vfs_cached_pages, __ATOMIC_RELAXED);
-        klogf("[VFS] page-cache read failed node='%s' inode=%u "
+        kprintf("[VFS] page-cache read failed node='%s' inode=%u "
               "type=0x%x flags=0x%x node_size=%u "
               "request=[%u,%llu) effective_size=%u failed_page=%u "
               "in_page=%u done=%u remaining=%u read_cb=%u "
@@ -1792,7 +1792,7 @@ static void vfs_pc_trim_worker(void) {
 
 void vfs_pc_trim_init(void) {
   if (!sched_create_kernel_thread(vfs_pc_trim_worker, NULL, true))
-    klog_puts("[VFS] idle page-cache trim off: no worker thread\n");
+    kprintf("%s", ("[VFS] idle page-cache trim off: no worker thread\n"));
 }
 
 /* ── kswapd: pressure-driven background reclaim ──────────────────────────
@@ -1811,6 +1811,7 @@ void vfs_pc_trim_init(void) {
 
 extern void kmem_cache_shrink_all(void) __attribute__((weak));
 extern size_t heap_shrink_empty(void) __attribute__((weak));
+extern size_t ramdisk_reclaim_pages(size_t target_pages) __attribute__((weak));
 
 static size_t kswapd_low_pages;
 static size_t kswapd_high_pages;
@@ -1828,7 +1829,7 @@ static void kswapd_log(size_t free_pages, const char *what) {
   if (now - kswapd_last_log_ms < KSWAPD_LOG_INTERVAL_MS)
     return;
   kswapd_last_log_ms = now;
-  klogf("[KSWAPD] %s: free=%llu low=%llu high=%llu passes=%llu reclaimed=%llu\n",
+  kprintf("[KSWAPD] %s: free=%llu low=%llu high=%llu passes=%llu reclaimed=%llu\n",
         what, (unsigned long long)free_pages,
         (unsigned long long)kswapd_low_pages,
         (unsigned long long)kswapd_high_pages,
@@ -1869,6 +1870,9 @@ static size_t kswapd_pass(void) {
 
   size_t reclaimed =
       vfs_pc_walk(kswapd_high_pages - free_pages, VFS_PC_WALK_CLEAN);
+  free_pages = pmm_get_free_pages_including_pcp();
+  if (free_pages < kswapd_high_pages && ramdisk_reclaim_pages)
+    reclaimed += ramdisk_reclaim_pages(kswapd_high_pages - free_pages);
   kswapd_pages_reclaimed += reclaimed;
 
   free_pages = pmm_get_free_pages_including_pcp();
@@ -1943,11 +1947,11 @@ void vfs_pc_kswapd_init(void) {
   if (kswapd_high_pages < 8192)
     kswapd_high_pages = 8192;
   if (!sched_create_kernel_thread(kswapd_worker, NULL, true)) {
-    klog_puts("[KSWAPD] off: no worker thread\n");
+    kprintf("%s", ("[KSWAPD] off: no worker thread\n"));
     return;
   }
   pmm_set_low_watermark(kswapd_low_pages, kswapd_wake);
-  klogf("[KSWAPD] watermarks low=%llu high=%llu pages\n",
+  kprintf("[KSWAPD] watermarks low=%llu high=%llu pages\n",
         (unsigned long long)kswapd_low_pages,
         (unsigned long long)kswapd_high_pages);
 }
@@ -2711,19 +2715,19 @@ bool vfs_cache_lockless_selftest(void) {
 static void vfs_cache_bench_report(const char *name, uint64_t ops,
                                    uint64_t cycles) {
   uint64_t ns = tsc_cycles_to_ns(cycles);
-  klog_puts("[VFS-BENCH] ");
-  klog_puts(name);
-  klog_puts(": ");
-  klog_uint64(ops);
-  klog_puts(" ops, ");
-  klog_uint64(ops ? cycles / ops : 0);
-  klog_puts(" cycles/op");
+  kprintf("%s", ("[VFS-BENCH] "));
+  kprintf("%s", (name));
+  kprintf("%s", (": "));
+  kprintf("%llu", (unsigned long long)(ops));
+  kprintf("%s", (" ops, "));
+  kprintf("%llu", (unsigned long long)(ops ? cycles / ops : 0));
+  kprintf("%s", (" cycles/op"));
   if (ns) {
-    klog_puts(", ");
-    klog_uint64(ops ? ns / ops : 0);
-    klog_puts(" ns/op");
+    kprintf("%s", (", "));
+    kprintf("%llu", (unsigned long long)(ops ? ns / ops : 0));
+    kprintf("%s", (" ns/op"));
   }
-  klog_putchar('\n');
+  kprintf("%c", ('\n'));
 }
 
 /* ── Multi-CPU lookup+put scaling ───────────────────────────────────────────
@@ -2789,11 +2793,11 @@ static void vfs_cache_readahead_bench(void) {
   const uint32_t file_bytes = 256u * 1024u;
   const uint32_t rounds = 32;
 
-  klog_puts("[VFS-BENCH] readahead ");
-  klog_uint64(file_bytes / 1024);
-  klog_puts(" KiB x ");
-  klog_uint64(rounds);
-  klog_puts(" rounds\n");
+  kprintf("%s", ("[VFS-BENCH] readahead "));
+  kprintf("%llu", (unsigned long long)(file_bytes / 1024));
+  kprintf("%s", (" KiB x "));
+  kprintf("%llu", (unsigned long long)(rounds));
+  kprintf("%s", (" rounds\n"));
 
   for (uint32_t mode = 0; mode < 2; mode++) {
     vfs_readahead_force_scratch = (mode == 1);
@@ -2819,12 +2823,12 @@ static void vfs_cache_readahead_bench(void) {
 }
 
 static void vfs_pc_bench_print_x100(uint64_t x100) {
-  klog_uint64(x100 / 100);
-  klog_putchar('.');
+  kprintf("%llu", (unsigned long long)(x100 / 100));
+  kprintf("%c", ('.'));
   uint64_t frac = x100 % 100;
   if (frac < 10)
-    klog_putchar('0');
-  klog_uint64(frac);
+    kprintf("%c", ('0'));
+  kprintf("%llu", (unsigned long long)(frac));
 }
 
 static void vfs_pc_bench_run_phase(const char *name, bool force_locked,
@@ -2881,26 +2885,26 @@ static void vfs_pc_bench_run_phase(const char *name, bool force_locked,
   ops += (uint64_t)started * VFS_PC_BENCH_ITERS;
   uint64_t per_op = ops ? cycles / ops : 0;
   vfs_cache_lookup_force_locked = false;
-  klog_puts("[VFS-BENCH] ");
-  klog_puts(force_locked ? "locked   " : "lockless ");
-  klog_puts(name);
-  klog_puts(": ");
-  klog_uint64(ops);
-  klog_puts(" ops, ");
-  klog_uint64(per_op);
-  klog_puts(" cycles/op, ");
+  kprintf("%s", ("[VFS-BENCH] "));
+  kprintf("%s", (force_locked ? "locked   " : "lockless "));
+  kprintf("%s", (name));
+  kprintf("%s", (": "));
+  kprintf("%llu", (unsigned long long)(ops));
+  kprintf("%s", (" ops, "));
+  kprintf("%llu", (unsigned long long)(per_op));
+  kprintf("%s", (" cycles/op, "));
   if (per_op) {
     vfs_pc_bench_print_x100(single_cycles * 100 / per_op);
-    klog_puts("x 1cpu\n");
+    kprintf("%s", ("x 1cpu\n"));
   } else {
-    klog_puts("n/a\n");
+    kprintf("%s", ("n/a\n"));
   }
 }
 
 static void vfs_pc_bench_scaling(uint64_t single_cycles,
                                  uint64_t single_locked_cycles) {
   if (cpu_get_count() < 2) {
-    klog_puts("[VFS-BENCH] multi-cpu lookup+put skipped: single CPU\n");
+    kprintf("%s", ("[VFS-BENCH] multi-cpu lookup+put skipped: single CPU\n"));
     return;
   }
 
@@ -2954,11 +2958,11 @@ static void vfs_pc_bench_scaling(uint64_t single_cycles,
     per_node_off[i] = 0;
   }
 
-  klog_puts("[VFS-BENCH] multi-cpu lookup+put (single-cpu ");
-  klog_uint64(single_cycles);
-  klog_puts(" lockless / ");
-  klog_uint64(single_locked_cycles);
-  klog_puts(" locked cycles/op)\n");
+  kprintf("%s", ("[VFS-BENCH] multi-cpu lookup+put (single-cpu "));
+  kprintf("%llu", (unsigned long long)(single_cycles));
+  kprintf("%s", (" lockless / "));
+  kprintf("%llu", (unsigned long long)(single_locked_cycles));
+  kprintf("%s", (" locked cycles/op)\n"));
   vfs_pc_bench_run_phase("4cpu same page  ", false, same_page, same_page_off,
                          single_cycles);
   vfs_pc_bench_run_phase("4cpu same page  ", true, same_page, same_page_off,
@@ -3011,7 +3015,7 @@ void vfs_cache_fill_selftest(void) {
   for (int i = 0; candidates[i] && !node; i++)
     node = vfs_resolve_path(candidates[i]);
   if (!node) {
-    klog_puts("[VFS-FILLTEST] skipped: no libc candidate found\n");
+    kprintf("%s", ("[VFS-FILLTEST] skipped: no libc candidate found\n"));
     return;
   }
 
@@ -3020,7 +3024,7 @@ void vfs_cache_fill_selftest(void) {
   if (want > VFS_FILLTEST_BYTES)
     want = VFS_FILLTEST_BYTES;
   if (!is_file || !node->read || want < 2u * PAGE_SIZE) {
-    klog_puts("[VFS-FILLTEST] skipped: unsuitable target\n");
+    kprintf("%s", ("[VFS-FILLTEST] skipped: unsuitable target\n"));
     vfs_close(node);
     return;
   }
@@ -3028,7 +3032,7 @@ void vfs_cache_fill_selftest(void) {
   uint8_t *direct = kmalloc(PAGE_SIZE);
   uint8_t *cached = kmalloc(PAGE_SIZE);
   if (!direct || !cached) {
-    klog_puts("[VFS-FILLTEST] skipped: out of memory\n");
+    kprintf("%s", ("[VFS-FILLTEST] skipped: out of memory\n"));
     if (direct)
       kfree(direct);
     if (cached)
@@ -3037,11 +3041,11 @@ void vfs_cache_fill_selftest(void) {
     return;
   }
 
-  klog_puts("[VFS-FILLTEST] checking ");
-  klog_uint64(want);
-  klog_puts(" bytes of ");
-  klog_puts(node->name[0] ? node->name : "?");
-  klog_puts(" (direct backend reads vs readahead window)\n");
+  kprintf("%s", ("[VFS-FILLTEST] checking "));
+  kprintf("%llu", (unsigned long long)(want));
+  kprintf("%s", (" bytes of "));
+  kprintf("%s", (node->name[0] ? node->name : "?"));
+  kprintf("%s", (" (direct backend reads vs readahead window)\n"));
 
   /* Publish the whole window through the bulk path first, mirroring what
    * demand faults observe for a freshly exec'd library. */
@@ -3053,9 +3057,9 @@ void vfs_cache_fill_selftest(void) {
   for (uint32_t off = 0; off < want && !fail; off += PAGE_SIZE) {
     /* Backend truth for this page: bypasses the cache entirely. */
     if (vfs_read(node, off, PAGE_SIZE, direct) != PAGE_SIZE) {
-      klog_puts("[VFS-FILLTEST] FAIL: short direct read at file offset ");
-      klog_uint64(off);
-      klog_puts(" (backend or size problem, not the cache)\n");
+      kprintf("%s", ("[VFS-FILLTEST] FAIL: short direct read at file offset "));
+      kprintf("%llu", (unsigned long long)(off));
+      kprintf("%s", (" (backend or size problem, not the cache)\n"));
       fail = true;
       break;
     }
@@ -3078,9 +3082,9 @@ void vfs_cache_fill_selftest(void) {
     if (!page)
       page = vfs_cache_get_or_create(node, off);
     if (!page) {
-      klog_puts("[VFS-FILLTEST] FAIL: no page for file offset ");
-      klog_uint64(off);
-      klog_puts(" (fill never completed)\n");
+      kprintf("%s", ("[VFS-FILLTEST] FAIL: no page for file offset "));
+      kprintf("%llu", (unsigned long long)(off));
+      kprintf("%s", (" (fill never completed)\n"));
       fail = true;
       break;
     }
@@ -3089,15 +3093,15 @@ void vfs_cache_fill_selftest(void) {
 
     for (uint32_t i = 0; i < PAGE_SIZE; i++) {
       if (cached[i] != direct[i]) {
-        klog_puts("[VFS-FILLTEST] FAIL: first diff at file offset ");
-        klog_uint64(off + i);
-        klog_puts(" (page ");
-        klog_uint64(off / PAGE_SIZE);
-        klog_puts("): direct=");
-        klog_hex64(direct[i]);
-        klog_puts(" cached=");
-        klog_hex64(cached[i]);
-        klog_puts("\n");
+        kprintf("%s", ("[VFS-FILLTEST] FAIL: first diff at file offset "));
+        kprintf("%llu", (unsigned long long)(off + i));
+        kprintf("%s", (" (page "));
+        kprintf("%llu", (unsigned long long)(off / PAGE_SIZE));
+        kprintf("%s", ("): direct="));
+        kprintf("0x%016llX", (unsigned long long)(direct[i]));
+        kprintf("%s", (" cached="));
+        kprintf("0x%016llX", (unsigned long long)(cached[i]));
+        kprintf("%s", ("\n"));
         fail = true;
         break;
       }
@@ -3107,9 +3111,9 @@ void vfs_cache_fill_selftest(void) {
   }
 
   if (!fail) {
-    klog_puts("[VFS-FILLTEST] PASS ");
-    klog_uint64(checked);
-    klog_puts(" bytes identical\n");
+    kprintf("%s", ("[VFS-FILLTEST] PASS "));
+    kprintf("%llu", (unsigned long long)(checked));
+    kprintf("%s", (" bytes identical\n"));
   }
 
   kfree(direct);

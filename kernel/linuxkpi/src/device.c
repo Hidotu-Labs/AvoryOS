@@ -245,7 +245,7 @@ int __kpi_dev_printk(const char *level, const struct device *dev,
 
   if (level && level[0] == '\001' && level[1])
     level += 2;
-  klogf("(%s) %s\n", dev_name(dev), buf);
+  kprintf("(%s) %s\n", dev_name(dev), buf);
   return n;
 }
 

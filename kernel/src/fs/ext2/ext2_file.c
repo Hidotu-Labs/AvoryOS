@@ -236,7 +236,7 @@ static uint32_t ext2_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t si
     } else if ((inode.i_mode & 0xF000) != EXT2_S_IFREG) {
       /* File data only: a stale or mistyped node must never append data
        * blocks to a symlink, directory or socket inode. */
-      klogf("[EXT2] refused data write to non-regular inode %u mode=%o\n",
+      kprintf("[EXT2] refused data write to non-regular inode %u mode=%o\n",
             node->inode, inode.i_mode);
       error = 22;
     } else {
@@ -334,7 +334,7 @@ uint64_t ext2_mmap_impl(vfs_node_t *node, uint64_t addr, uint64_t length,
   if (length == 0)
     return (uint64_t)-1;
   if ((node->flags & FS_TYPE_MASK) != FS_FILE) {
-    klog_puts("[EXT2_MMAP] Error: not a regular file\n");
+    kprintf("%s", ("[EXT2_MMAP] Error: not a regular file\n"));
     return (uint64_t)-1;
   }
 
@@ -344,7 +344,7 @@ uint64_t ext2_mmap_impl(vfs_node_t *node, uint64_t addr, uint64_t length,
     vaddr = mm_alloc_mmap_region(aligned_len);
 
   if (vaddr == 0) {
-    klog_puts("[EXT2_MMAP] Error: mmap region exhausted\n");
+    kprintf("%s", ("[EXT2_MMAP] Error: mmap region exhausted\n"));
     return (uint64_t)-1;
   }
 

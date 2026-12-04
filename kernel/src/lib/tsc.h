@@ -32,15 +32,25 @@
 /* ── raw TSC read ─────────────────────────────────────────────────────────── */
 
 static inline uint64_t rdtsc(void) {
+#if defined(__aarch64__)
+    uint64_t ticks;
+    __asm__ volatile ("mrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+#else
     uint32_t lo, hi;
     __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
+#endif
 }
 
 /* Serialising variant — flushes the pipeline before sampling.
  * Use around microbenchmarks where OOO execution would skew results. */
 static inline uint64_t rdtsc_fence(void) {
+#if defined(__aarch64__)
+    __asm__ volatile ("isb" ::: "memory");
+#else
     __asm__ volatile ("lfence" ::: "memory");
+#endif
     return rdtsc();
 }
 

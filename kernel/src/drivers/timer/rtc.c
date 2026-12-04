@@ -1,5 +1,5 @@
 #include "rtc.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../console/klog.h"
 #include "../../lib/string.h"
 
@@ -78,9 +78,9 @@ uint64_t rtc_get_timestamp(void) {
 
 void rtc_init(void) {
     boot_timestamp = rtc_get_timestamp();
-    klog_puts("[RTC] Initialized. Current Unix timestamp: ");
-    klog_uint64(boot_timestamp);
-    klog_puts("\n");
+    kprintf("%s", ("[RTC] Initialized. Current Unix timestamp: "));
+    kprintf("%llu", (unsigned long long)(boot_timestamp));
+    kprintf("%s", ("\n"));
 }
 
 uint64_t rtc_get_boot_timestamp(void) {

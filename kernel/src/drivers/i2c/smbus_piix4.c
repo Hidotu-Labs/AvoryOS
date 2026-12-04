@@ -1,7 +1,7 @@
 #include "drivers/i2c/smbus_piix4.h"
 #include "console/klog.h"
 #include "drivers/pci/pci.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include "lock/spinlock.h"
 #include <stddef.h>
 
@@ -122,7 +122,7 @@ void smbus_piix4_init(void) {
 
     smb_base = base;
     smb_ready = true;
-    klogf("[SMBUS] %s SMBus (%04x:%04x at %02x:%02x.%x) I/O base 0x%04x\n",
+    kprintf("[SMBUS] %s SMBus (%04x:%04x at %02x:%02x.%x) I/O base 0x%04x\n",
           kind, dev->vendor_id, dev->device_id, dev->bus, dev->slot, dev->func,
           smb_base);
     return;

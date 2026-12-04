@@ -29,6 +29,7 @@ static const char *desktop_name(desktop_choice_t d) {
         case DE_PLASMA:  return "KDE Plasma 6";
         case DE_XFCE4:   return "XFCE 4";
         case DE_ICEWM:   return "IceWM";
+        case DE_CINNAMON: return "Cinnamon";
         case DE_CONSOLE: return "Console only";
         default:         return "Unknown";
     }
@@ -1379,16 +1380,17 @@ static bool desktop_available(desktop_choice_t d) {
                    access("/usr/bin/startplasma-wayland", X_OK) == 0;
         case DE_XFCE4:   return access("/usr/bin/startxfce4", X_OK) == 0;
         case DE_ICEWM:   return access("/usr/bin/icewm", X_OK) == 0;
+        case DE_CINNAMON: return access("/usr/bin/cinnamon-session", X_OK) == 0;
         case DE_CONSOLE: return true;
         default:         return false;
     }
 }
 
 static void pick_desktop(installer_cfg_t *cfg) {
-    desktop_choice_t avail[4];
+    desktop_choice_t avail[DE_COUNT];
     int count = 0;
     int sel = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < DE_COUNT; i++) {
         desktop_choice_t d = (desktop_choice_t)i;
         if (desktop_available(d)) {
             if (d == cfg->desktop) sel = count;
@@ -1630,6 +1632,8 @@ int main(int argc, char **argv) {
     snprintf(cfg.fullname, sizeof(cfg.fullname), "AvoryOS User");
     if (desktop_available(DE_PLASMA)) {
         cfg.desktop = DE_PLASMA;
+    } else if (desktop_available(DE_CINNAMON)) {
+        cfg.desktop = DE_CINNAMON;
     } else if (desktop_available(DE_XFCE4)) {
         cfg.desktop = DE_XFCE4;
     } else if (desktop_available(DE_ICEWM)) {

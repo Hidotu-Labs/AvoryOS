@@ -80,17 +80,17 @@ static bool test_mmu_notifier_compileout(void) {
 }
 
 void linuxkpi_test_phase2_ttm_prep(void) {
-  klog_puts("[LINUXKPI] Phase 2 TTM prep self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 2 TTM prep self-test\n"));
 
   if (test_shrinker_stub())
-    klog_puts("[  OK  ] LinuxKPI: shrinker stub (register/unregister, "
-              "0 scanned) correct\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: shrinker stub (register/unregister, "
+              "0 scanned) correct\n"));
   else
-    klog_puts("[ FAIL ] LinuxKPI: shrinker stub wrong result\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: shrinker stub wrong result\n"));
 
   if (test_mmu_notifier_compileout())
-    klog_puts("[  OK  ] LinuxKPI: mmu_notifier compile-out + "
-              "unmap_mapping_range(NULL) safe\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: mmu_notifier compile-out + "
+              "unmap_mapping_range(NULL) safe\n"));
   else
-    klog_puts("[ FAIL ] LinuxKPI: mmu_notifier compile-out wrong result\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: mmu_notifier compile-out wrong result\n"));
 }

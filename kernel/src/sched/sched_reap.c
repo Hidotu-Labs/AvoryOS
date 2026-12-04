@@ -423,6 +423,7 @@ uint32_t sched_exec_kill_siblings(struct thread *current) {
 void sched_terminate_thread_group(struct thread *current) {
   if (!current)
     return;
+  uname_policy_gather_group(current);
 
   uint32_t killed = 0;
   struct thread *leader = NULL;

@@ -148,6 +148,13 @@ struct xhci_controller {
   /* Suppress commands while S3 recovery invalidates controller-owned slots. */
   volatile bool recovering;
   volatile bool enumerating;
+  /* Set at the very end of probe, once the hcd operations are installed and
+   * the initial port scan is done. Until then the IRQ handler and watchdog
+   * must not enumerate ports: an early event (QEMU can keep the MSI-X vector
+   * "used" across a guest reboot, so interrupts may work as soon as MSI-X is
+   * enabled) otherwise enumerated against a half-built driver, failed every
+   * device and left its port claimed -- no keyboard or mouse that boot. */
+  volatile bool probed;
   volatile uint32_t pm_activity;
   /* Bitmap of ports whose Supported Protocol capability says USB3.  A port's
    * speed field reads 0 until a SuperSpeed link trains, so the reset type

@@ -2,15 +2,14 @@
 /*
  * LinuxKPI — printk.c
  *
- * Implements the Linux-compatible printk() on top of AscentOS's
- * klog_puts + snprintf stack.
+ * Implements the Linux-compatible printk() on top of AscentOS's kprintf.
  *
  * Log-level prefixes (KERN_ERR "\001" "3" etc.) are stripped before
  * output so the serial log stays readable.
  */
 
 #include <linux/printk.h>
-#include "console/klog.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 
 #include <stdarg.h>
@@ -38,6 +37,6 @@ int printk(const char *fmt, ...)
     vsnprintf(buf, sizeof(buf), strip_loglevel(fmt), ap);
     va_end(ap);
 
-    klog_puts(buf);
+    kprintf("%s", buf);
     return 0; /* Linux printk returns chars printed; we return 0 for simplicity */
 }

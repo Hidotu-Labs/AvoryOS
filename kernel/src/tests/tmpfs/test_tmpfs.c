@@ -10,9 +10,9 @@ static int g_tmpfs_fail = 0;
 #define TASSERT(expr)                                        \
     do {                                                     \
         if (!(expr)) {                                       \
-            klog_puts("  [tmpfs] FAIL: [");                 \
-            klog_puts(__func__);                             \
-            klog_puts("] " #expr "\n");                      \
+            kprintf("%s", ("  [tmpfs] FAIL: ["));                 \
+            kprintf("%s", (__func__));                             \
+            kprintf("%s", ("] " #expr "\n"));                      \
             g_tmpfs_fail = 1;                                \
         }                                                    \
     } while (0)
@@ -577,15 +577,15 @@ static void test_read_past_eof(tmpfs_sb_t *sb) {
 }
 
 void tmpfs_test(void) {
-    klog_puts(KLOG_CLR_CYAN
+    kprintf("%s", (KLOG_CLR_CYAN
               "[TEST ] tmpfs — PMM-backed tmpfs unit tests\n"
-              KLOG_CLR_RESET);
+              KLOG_CLR_RESET));
 
     tmpfs_sb_t *sb = make_sb(TMPFS_DEFAULT_MAX_BYTES, TMPFS_DEFAULT_MAX_INODES);
     if (!sb) {
-        klog_puts(KLOG_CLR_RED
+        kprintf("%s", (KLOG_CLR_RED
                   "[ FAIL] tmpfs: could not allocate superblock\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
         return;
     }
 
@@ -611,12 +611,12 @@ void tmpfs_test(void) {
     test_byte_quota();
 
     if (g_tmpfs_fail) {
-        klog_puts(KLOG_CLR_RED
+        kprintf("%s", (KLOG_CLR_RED
                   "[ FAIL] tmpfs unit tests — see failures above\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
     } else {
-        klog_puts(KLOG_CLR_GREEN
+        kprintf("%s", (KLOG_CLR_GREEN
                   "[  OK ] tmpfs unit tests PASSED\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
     }
 }

@@ -18,6 +18,7 @@
 #include "../mm/vma.h"
 #include "../mm/vmm.h"
 #include "../sched/sched.h"
+#include "../sched/jobctl.h"
 #include "../sched/wait.h"
 #include "../smp/cpu.h"
 #include "../socket/epoll.h"
@@ -651,14 +652,14 @@ static uint64_t sys_rt_sigreturn(struct syscall_regs *sregs) {
   // Frame is on user stack.
   struct sigframe *frame = (struct sigframe *)sregs->rsp;
   if (!is_user_range(frame, SIGFRAME_USER_SIZE)) {
-    klog_puts("[SIGNAL] sigreturn: invalid frame pointer\n");
+    kprintf("%s", ("[SIGNAL] sigreturn: invalid frame pointer\n"));
     process_do_exit(11); // SIGSEGV
   }
 
   struct kernel_ucontext *k_uc = kmalloc(sizeof(struct kernel_ucontext));
   if (!k_uc || copy_from_user(k_uc, &frame->ucontext, sizeof(*k_uc)) != 0) {
     if (k_uc) kfree(k_uc);
-    klog_puts("[SIGNAL] sigreturn: failed to copy ucontext\n");
+    kprintf("%s", ("[SIGNAL] sigreturn: failed to copy ucontext\n"));
     process_do_exit(11); // SIGSEGV
   }
 
@@ -676,13 +677,13 @@ static uint64_t sys_rt_sigreturn(struct syscall_regs *sregs) {
       current->sigreturn_regs.ss != 0x2B ||
       current->sigreturn_regs.rip >= 0x0000800000000000ULL ||
       current->sigreturn_regs.rsp >= 0x0000800000000000ULL) {
-    klog_puts("[SIGNAL] sigreturn: invalid user context rip=");
-    klog_uint64(current->sigreturn_regs.rip);
-    klog_puts(" rsp=");
-    klog_uint64(current->sigreturn_regs.rsp);
-    klog_puts(" cs=");
-    klog_uint64(current->sigreturn_regs.cs);
-    klog_puts("\n");
+    kprintf("%s", ("[SIGNAL] sigreturn: invalid user context rip="));
+    kprintf("%llu", (unsigned long long)(current->sigreturn_regs.rip));
+    kprintf("%s", (" rsp="));
+    kprintf("%llu", (unsigned long long)(current->sigreturn_regs.rsp));
+    kprintf("%s", (" cs="));
+    kprintf("%llu", (unsigned long long)(current->sigreturn_regs.cs));
+    kprintf("%s", ("\n"));
     kfree(k_uc);
     process_do_exit(11);
   }
@@ -829,6 +830,10 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
    * signal. This hook is deliberately before ordinary signal selection. */
   ptrace_user_return_stop(regs);
 
+  /* A sibling thread put the group into a job-control stop: park here, at
+   * the user-mode boundary, until SIGCONT or SIGKILL. */
+  jobctl_park(current);
+
   uint64_t unmaskable = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
   uint64_t pending = current->pending_signals & (~current->signal_mask | unmaskable);
   if (!pending) {
@@ -928,17 +933,16 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
     // Signals whose default action is "ignore"
     if (signal_default_is_ignore(sig))
       return;
-    /* SIGCONT's default action is continuation, never termination. The
-     * scheduler has no job-control stopped state yet, so an already-running
-     * thread needs no state change here. Installed handlers still run below. */
-    if (sig == SIGCONT)
+    if (sig == SIGCONT || sig == 32 || sig == 33)
       return;
-    // SIGTTIN (21) and SIGTTOU (22): default action is STOP.
-    // We don't have a full STOP/CONT implementation yet, so we ignore these
-    // rather than terminating the process. This lets bash open job control
-    // without being killed when it reads from the controlling terminal.
-    if (sig == 21 || sig == 22 || sig == 32 || sig == 33)
+    if (jobctl_is_stop_signal(sig)) {
+      /* Default action is a group stop. The syscall result was settled by
+       * syscall_restart_return() above, so once continued, deliver whatever
+       * arrived meanwhile (a SIGCONT handler, SIGKILL) as a plain return. */
+      if (jobctl_do_stop(current, sig))
+        signal_deliver_frame(regs, UINT64_MAX, 0);
       return;
+    }
     uint32_t sender_pid = current->signal_sender_pid[sig - 1];
     int32_t sender_code = current->signal_sender_code[sig - 1];
     if (has_queued_info) {
@@ -947,7 +951,7 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
     }
     sender_pid = pid_namespace_visible(current, sender_pid);
     if (KLOG_RATELIMITED("SIGNAL terminate"))
-      klogf("[SIGNAL] Default action (terminate) for sig %llu comm=%s tid=%u sender=%u si_code=%d rip=%llu rsp=%llu rax=%llu\n",
+      kprintf("[SIGNAL] Default action (terminate) for sig %llu comm=%s tid=%u sender=%u si_code=%d rip=%llu rsp=%llu rax=%llu\n",
           (unsigned long long)sig, current->comm, current->tid,
           sender_pid, sender_code,
           (unsigned long long)regs->rip, (unsigned long long)regs->rsp,
@@ -957,7 +961,7 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
      * last wrote to stderr (e.g. a GLib "CRITICAL"/"ERROR" line). */
     if ((sig == SIGABRT || sig == SIGSEGV || sig == SIGILL || sig == SIGFPE ||
          sig == SIGBUS || sig == SIGSYS) && current->last_stderr[0]) {
-      klogf("[SIGNAL]   last stderr of tid=%u (%s): %s\n", current->tid,
+      kprintf("[SIGNAL]   last stderr of tid=%u (%s): %s\n", current->tid,
             current->comm, current->last_stderr);
     }
 
@@ -1024,12 +1028,12 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
    * alternate stack; that address ordering is not an overflow. Nested
    * handlers still need this check even without SA_ONSTACK. */
   if (using_altstack && (rsp < 8 || !on_sig_stack(current, rsp - 8))) {
-    klog_puts("[SIGNAL] Altstack underflow during delivery\n");
+    kprintf("%s", ("[SIGNAL] Altstack underflow during delivery\n"));
     signal_frame_terminate(current);
   }
 
   if (!vmm_is_user_addr_range_writable(rsp, sizeof(struct sigframe))) {
-    klogf("[SIGNAL] Stack overflow/invalid during delivery sig=%d tid=%u "
+    kprintf("[SIGNAL] Stack overflow/invalid during delivery sig=%d tid=%u "
           "frame=%#llx size=%llu interrupted_rsp=%#llx alt=%d "
           "ss_sp=%#llx ss_size=%llu ss_flags=%#x sa_flags=%#llx\n",
           sig, current->tid, (unsigned long long)rsp,
@@ -1071,7 +1075,7 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
     if (!vmm_is_user_addr_range_writable(fpstate, xsize + sizeof(magic2)) ||
         copy_to_user((void *)fpstate, img, xsize) ||
         copy_to_user((void *)(fpstate + xsize), &magic2, sizeof(magic2))) {
-      klog_puts("[SIGNAL] Cannot write xstate frame\n");
+      kprintf("%s", ("[SIGNAL] Cannot write xstate frame\n"));
       signal_frame_terminate(current);
       return;
     }
@@ -1080,7 +1084,7 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
     frame->ucontext.uc_flags |= UC_FP_XSTATE;
   }
   if (copy_to_user((void *)user_frame, frame, SIGFRAME_USER_SIZE)) {
-    klog_puts("[SIGNAL] Cannot write signal frame\n");
+    kprintf("%s", ("[SIGNAL] Cannot write signal frame\n"));
     signal_frame_terminate(current);
     return;
   }
@@ -1096,22 +1100,22 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
   // Set up return
   rsp -= 8;
   if (!vmm_is_user_addr_range_writable(rsp, 8)) {
-    klog_puts("[SIGNAL] Stack overflow during return setup\n");
+    kprintf("%s", ("[SIGNAL] Stack overflow during return setup\n"));
     signal_frame_terminate(current);
   }
 
   if (sa->sa_flags & SA_RESTORER) {
     uint64_t restorer = (uint64_t)sa->sa_restorer;
     if (copy_to_user((void *)rsp, &restorer, sizeof(restorer))) {
-      klog_puts("[SIGNAL] Cannot write signal restorer\n");
+      kprintf("%s", ("[SIGNAL] Cannot write signal restorer\n"));
       signal_frame_terminate(current);
       return;
     }
   } else {
     // If no restorer, we'd need a kernel trampoline. We'll warn for now.
-    klog_puts("[SIGNAL] No SA_RESTORER for sig ");
-    klog_uint64(sig);
-    klog_puts("\n");
+    kprintf("%s", ("[SIGNAL] No SA_RESTORER for sig "));
+    kprintf("%llu", (unsigned long long)(sig));
+    kprintf("%s", ("\n"));
   }
   regs->rsp = rsp;
 
@@ -1266,22 +1270,25 @@ static uint64_t sys_tgkill(uint64_t tgid, uint64_t tid, uint64_t sig,
   if (!pid_namespace_signal_allowed(sender, target, sig)) {
     spinlock_release(&tid_lock); return 0;
   }
+  bool resumed = jobctl_signal_prepare_locked(target, (int)sig);
   target->pending_signals |= (1ULL << (sig - 1));
   target->thread_directed_signals |= (1ULL << (sig - 1));
   target->signal_sender_pid[sig - 1] = sender_pid;
   target->signal_sender_code[sig - 1] = -6; /* SI_TKILL */
   spinlock_release(&tid_lock);
+  if (resumed)
+    jobctl_flush_continued();
 
   /* Log without tid_lock held (see sys_kill). */
 
   if (sig == SIGKILL) {
-    klog_puts("[SIGNAL] tgkill sender=");
-    klog_uint64(sender_tid);
-    klog_puts(" target=");
-    klog_uint64((uint32_t)tid);
-    klog_puts(" tgid=");
-    klog_uint64((uint32_t)tgid);
-    klog_puts("\n");
+    kprintf("%s", ("[SIGNAL] tgkill sender="));
+    kprintf("%llu", (unsigned long long)(sender_tid));
+    kprintf("%s", (" target="));
+    kprintf("%llu", (unsigned long long)((uint32_t)tid));
+    kprintf("%s", (" tgid="));
+    kprintf("%llu", (unsigned long long)((uint32_t)tgid));
+    kprintf("%s", ("\n"));
   }
   signal_notify_thread(target, (int)sig);
 
@@ -1344,16 +1351,21 @@ static uint64_t queue_siginfo(uint64_t tgid_arg, uint64_t tid_arg,
     spinlock_release(&tid_lock); kfree(entry); return 0;
   }
   uint64_t bit = 1ULL << (sig - 1);
+  bool resumed = jobctl_signal_prepare_locked(target, sig);
   if (target->signal_handlers[sig - 1].sa_handler == (void *)SIG_IGN &&
       !(target->signal_mask & bit)) {
     spinlock_release(&tid_lock);
     kfree(entry);
+    if (resumed)
+      jobctl_flush_continued();
     return 0;
   }
   /* Standard signals coalesce and retain the first payload. */
   if (sig < 32 && (target->pending_signals & bit)) {
     spinlock_release(&tid_lock);
     kfree(entry);
+    if (resumed)
+      jobctl_flush_continued();
     return 0;
   }
   unsigned count = 0;
@@ -1362,6 +1374,8 @@ static uint64_t queue_siginfo(uint64_t tgid_arg, uint64_t tid_arg,
   if (count >= MAX_QUEUED_SIGINFO) {
     spinlock_release(&tid_lock);
     kfree(entry);
+    if (resumed)
+      jobctl_flush_continued();
     return (uint64_t)-11;
   }
   *tail = entry;
@@ -1370,6 +1384,8 @@ static uint64_t queue_siginfo(uint64_t tgid_arg, uint64_t tid_arg,
   target->signal_sender_pid[sig - 1] = info._kill.si_pid;
   target->signal_sender_code[sig - 1] = info.si_code;
   spinlock_release(&tid_lock);
+  if (resumed)
+    jobctl_flush_continued();
   signal_notify_thread(target, sig);
   return 0;
 }
@@ -1514,11 +1530,14 @@ void signal_send(struct thread *t, int sig) {
     spinlock_release(&tid_lock);
     return;
   }
+  bool resumed = jobctl_signal_prepare_locked(t, sig);
   t->pending_signals |= (1ULL << (sig - 1));
   t->thread_directed_signals |= (1ULL << (sig - 1));
   t->signal_sender_pid[sig - 1] = sender_pid;
   t->signal_sender_code[sig - 1] = 0; /* SI_USER */
   spinlock_release(&tid_lock);
+  if (resumed)
+    jobctl_flush_continued();
   signal_notify_thread(t, sig);
 }
 
@@ -1538,6 +1557,66 @@ void signal_send(struct thread *t, int sig) {
  * utempter helper through exactly such a nested QProcess - and never got as far
  * as execve("/bin/bash"), leaving the tab on "Could not start program".
  */
+/* Queues sig from child_pid on every thread of parent's group (tid_lock is
+ * taken here) and wakes those that can take it. With wake_waiters, threads
+ * parked in wait4/waitid are woken as well, since a default-ignored SIGCHLD
+ * never wakes them by itself. */
+static void signal_queue_parent_group(struct thread *parent, int sig,
+                                      uint32_t child_pid, int32_t code,
+                                      bool queue, bool wake_waiters) {
+  extern struct thread *global_thread_list;
+  extern spinlock_t tid_lock;
+  uint64_t bit = 1ULL << (sig - 1);
+  struct k_sigaction *pa = &parent->signal_handlers[sig - 1];
+
+  /* Waking signalfd and scheduler waiters can acquire wait-queue/runqueue
+   * locks. Snapshot the group under tid_lock, then perform wakeups after
+   * releasing it to avoid inverting the scheduler's lock order. */
+  uint32_t capacity = __atomic_load_n(&global_thread_count, __ATOMIC_ACQUIRE);
+  struct thread **notify = capacity ? kmalloc(capacity * sizeof(*notify)) : NULL;
+  bool *waiter = capacity ? kmalloc(capacity * sizeof(*waiter)) : NULL;
+  if (capacity && (!notify || !waiter)) {
+    kfree(notify);
+    kfree(waiter);
+    return;
+  }
+  uint32_t notify_count = 0;
+
+  spinlock_acquire(&tid_lock);
+  bool default_ignore =
+      pa->sa_handler == (void *)SIG_DFL && signal_default_is_ignore(sig);
+  for (struct thread *t = global_thread_list; t; t = t->global_next) {
+    if (t->tgid != parent->tgid)
+      continue;
+    if (queue) {
+      t->pending_signals |= bit;
+      /* Delivered as SI_USER-style info from the child, which is what a
+       * SIGCHLD handler expects to see in si_pid. */
+      t->signal_sender_pid[sig - 1] = child_pid;
+      t->signal_sender_code[sig - 1] = code;
+    }
+    if (notify_count < capacity) {
+      waiter[notify_count] = wake_waiters && t->waiting_for_child;
+      notify[notify_count++] = t;
+    }
+  }
+  spinlock_release(&tid_lock);
+
+  for (uint32_t i = 0; i < notify_count; i++) {
+    struct thread *t = notify[i];
+    if (queue) {
+      if ((t->signal_mask & bit) || default_ignore)
+        signal_notify_signalfds(t, sig);
+      else
+        signal_notify_thread(t, sig);
+    }
+    if (waiter[i] && (t->state == THREAD_BLOCKED || t->state == THREAD_SLEEPING))
+      sched_wakeup(t);
+  }
+  kfree(notify);
+  kfree(waiter);
+}
+
 void signal_notify_parent_exit(struct thread *child) {
   if (!child || !child->parent)
     return;
@@ -1559,48 +1638,27 @@ void signal_notify_parent_exit(struct thread *child) {
    * reaps through a signalfd) block it for.  signal_deliver() consumes a
    * default-ignore bit without delivering anything, so leaving it pending is
    * safe. */
-  struct k_sigaction *pa = &parent->signal_handlers[sig - 1];
-  if (pa->sa_handler == (void *)SIG_IGN)
+  if (parent->signal_handlers[sig - 1].sa_handler == (void *)SIG_IGN)
     return;
 
-  extern struct thread *global_thread_list;
-  extern spinlock_t tid_lock;
-  uint64_t bit = 1ULL << (sig - 1);
   uint32_t child_pid = child->tgid ? child->tgid : child->tid;
+  signal_queue_parent_group(parent, sig, child_pid, 0, true, false);
+}
 
-  /* Waking signalfd and scheduler waiters can acquire wait-queue/runqueue
-   * locks. Snapshot the group under tid_lock, then perform wakeups after
-   * releasing it to avoid inverting the scheduler's lock order. */
-  uint32_t capacity = __atomic_load_n(&global_thread_count, __ATOMIC_ACQUIRE);
-  struct thread **notify = capacity ? kmalloc(capacity * sizeof(*notify)) : NULL;
-  if (capacity && !notify)
+/* Job-control counterpart of signal_notify_parent_exit (Linux's
+ * do_notify_parent_cldstop): SIGCHLD with CLD_STOPPED / CLD_CONTINUED, which
+ * a parent opts out of with SA_NOCLDSTOP. Its waiters are woken either way so
+ * that wait4(WUNTRACED) / waitid(WCONTINUED) see the state change. */
+void signal_notify_parent_jobctl(struct thread *child, int code, int status) {
+  (void)status;
+  if (!child || !child->parent || (child->clone_flags & CLONE_THREAD))
     return;
-  uint32_t notify_count = 0;
-
-  spinlock_acquire(&tid_lock);
-  bool default_ignore =
-      pa->sa_handler == (void *)SIG_DFL && signal_default_is_ignore(sig);
-  for (struct thread *t = global_thread_list; t; t = t->global_next) {
-    if (t->tgid != parent->tgid)
-      continue;
-    t->pending_signals |= bit;
-    /* Delivered as SI_USER-style info from the child, which is what a
-     * SIGCHLD handler expects to see in si_pid. */
-    t->signal_sender_pid[sig - 1] = child_pid;
-    t->signal_sender_code[sig - 1] = 0;
-    if (notify_count < capacity)
-      notify[notify_count++] = t;
-  }
-  spinlock_release(&tid_lock);
-
-  for (uint32_t i = 0; i < notify_count; i++) {
-    struct thread *t = notify[i];
-    if ((t->signal_mask & bit) || default_ignore)
-      signal_notify_signalfds(t, sig);
-    else
-      signal_notify_thread(t, sig);
-  }
-  kfree(notify);
+  struct thread *parent = child->parent;
+  struct k_sigaction *pa = &parent->signal_handlers[SIGCHLD - 1];
+  bool queue = pa->sa_handler != (void *)SIG_IGN &&
+               !(pa->sa_flags & SA_NOCLDSTOP);
+  uint32_t child_pid = child->tgid ? child->tgid : child->tid;
+  signal_queue_parent_group(parent, SIGCHLD, child_pid, code, queue, true);
 }
 
 // Send signal to all processes in a process group
@@ -1619,10 +1677,13 @@ void signal_send_pgid(uint32_t pgid, int sig) {  if (sig <= 0 || sig > 64)
   struct thread *sender = sched_get_current();
   uint32_t sender_pid = sender ? (sender->tgid ? sender->tgid : sender->tid) : 0;
 
+  bool resumed = false;
   struct thread *t = global_thread_list;
   while (t) {
-    if (t->pgid == pgid && (!sender || sender->euid == 0 ||
-        sender->uid == t->uid || sender->euid == t->uid)) {
+    if (t->pgid == pgid && t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD &&
+        (!sender || sender->euid == 0 || sender->uid == t->uid ||
+         sender->euid == t->uid || (sig == SIGCONT && sender->sid == t->sid))) {
+      resumed |= jobctl_signal_prepare_locked(t, sig);
       t->pending_signals |= (1ULL << (sig - 1));
       t->signal_sender_pid[sig - 1] = sender_pid;
       t->signal_sender_code[sig - 1] = 0; /* SI_USER */
@@ -1632,6 +1693,8 @@ void signal_send_pgid(uint32_t pgid, int sig) {  if (sig <= 0 || sig > 64)
     t = t->global_next;
   }
   spinlock_release(&tid_lock);
+  if (resumed)
+    jobctl_flush_continued();
   for (uint32_t i = 0; i < notify_count; i++)
     signal_notify_thread(notify[i], sig);
   kfree(notify);
@@ -1650,7 +1713,7 @@ static uint64_t sys_kill(uint64_t pid_val, uint64_t sig, uint64_t a2,
   struct thread **notify = sig && capacity ? kmalloc(capacity * sizeof(*notify)) : NULL;
   if (sig && capacity && !notify) return (uint64_t)-12;
   uint32_t count = 0;
-  bool found = false, allowed = false;
+  bool found = false, allowed = false, resumed = false;
   spinlock_acquire(&tid_lock);
   for (struct thread *t = global_thread_list; t; t = t->global_next) {
     uint32_t visible = pid_namespace_tid(current, t);
@@ -1667,6 +1730,7 @@ static uint64_t sys_kill(uint64_t pid_val, uint64_t sig, uint64_t a2,
         !(sig == SIGCONT && current->sid == t->sid)) continue;
     allowed = true;
     if (!sig || !pid_namespace_signal_allowed(current, t, sig) || count >= capacity) continue;
+    resumed |= jobctl_signal_prepare_locked(t, (int)sig);
     t->pending_signals |= 1ULL << (sig - 1);
     t->signal_sender_pid[sig - 1] = current->tgid;
     t->signal_sender_code[sig - 1] = 0;
@@ -1674,6 +1738,8 @@ static uint64_t sys_kill(uint64_t pid_val, uint64_t sig, uint64_t a2,
     notify[count++] = t;
   }
   spinlock_release(&tid_lock);
+  if (resumed)
+    jobctl_flush_continued();
   for (uint32_t i = 0; i < count; i++) {
     signal_notify_thread(notify[i], sig);
     __atomic_sub_fetch(&notify[i]->futex_wake_claims, 1, __ATOMIC_RELEASE);
@@ -1793,7 +1859,7 @@ static uint32_t signalfd_read(vfs_node_t *node, uint32_t offset, uint32_t size,
                               uint8_t *buffer) {
   (void)offset;
   if (size < sizeof(struct signalfd_siginfo)) {
-    klogf("[SIGNALFD] size too small: %u node=0x%016llX\n", size,
+    kprintf("[SIGNALFD] size too small: %u node=0x%016llX\n", size,
           (unsigned long long)(uintptr_t)node);
     return (uint32_t)-22; // EINVAL
   }
@@ -1810,7 +1876,7 @@ static uint32_t signalfd_read(vfs_node_t *node, uint32_t offset, uint32_t size,
       bool has_info = false;
       if (sig && consume_signal_tgid(t, sig, &sender_pid, &queued_info, &has_info)) {
         if (KLOG_RATELIMITED("SIGNALFD read"))
-          klogf("[SIGNALFD] read sig=%d from sender_pid=%u\n", sig,
+          kprintf("[SIGNALFD] read sig=%d from sender_pid=%u\n", sig,
               sender_pid);
         struct signalfd_siginfo info;
         memset(&info, 0, sizeof(info));
@@ -2067,11 +2133,14 @@ static uint64_t sys_tkill(uint64_t tid, uint64_t sig, uint64_t a2, uint64_t a3,
   if (!pid_namespace_signal_allowed(sender, target, sig)) {
     spinlock_release(&tid_lock); return 0;
   }
+  bool resumed = jobctl_signal_prepare_locked(target, (int)sig);
   target->pending_signals |= (1ULL << (sig - 1));
   target->thread_directed_signals |= (1ULL << (sig - 1));
   target->signal_sender_pid[sig - 1] = sender_pid;
   target->signal_sender_code[sig - 1] = -6; /* SI_TKILL */
   spinlock_release(&tid_lock);
+  if (resumed)
+    jobctl_flush_continued();
   signal_notify_thread(target, (int)sig);
   return 0;
 }

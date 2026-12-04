@@ -5,6 +5,7 @@
 #include "sys_io_shared.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
+#include "../fs/mount_namespace.h"
 #include "../fs/ramfs.h"
 #include "../fs/tmpfs.h"
 #include "../fs/vfs.h"
@@ -519,9 +520,11 @@ static uint64_t sys_timerfd_settime(uint64_t fd, uint64_t flags_arg,
     } else {
         extern uint64_t lapic_timer_get_ms(void);
         extern uint64_t rtc_get_boot_timestamp(void);
-        uint64_t lapic_now = lapic_timer_get_ms();
+        uint64_t now_ns = lapic_timer_get_ns();
+        uint64_t lapic_now = now_ns / 1000000;
         uint64_t value_ms  = nv.it_value_sec * 1000 + nv.it_value_nsec / 1000000;
         if (flags_arg & 1) { // TFD_TIMER_ABSTIME
+            value_ms += (nv.it_value_nsec % 1000000) != 0;
             if (ctx->clockid == 0) {
                 uint64_t boot_unix_ms = rtc_get_boot_timestamp() * 1000;
                 uint64_t current_realtime_ms = boot_unix_ms + lapic_now;
@@ -533,8 +536,10 @@ static uint64_t sys_timerfd_settime(uint64_t fd, uint64_t flags_arg,
                 ctx->expire_ms = (value_ms <= lapic_now) ? lapic_now + 1 : value_ms;
             }
         } else {
-            uint64_t delay_ms = value_ms ? value_ms : 1;
-            ctx->expire_ms = lapic_now + delay_ms;
+            /* Round the deadline up so a one-shot cannot fire before the
+             * requested interval has elapsed on the userspace clock. */
+            uint64_t fractional_ns = now_ns % 1000000 + nv.it_value_nsec % 1000000;
+            ctx->expire_ms = lapic_now + value_ms + (fractional_ns + 999999) / 1000000;
         }
     }
     spinlock_release(&ctx->lock);
@@ -1231,6 +1236,8 @@ static uint64_t sys_pipe(uint64_t pipefd_ptr, uint64_t a1, uint64_t a2,
 // ---------------------------------------------------------------------------
 
 static bool inotify_same_target(vfs_node_t *a, vfs_node_t *b) {
+    a = vfs_backing_node(a);
+    b = vfs_backing_node(b);
     return a == b || (a && b && a->inode && a->inode == b->inode &&
            a->mount_id == b->mount_id && a->device == b->device && a->read == b->read);
 }

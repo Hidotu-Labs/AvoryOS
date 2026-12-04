@@ -204,6 +204,15 @@ struct context {
   uint64_t ret_addr; // RIP (pushed automatically by call)
 } __attribute__((packed));
 
+#define THREAD_POLL_HIST 16
+struct thread_poll_record {
+  uint64_t end_us;    /* monotonic time the wait returned */
+  uint32_t slept_us;  /* time spent inside the wait */
+  int32_t timeout_ms; /* requested timeout, -1 = infinite */
+  int16_t result;     /* ready count or negative errno */
+  int16_t wake_fd;    /* first fd with revents, -1 = none (timeout) */
+};
+
 struct thread {
   uint64_t rsp; // Must be first field (offset 0) for optimal assembly
   uint32_t tid;
@@ -445,6 +454,8 @@ struct thread {
   uint16_t uname_ascension_calls; // uname() calls returning "Ascension" in this tree
   uint32_t uname_post_writes;     // non-matching stderr writes after seeing "Ascension"
   uint64_t uname_seen_ms;    // last time it or a descendant saw "Ascension"
+  uint64_t uname_diag_ms;    // when the OS/uname diagnostic was written
+  bool uname_group_exit;     // exiting for the whole thread group (exit_group)
   uint64_t cpu_affinity;  // Bitmask of allowed CPUs
 
   // Subsystem & Site Diagnostics
@@ -550,6 +561,15 @@ struct thread {
   /* Native Linux ptrace state. The debugger-owned snapshot and live frame
    * pointers are valid only while ptrace_stopped is true; the target parks
    * with its kernel stack intact until the tracer resumes or detaches it. */
+  /* Job control (see jobctl.c). job_stop_signal is nonzero while the thread
+   * group is in a group stop; the flags below are consumed by wait4/waitid
+   * (WUNTRACED / WCONTINUED) and by jobctl_flush_continued(). All of them
+   * are protected by tid_lock. */
+  uint8_t job_stop_signal;
+  bool job_stop_reported;
+  bool job_continued;
+  bool job_resume_wake;
+  bool job_cont_notify;
   bool ptrace_stopped;
   bool ptrace_stop_pending;
   bool ptrace_stop_waited;
@@ -584,6 +604,11 @@ struct thread {
   struct cgroupfs_group *cgroup;
   uint64_t kheap_alloc_bytes;
   uint64_t pmm_alloc_bytes;
+  /* Last THREAD_POLL_HIST poll/ppoll waits, newest at poll_hist_next - 1, for
+   * /proc/PID/task/TID/pollhist: how long an event loop really slept, what it
+   * asked for, and which fd woke it. Written only by the thread itself. */
+  struct thread_poll_record poll_hist[THREAD_POLL_HIST];
+  uint32_t poll_hist_next;
 };
 
 _Static_assert(offsetof(struct thread, on_cpu) == 16,
@@ -626,6 +651,8 @@ struct sched_thread_snapshot {
   uint32_t tgid;
   uint32_t parent_tid;
   uint32_t pgid;
+  uint32_t sid;
+  uint8_t job_stop_signal;
   thread_state_t state;
   uint64_t runtime_total;
   uint64_t runtime_user_ms;
@@ -643,6 +670,10 @@ struct sched_thread_snapshot {
   int32_t last_poll_fds[8];
   int16_t last_poll_events[8];
   char last_poll_paths[8][48];
+  struct thread_poll_record poll_hist[THREAD_POLL_HIST];
+  uint32_t poll_hist_next;
+  bool on_cpu;
+  bool in_syscall;
   char comm[16];
   char exe_path[256];
   char cwd_path[256];
@@ -694,7 +725,7 @@ static inline void fd_offset_set(struct thread *t, uint64_t fd, uint64_t value) 
 /* File-table lock held (or private unpublished table); identity is per open. */
 uint64_t fd_description_id_locked(struct thread *t, int fd);
 void fd_description_set_locked(struct thread *t, int fd, uint64_t id);
-void sched_copy_files(struct thread *child, struct thread *parent);
+bool sched_copy_files(struct thread *child, struct thread *parent);
 bool sched_unshare_files(struct thread *t);
 bool fd_table_expand_locked(struct fd_table *files, uint32_t needed_fd);
 
@@ -851,7 +882,7 @@ void sched_queue_reap_and_wait(struct thread *t);
 bool sched_prepare_thread_reap(struct thread *t);
 void sched_terminate_thread_group(struct thread *current);
 uint32_t sched_exec_kill_siblings(struct thread *current);
-void sched_share_files(struct thread *child, struct thread *parent);
+bool sched_share_files(struct thread *child, struct thread *parent);
 void sched_release_files(struct thread *t);
 bool sched_ensure_files(struct thread *t);
 void sched_share_fs(struct thread *child, struct thread *parent);
@@ -893,9 +924,11 @@ static inline bool thread_has_pending_signal(struct thread *t) {
   if (__builtin_expect(!t, 0)) return false;
   /* Fast path: 99.999% of cycles have neither pending signals nor ptrace stops.
    * Return immediately without loading signal_mask or computing unmaskable sets. */
+  /* A pending group stop (job_stop_signal set by a sibling thread) must kick
+   * this thread out of blocking syscalls so it parks at user return. */
   if (__builtin_expect(t->pending_signals == 0, 1))
-    return __builtin_expect(t->ptrace_stop_pending, 0);
-  if (t->ptrace_stop_pending) return true;
+    return __builtin_expect(t->ptrace_stop_pending || t->job_stop_signal, 0);
+  if (t->ptrace_stop_pending || t->job_stop_signal) return true;
   uint64_t unmaskable = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
   uint64_t pending = t->pending_signals & (~t->signal_mask | unmaskable);
   if (pending & unmaskable)
@@ -933,6 +966,14 @@ bool process_exec_argv(const char **argv);
 void process_do_exit(uint64_t status);
 void uname_policy_on_fork(struct thread *child, const struct thread *parent);
 void uname_policy_on_write(struct thread *t, int fd, const char *buf, size_t len);
+void uname_policy_gather_group(struct thread *t);
+/* Should a stdout/stderr write be scanned for an OS/uname diagnostic? Either
+ * the process saw "Ascension", or it runs a provisional "Linux" trial whose
+ * verdict depends on whether it still complains about the OS. */
+static inline bool uname_policy_watch_write(const struct thread *t) {
+  if (!t || t->uname_diag_match) return false;
+  return t->uname_trial || (t->uname_seen_ms && !t->uname_force);
+}
 
 #define ASCENTOS_USER_STACK_TOP 0x00007FFFF0000000ULL
 

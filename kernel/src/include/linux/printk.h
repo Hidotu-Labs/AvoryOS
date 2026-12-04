@@ -6,7 +6,7 @@
  * LinuxKPI — printk.h
  *
  * Maps Linux printk / dev_err / dev_warn / dev_info onto AscentOS's
- * klog_puts + snprintf stack.  No ring buffer, no log levels stored —
+ * kprintf output. No log levels are stored —
  * everything goes to the serial log immediately.
  *
  * The `struct device *` is accepted but ignored; drivers pass it for
@@ -15,7 +15,7 @@
 
 #include <linux/types.h>
 #include "lib/string.h"    /* snprintf */
-#include "console/klog.h"  /* klog_puts */
+#include "lib/kprintf.h"
 
 /* ── printk log-level prefix strings (Linux convention) ─────────────────── */
 #define KERN_EMERG      "\001" "0"   /* system is unusable */

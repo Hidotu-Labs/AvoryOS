@@ -55,7 +55,7 @@ static void *linuxkpi_drm_dev_open(void *metadata) {
 
   minor = drm_minor_acquire(&drm_minors_xa, iminor(inode));
   if (IS_ERR(minor)) {
-    klogf("[DRM] open minor %u: lookup failed (%ld)\n", iminor(inode),
+    kprintf("[DRM] open minor %u: lookup failed (%ld)\n", iminor(inode),
           (long)PTR_ERR(minor));
     iput(inode);
     return NULL;
@@ -64,7 +64,7 @@ static void *linuxkpi_drm_dev_open(void *metadata) {
   file = anon_inode_getfile("drm", minor->dev->driver->fops, NULL, O_RDWR);
   drm_minor_release(minor);
   if (IS_ERR_OR_NULL(file)) {
-    klogf("[DRM] open minor %u: file allocation failed\n", iminor(inode));
+    kprintf("[DRM] open minor %u: file allocation failed\n", iminor(inode));
     iput(inode);
     return NULL;
   }
@@ -72,7 +72,7 @@ static void *linuxkpi_drm_dev_open(void *metadata) {
   file->f_inode = inode;
   ret = (file->f_op && file->f_op->open) ? file->f_op->open(inode, file) : 0;
   if (ret) {
-    klogf("[DRM] open minor %u: driver open failed (%d)\n", iminor(inode), ret);
+    kprintf("[DRM] open minor %u: driver open failed (%d)\n", iminor(inode), ret);
     /* drm_open() has already undone its own state; convert the file into a
      * plain allocation so the bridge does not run ->release on it. */
     file->f_op = NULL;
@@ -185,9 +185,9 @@ int linuxkpi_drm_devnode_register(struct device *dev, const char *path) {
   ret = asc_vfs_register_devnode_at(dir, name, (uint32_t)dev->devt,
                                     linuxkpi_drm_dev_open);
   if (ret == 0)
-    klogf("[DRM] Registered /dev/%s\n", path);
+    kprintf("[DRM] Registered /dev/%s\n", path);
   else if (ret != -17)
-    klogf("[DRM] devnode /dev/%s registration failed (%d)\n", path, ret);
+    kprintf("[DRM] devnode /dev/%s registration failed (%d)\n", path, ret);
   return ret;
 }
 
@@ -202,5 +202,5 @@ void linuxkpi_drm_devnode_unregister(const char *path) {
     return;
 
   asc_vfs_unregister_devnode_at(dir, name);
-  klogf("[DRM] Removed /dev/%s\n", path);
+  kprintf("[DRM] Removed /dev/%s\n", path);
 }

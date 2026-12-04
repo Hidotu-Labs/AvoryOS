@@ -32,7 +32,7 @@ static int g_1b_fail = 0;
 #define T1B_ASSERT(expr)                                        \
     do {                                                        \
         if (!(expr)) {                                          \
-            klog_puts("  [1b] FAIL: " #expr "\n");             \
+            kprintf("%s", ("  [1b] FAIL: " #expr "\n"));             \
             g_1b_fail = 1;                                      \
         }                                                       \
     } while (0)
@@ -429,9 +429,9 @@ static void test_1b_integration(void)
 /* ── public entry point ────────────────────────────────────────────────── */
 void linuxkpi_test_1b(void)
 {
-    klog_puts(KLOG_CLR_CYAN
+    kprintf("%s", (KLOG_CLR_CYAN
               "[TEST ] Phase 1b — LinuxKPI errno/gfp/kernel/printk/bug\n"
-              KLOG_CLR_RESET);
+              KLOG_CLR_RESET));
 
     test_1b_errno();
     test_1b_gfp();
@@ -441,12 +441,12 @@ void linuxkpi_test_1b(void)
     test_1b_integration();
 
     if (g_1b_fail) {
-        klog_puts(KLOG_CLR_RED
+        kprintf("%s", (KLOG_CLR_RED
                   "[ FAIL] Phase 1b LinuxKPI stress test — see failures above\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
     } else {
-        klog_puts(KLOG_CLR_GREEN
+        kprintf("%s", (KLOG_CLR_GREEN
                   "[  OK ] Phase 1b LinuxKPI stress test PASSED\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
     }
 }

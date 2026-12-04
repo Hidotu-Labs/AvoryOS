@@ -77,9 +77,9 @@ static void bench_report(const char *name, uint32_t frames,
     uint64_t ns = tsc_cycles_to_ns(cycles);
     uint64_t bytes = bytes_per_frame * frames;
 
-    klog_puts("[FB-BENCH] ");
-    klog_puts(name);
-    klog_puts(": ");
+    kprintf("%s", ("[FB-BENCH] "));
+    kprintf("%s", (name));
+    kprintf("%s", (": "));
 
     if (ns && frames) {
         uint64_t per_frame_us = ns / frames / 1000ULL;
@@ -87,17 +87,17 @@ static void bench_report(const char *name, uint32_t frames,
          * frame sizes here. */
         uint64_t mb_per_s = bytes * 1000ULL / ns;
 
-        klog_uint64(per_frame_us);
-        klog_puts(" us/frame, ");
-        klog_uint64(mb_per_s);
-        klog_puts(" MB/s copied");
+        kprintf("%llu", (unsigned long long)(per_frame_us));
+        kprintf("%s", (" us/frame, "));
+        kprintf("%llu", (unsigned long long)(mb_per_s));
+        kprintf("%s", (" MB/s copied"));
     } else {
         /* TSC not calibrated: report raw cycles so the numbers still compare
          * against each other. */
-        klog_uint64(cycles);
-        klog_puts(" cycles");
+        kprintf("%llu", (unsigned long long)(cycles));
+        kprintf("%s", (" cycles"));
     }
-    klog_puts("\n");
+    kprintf("%s", ("\n"));
 }
 
 static void bench_run(const char *name, uint32_t frames,
@@ -118,7 +118,7 @@ void fb_bench_maybe_run(void) {
 
     fb_set_backbuffer_mode(true);
     if (!fb_is_backbuffer_enabled() || !fb_global.backbuffer) {
-        klog_puts("[FB-BENCH] skipped: no backbuffer available\n");
+        kprintf("%s", ("[FB-BENCH] skipped: no backbuffer available\n"));
         return;
     }
 
@@ -126,13 +126,13 @@ void fb_bench_maybe_run(void) {
     b_h = fb_global.var.yres;
     b_pitch = fb_global.fix.line_length;
 
-    klog_puts("[FB-BENCH] framebuffer damage benchmark: ");
-    klog_uint64(b_w);
-    klog_puts("x");
-    klog_uint64(b_h);
-    klog_puts(" pitch=");
-    klog_uint64(b_pitch);
-    klog_puts("\n");
+    kprintf("%s", ("[FB-BENCH] framebuffer damage benchmark: "));
+    kprintf("%llu", (unsigned long long)(b_w));
+    kprintf("%s", ("x"));
+    kprintf("%llu", (unsigned long long)(b_h));
+    kprintf("%s", (" pitch="));
+    kprintf("%llu", (unsigned long long)(b_pitch));
+    kprintf("%s", ("\n"));
 
     bench_fill_pattern();
 

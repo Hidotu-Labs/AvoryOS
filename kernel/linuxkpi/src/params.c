@@ -211,7 +211,7 @@ static void token_dispatch(char *token) {
     }
     if (matches) {
       if (match) {
-        klogf("[WARN] LinuxKPI: ambiguous parameter %s ignored\n", token);
+        kprintf("[WARN] LinuxKPI: ambiguous parameter %s ignored\n", token);
         return;
       }
       match = p;
@@ -224,7 +224,7 @@ static void token_dispatch(char *token) {
     for (const struct kpi_param *p = __kpi_param_start; p < __kpi_param_end; p++) {
       if (!strcmp(p->module, "avoryos") && !strcmp(dot + 1, p->name)) {
         if (match) {
-          klogf("[WARN] LinuxKPI: ambiguous parameter %s ignored\n", token);
+          kprintf("[WARN] LinuxKPI: ambiguous parameter %s ignored\n", token);
           return;
         }
         match = p;
@@ -263,7 +263,7 @@ void linuxkpi_param_init(void) {
   const char *cmdline = linuxkpi_boot_cmdline();
 
   if (cmdline && cmdline[0]) {
-    klogf("[LINUXKPI] cmdline: %s\n", cmdline);
+    kprintf("[LINUXKPI] cmdline: %s\n", cmdline);
     linuxkpi_param_parse(cmdline);
   }
 }

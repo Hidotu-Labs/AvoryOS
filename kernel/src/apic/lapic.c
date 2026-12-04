@@ -238,11 +238,15 @@ void lapic_write_icr(uint32_t apic_id, uint32_t icr_low) {
 
 uint32_t lapic_read_icr(void) {
   if (lapic_x2apic)
-    return (uint32_t)lapic_rdmsr(x2apic_msr(LAPIC_ICR_LOW));
+    return 0;
   return lapic_read(LAPIC_ICR_LOW);
 }
 
-bool lapic_icr_idle(void) { return (lapic_read_icr() & LAPIC_ICR_PENDING) == 0; }
+bool lapic_icr_idle(void) {
+  if (lapic_x2apic)
+    return true;
+  return (lapic_read_icr() & LAPIC_ICR_PENDING) == 0;
+}
 
 void lapic_send_ipi(uint32_t lapic_id, uint8_t vector) {
   if (!lapic_base) return;

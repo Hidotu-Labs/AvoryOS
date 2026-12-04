@@ -1,0 +1,21 @@
+# AvoryOS Minimal under systemd: the setup its BusyBox inittab runs as
+# ::sysinit lines (wired DHCP, Xorg card selection, SDDM-owned dirs) before
+# the display manager starts. dbus, XDG runtime dirs and the pseudo
+# filesystems come from systemd/logind themselves.
+[Unit]
+Description=AvoryOS Minimal early desktop setup
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=display-manager.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/local/bin/avory-net-init
+ExecStart=-/usr/local/bin/avory-xorg-init
+ExecStart=-/bin/mkdir -p /var/lib/sddm/.config /var/lib/sddm/.cache /var/lib/sddm/.local/share /var/log/sddm /run/sddm
+ExecStart=-/bin/chown -R sddm:sddm /var/lib/sddm /var/log/sddm /run/sddm
+
+[Install]
+WantedBy=multi-user.target

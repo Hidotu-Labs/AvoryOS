@@ -649,7 +649,7 @@ static int vmm_handle_page_fault_inner(uint64_t cr2, uint64_t error_code,
     pf_restore_irqs_after_wait(irq_state);
     if (swapped > 0) return 0;
     if (user_mode && swapped == -12) {
-      klogf("[VMM] OOM restoring a compressed page tid=%u\n", current->tid);
+      kprintf("[VMM] OOM restoring a compressed page tid=%u\n", current->tid);
       vmm_fault_oom(current);
       return 0;
     }
@@ -697,7 +697,7 @@ retry_cow:
       vmm_fault_reclaim_on_failure();                                          \
       goto retry_cow;                                                          \
     }                                                                          \
-    klogf("[VMM] OOM during copy-on-write tid=%u: %s\n", current->tid, reason);  \
+    kprintf("[VMM] OOM during copy-on-write tid=%u: %s\n", current->tid, reason);  \
     vmm_fault_oom(current);                                                     \
     return 0;                                                                  \
   } while (0)
@@ -745,15 +745,15 @@ retry_cow:
       if (!(pde & PAGE_FLAG_COW)) {
         WALK_UNLOCK();
         if (user_mode) {
-          klog_puts("[VMM] Write-protect fault on huge page at CR2=");
-          klog_hex64(cr2);
-          klog_puts(" RIP=");
-          klog_hex64(regs->rip);
-          klog_puts(" tid=");
-          klog_uint64(current->tid);
-          klog_puts(" RSP=");
-          klog_hex64(regs->rsp);
-          klog_puts("\n");
+          kprintf("%s", ("[VMM] Write-protect fault on huge page at CR2="));
+          kprintf("0x%016llX", (unsigned long long)(cr2));
+          kprintf("%s", (" RIP="));
+          kprintf("0x%016llX", (unsigned long long)(regs->rip));
+          kprintf("%s", (" tid="));
+          kprintf("%llu", (unsigned long long)(current->tid));
+          kprintf("%s", (" RSP="));
+          kprintf("0x%016llX", (unsigned long long)(regs->rsp));
+          kprintf("%s", ("\n"));
           return PF_REJECT("write-protect violation: present huge page is read-only and not CoW",
                            pde, 0);
         }
@@ -936,15 +936,15 @@ retry_cow:
     // Present page, write fault, no COW flag → genuine write protection
     // violation.
     if (user_mode) {
-      klog_puts("[VMM] Write-protect fault at CR2=");
-      klog_hex64(cr2);
-      klog_puts(" RIP=");
-      klog_hex64(regs->rip);
-      klog_puts(" tid=");
-      klog_uint64(current->tid);
-      klog_puts(" RSP=");
-      klog_hex64(regs->rsp);
-      klog_puts("\n");
+      kprintf("%s", ("[VMM] Write-protect fault at CR2="));
+      kprintf("0x%016llX", (unsigned long long)(cr2));
+      kprintf("%s", (" RIP="));
+      kprintf("0x%016llX", (unsigned long long)(regs->rip));
+      kprintf("%s", (" tid="));
+      kprintf("%llu", (unsigned long long)(current->tid));
+      kprintf("%s", (" RSP="));
+      kprintf("0x%016llX", (unsigned long long)(regs->rsp));
+      kprintf("%s", ("\n"));
       return PF_REJECT("write-protect violation: present page is read-only and "
                        "not CoW", *pte, *pte & PAGE_FLAG_COW);
     }
@@ -1014,13 +1014,13 @@ retry_cow:
     spinlock_release(&current->mm->lock);
 
     if (user_mode) {
-      klog_puts("[VMM] Protection fault on present page at CR2=");
-      klog_hex64(cr2);
-      klog_puts(" RIP=");
-      klog_hex64(regs->rip);
-      klog_puts(" err=");
-      klog_hex64(error_code);
-      klog_puts("\n");
+      kprintf("%s", ("[VMM] Protection fault on present page at CR2="));
+      kprintf("0x%016llX", (unsigned long long)(cr2));
+      kprintf("%s", (" RIP="));
+      kprintf("0x%016llX", (unsigned long long)(regs->rip));
+      kprintf("%s", (" err="));
+      kprintf("0x%016llX", (unsigned long long)(error_code));
+      kprintf("%s", ("\n"));
     }
     return PF_REJECT(why, vma_prot, vma_start);
   }
@@ -1050,9 +1050,9 @@ retry_cow:
       vma_remove(&current->mm->vmas, old_start, old_end);
       if (vma_add(&current->mm->vmas, new_start, old_end, prot, flags, fd,
                   offset, NULL, 0) != 0) {
-        klog_puts("[VMM] Stack expansion failed (overlap?) for CR2=");
-        klog_hex64(cr2);
-        klog_puts("\n");
+        kprintf("%s", ("[VMM] Stack expansion failed (overlap?) for CR2="));
+        kprintf("0x%016llX", (unsigned long long)(cr2));
+        kprintf("%s", ("\n"));
         if (vma_add(&current->mm->vmas, old_start, old_end, prot, flags, fd,
                     offset, NULL, 0) == 0)
           vma_attach_linux(&current->mm->vmas, old_start, keep_lvma);
@@ -1066,11 +1066,11 @@ retry_cow:
       struct vma *potential =
           vma_find_growdown(&current->mm->vmas, cr2, 1024ULL * 1024 * 1024);
       if (potential) {
-        klog_puts("[VMM] Rejected stack growth: CR2=");
-        klog_hex64(cr2);
-        klog_puts(" is too far below VMA ");
-        klog_hex64(potential->start);
-        klog_puts("\n");
+        kprintf("%s", ("[VMM] Rejected stack growth: CR2="));
+        kprintf("0x%016llX", (unsigned long long)(cr2));
+        kprintf("%s", (" is too far below VMA "));
+        kprintf("0x%016llX", (unsigned long long)(potential->start));
+        kprintf("%s", ("\n"));
       }
     }
   }
@@ -1177,49 +1177,49 @@ retry_cow:
         uint32_t seen = __atomic_add_fetch(&no_vma_user_log_count, 1,
                                            __ATOMIC_RELAXED);
         if (seen <= 8 || (seen & 0xFFu) == 0) {
-          klog_puts("[VMM] user fault outside VMA cr2=");
-          klog_hex64(cr2);
-          klog_puts(" rip=");
-          klog_hex64(regs->rip);
-          klog_puts(" err=");
-          klog_hex64(error_code);
-          klog_puts(" tid=");
-          klog_uint64(current->tid);
-          klog_puts(" comm='");
-          klog_puts(current->comm);
-          klog_puts("' count=");
-          klog_uint64(seen);
-          klog_puts("\n");
+          kprintf("%s", ("[VMM] user fault outside VMA cr2="));
+          kprintf("0x%016llX", (unsigned long long)(cr2));
+          kprintf("%s", (" rip="));
+          kprintf("0x%016llX", (unsigned long long)(regs->rip));
+          kprintf("%s", (" err="));
+          kprintf("0x%016llX", (unsigned long long)(error_code));
+          kprintf("%s", (" tid="));
+          kprintf("%llu", (unsigned long long)(current->tid));
+          kprintf("%s", (" comm='"));
+          kprintf("%s", (current->comm));
+          kprintf("%s", ("' count="));
+          kprintf("%llu", (unsigned long long)(seen));
+          kprintf("%s", ("\n"));
           /* Preserve the user register state at the fault. In particular,
            * null reads inside user code need the base/index registers to
            * distinguish a bad pointer from a bad syscall or VMM mapping. */
-          klog_puts("[VMM] user fault regs rax="); klog_hex64(regs->rax);
-          klog_puts(" rbx="); klog_hex64(regs->rbx);
-          klog_puts(" rcx="); klog_hex64(regs->rcx);
-          klog_puts(" rdx="); klog_hex64(regs->rdx);
-          klog_puts(" rsi="); klog_hex64(regs->rsi);
-          klog_puts(" rdi="); klog_hex64(regs->rdi);
-          klog_puts(" rbp="); klog_hex64(regs->rbp);
-          klog_puts(" rsp="); klog_hex64(regs->rsp);
-          klog_puts("\n[VMM] user fault regs r8="); klog_hex64(regs->r8);
-          klog_puts(" r9="); klog_hex64(regs->r9);
-          klog_puts(" r10="); klog_hex64(regs->r10);
-          klog_puts(" r11="); klog_hex64(regs->r11);
-          klog_puts(" r12="); klog_hex64(regs->r12);
-          klog_puts(" r13="); klog_hex64(regs->r13);
-          klog_puts(" r14="); klog_hex64(regs->r14);
-          klog_puts(" r15="); klog_hex64(regs->r15);
-          klog_puts("\n[VMM] user TLS fs=");
-          klog_hex64(rdmsr(0xC0000100));
-          klog_puts(" gs=");
+          kprintf("%s", ("[VMM] user fault regs rax=")); kprintf("0x%016llX", (unsigned long long)(regs->rax));
+          kprintf("%s", (" rbx=")); kprintf("0x%016llX", (unsigned long long)(regs->rbx));
+          kprintf("%s", (" rcx=")); kprintf("0x%016llX", (unsigned long long)(regs->rcx));
+          kprintf("%s", (" rdx=")); kprintf("0x%016llX", (unsigned long long)(regs->rdx));
+          kprintf("%s", (" rsi=")); kprintf("0x%016llX", (unsigned long long)(regs->rsi));
+          kprintf("%s", (" rdi=")); kprintf("0x%016llX", (unsigned long long)(regs->rdi));
+          kprintf("%s", (" rbp=")); kprintf("0x%016llX", (unsigned long long)(regs->rbp));
+          kprintf("%s", (" rsp=")); kprintf("0x%016llX", (unsigned long long)(regs->rsp));
+          kprintf("%s", ("\n[VMM] user fault regs r8=")); kprintf("0x%016llX", (unsigned long long)(regs->r8));
+          kprintf("%s", (" r9=")); kprintf("0x%016llX", (unsigned long long)(regs->r9));
+          kprintf("%s", (" r10=")); kprintf("0x%016llX", (unsigned long long)(regs->r10));
+          kprintf("%s", (" r11=")); kprintf("0x%016llX", (unsigned long long)(regs->r11));
+          kprintf("%s", (" r12=")); kprintf("0x%016llX", (unsigned long long)(regs->r12));
+          kprintf("%s", (" r13=")); kprintf("0x%016llX", (unsigned long long)(regs->r13));
+          kprintf("%s", (" r14=")); kprintf("0x%016llX", (unsigned long long)(regs->r14));
+          kprintf("%s", (" r15=")); kprintf("0x%016llX", (unsigned long long)(regs->r15));
+          kprintf("%s", ("\n[VMM] user TLS fs="));
+          kprintf("0x%016llX", (unsigned long long)(rdmsr(0xC0000100)));
+          kprintf("%s", (" gs="));
           /* isr_common_stub already executed SWAPGS for this user fault. */
-          klog_hex64(rdmsr(0xC0000102));
-          klog_puts(" tracked_fs="); klog_hex64(current->fs_base);
-          klog_puts(" tracked_gs="); klog_hex64(current->gs_base);
-          klog_puts("\n");
+          kprintf("0x%016llX", (unsigned long long)(rdmsr(0xC0000102)));
+          kprintf("%s", (" tracked_fs=")); kprintf("0x%016llX", (unsigned long long)(current->fs_base));
+          kprintf("%s", (" tracked_gs=")); kprintf("0x%016llX", (unsigned long long)(current->gs_base));
+          kprintf("%s", ("\n"));
         } else if (seen == 9) {
-          klog_puts("[VMM] repeated user no-VMA faults suppressed; sampling "
-                    "every 256th (counter is global)\n");
+          kprintf("%s", ("[VMM] repeated user no-VMA faults suppressed; sampling "
+                    "every 256th (counter is global)\n"));
         }
       }
       return PF_REJECT("no VMA covers the faulting address", cr2, 0);
@@ -1232,17 +1232,17 @@ retry_cow:
       }
       /* Capture the unguarded fault before ordinary logging can take locks. */
       kpf_dump_thread_fault(regs, cr2);
-      klog_puts("[VMM] kernel access faulted on user address cr2=");
-      klog_hex64(cr2);
-      klog_puts(" rip=");
-      klog_hex64(regs->rip);
-      klog_puts(" tid=");
-      klog_uint64(current->tid);
-      klog_puts(" comm='");
-      klog_puts((current->comm[0]) ? current->comm : "?");
-      klog_puts("' err=");
-      klog_hex64(regs->err_code);
-      klog_puts("\n");
+      kprintf("%s", ("[VMM] kernel access faulted on user address cr2="));
+      kprintf("0x%016llX", (unsigned long long)(cr2));
+      kprintf("%s", (" rip="));
+      kprintf("0x%016llX", (unsigned long long)(regs->rip));
+      kprintf("%s", (" tid="));
+      kprintf("%llu", (unsigned long long)(current->tid));
+      kprintf("%s", (" comm='"));
+      kprintf("%s", ((current->comm[0]) ? current->comm : "?"));
+      kprintf("%s", ("' err="));
+      kprintf("0x%016llX", (unsigned long long)(regs->err_code));
+      kprintf("%s", ("\n"));
 
       if (current->state == THREAD_DEAD || current->state == THREAD_ZOMBIE) {
         while (1) {
@@ -1252,15 +1252,15 @@ retry_cow:
 
       process_do_exit(11); // SIGSEGV
     }
-    klog_puts("[VMM] Segmentation fault at CR2=");
-    klog_hex64(cr2);
-    klog_puts(" RIP=");
-    klog_hex64(regs->rip);
-    klog_puts(" tid=");
-    klog_uint64(current->tid);
-    klog_puts(" comm='");
-    klog_puts(current->comm);
-    klog_puts("'\n");
+    kprintf("%s", ("[VMM] Segmentation fault at CR2="));
+    kprintf("0x%016llX", (unsigned long long)(cr2));
+    kprintf("%s", (" RIP="));
+    kprintf("0x%016llX", (unsigned long long)(regs->rip));
+    kprintf("%s", (" tid="));
+    kprintf("%llu", (unsigned long long)(current->tid));
+    kprintf("%s", (" comm='"));
+    kprintf("%s", (current->comm));
+    kprintf("%s", ("'\n"));
     return PF_REJECT(user_mode
                          ? "no VMA covers the faulting address"
                          : "kernel address is not covered by a VMA, so there is "
@@ -1495,7 +1495,7 @@ retry_cow:
       if (!cached || !cached->frame_phys) {
         if (cached)
           vfs_cache_put(node, cached);
-        klogf("[VMM] File cache read failure for VMA [%016llx-%016llx] off=%u free=%llu pcp=%llu\n",
+        kprintf("[VMM] File cache read failure for VMA [%016llx-%016llx] off=%u free=%llu pcp=%llu\n",
               (unsigned long long)vma_start, (unsigned long long)vma_end,
               file_offset,
               (unsigned long long)pmm_get_free_pages(),
@@ -1580,7 +1580,7 @@ retry_cow:
       } else {
         if (cached)
           vfs_cache_put(node, cached);
-        klogf("[VMM] File cache read failure for ro VMA [%016llx-%016llx] off=%u page_off=%llu eff_size=%llu vma_off=%llu file='%s' comm='%s' tid=%u rip=%016llx free=%llu pcp=%llu\n",
+        kprintf("[VMM] File cache read failure for ro VMA [%016llx-%016llx] off=%u page_off=%llu eff_size=%llu vma_off=%llu file='%s' comm='%s' tid=%u rip=%016llx free=%llu pcp=%llu\n",
               (unsigned long long)vma_start, (unsigned long long)vma_end, file_offset,
               (unsigned long long)page_offset, (unsigned long long)eff_file_size,
               (unsigned long long)vma_offset,
@@ -1823,7 +1823,7 @@ retry_cow:
     if (!frame) {
       size_t free_buddy = pmm_get_free_pages();
       size_t free_all = pmm_get_free_pages_including_pcp();
-      klogf("[VMM] OOM demand-page alloc=4KB cr2=%016llx page=%016llx "
+      kprintf("[VMM] OOM demand-page alloc=4KB cr2=%016llx page=%016llx "
             "rip=%016llx rsp=%016llx err=%016llx vma=[%016llx-%016llx) "
             "prot=%llx flags=%llx huge=%u free_pages=%llu free_pages_pcp=%llu "
             "tid=%u comm='%s' mode=%s\n",
@@ -1940,7 +1940,7 @@ retry_demand_map:
     } else {
       pmm_decref((void *)frame);
     }
-    klog_puts("[VMM] Fatal PT alloc failure in paging engine\n");
+    kprintf("%s", ("[VMM] Fatal PT alloc failure in paging engine\n"));
     if (user_mode) {
       vmm_fault_oom(current);
       return 0;
@@ -2020,12 +2020,18 @@ void vmm_update_vdso_data(void) {
 
   extern uint64_t tsc_get_freq_khz(void);
   extern uint64_t lapic_timer_get_boot_tsc(void);
-  extern uint64_t lapic_timer_get_ns(void);
+  extern uint64_t lapic_timer_get_boot_mono_ns(void);
   extern uint64_t rtc_get_boot_timestamp(void);
 
   uint64_t khz = tsc_get_freq_khz();
   uint64_t boot_tsc = lapic_timer_get_boot_tsc();
-  uint64_t boot_mono_ns = lapic_timer_get_ns();
+  /* The base the kernel adds to (tsc - boot_tsc), not the current time. Using
+   * lapic_timer_get_ns() here counted the time elapsed before this call twice,
+   * so vDSO CLOCK_MONOTONIC/REALTIME ran ahead of the syscall clock, DRM flip
+   * timestamps and every kernel deadline by however late in boot the vDSO
+   * page was built: absolute timerfd/clock_nanosleep deadlines fired that
+   * much late and compositors saw presentation times as stale. */
+  uint64_t boot_mono_ns = lapic_timer_get_boot_mono_ns();
   uint64_t boot_sec = rtc_get_boot_timestamp();
   uint64_t tsc_hz = khz * 1000ULL;
 

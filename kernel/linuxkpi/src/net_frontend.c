@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/timer.h>
 
 #include <linuxkpi/native_net.h>
 #include <linuxkpi/native_sched.h>
@@ -24,6 +25,11 @@ extern void linuxkpi_guid_bytes(void *buffer, size_t len);
 
 #define FRONTEND_NETDEVS 8
 #define FRONTEND_NAPI_SLOTS 64
+/* Linux's dev_watchdog default. A queue the driver stopped that stays stopped
+ * with no TX progress this long means the TX ring stalled (a lost completion
+ * interrupt, a wedged DMA engine); ndo_tx_timeout lets the driver reset it.
+ * Without this, one stall silently ended all transmission until reboot. */
+#define FRONTEND_TX_TIMEOUT (5 * HZ)
 
 struct frontend_netdev {
   struct net_device *dev;
@@ -32,6 +38,11 @@ struct frontend_netdev {
   bool active;
   unsigned int rx_tap_users;
   unsigned int rx_inflight;
+  struct timer_list watchdog;
+  bool watchdog_armed;
+  unsigned long tx_progress;   /* accepted xmits + queue wakes */
+  unsigned long stall_progress;
+  unsigned long stall_since;   /* jiffies | 1 while stopped, 0 otherwise */
 };
 struct frontend_napi {
   struct napi_struct *napi;
@@ -141,18 +152,66 @@ static int frontend_limit_features(struct net_device *dev) {
   return 0;
 }
 
+static void frontend_watchdog(struct timer_list *timer) {
+  struct frontend_netdev *entry = from_timer(entry, timer, watchdog);
+  unsigned long irq_flags;
+  bool fire = false;
+  spin_lock_irqsave(&frontend_lock, irq_flags);
+  if (!entry->used || !entry->active || !entry->watchdog_armed) {
+    spin_unlock_irqrestore(&frontend_lock, irq_flags);
+    return;
+  }
+  struct net_device *dev = entry->dev;
+  unsigned long progress = __atomic_load_n(&entry->tx_progress, __ATOMIC_ACQUIRE);
+  if (netif_running(dev) && netif_carrier_ok(dev) && netif_queue_stopped(dev)) {
+    if (!entry->stall_since || progress != entry->stall_progress) {
+      entry->stall_since = jiffies | 1;
+      entry->stall_progress = progress;
+    } else if (time_after(jiffies, entry->stall_since + FRONTEND_TX_TIMEOUT)) {
+      entry->stall_since = 0;
+      fire = dev->netdev_ops && dev->netdev_ops->ndo_tx_timeout;
+    }
+  } else {
+    entry->stall_since = 0;
+  }
+  spin_unlock_irqrestore(&frontend_lock, irq_flags);
+  if (fire) {
+    pr_warn("[NET] %s: transmit queue timed out, resetting device\n",
+            dev->name);
+    dev->netdev_ops->ndo_tx_timeout(dev, 0);
+  }
+  /* Re-arm under the lock so frontend_stop's disarm + del_timer_sync cannot
+   * miss a concurrent re-arm. */
+  spin_lock_irqsave(&frontend_lock, irq_flags);
+  if (entry->used && entry->active && entry->watchdog_armed)
+    mod_timer(&entry->watchdog, jiffies + HZ);
+  spin_unlock_irqrestore(&frontend_lock, irq_flags);
+}
+
 static int frontend_open(void *context) {
   struct frontend_netdev *entry = context;
   int ret = entry->dev->netdev_ops && entry->dev->netdev_ops->ndo_open
                 ? entry->dev->netdev_ops->ndo_open(entry->dev) : 0;
-  if (!ret)
+  if (!ret) {
     set_bit(__LINK_STATE_START, &entry->dev->state);
+    unsigned long irq_flags;
+    spin_lock_irqsave(&frontend_lock, irq_flags);
+    entry->stall_since = 0;
+    entry->watchdog_armed = true;
+    mod_timer(&entry->watchdog, jiffies + HZ);
+    spin_unlock_irqrestore(&frontend_lock, irq_flags);
+  }
   return ret;
 }
 
 static void frontend_stop(void *context) {
   struct frontend_netdev *entry = context;
   struct net_device *dev = entry->dev;
+  unsigned long irq_flags;
+  spin_lock_irqsave(&frontend_lock, irq_flags);
+  entry->watchdog_armed = false;
+  spin_unlock_irqrestore(&frontend_lock, irq_flags);
+  del_timer_sync(&entry->watchdog);
   clear_bit(__LINK_STATE_START, &dev->state);
   if (dev->netdev_ops && dev->netdev_ops->ndo_stop)
     dev->netdev_ops->ndo_stop(dev);
@@ -224,8 +283,10 @@ static enum linuxkpi_native_tx_result frontend_transmit(
     skb->network_header = (u16)network_offset;
   netdev_tx_t result = dev->netdev_ops->ndo_start_xmit(skb, dev);
   __atomic_sub_fetch(&frontend_tx_active, 1, __ATOMIC_RELEASE);
-  if (result == NETDEV_TX_OK)
+  if (result == NETDEV_TX_OK) {
+    __atomic_add_fetch(&entry->tx_progress, 1, __ATOMIC_RELEASE);
     return LINUXKPI_NATIVE_TX_ACCEPTED;
+  }
   kfree_skb(skb);
   return result == NETDEV_TX_BUSY ? LINUXKPI_NATIVE_TX_BUSY
                                   : LINUXKPI_NATIVE_TX_FAILED;
@@ -292,6 +353,7 @@ int register_netdev(struct net_device *dev) {
       memset(entry, 0, sizeof(*entry));
       entry->used = true;
       entry->dev = dev;
+      timer_setup(&entry->watchdog, frontend_watchdog, 0);
       break;
     }
   }
@@ -369,14 +431,23 @@ void unregister_netdev(struct net_device *dev) {
   spin_unlock_irqrestore(&frontend_lock, irq_flags);
 }
 
+static void frontend_carrier_changed(struct net_device *dev) {
+  unsigned long irq_flags;
+  spin_lock_irqsave(&frontend_lock, irq_flags);
+  struct frontend_netdev *entry = find_netdev_locked(dev);
+  if (entry && entry->native)
+    linuxkpi_native_net_link_changed(entry->native);
+  spin_unlock_irqrestore(&frontend_lock, irq_flags);
+}
+
 void netif_carrier_on(struct net_device *dev) {
-  if (dev)
-    clear_bit(__LINK_STATE_NOCARRIER, &dev->state);
+  if (dev && test_and_clear_bit(__LINK_STATE_NOCARRIER, &dev->state))
+    frontend_carrier_changed(dev);
 }
 
 void netif_carrier_off(struct net_device *dev) {
-  if (dev)
-    set_bit(__LINK_STATE_NOCARRIER, &dev->state);
+  if (dev && !test_and_set_bit(__LINK_STATE_NOCARRIER, &dev->state))
+    frontend_carrier_changed(dev);
 }
 
 void netif_tx_wake_queue(struct netdev_queue *queue) {
@@ -387,6 +458,8 @@ void netif_tx_wake_queue(struct netdev_queue *queue) {
   spin_lock_irqsave(&frontend_lock, irq_flags);
   struct frontend_netdev *entry = find_netdev_locked(queue->dev);
   struct linuxkpi_native_net *native = entry ? entry->native : NULL;
+  if (entry)
+    __atomic_add_fetch(&entry->tx_progress, 1, __ATOMIC_RELEASE);
   if (native)
     linuxkpi_native_net_tx_wake(native);
   spin_unlock_irqrestore(&frontend_lock, irq_flags);

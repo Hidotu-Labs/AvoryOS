@@ -146,7 +146,7 @@ static enum e1000e_irq_policy e1000e_irq_policy(void) {
       if (length == 3 && !memcmp(value, "msi", 3)) return E1000E_IRQ_MSI;
       if (length == 4 && !memcmp(value, "intx", 4)) return E1000E_IRQ_INTX;
       if (length == 4 && !memcmp(value, "auto", 4)) return E1000E_IRQ_AUTO;
-      klogf("[E1000E] invalid e1000e_irq value; using auto\n");
+      kprintf("[E1000E] invalid e1000e_irq value; using auto\n");
       return E1000E_IRQ_AUTO;
     }
     p = end;
@@ -543,7 +543,7 @@ static bool start_device(struct e1000 *dev) {
   if (dev->active)
     return true;
   if (!ensure_worker()) {
-    klogf("[%s] service worker creation failed\n", dev->profile->log_tag);
+    kprintf("[%s] service worker creation failed\n", dev->profile->log_tag);
     return false;
   }
   dev->rx_ring = dma_alloc(RING_COUNT * sizeof(struct e1000_rx_desc), DMA_FLAG_32BIT);
@@ -556,7 +556,7 @@ static bool start_device(struct e1000 *dev) {
                    (dev->tx_data ? dev->tx_data->size : 0);
   __atomic_store_n(&dev->netdev.stats.dma_bytes, bytes, __ATOMIC_RELEASE);
   if (!dev->rx_ring || !dev->tx_ring || !dev->rx_data || !dev->tx_data) {
-    klogf("[%s] %s DMA allocation failed\n", dev->profile->log_tag,
+    kprintf("[%s] %s DMA allocation failed\n", dev->profile->log_tag,
           netdev->name);
     free_dma(dev);
     return false;
@@ -573,7 +573,7 @@ static bool start_device(struct e1000 *dev) {
     }
     if (!pci_irq_request_modes(dev->pci, &dev->irq, &handlers[index], 1, 0,
                                modes)) {
-      klogf("[%s] %s %s interrupt registration failed\n",
+      kprintf("[%s] %s %s interrupt registration failed\n",
             dev->profile->log_tag, netdev->name,
             policy == E1000E_IRQ_MSI ? "forced MSI" :
             policy == E1000E_IRQ_INTX ? "INTx" : "MSI/INTx");
@@ -582,27 +582,27 @@ static bool start_device(struct e1000 *dev) {
     }
   }
   if (dev->irq.mode == PCI_IRQ_MSI && !mask_msi(dev, true)) {
-    klogf("[%s] %s failed to mask MSI before activation\n",
+    kprintf("[%s] %s failed to mask MSI before activation\n",
           dev->profile->log_tag, netdev->name);
     free_dma(dev);
     return false;
   }
   program_rings(dev);
   if (dev->irq.mode == PCI_IRQ_MSI && !mask_msi(dev, false)) {
-    klogf("[%s] %s failed to enable MSI after activation\n",
+    kprintf("[%s] %s failed to enable MSI after activation\n",
           dev->profile->log_tag, netdev->name);
     (void)reset_device(dev);
     free_dma(dev);
     return false;
   }
   if (dev->irq.mode == PCI_IRQ_MSI)
-    klogf("[%s] %s RX/TX enabled; MSI vector %u, legacy INTx disabled, "
+    kprintf("[%s] %s RX/TX enabled; MSI vector %u, legacy INTx disabled, "
           "%u descriptors per ring, link=%s\n",
           dev->profile->log_tag, netdev->name,
           pci_irq_vector(&dev->irq, 0), RING_COUNT,
           link_up(netdev) ? "up" : "down");
   else
-    klogf("[%s] %s RX/TX enabled; INTx IRQ %u, %u descriptors per ring, link=%s\n",
+    kprintf("[%s] %s RX/TX enabled; INTx IRQ %u, %u descriptors per ring, link=%s\n",
         dev->profile->log_tag, netdev->name, dev->irq.irq_line, RING_COUNT,
         link_up(netdev) ? "up" : "down");
   return true;
@@ -646,7 +646,7 @@ static bool reset_device(struct e1000 *dev) {
   bool dma = dev->rx_ring || dev->tx_ring || dev->rx_data || dev->tx_data;
   spinlock_release(&dev->lock);
   if (!mask_msi(dev, true))
-    klogf("[%s] %s MSI mask failed after quiesce\n", dev->profile->log_tag,
+    kprintf("[%s] %s MSI mask failed after quiesce\n", dev->profile->log_tag,
           dev->netdev.name);
   if (dev->quarantined) {
     return false;
@@ -659,7 +659,7 @@ static bool reset_device(struct e1000 *dev) {
     if (!wait32(dev, E1000_CTRL, E1000_CTRL_RST, 0, RESET_TIMEOUT_MS)) {
       dev->quarantined = true;
       dev->netdev.stats.recovery_failures++;
-      klogf("[%s] %s reset timeout; DMA buffers quarantined\n",
+      kprintf("[%s] %s reset timeout; DMA buffers quarantined\n",
             dev->profile->log_tag, dev->netdev.name);
       return false;
     }
@@ -702,7 +702,7 @@ static void service_device(struct e1000 *dev) {
   }
   spinlock_release(&dev->lock);
   if (stalled)
-    klogf("[%s] %s TX stalled: pending=%u TDH=%u TDT=%u ICR=%x; resetting\n",
+    kprintf("[%s] %s TX stalled: pending=%u TDH=%u TDT=%u ICR=%x; resetting\n",
           dev->profile->log_tag, dev->netdev.name, pending, head, tail, cause);
   if (stalled && reset_device(dev)) {
     dev->test_stall = false;
@@ -711,14 +711,14 @@ static void service_device(struct e1000 *dev) {
     } else {
       program_rings(dev); /* reuse allocations only after reset acknowledged */
       if (!mask_msi(dev, false)) {
-        klogf("[%s] %s failed to restore MSI after recovery\n",
+        kprintf("[%s] %s failed to restore MSI after recovery\n",
               dev->profile->log_tag, dev->netdev.name);
         dev->netdev.stats.recovery_failures++;
         if (reset_device(dev))
           free_dma(dev);
       } else {
         dev->netdev.stats.recoveries++;
-        klogf("[%s] %s TX recovery complete\n", dev->profile->log_tag,
+        kprintf("[%s] %s TX recovery complete\n", dev->profile->log_tag,
               dev->netdev.name);
       }
     }
@@ -729,7 +729,7 @@ static void service_device(struct e1000 *dev) {
   dev->notify_link = false;
   spinlock_release(&dev->lock);
   if (notify) {
-    klogf("[%s] %s link %s\n", dev->profile->log_tag, dev->netdev.name,
+    kprintf("[%s] %s link %s\n", dev->profile->log_tag, dev->netdev.name,
           carrier ? "up" : "down");
     if (net_device_is_default(&dev->netdev))
       netlink_notify_link(&dev->netdev);
@@ -797,7 +797,7 @@ void e1000_shutdown(void) {
     if (!dev->pci)
       continue;
     stop(&dev->netdev);
-    klogf("[%s] %s shutdown: DMA/interrupts disabled, buffers=%s\n",
+    kprintf("[%s] %s shutdown: DMA/interrupts disabled, buffers=%s\n",
           dev->profile->log_tag, dev->netdev.name,
           dev->quarantined ? "quarantined" : "released");
   }
@@ -830,7 +830,7 @@ static int probe(struct device *device) {
   if ((bar & 0xfu) || !phys || (phys & (PAGE_SIZE - 1)) ||
       pci->bar_size[0] < profile->mmio_size ||
       pci->bar_size[0] > (1ull << 32) - phys) {
-    klogf("[%s] %s invalid BAR0\n", profile->log_tag, device->name);
+    kprintf("[%s] %s invalid BAR0\n", profile->log_tag, device->name);
     return -1;
   }
   uint64_t khz = tsc_get_freq_khz();
@@ -863,7 +863,7 @@ static int probe(struct device *device) {
 
   void *mapped = pci_map_mmio(phys, profile->mmio_size);
   if (!mapped) {
-    klogf("[%s] %s BAR0 mapping failed\n", profile->log_tag, device->name);
+    kprintf("[%s] %s BAR0 mapping failed\n", profile->log_tag, device->name);
     goto fail;
   }
   dev->regs = (volatile uint8_t *)mapped;
@@ -878,7 +878,7 @@ static int probe(struct device *device) {
   write32(dev, E1000_CTRL, ctrl | E1000_CTRL_RST);
   flush(dev);
   if (!wait32(dev, E1000_CTRL, E1000_CTRL_RST, 0, RESET_TIMEOUT_MS)) {
-    klogf("[%s] %s reset timeout\n", profile->log_tag, device->name);
+    kprintf("[%s] %s reset timeout\n", profile->log_tag, device->name);
     goto fail;
   }
   /* Allow EEPROM auto-read to settle before consuming RAR0 or using EERD. */
@@ -888,7 +888,7 @@ static int probe(struct device *device) {
   write32(dev, E1000_TCTL, 0);
   (void)read32(dev, E1000_ICR);
   if (!read_mac(dev)) {
-    klogf("[%s] %s MAC/EEPROM read failed\n", profile->log_tag,
+    kprintf("[%s] %s MAC/EEPROM read failed\n", profile->log_tag,
           device->name);
     goto fail;
   }
@@ -903,7 +903,7 @@ static int probe(struct device *device) {
   if (net_device_find(dev->netdev.name))
     dev->netdev.name[0] = 0;
   if (net_device_register(&dev->netdev)) {
-    klogf("[%s] %s network registration failed\n", profile->log_tag,
+    kprintf("[%s] %s network registration failed\n", profile->log_tag,
           device->name);
     goto fail;
   }
@@ -916,10 +916,10 @@ static int probe(struct device *device) {
                        (!option[21] || option[21] == ' ');
     dev->test_configured = true;
     if (dev->test_stall)
-      klogf("[%s] %s diagnostic TX stall armed\n", profile->log_tag,
+      kprintf("[%s] %s diagnostic TX stall armed\n", profile->log_tag,
             dev->netdev.name);
   }
-  klogf("[%s] %s %04x:%04x MAC %02x:%02x:%02x:%02x:%02x:%02x link=%s; "
+  kprintf("[%s] %s %04x:%04x MAC %02x:%02x:%02x:%02x:%02x:%02x link=%s; "
         "probe ready, RX/TX/DMA/interrupts disabled\n",
         profile->log_tag, device->name, profile->vendor_id, profile->device_id,
         dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3],

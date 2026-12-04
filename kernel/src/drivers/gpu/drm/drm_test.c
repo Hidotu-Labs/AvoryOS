@@ -5,11 +5,11 @@
 extern struct drm_device global_ascentdrm_dev;
 
 void ascentdrm_run_phase3_test(void) {
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Starting DRM Phase 1, 2 & 3 Stress Test\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Starting DRM Phase 1, 2 & 3 Stress Test\n"));
 
   struct vfs_node *node = vfs_resolve_path("/dev/dri/card0");
   if (!node) {
-    klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " /dev/dri/card0 not found!\n");
+    kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " /dev/dri/card0 not found!\n"));
     return;
   }
 
@@ -24,13 +24,13 @@ void ascentdrm_run_phase3_test(void) {
   ver.desc_len = 64;
 
   if (node->ioctl(node, DRM_IOCTL_VERSION, (uint64_t)&ver) == 0) {
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " DRM Version: ");
-    klog_puts(name);
-    klog_puts("\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " DRM Version: "));
+    kprintf("%s", (name));
+    kprintf("%s", ("\n"));
   }
 
   // 2. GEM Stress Test
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Running GEM allocation stress loop...\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Running GEM allocation stress loop...\n"));
   for (int i = 0; i < 100; i++) {
     struct drm_gem_create c;
     c.size = 4096;
@@ -40,20 +40,20 @@ void ascentdrm_run_phase3_test(void) {
       node->ioctl(node, DRM_IOCTL_GEM_FREE, (uint64_t)&f);
     }
   }
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " GEM allocation loop PASSED.\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " GEM allocation loop PASSED.\n"));
 
   // 3. KMS Stress Test
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Phase 2: KMS Pipeline Validation\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Phase 2: KMS Pipeline Validation\n"));
   spinlock_acquire(&global_ascentdrm_dev.lock);
   int kms_count = 0;
   struct drm_mode_object *mobj;
   list_for_each_entry(mobj, &global_ascentdrm_dev.kms_objects, list) { kms_count++; }
   spinlock_release(&global_ascentdrm_dev.lock);
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " KMS Object count: ");
-  klog_uint64(kms_count);
-  klog_puts("\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " KMS Object count: "));
+  kprintf("%llu", (unsigned long long)(kms_count));
+  kprintf("%s", ("\n"));
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Phase 3: Dumb Buffer & MMAP Validation\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Phase 3: Dumb Buffer & MMAP Validation\n"));
 
   struct drm_mode_create_dumb cd;
   cd.width = 128;
@@ -68,23 +68,23 @@ void ascentdrm_run_phase3_test(void) {
         uint64_t addr = node->mmap(node, 0, cd.size,
                                    3 /* PROT_READ|PROT_WRITE */, 0, md.offset);
         if (addr != (uint64_t)-1) {
-          klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Mapped Dumb Buffer successfully.\n");
+          kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Mapped Dumb Buffer successfully.\n"));
           // Write test
           volatile uint32_t *ptr = (volatile uint32_t *)addr;
           ptr[0] = 0xDEADBEEF;
           if (ptr[0] == 0xDEADBEEF) {
-            klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Mapped write test: SUCCESS\n");
+            kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Mapped write test: SUCCESS\n"));
           } else {
-            klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " Mapped write test: FAILED\n");
+            kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " Mapped write test: FAILED\n"));
           }
         } else {
-          klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " node->mmap failed!\n");
+          kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " node->mmap failed!\n"));
         }
       }
     }
   }
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Phase 4: Hardware FB Bridge Validation\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Phase 4: Hardware FB Bridge Validation\n"));
   bool found_hw_fb = false;
   spinlock_acquire(&global_ascentdrm_dev.lock);
   struct drm_gem_object *obj;
@@ -96,10 +96,10 @@ void ascentdrm_run_phase3_test(void) {
   }
   spinlock_release(&global_ascentdrm_dev.lock);
   if (found_hw_fb) {
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Hardware FB GEM found! Bridge is ACTIVE.\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Hardware FB GEM found! Bridge is ACTIVE.\n"));
   } else {
-    klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " Hardware FB GEM not found!\n");
+    kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " Hardware FB GEM not found!\n"));
   }
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Stress Test COMPLETE. Graphics stack is healthy.\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Stress Test COMPLETE. Graphics stack is healthy.\n"));
 }

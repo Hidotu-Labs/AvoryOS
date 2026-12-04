@@ -112,6 +112,6 @@ done:
   g_ascent_drm_commit_damage_fn = saved_scanout;
   kfree(file);
   kfree(dev);
-  klog_puts(ok ? "[  OK  ] DRM cursor: CRTC isolation, closed-handle lifetime, move/hide and teardown\n"
-                : "[FAIL] DRM cursor: plane lifetime/CRTC test\n");
+  kprintf("%s", (ok ? "[  OK  ] DRM cursor: CRTC isolation, closed-handle lifetime, move/hide and teardown\n"
+                : "[FAIL] DRM cursor: plane lifetime/CRTC test\n"));
 }

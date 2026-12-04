@@ -63,16 +63,66 @@ static int copy_file(const char *src, const char *dst, mode_t mode) {
     return n < 0 ? -1 : 0;
 }
 
+/* Mark the copied /etc and /var as current for the copied /usr.
+ *
+ * The copy keeps file mtimes but not directory mtimes, so /usr on the target
+ * is stamped with the install time.  systemd's ConditionNeedsUpdate=/etc|/var
+ * compares that with TIMESTAMP_NSEC in /etc/.updated and /var/.updated and,
+ * seeing /usr "newer", reruns systemd-hwdb-update, ldconfig and the journal
+ * catalog rebuild on first boot -- minutes on AvoryOS.  The live root's
+ * generated files are already current, so carry them over and record the
+ * target /usr mtime.  Must run after the last write into /usr. */
+static void install_mark_updates_done(void) {
+    static const char *generated[] = {"/etc/udev/hwdb.bin", "/etc/ld.so.cache", NULL};
+    for (int i = 0; generated[i]; i++) {
+        char dst[256];
+        snprintf(dst, sizeof(dst), TARGET_MOUNT "%s", generated[i]);
+        if (access(generated[i], R_OK) == 0 && access(dst, F_OK) != 0)
+            copy_file(generated[i], dst, 0644);
+    }
+
+    struct stat st;
+    if (stat(TARGET_MOUNT "/usr", &st) != 0) return;
+    unsigned long long nsec = (unsigned long long)st.st_mtim.tv_sec * 1000000000ULL +
+                              (unsigned long long)st.st_mtim.tv_nsec;
+    static const char *stamps[] = {TARGET_MOUNT "/etc/.updated", TARGET_MOUNT "/var/.updated", NULL};
+    for (int i = 0; stamps[i]; i++) {
+        FILE *f = fopen(stamps[i], "w");
+        if (!f) continue;
+        fprintf(f,
+                "# This file was created by systemd-update-done. The timestamp below is the\n"
+                "# modification time of /usr for which the most recent updates of /etc and\n"
+                "# /var have been applied. See man:systemd-update-done.service(8) for details.\n"
+                "TIMESTAMP_NSEC=%llu\n", nsec);
+        fclose(f);
+        /* systemd also accepts the file's own mtime when it matches /usr's. */
+        struct timespec ts[2] = {st.st_mtim, st.st_mtim};
+        utimensat(AT_FDCWD, stamps[i], ts, 0);
+    }
+}
+
+/* AvoryOS Minimal: BusyBox init with its own inittab (no /etc/init.d/rcS)
+ * that starts SDDM itself. */
+static bool target_is_minimal(void) {
+    if (access(TARGET_MOUNT "/etc/init.d/rcS", X_OK) == 0)
+        return false;
+    FILE *f = fopen(TARGET_MOUNT "/etc/inittab", "r");
+    if (!f)
+        return false;
+    char line[512];
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), f))
+        found = line[0] != '#' && strstr(line, "/usr/bin/sddm") != NULL;
+    fclose(f);
+    return found;
+}
+
 static void write_avory_limine_entries(FILE *f, const char *kernel_lpath,
                                        const char *root_arg,
                                        bool has_systemd, bool has_sddm) {
-    fprintf(f,
-            "\n/AvoryOS (OpenRC)\n"
-            "    protocol: limine\n"
-            "    path: %s\n"
-            "    cmdline: %s init=/sbin/init splash quiet\n"
-            "    resolution: 1280x800\n",
-            kernel_lpath, root_arg);
+    /* systemd is the default entry (first in the menu) when installed. The
+     * BusyBox rcS entry is labelled "Rcs"; older installs used "OpenRC", which
+     * append_avory_to_limine_conf() still recognises. */
     if (has_systemd) {
         fprintf(f,
                 "\n/AvoryOS (systemd)\n"
@@ -84,6 +134,13 @@ static void write_avory_limine_entries(FILE *f, const char *kernel_lpath,
                 root_arg,
                 has_sddm ? "graphical.target" : "multi-user.target");
     }
+    fprintf(f,
+            "\n/AvoryOS (Rcs)\n"
+            "    protocol: limine\n"
+            "    path: %s\n"
+            "    cmdline: %s init=/sbin/init splash quiet\n"
+            "    resolution: 1280x800\n",
+            kernel_lpath, root_arg);
     fprintf(f,
             "\n/AvoryOS (Rescue Shell)\n"
             "    protocol: limine\n"
@@ -101,7 +158,8 @@ static int append_avory_to_limine_conf(const char *conf_path, const char *kernel
     bool already = false;
     char line[512];
     while (fgets(line, sizeof(line), rf)) {
-        if (strstr(line, "/AvoryOS (OpenRC)") != NULL) {
+        if (strstr(line, "/AvoryOS (Rcs)") != NULL ||
+            strstr(line, "/AvoryOS (OpenRC)") != NULL) {
             already = true;
             break;
         }
@@ -658,6 +716,9 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
     }
     const bool has_sddm = (cfg->desktop != DE_CONSOLE) &&
                           (access(TARGET_MOUNT "/usr/bin/sddm", X_OK) == 0);
+    /* systemd is the default entry whenever it is installed, AvoryOS Minimal
+     * included (its rootfs ships avory-minimal-init.service and an SDDM
+     * display-manager link).  The BusyBox "Rcs" entry stays as a fallback. */
     const bool has_systemd = (access(TARGET_MOUNT "/usr/lib/systemd/systemd", X_OK) == 0);
 
     write_avory_limine_entries(lconf, kernel_lpath, root_arg, has_systemd, has_sddm);
@@ -905,7 +966,7 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         }
 
         fprintf(fstab,
-                "%-42s %-10s vfat   defaults     0 0\n"
+                "%-42s %-10s vfat   defaults,nofail,x-systemd.device-timeout=10s 0 0\n"
                 "%-42s %-10s proc   defaults     0 0\n"
                 "%-42s %-10s sysfs  defaults     0 0\n",
                 esp_spec, "/boot/efi",
@@ -1105,6 +1166,7 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
     const char *xinit_cmd = NULL;
     if (cfg->desktop == DE_PLASMA) xinit_cmd = "exec startplasma-x11";
     else if (cfg->desktop == DE_XFCE4) xinit_cmd = "exec startxfce4";
+    else if (cfg->desktop == DE_CINNAMON) xinit_cmd = "exec cinnamon-session-cinnamon";
     else if (cfg->desktop == DE_ICEWM) xinit_cmd = "exec icewm-session";
 
     if (xinit_cmd) {
@@ -1122,8 +1184,13 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         }
     }
 
+    /* AvoryOS Minimal has no /etc/init.d/rcS: its inittab mounts the
+     * pseudo-filesystems and sets up dbus, sddm-owned dirs and XDG runtime
+     * dirs before starting SDDM. Keep the inittab copied from the
+     * live image instead of the full image's rcS + bare sddm one. */
+    const bool minimal_sddm = target_is_minimal();
     if (has_sddm) {
-        FILE *inittab = fopen(TARGET_MOUNT "/etc/inittab", "w");
+        FILE *inittab = minimal_sddm ? NULL : fopen(TARGET_MOUNT "/etc/inittab", "w");
         if (inittab) {
             fputs("# AvoryOS installed desktop: run services once, then launch SDDM on tty1.\n"
                   "# Unset BusyBox init's HOME=/ and XDG_* so sddm-helper resolves each user's home.\n"
@@ -1150,6 +1217,7 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
             fprintf(dsetup,
                     "#!/bin/sh\n"
                     "[ -x /usr/bin/avory-prime-display ] && /usr/bin/avory-prime-display || true\n"
+                    "[ -x /usr/local/bin/avory-sddm-display ] && /usr/local/bin/avory-sddm-display || true\n"
                     "command -v setxkbmap >/dev/null 2>&1 && setxkbmap %s 2>/dev/null || true\n",
                     xkb_layout);
             fclose(dsetup);
@@ -1174,9 +1242,94 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
                 install_log("Warning: failed to enable systemd display-manager.service");
             }
         }
+    } else if (has_systemd &&
+               ((cfg->desktop == DE_XFCE4 &&
+                 access(TARGET_MOUNT "/usr/local/bin/startx-xfce4", X_OK) == 0) ||
+                (cfg->desktop == DE_ICEWM &&
+                 access(TARGET_MOUNT "/usr/local/bin/startx-icewm", X_OK) == 0))) {
+        /* Desktop without a display manager.  The live system starts it from
+         * BusyBox inittab, but the install boots systemd, which ignores
+         * inittab and would leave a bare getty on tty1.  Run the same
+         * startx-* launcher (glamor fallback, rescue shell) as a tty1 unit. */
+        const char *launcher = cfg->desktop == DE_XFCE4 ? "/usr/local/bin/startx-xfce4"
+                                                        : "/usr/local/bin/startx-icewm";
+        ensure_dir(TARGET_MOUNT "/etc/systemd/system", 0755);
+        FILE *unit = fopen(TARGET_MOUNT "/etc/systemd/system/avory-desktop.service", "w");
+        if (unit) {
+            fprintf(unit,
+                    "[Unit]\n"
+                    "Description=AvoryOS desktop on tty1\n"
+                    "After=avory-early-init.service systemd-user-sessions.service "
+                    "systemd-logind.service dbus.service\n"
+                    "Wants=dbus.service\n"
+                    "Conflicts=getty@tty1.service\n"
+                    "ConditionPathExists=/dev/tty1\n"
+                    "\n"
+                    "[Service]\n"
+                    "Type=simple\n"
+                    "ExecStart=%s\n"
+                    "StandardInput=tty\n"
+                    "StandardOutput=tty\n"
+                    "StandardError=tty\n"
+                    "TTYPath=/dev/tty1\n"
+                    "TTYReset=yes\n"
+                    "TTYVHangup=yes\n"
+                    "Restart=always\n"
+                    "RestartSec=1\n"
+                    "\n"
+                    "[Install]\n"
+                    "WantedBy=multi-user.target\n",
+                    launcher);
+            fclose(unit);
+        }
+        const char *wants = TARGET_MOUNT "/etc/systemd/system/multi-user.target.wants";
+        ensure_dir(wants, 0755);
+        unlink(TARGET_MOUNT "/etc/systemd/system/multi-user.target.wants/avory-login.service");
+        unlink(TARGET_MOUNT "/etc/systemd/system/multi-user.target.wants/avory-desktop.service");
+        if (symlink("../avory-desktop.service",
+                    TARGET_MOUNT "/etc/systemd/system/multi-user.target.wants/avory-desktop.service") != 0) {
+            install_log("Warning: failed to enable avory-desktop.service");
+        }
+        unlink(TARGET_MOUNT "/etc/systemd/system/getty@tty1.service");
+        if (symlink("/dev/null", TARGET_MOUNT "/etc/systemd/system/getty@tty1.service") != 0) {
+            install_log("Warning: failed to mask getty@tty1.service");
+        }
     } else if (cfg->desktop == DE_CONSOLE &&
-               (access(TARGET_MOUNT "/usr/local/bin/startx-xfce4", F_OK) == 0 ||
+               (target_is_minimal() ||
+                access(TARGET_MOUNT "/usr/local/bin/startx-xfce4", F_OK) == 0 ||
                 access(TARGET_MOUNT "/usr/local/bin/startx-icewm", F_OK) == 0)) {
+        /* With systemd as PID 1, tty1 belongs to avory-login.service, not
+         * inittab. Enable it explicitly and mask the stock getty. The inittab
+         * below stays for the BusyBox rescue entry. */
+        /* Minimal's rootfs boots systemd straight into SDDM on tty1. A
+         * console install wants the text login instead: drop the display
+         * manager, boot multi-user, and unmask the tty1 getty. */
+        if (target_is_minimal() &&
+            access(TARGET_MOUNT "/usr/lib/systemd/systemd", X_OK) == 0) {
+            unlink(TARGET_MOUNT "/etc/systemd/system/display-manager.service");
+            unlink(TARGET_MOUNT "/etc/systemd/system/default.target");
+            if (symlink("/usr/lib/systemd/system/multi-user.target",
+                        TARGET_MOUNT "/etc/systemd/system/default.target") != 0)
+                install_log("Warning: failed to set multi-user.target as default");
+            unlink(TARGET_MOUNT "/etc/systemd/system/getty@tty1.service");
+        }
+        /* Minimal ships no avory-login.service: keep the stock getty there
+         * rather than masking it behind a dangling unit link. */
+        if (access(TARGET_MOUNT "/usr/lib/systemd/systemd", X_OK) == 0 &&
+            access(TARGET_MOUNT "/etc/systemd/system/avory-login.service", F_OK) == 0) {
+            const char *wants = TARGET_MOUNT "/etc/systemd/system/multi-user.target.wants";
+            ensure_dir(wants, 0755);
+            char link_path[512];
+            snprintf(link_path, sizeof(link_path), "%s/avory-login.service", wants);
+            unlink(link_path);
+            if (symlink("../avory-login.service", link_path) != 0) {
+                install_log("Warning: failed to enable avory-login.service");
+            }
+            unlink(TARGET_MOUNT "/etc/systemd/system/getty@tty1.service");
+            if (symlink("/dev/null", TARGET_MOUNT "/etc/systemd/system/getty@tty1.service") != 0) {
+                install_log("Warning: failed to mask getty@tty1.service");
+            }
+        }
         FILE *inittab = fopen(TARGET_MOUNT "/etc/inittab", "w");
         if (inittab) {
             const char *tty1_cmd = access(TARGET_MOUNT "/bin/avory-login", X_OK) == 0
@@ -1201,6 +1354,8 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
             fclose(inittab);
         }
     }
+
+    install_mark_updates_done();
 
     if (cb) cb(98, "Syncing disks...", NULL, ctx);
     sync();

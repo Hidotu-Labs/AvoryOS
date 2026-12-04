@@ -118,12 +118,12 @@ void linuxkpi_test_phase1_preempt(void) {
       {"spinlock stress", test_spinlock_stress},
   };
 
-  klog_puts("[LINUXKPI] Phase 1 preempt/spinlock self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 1 preempt/spinlock self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
   }
 }

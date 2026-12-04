@@ -1,7 +1,7 @@
 #include "sb16.h"
 #include "hal/hal.h"
 #include "../../acpi/acpi.h"
-#include "../../apic/ioapic.h"
+#include <ascension/apic/ioapic.h>
 #include "../../apic/lapic.h"
 #include "../../console/console.h"
 #include "../../console/klog.h"
@@ -10,7 +10,7 @@
 #include "../../dma/dma.h"
 #include "../../fb/framebuffer.h"
 #include "../../fs/vfs.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/heap.h"
 #include "../../mm/pmm.h"
@@ -128,54 +128,77 @@ static int ensure_dma_buffer(void) {
     // Buddy allocator has nothing below 16 MB.
     // Use a fixed address in conventional memory that the PMM never touches.
     phys = SB16_DMA_FALLBACK_PHYS;
-    klog_puts("[SB16] Using conventional-memory fallback for DMA buffer\n");
+    kprintf("%s", ("[SB16] Using conventional-memory fallback for DMA buffer\n"));
   }
 
   sb16_dma_phys = phys; // already page-aligned (or 0x8000 = 32 KB aligned)
   sb16_dma_buf = (uint8_t *)(sb16_dma_phys + pmm_get_hhdm_offset());
 
-  klog_puts("[SB16] DMA buffer: phys=");
-  klog_uint64(sb16_dma_phys);
-  klog_puts(" [OK]\n");
+  kprintf("%s", ("[SB16] DMA buffer: phys="));
+  kprintf("%llu", (unsigned long long)(sb16_dma_phys));
+  kprintf("%s", (" [OK]\n"));
 
   return 0;
+}
+
+static int sb16_probe_state = 0; /* 0 = unprobed, 1 = present, -1 = absent */
+
+static bool sb16_probe_dsp(void) {
+  if (sb16_probe_state != 0)
+    return sb16_probe_state > 0;
+
+  // Quick probe: reset DSP (3 us min pulse) and check for 0xAA ready signal.
+  outb(DSP_RESET, 1);
+  for (int i = 0; i < 4; i++)
+    io_wait();
+  outb(DSP_RESET, 0);
+
+  uint32_t floating_reads = 0;
+  for (uint32_t timeout = 200; timeout > 0; timeout--) {
+    uint8_t status = inb(DSP_READ_STATUS);
+    uint8_t data = inb(DSP_READ);
+    if ((status & 0x80) && data == 0xAA) {
+      sb16_probe_state = 1;
+      return true;
+    }
+    if (status == 0xFF && data == 0xFF) {
+      if (++floating_reads >= 8)
+        break;
+    } else {
+      floating_reads = 0;
+    }
+    io_wait();
+  }
+
+  sb16_probe_state = -1;
+  return false;
 }
 
 // Early DMA reservation (called before PCI/storage eat low memory)
 
 void sb16_reserve_dma(void) {
-  // Quick probe: reset DSP and check for 0xAA ready signal.
-  // We don't do full init here — just confirm the card exists and grab DMA RAM.
-  outb(DSP_RESET, 1);
-  for (int i = 0; i < 10; i++)
-    io_wait();
-  outb(DSP_RESET, 0);
-
-  uint32_t timeout = 10000;
-  while (timeout > 0) {
-    if ((inb(DSP_READ_STATUS) & 0x80) && (inb(DSP_READ) == 0xAA))
-      break;
-    io_wait();
-    timeout--;
-  }
-  if (timeout == 0)
+  if (!sb16_probe_dsp())
     return; // No SB16 — nothing to reserve
 
-  klog_puts("[SB16] Card detected, reserving ISA DMA buffer early...\n");
+  kprintf("%s", ("[SB16] Card detected, reserving ISA DMA buffer early...\n"));
   ensure_dma_buffer();
 }
 
 // Hardware initialization
 
 void sb16_init(void) {
-  // Reset DSP
+  if (sb16_probe_state == -1 || !sb16_probe_dsp()) {
+    console_puts("[WARN] SB16 Sound Card not detected.\n");
+    return;
+  }
+
+  // Re-reset DSP cleanly before full initialization
   outb(DSP_RESET, 1);
-  for (int i = 0; i < 10; i++)
+  for (int i = 0; i < 4; i++)
     io_wait();
   outb(DSP_RESET, 0);
 
-  // Wait for ready
-  uint32_t timeout = 10000;
+  uint32_t timeout = 200;
   while (timeout > 0) {
     if ((inb(DSP_READ_STATUS) & 0x80) && (inb(DSP_READ) == 0xAA)) {
       break;
@@ -220,8 +243,8 @@ void sb16_init(void) {
   // If deferred until the first write(), other subsystems may have consumed
   // all memory below 16MB (the ISA DMA ceiling).
   if (ensure_dma_buffer() != 0) {
-    klog_puts("[SB16] WARNING: Could not pre-allocate DMA buffer.\n");
-    klog_puts("       Audio playback will not be available.\n");
+    kprintf("%s", ("[SB16] WARNING: Could not pre-allocate DMA buffer.\n"));
+    kprintf("%s", ("       Audio playback will not be available.\n"));
   }
 }
 

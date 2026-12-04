@@ -238,7 +238,7 @@ void usb_rust_klog(const char *s, size_t len) {
   if (!s)
     return;
   for (size_t i = 0; i < len; i++)
-    klog_putchar(s[i]);
+    kprintf("%c", (s[i]));
 }
 
 void usb_rust_diag_append(void *diag, const char *s, size_t len) {

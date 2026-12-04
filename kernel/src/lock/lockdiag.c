@@ -18,7 +18,7 @@
  *     "masked and spinning", which is the distinction that matters.
  *   - The report is printed with serial_write_sync() only.  It takes no locks
  *     at all: the lock that hung the machine may be serial_lock, and calling
- *     klogf() here would hang the report too and leave the log ending
+ *     kprintf() here would hang the report too and leave the log ending
  *     mid-sentence — which is the failure mode this file exists to remove.
  *   - Stuck cores cannot cooperate, so their state is read from memory the way
  *     a debugger would: cpu_info, its current thread, the per-thread ktrack
@@ -818,8 +818,8 @@ static void dump_parked_stack(const struct thread *t) {
   if (!shown) ld_str(" (none)");
 }
 
-#define LOCKDIAG_USER_FRAMES 16
-#define LOCKDIAG_USER_SCAN_WORDS 256
+#define LOCKDIAG_USER_FRAMES 24
+#define LOCKDIAG_USER_SCAN_WORDS 1024
 struct lockdiag_user_frame {
   uint64_t ip, offset, slot;
   char module[48];
@@ -1572,6 +1572,9 @@ void lockdiag_dump_all(const char *reason) {
                      strncmp(t->comm, "Xorg", 4) == 0 ||
                      strncmp(t->comm, "glxgears", 8) == 0 ||
                      strncmp(t->comm, "xfce4-ab", 8) == 0 ||
+                     /* Cinnamon/GNOME session: compositor + session manager. */
+                     strncmp(t->comm, "cinnamon", 8) == 0 ||
+                     strncmp(t->comm, "gnome-shell", 11) == 0 ||
                      strncmp(t->comm, "wine", 4) == 0;
       bool display_main = display && (t->tid == t->tgid);
       bool xorg_main = display_main && strncmp(t->comm, "Xorg", 4) == 0;
@@ -2032,7 +2035,7 @@ void lockdiag_tick(void) {
   inside_reporter[self->cpu_id] = 1;
 
   char reason[64];
-  /* Built by hand: klogf() would take serial_lock, which may be the very lock
+  /* Built by hand: kprintf() would take serial_lock, which may be the very lock
    * the hung core is sitting on. */
   reason_stuck_cpu(reason, sizeof(reason), victim);
 
@@ -2133,22 +2136,22 @@ void lockdiag_init(void) {
   if (vec >= 0)
     probe_vector_state = (uint8_t)vec;
 
-  klog_puts("[LOCKDIAG] Hang detector armed: probe vector ");
-  klog_hex32(vec >= 0 ? (uint32_t)vec : 0);
-  klog_puts(", hung-CPU threshold ");
-  klog_uint64(LOCKDIAG_HUNG_CPU_MS);
-  klog_puts(" ms, stuck-waiter threshold ");
+  kprintf("%s", ("[LOCKDIAG] Hang detector armed: probe vector "));
+  kprintf("0x%08X", (unsigned)(vec >= 0 ? (uint32_t)vec : 0));
+  kprintf("%s", (", hung-CPU threshold "));
+  kprintf("%llu", (unsigned long long)(LOCKDIAG_HUNG_CPU_MS));
+  kprintf("%s", (" ms, stuck-waiter threshold "));
 #if LOCKDIAG_STUCK_TASK_MS
-  klog_uint64(LOCKDIAG_STUCK_TASK_MS);
-  klog_puts(" ms; on-demand report: right-Ctrl x3 or \"dump\" on the "
-              "serial console, lock owner tracking ");
+  kprintf("%llu", (unsigned long long)(LOCKDIAG_STUCK_TASK_MS));
+  kprintf("%s", (" ms; on-demand report: right-Ctrl x3 or \"dump\" on the "
+              "serial console, lock owner tracking "));
 #else
-  klog_puts("off (make LOCKDIAG_STUCK_MS=30000 to enumerate futex waiters; "
+  kprintf("%s", ("off (make LOCKDIAG_STUCK_MS=30000 to enumerate futex waiters; "
             "long parks are listed in a hang report either way), lock owner "
-            "tracking ");
+            "tracking "));
 #endif
-  klog_puts(LOCKDIAG_OWNER ? "ON\n"
-                           : "OFF (rebuild with make LOCKDIAG_OWNER=1)\n");
+  kprintf("%s", (LOCKDIAG_OWNER ? "ON\n"
+                           : "OFF (rebuild with make LOCKDIAG_OWNER=1)\n"));
 }
 
 #else /* !LOCKDIAG */

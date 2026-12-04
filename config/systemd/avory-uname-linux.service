@@ -1,0 +1,16 @@
+# Restores the adaptive uname list early and writes the final list on stop.
+# Replaces the restore step and the ::shutdown save hook from rcS/inittab.
+[Unit]
+Description=AvoryOS adaptive uname restore
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/avory-uname-linux restore
+ExecStop=/usr/libexec/avory-uname-linux save
+
+[Install]
+WantedBy=sysinit.target

@@ -237,5 +237,5 @@ void syscall_register_epoll(void) {
   syscall_register(SYS_EPOLL_PWAIT, sys_epoll_pwait);
   syscall_register(SYS_EPOLL_PWAIT2, sys_epoll_pwait2);
 
-  klog_puts("[OK] Epoll syscalls registered\n");
+  kprintf("%s", ("[OK] Epoll syscalls registered\n"));
 }

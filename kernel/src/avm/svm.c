@@ -75,28 +75,28 @@ bool svm_supported(void) {
 
   svm_cpuid(0x80000000u, 0, &a, &b, &c, &d);
   if (a < 0x8000000Au) {
-    klog_puts("[AVM] CPUID lacks SVM leaves; SVM unavailable\n");
+    kprintf("%s", ("[AVM] CPUID lacks SVM leaves; SVM unavailable\n"));
     return false;
   }
 
   svm_cpuid(0x80000001u, 0, &a, &b, &c, &d);
   if (!(c & CPUID_80000001_ECX_SVM)) {
-    klog_puts("[AVM] CPU does not report SVM\n");
+    kprintf("%s", ("[AVM] CPU does not report SVM\n"));
     return false;
   }
 
   svm_cpuid(0x8000000Au, 0, &a, &b, &c, &d);
   if (!(d & CPUID_8000000A_EDX_NRIPS)) {
-    klog_puts("[AVM] CPU lacks next-RIP save; SVM unavailable\n");
+    kprintf("%s", ("[AVM] CPU lacks next-RIP save; SVM unavailable\n"));
     return false;
   }
   avm_smp_set_asid_count(b);  /* EBX: number of ASIDs */
 
   uint64_t vm_cr = rdmsr(MSR_VM_CR);
   if (vm_cr & VM_CR_SVMDIS) {
-    klog_puts((vm_cr & VM_CR_LOCK)
+    kprintf("%s", ((vm_cr & VM_CR_LOCK)
                   ? "[AVM] SVM disabled and locked by firmware (VM_CR)\n"
-                  : "[AVM] SVM disabled by VM_CR.SVMDIS\n");
+                  : "[AVM] SVM disabled by VM_CR.SVMDIS\n"));
     return false;
   }
 
@@ -413,7 +413,7 @@ static int fill_string_io(struct avm_vcpu *vcpu, uint8_t *v, uint64_t info) {
   if (seg > 5)
     return AVM_STR_ERROR;
   if (VQ(v, VMCB_SAVE_CR0) & CR0_PG) {
-    klog_puts("[AVM] string I/O with paging on is not emulated\n");
+    kprintf("%s", ("[AVM] string I/O with paging on is not emulated\n"));
     return AVM_STR_ERROR;
   }
 
@@ -438,7 +438,7 @@ static int fill_string_io(struct avm_vcpu *vcpu, uint8_t *v, uint64_t info) {
     for (uint64_t i = 0; i < count; i++) {
       uint64_t off = (start + i * step) & mask;
       if (avm_mmio_guest_read(vcpu->vm, base + off, data + i * size, size)) {
-        klog_puts("[AVM] OUTS source is not in a memslot\n");
+        kprintf("%s", ("[AVM] OUTS source is not in a memslot\n"));
         return AVM_STR_ERROR;
       }
     }
@@ -817,19 +817,19 @@ static void xsave_check(uint8_t *area, uint64_t pa, const char *where) {
   if (!bad)
     return;
 
-  klog_puts("[AVM] bad XSAVE header (");
-  klog_puts(where);
-  klog_puts(") at pa=");
-  klog_hex64(pa);
-  klog_puts(" xstate_bv=");
-  klog_hex64(bv);
-  klog_puts(" xcomp_bv=");
-  klog_hex64(comp);
-  klog_puts(" mxcsr=");
-  klog_hex64(mxcsr);
-  klog_puts(" mask=");
-  klog_hex64(cpu_xsave_mask);
-  klog_puts("\n");
+  kprintf("%s", ("[AVM] bad XSAVE header ("));
+  kprintf("%s", (where));
+  kprintf("%s", (") at pa="));
+  kprintf("0x%016llX", (unsigned long long)(pa));
+  kprintf("%s", (" xstate_bv="));
+  kprintf("0x%016llX", (unsigned long long)(bv));
+  kprintf("%s", (" xcomp_bv="));
+  kprintf("0x%016llX", (unsigned long long)(comp));
+  kprintf("%s", (" mxcsr="));
+  kprintf("0x%016llX", (unsigned long long)(mxcsr));
+  kprintf("%s", (" mask="));
+  kprintf("0x%016llX", (unsigned long long)(cpu_xsave_mask));
+  kprintf("%s", ("\n"));
 
   memset(area, 0, 576);
   area[0] = 0x7F;   /* FCW = 0x037F, the reset value */
@@ -855,9 +855,9 @@ static void fpu_guest_exit(struct avm_vcpu *vcpu, uint32_t cpu) {
 }
 
 static void internal_error(struct avm_vcpu *vcpu, uint64_t code) {
-  klog_puts("[AVM] unhandled VM exit code=");
-  klog_hex64(code);
-  klog_puts("\n");
+  kprintf("%s", ("[AVM] unhandled VM exit code="));
+  kprintf("0x%016llX", (unsigned long long)(code));
+  kprintf("%s", ("\n"));
   vcpu->run->exit_reason = KVM_EXIT_INTERNAL_ERROR;
   vcpu->run->internal.suberror = KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON;
   vcpu->run->internal.ndata = 1;
@@ -906,7 +906,7 @@ static void report_step(struct avm_vcpu *vcpu, uint8_t *v) {
 static void klog_byte(uint8_t b) {
   static const char hex[] = "0123456789ABCDEF";
   char s[3] = {hex[b >> 4], hex[b & 15], 0};
-  klog_puts(s);
+  kprintf("%s", (s));
 }
 
 static void report_shutdown(struct avm_vcpu *vcpu, uint8_t *v) {
@@ -916,50 +916,50 @@ static void report_shutdown(struct avm_vcpu *vcpu, uint8_t *v) {
   uint8_t code[16];
   memset(code, 0xFF, sizeof(code));
   avm_mmio_guest_read(vcpu->vm, cs_base + rip, code, sizeof(code));
-  klog_puts("[AVM] guest triple fault vcpu=");
-  klog_uint64(vcpu->id);
-  klog_puts(" cs=");
-  klog_hex64(cs_sel);
-  klog_puts(" rip=");
-  klog_hex64(rip);
-  klog_puts(" cs_base=");
-  klog_hex64(cs_base);
-  klog_puts("\n[AVM]   cr0=");
-  klog_hex64(VQ(v, VMCB_SAVE_CR0));
-  klog_puts(" cr3=");
-  klog_hex64(VQ(v, VMCB_SAVE_CR3));
-  klog_puts(" cr4=");
-  klog_hex64(VQ(v, VMCB_SAVE_CR4));
-  klog_puts(" efer=");
-  klog_hex64(VQ(v, VMCB_SAVE_EFER));
-  klog_puts(" rflags=");
-  klog_hex64(VQ(v, VMCB_SAVE_RFLAGS));
-  klog_puts("\n[AVM]   code at cs:rip:");
+  kprintf("%s", ("[AVM] guest triple fault vcpu="));
+  kprintf("%llu", (unsigned long long)(vcpu->id));
+  kprintf("%s", (" cs="));
+  kprintf("0x%016llX", (unsigned long long)(cs_sel));
+  kprintf("%s", (" rip="));
+  kprintf("0x%016llX", (unsigned long long)(rip));
+  kprintf("%s", (" cs_base="));
+  kprintf("0x%016llX", (unsigned long long)(cs_base));
+  kprintf("%s", ("\n[AVM]   cr0="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_CR0)));
+  kprintf("%s", (" cr3="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_CR3)));
+  kprintf("%s", (" cr4="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_CR4)));
+  kprintf("%s", (" efer="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_EFER)));
+  kprintf("%s", (" rflags="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_RFLAGS)));
+  kprintf("%s", ("\n[AVM]   code at cs:rip:"));
   for (int i = 0; i < 16; i++) {
-    klog_puts(" ");
+    kprintf("%s", (" "));
     klog_byte(code[i]);
   }
-  klog_puts("\n");
+  kprintf("%s", ("\n"));
 }
 
 static void report_invalid_entry(struct avm_vcpu *vcpu, uint8_t *v) {
-  klog_puts("[AVM] invalid guest state (VMEXIT_INVALID) vcpu=");
-  klog_uint64(vcpu->id);
-  klog_puts(" cs=");
-  klog_hex64(VW(v, VMCB_SAVE_CS));
-  klog_puts(" rip=");
-  klog_hex64(VQ(v, VMCB_SAVE_RIP));
-  klog_puts(" cr0=");
-  klog_hex64(VQ(v, VMCB_SAVE_CR0));
-  klog_puts(" cr3=");
-  klog_hex64(VQ(v, VMCB_SAVE_CR3));
-  klog_puts(" cr4=");
-  klog_hex64(VQ(v, VMCB_SAVE_CR4));
-  klog_puts(" efer=");
-  klog_hex64(VQ(v, VMCB_SAVE_EFER));
-  klog_puts(" rflags=");
-  klog_hex64(VQ(v, VMCB_SAVE_RFLAGS));
-  klog_puts("\n");
+  kprintf("%s", ("[AVM] invalid guest state (VMEXIT_INVALID) vcpu="));
+  kprintf("%llu", (unsigned long long)(vcpu->id));
+  kprintf("%s", (" cs="));
+  kprintf("0x%016llX", (unsigned long long)(VW(v, VMCB_SAVE_CS)));
+  kprintf("%s", (" rip="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_RIP)));
+  kprintf("%s", (" cr0="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_CR0)));
+  kprintf("%s", (" cr3="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_CR3)));
+  kprintf("%s", (" cr4="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_CR4)));
+  kprintf("%s", (" efer="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_EFER)));
+  kprintf("%s", (" rflags="));
+  kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_SAVE_RFLAGS)));
+  kprintf("%s", ("\n"));
 }
 
 int svm_vcpu_run(struct avm_vcpu *vcpu) {
@@ -1174,9 +1174,9 @@ int svm_vcpu_run(struct avm_vcpu *vcpu) {
       case AVM_MMIO_TO_VMM:
         return 0;
       default:
-        klog_puts("[AVM] undecodable MMIO access at gpa=");
-        klog_hex64(VQ(v, VMCB_EXITINFO2));
-        klog_puts("\n");
+        kprintf("%s", ("[AVM] undecodable MMIO access at gpa="));
+        kprintf("0x%016llX", (unsigned long long)(VQ(v, VMCB_EXITINFO2)));
+        kprintf("%s", ("\n"));
         internal_error(vcpu, code);
         return 0;
       }

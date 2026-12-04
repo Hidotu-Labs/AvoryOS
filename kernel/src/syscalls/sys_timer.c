@@ -288,8 +288,8 @@ static uint64_t sys_timer_create(uint64_t clockid, uint64_t sevp,
       return (uint64_t)-22;
     if (notify == SIGEV_THREAD && !sigev_thread_warned) {
       sigev_thread_warned = true;
-      klog_puts("[TIMER] SIGEV_THREAD accepted without thread "
-                "delivery; timer arms, no callback runs\n");
+      kprintf("%s", ("[TIMER] SIGEV_THREAD accepted without thread "
+                "delivery; timer arms, no callback runs\n"));
     }
   }
 

@@ -238,37 +238,37 @@ void numa_init(struct limine_rsdp_response *rsdp, uint64_t hhdm_offset) {
     }
   }
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " NUMA Subsystem Initialized: ");
-  klog_uint64(numa_active_nodes);
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " NUMA Subsystem Initialized: "));
+  kprintf("%llu", (unsigned long long)(numa_active_nodes));
   if (numa_available) {
-    klog_puts(" active nodes discovered (ACPI SRAT/SLIT).\n");
+    kprintf("%s", (" active nodes discovered (ACPI SRAT/SLIT).\n"));
   } else {
-    klog_puts(" node (UMA fallback mode).\n");
+    kprintf("%s", (" node (UMA fallback mode).\n"));
   }
 }
 
 void numa_dump(void) {
-  klog_puts("--- NUMA Topology ---\n");
-  klog_puts("Active nodes: ");
-  klog_uint64(numa_active_nodes);
-  klog_puts("\n");
+  kprintf("%s", ("--- NUMA Topology ---\n"));
+  kprintf("%s", ("Active nodes: "));
+  kprintf("%llu", (unsigned long long)(numa_active_nodes));
+  kprintf("%s", ("\n"));
 
   for (int i = 0; i < MAX_NUMA_NODES; i++) {
     if (!numa_nodes[i].online)
       continue;
-    klog_puts("  Node ");
-    klog_uint64(i);
-    klog_puts(": CPUs=");
-    klog_uint64(numa_nodes[i].cpu_count);
-    klog_puts(" TotalRAM=");
-    klog_uint64(numa_nodes[i].total_memory / (1024 * 1024));
-    klog_puts("MB Usable=");
-    klog_uint64(numa_nodes[i].usable_memory / (1024 * 1024));
-    klog_puts("MB [");
-    klog_hex64(numa_nodes[i].phys_start);
-    klog_puts(" - ");
-    klog_hex64(numa_nodes[i].phys_end);
-    klog_puts("]\n");
+    kprintf("%s", ("  Node "));
+    kprintf("%llu", (unsigned long long)(i));
+    kprintf("%s", (": CPUs="));
+    kprintf("%llu", (unsigned long long)(numa_nodes[i].cpu_count));
+    kprintf("%s", (" TotalRAM="));
+    kprintf("%llu", (unsigned long long)(numa_nodes[i].total_memory / (1024 * 1024)));
+    kprintf("%s", ("MB Usable="));
+    kprintf("%llu", (unsigned long long)(numa_nodes[i].usable_memory / (1024 * 1024)));
+    kprintf("%s", ("MB ["));
+    kprintf("0x%016llX", (unsigned long long)(numa_nodes[i].phys_start));
+    kprintf("%s", (" - "));
+    kprintf("0x%016llX", (unsigned long long)(numa_nodes[i].phys_end));
+    kprintf("%s", ("]\n"));
   }
 }
 

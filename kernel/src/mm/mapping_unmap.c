@@ -140,7 +140,7 @@ void vma_unmap_mapping_range(void *mapping, uint64_t file_begin,
   }
 
   if (overflow) {
-    klog_puts("[WARN] unmap_mapping_range: more than 128 address spaces; "
-              "remaining mappings were not invalidated\n");
+    kprintf("%s", ("[WARN] unmap_mapping_range: more than 128 address spaces; "
+              "remaining mappings were not invalidated\n"));
   }
 }

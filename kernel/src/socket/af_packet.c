@@ -265,9 +265,11 @@ static ssize_t packet_sendmsg(socket_t *sock, struct msghdr *msg, int flags) {
                        (int)msg->msg_namelen);
 }
 
-static ssize_t packet_recvfrom(socket_t *sock, void *buf, size_t len, int flags,
-                               struct sockaddr *src_addr, int *addrlen) {
-  if (!sock || !sock->sk || (!buf && len > 0))
+static ssize_t packet_recv_iov(socket_t *sock, const struct iovec *iov,
+                               size_t iovlen, int flags,
+                               struct sockaddr *src_addr, int *addrlen,
+                               int *msg_flags) {
+  if (!sock || !sock->sk)
     return -22;
 
   struct packet_sock *ps = (struct packet_sock *)sock->sk;
@@ -296,17 +298,29 @@ static ssize_t packet_recvfrom(socket_t *sock, void *buf, size_t len, int flags,
 
   size_t payload_off = (sock->type == SOCK_DGRAM) ? ETH_HDR_LEN : 0;
   size_t avail = frm.length > payload_off ? frm.length - payload_off : 0;
-  size_t to_copy = avail < len ? avail : len;
-
-  if (to_copy > 0) {
-    if (is_user_ptr((uint64_t)buf)) {
-      if (!vmm_is_user_addr_range_valid((uint64_t)buf, to_copy))
-        return -14;
-      if (copy_to_user(buf, frm.data + payload_off, to_copy) != 0)
+  size_t copied = 0;
+  bool user_iov = is_user_ptr((uint64_t)iov);
+  for (size_t i = 0; i < iovlen && copied < avail; i++) {
+    struct iovec segment;
+    if (user_iov) {
+      if (copy_from_user(&segment, &iov[i], sizeof(segment)) != 0)
         return -14;
     } else {
-      memcpy(buf, frm.data + payload_off, to_copy);
+      segment = iov[i];
     }
+    size_t remaining = avail - copied;
+    size_t count = segment.iov_len < remaining ? segment.iov_len : remaining;
+    if (count == 0)
+      continue;
+    const uint8_t *data = frm.data + payload_off + copied;
+    if (is_user_ptr((uint64_t)segment.iov_base)) {
+      if (!vmm_is_user_addr_range_valid((uint64_t)segment.iov_base, count) ||
+          copy_to_user(segment.iov_base, data, count) != 0)
+        return -14;
+    } else {
+      memcpy(segment.iov_base, data, count);
+    }
+    copied += count;
   }
 
   if (src_addr && addrlen) {
@@ -344,7 +358,17 @@ static ssize_t packet_recvfrom(socket_t *sock, void *buf, size_t len, int flags,
     }
   }
 
-  return (flags & MSG_TRUNC) ? (ssize_t)avail : (ssize_t)to_copy;
+  if (msg_flags && copied < avail)
+    *msg_flags |= MSG_TRUNC;
+  return (flags & MSG_TRUNC) ? (ssize_t)avail : (ssize_t)copied;
+}
+
+static ssize_t packet_recvfrom(socket_t *sock, void *buf, size_t len, int flags,
+                               struct sockaddr *src_addr, int *addrlen) {
+  if (!buf && len > 0)
+    return -22;
+  const struct iovec iov = {.iov_base = buf, .iov_len = len};
+  return packet_recv_iov(sock, &iov, 1, flags, src_addr, addrlen, NULL);
 }
 
 static ssize_t packet_recv(socket_t *sock, void *buf, size_t len, int flags) {
@@ -354,22 +378,15 @@ static ssize_t packet_recv(socket_t *sock, void *buf, size_t len, int flags) {
 static ssize_t packet_recvmsg(socket_t *sock, struct msghdr *msg, int flags) {
   if (!msg || !msg->msg_iov || msg->msg_iovlen == 0)
     return -22;
-  struct iovec iov;
-  if (is_user_ptr((uint64_t)msg->msg_iov)) {
-    if (copy_from_user(&iov, msg->msg_iov, sizeof(iov)) != 0)
-      return -14;
-  } else {
-    iov = msg->msg_iov[0];
-  }
-
   int namelen = (int)msg->msg_namelen;
-  ssize_t r = packet_recvfrom(sock, iov.iov_base, iov.iov_len, flags,
+  int msg_flags = 0;
+  ssize_t r = packet_recv_iov(sock, msg->msg_iov, msg->msg_iovlen, flags,
                               (struct sockaddr *)msg->msg_name,
-                              msg->msg_name ? &namelen : NULL);
+                              msg->msg_name ? &namelen : NULL, &msg_flags);
   if (r >= 0) {
     msg->msg_namelen = (uint32_t)namelen;
     msg->msg_controllen = 0;
-    msg->msg_flags = 0;
+    msg->msg_flags = msg_flags;
   }
   return r;
 }
@@ -433,7 +450,14 @@ static int packet_setsockopt(socket_t *sock, int level, int optname,
 
 static int packet_getsockopt(socket_t *sock, int level, int optname,
                              void *optval, int *optlen) {
-  if (!sock || !optval || !optlen || *optlen < (int)sizeof(int))
+  /* optval/optlen are raw user pointers (sys_getsockopt hands them straight
+   * to the family handler), so they must go through the user-copy helpers. */
+  if (!sock || !optval || !optlen)
+    return -22;
+  int klen = 0;
+  if (copy_from_user(&klen, optlen, sizeof(klen)))
+    return -14;
+  if (klen < (int)sizeof(int))
     return -22;
   int val = 0;
   if (level == SOL_SOCKET) {
@@ -446,8 +470,10 @@ static int packet_getsockopt(socket_t *sock, int level, int optname,
     else if (optname == SO_ERROR)
       val = 0;
   }
-  memcpy(optval, &val, sizeof(val));
-  *optlen = sizeof(val);
+  klen = sizeof(val);
+  if (copy_to_user(optval, &val, sizeof(val)) ||
+      copy_to_user(optlen, &klen, sizeof(klen)))
+    return -14;
   return 0;
 }
 
@@ -529,5 +555,5 @@ static net_family_t packet_family = {
 
 void af_packet_init(void) {
   sock_register_family(&packet_family);
-  klog_puts("[OK] AF_PACKET socket family registered\n");
+  kprintf("%s", ("[OK] AF_PACKET socket family registered\n"));
 }

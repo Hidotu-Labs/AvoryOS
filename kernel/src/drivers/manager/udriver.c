@@ -8,7 +8,7 @@
 #include "fs/devfs.h"
 #include "fs/sysfs_pci.h"
 #include "fs/vfs.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include "lib/string.h"
 #include "mm/heap.h"
 #include "mm/dma_alloc.h"
@@ -1596,5 +1596,5 @@ void udriver_init(void) {
   driverctl_metadata.inode = UDRIVER_RDEV;
   driverctl_metadata.open_instance = driverctl_open_instance;
   devfs_register_node("driverctl", &driverctl_metadata);
-  klog_puts("[UDRIVER] /dev/driverctl ABI v1 ready\n");
+  kprintf("%s", ("[UDRIVER] /dev/driverctl ABI v1 ready\n"));
 }

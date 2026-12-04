@@ -26,7 +26,7 @@ void linuxkpi_test_nouveau_firmware_failures(void) {
   device = kzalloc(sizeof(*device), GFP_KERNEL);
   gsp = kzalloc(sizeof(*gsp), GFP_KERNEL);
   if (!device || !gsp) {
-    klog_puts("[FAIL] LinuxKPI: nouveau firmware failure test allocation\n");
+    kprintf("%s", ("[FAIL] LinuxKPI: nouveau firmware failure test allocation\n"));
     goto done;
   }
   device->chip = &test_chip;
@@ -49,7 +49,7 @@ void linuxkpi_test_nouveau_firmware_failures(void) {
           gsp->fws.booter.load || gsp->fws.booter.unload || gsp->fws.fmc ||
           memcmp(&before, &after, sizeof(before)) ||
           maps != linuxkpi_vmap_live_areas()) {
-        klogf("[FAIL] LinuxKPI: nouveau missing-firmware unwind stage=%u round=%u ret=%d\n",
+        kprintf("[FAIL] LinuxKPI: nouveau missing-firmware unwind stage=%u round=%u ret=%d\n",
               stage, round, ret);
         nvkm_gsp_dtor_fws(gsp);
         goto done;
@@ -58,7 +58,7 @@ void linuxkpi_test_nouveau_firmware_failures(void) {
       nvkm_gsp_dtor_fws(gsp);
     }
   }
-  klog_puts("[  OK  ] LinuxKPI: nouveau four missing-firmware stages x8 release all buffers and VM mappings\n");
+  kprintf("%s", ("[  OK  ] LinuxKPI: nouveau four missing-firmware stages x8 release all buffers and VM mappings\n"));
 done:
   kfree(gsp);
   kfree(device);

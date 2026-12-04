@@ -172,7 +172,7 @@ vfs_node_t *ext2_make_vfs_node(ext2_mount_t *mnt, uint32_t inode_num,
   if (type == 0) {
     static uint32_t invalid_inode_logs;
     if (__atomic_add_fetch(&invalid_inode_logs, 1, __ATOMIC_RELAXED) <= 8)
-      klogf("[EXT2-INODE] invalid type inode=%u mode=%x links=%u size=%u "
+      kprintf("[EXT2-INODE] invalid type inode=%u mode=%x links=%u size=%u "
             "table=%llu bs=%u\n", inode_num, inode->i_mode,
             inode->i_links_count, inode->i_size,
             (unsigned long long)ext2_bgd_inode_table(

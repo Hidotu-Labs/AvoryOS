@@ -67,6 +67,8 @@ typedef enum {
     DE_XFCE4  = 1,
     DE_ICEWM  = 2,
     DE_CONSOLE = 3,
+    DE_CINNAMON = 4,
+    DE_COUNT
 } desktop_choice_t;
 
 typedef struct {

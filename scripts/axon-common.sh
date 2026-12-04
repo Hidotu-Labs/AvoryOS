@@ -120,6 +120,14 @@ axon_rootfs_bootstrap() {
 
     mapfile -t before_packages < <(axon_rootfs_list_installed "${package_db}" | sort -u)
 
+    # The ascension bash package ships no /usr/bin/sh symlink (Arch's bash
+    # does), and glibc's alpm hooks (locale-gen, ...) are #!/bin/sh scripts
+    # that run inside this very transaction. Provide the link up front.
+    install -d "${rootfs_dir}/usr/bin"
+    if [ ! -e "${rootfs_dir}/usr/bin/sh" ] && [ ! -L "${rootfs_dir}/usr/bin/sh" ]; then
+        ln -s bash "${rootfs_dir}/usr/bin/sh"
+    fi
+
     # The current Axon CLI bootstraps an empty target with a small transaction,
     # then replays its deferred install scripts once bash is available.
     axon_rootfs_command "${rootfs_dir}" get --needed --noconfirm --keep-cache \
@@ -157,4 +165,56 @@ axon_rootfs_install_list() {
     # overwrite mode is enabled for the rootfs package transaction.
     axon_rootfs_command "${rootfs_dir}" get --needed --noconfirm --keep-cache \
         --overwrite "$@" "${packages[@]}"
+}
+
+# Arch packages (WirePlumber, libinput, ...) link the Lua ABI of Arch's "lua"
+# package, but the ascension repo's "lua" (preferred by Axon) only ships a
+# static liblua.a. Supply the shared runtime the given consumer needs from
+# Arch's lua package, verified against the synced extra.db checksum.
+axon_rootfs_supply_arch_lua() {
+    local rootfs_dir="$1" consumer="$2"
+    local soname db desc metadata filename sha256 archive mirror tmp
+    local -a members=()
+    soname="$(LC_ALL=C readelf -d "${consumer}" | sed -n 's/.*(NEEDED).*\[\(liblua\.so\.[0-9.]*\)\].*/\1/p')"
+    if [[ ! "${soname}" =~ ^liblua\.so\.[0-9]+\.[0-9]+$ ]]; then
+        echo "[!] Cannot identify the Lua ABI required by ${consumer}." >&2
+        return 1
+    fi
+    if [ -e "${rootfs_dir}/usr/lib/${soname}" ] &&
+       LC_ALL=C readelf -d "${rootfs_dir}/usr/lib/${soname}" 2>/dev/null | grep -Fq "[${soname}]"; then
+        return 0
+    fi
+    db="${rootfs_dir}/var/lib/axon/sync/extra.db"
+    desc="$(tar -tf "${db}" | awk '/^lua-[0-9][^/]*\/desc$/ { print }')"
+    metadata="$(tar -xOf "${db}" "${desc}")"
+    filename="$(printf '%s\n' "${metadata}" | awk '$0 == "%FILENAME%" { getline; print; exit }')"
+    sha256="$(printf '%s\n' "${metadata}" | awk '$0 == "%SHA256SUM%" { getline; print; exit }')"
+    if [[ ! "${filename}" =~ ^lua-[a-zA-Z0-9.+_-]+\.pkg\.tar\.zst$ || ! "${sha256}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "[!] Invalid Arch Lua package metadata." >&2
+        return 1
+    fi
+    archive="${rootfs_dir}/var/cache/axon/pkg/${filename}"
+    if [ ! -f "${archive}" ]; then
+        mkdir -p "$(dirname "${archive}")"
+        for mirror in fastly.mirror.pkgbuild.com geo.mirror.pkgbuild.com; do
+            if curl --fail --location --max-time 60 \
+                "https://${mirror}/extra/os/x86_64/${filename}" -o "${archive}.tmp"; then
+                mv "${archive}.tmp" "${archive}"
+                break
+            fi
+        done
+    fi
+    printf '%s  %s\n' "${sha256}" "${archive}" | sha256sum -c - || return 1
+    mapfile -t members < <(tar -tf "${archive}" | awk -v soname="${soname}" \
+        'index($0, "usr/lib/" soname ".") == 1 && $0 ~ /[0-9]$/ { print }')
+    if [ "${#members[@]}" -ne 1 ]; then
+        echo "[!] Arch Lua package does not supply ${soname}." >&2
+        return 1
+    fi
+    tmp="$(mktemp "${rootfs_dir}/usr/lib/.lua-runtime.XXXXXX")"
+    tar -xOf "${archive}" "${members[0]}" > "${tmp}"
+    LC_ALL=C readelf -d "${tmp}" | grep -Fq "[${soname}]" || { rm -f "${tmp}"; return 1; }
+    chmod 0755 "${tmp}"
+    mv "${tmp}" "${rootfs_dir}/${members[0]}"
+    ln -sfn "$(basename "${members[0]}")" "${rootfs_dir}/usr/lib/${soname}"
 }

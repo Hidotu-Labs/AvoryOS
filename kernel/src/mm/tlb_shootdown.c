@@ -464,7 +464,7 @@ static void tlb_shootdown_isr(struct registers *regs) {
 #define LOCKDEP_NOTE_LIMIT 6
 
 /* Everything below goes out through serial_write_sync(), which writes straight
- * to the UART with no lock.  klog_puts() would take klog_lock and then
+ * to the UART with no lock. kprintf() would take the logging lock and then
  * serial_lock - and a CPU sitting in a critical section that is part of the
  * very deadlock being reported may be holding exactly those, which would turn
  * "here is the stuck CPU" into "the log stops here". */
@@ -552,9 +552,9 @@ void tlb_shootdown_init(void) {
         cpu_shootdown_seen_tid[i] = 0;
     }
     register_interrupt_handler(IPI_VECTOR_TLB_SHOOTDOWN, tlb_shootdown_isr);
-    klog_puts("[TLB] Shootdown IPI handler registered on vector ");
-    klog_hex32(IPI_VECTOR_TLB_SHOOTDOWN);
-    klog_puts("\n");
+    kprintf("%s", ("[TLB] Shootdown IPI handler registered on vector "));
+    kprintf("0x%08X", (unsigned)(IPI_VECTOR_TLB_SHOOTDOWN));
+    kprintf("%s", ("\n"));
 }
 
 /* -------------------------------------------------------------------------
@@ -1386,11 +1386,11 @@ void tlb_shootdown_all(void) {
 static void print_speedup(uint64_t base, uint64_t opt) {
     if (!opt) return;
     uint64_t scaled = (base * 10 + opt / 2) / opt;
-    klog_puts(" (");
-    klog_uint64(scaled / 10);
-    klog_puts(".");
-    klog_uint64(scaled % 10);
-    klog_puts("X)");
+    kprintf("%s", (" ("));
+    kprintf("%llu", (unsigned long long)(scaled / 10));
+    kprintf("%s", ("."));
+    kprintf("%llu", (unsigned long long)(scaled % 10));
+    kprintf("%s", ("X)"));
 }
 
 static uint64_t tlb_bench_case(const char *name, uint64_t addr, uint64_t pml4,
@@ -1413,21 +1413,21 @@ static uint64_t tlb_bench_case(const char *name, uint64_t addr, uint64_t pml4,
     uint64_t total = (uint64_t)iters * TLB_BENCH_PASSES;
     uint64_t ns = tsc_cycles_to_ns(best);
     uint64_t cycles_per_op = best / iters;
-    klog_puts("[TLB-BENCH] ");
-    klog_puts(name);
-    klog_puts(": ");
-    klog_uint64(cycles_per_op);
-    klog_puts(" cycles/op");
+    kprintf("%s", ("[TLB-BENCH] "));
+    kprintf("%s", (name));
+    kprintf("%s", (": "));
+    kprintf("%llu", (unsigned long long)(cycles_per_op));
+    kprintf("%s", (" cycles/op"));
     if (ns) {
-        klog_puts(", ");
-        klog_uint64(ns / iters);
-        klog_puts(" ns/op");
+        kprintf("%s", (", "));
+        kprintf("%llu", (unsigned long long)(ns / iters));
+        kprintf("%s", (" ns/op"));
     }
-    klog_puts(", IPIs/op x100=");
-    klog_uint64(st.ipis_sent * 100 / total);
-    klog_puts(", remote-acks/op x100=");
-    klog_uint64(st.shootdowns * 100 / total);
-    klog_puts("\n");
+    kprintf("%s", (", IPIs/op x100="));
+    kprintf("%llu", (unsigned long long)(st.ipis_sent * 100 / total));
+    kprintf("%s", (", remote-acks/op x100="));
+    kprintf("%llu", (unsigned long long)(st.shootdowns * 100 / total));
+    kprintf("%s", ("\n"));
     return cycles_per_op;
 }
 
@@ -1436,7 +1436,7 @@ void tlb_bench_maybe_run(void) {
     if (!kernel_boot_cmdline || !strstr(kernel_boot_cmdline, "tlb_bench"))
         return;
     if (cpu_get_count() < 2) {
-        klog_puts("[TLB-BENCH] skipped: needs at least 2 CPUs\n");
+        kprintf("%s", ("[TLB-BENCH] skipped: needs at least 2 CPUs\n"));
         return;
     }
 
@@ -1447,7 +1447,7 @@ void tlb_bench_maybe_run(void) {
                   vmm_map_page(scratch, user_va, (uint64_t)frame,
                                PAGE_FLAG_PRESENT | PAGE_FLAG_USER | PAGE_FLAG_RW);
     if (!mapped) {
-        klog_puts("[TLB-BENCH] skipped: no scratch address space\n");
+        kprintf("%s", ("[TLB-BENCH] skipped: no scratch address space\n"));
         if (frame && scratch)
             pmm_free_page(frame);
         if (scratch)
@@ -1455,13 +1455,13 @@ void tlb_bench_maybe_run(void) {
         return;
     }
 
-    klog_puts("\n[TLB-BENCH] shootdown benchmark, ");
-    klog_uint64(cpu_get_count());
-    klog_puts(" CPUs, best of ");
-    klog_uint64(TLB_BENCH_PASSES);
-    klog_puts(" x ");
-    klog_uint64(TLB_BENCH_ITERS);
-    klog_puts(" iterations\n");
+    kprintf("%s", ("\n[TLB-BENCH] shootdown benchmark, "));
+    kprintf("%llu", (unsigned long long)(cpu_get_count()));
+    kprintf("%s", (" CPUs, best of "));
+    kprintf("%llu", (unsigned long long)(TLB_BENCH_PASSES));
+    kprintf("%s", (" x "));
+    kprintf("%llu", (unsigned long long)(TLB_BENCH_ITERS));
+    kprintf("%s", (" iterations\n"));
 
     uint64_t active;
     __asm__ volatile("mov %%cr3, %0" : "=r"(active));
@@ -1470,10 +1470,10 @@ void tlb_bench_maybe_run(void) {
 
     uint64_t foreign_cycles = tlb_bench_case("foreign-mm (filtered)", user_va, (uint64_t)scratch, TLB_BENCH_ITERS);
 
-    klog_puts("[TLB-BENCH] Speedup vs broadcast: ");
+    kprintf("%s", ("[TLB-BENCH] Speedup vs broadcast: "));
     print_speedup(baseline_cycles, foreign_cycles);
-    klog_puts(" FASTER\n");
+    kprintf("%s", (" FASTER\n"));
 
     vmm_free_user_pages((uint64_t)scratch);
-    klog_puts("[TLB-BENCH] done\n");
+    kprintf("%s", ("[TLB-BENCH] done\n"));
 }

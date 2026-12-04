@@ -1,5 +1,5 @@
-#include "cpu/pic.h"
-#include "io/io.h"
+#include <ascension/cpu/pic.h>
+#include <ascension/io/io.h>
 
 #define PIC1_CMD  0x20
 #define PIC1_DATA 0x21

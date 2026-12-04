@@ -13,6 +13,21 @@
 #include "heap.h"
 #include "slab_cache.h"
 
+#ifdef AVORY_VMA_ANONYMOUS_ONLY
+#include "pmm.h"
+
+static inline struct vma *vma_node_alloc(void) {
+  void *phys = pmm_alloc_page();
+  return phys ? (struct vma *)((uintptr_t)phys + pmm_get_hhdm_offset()) : NULL;
+}
+
+static inline void vma_node_free(struct vma *v) {
+  pmm_free_page((void *)((uintptr_t)v - pmm_get_hhdm_offset()));
+}
+
+static inline void vma_file_ref(void *file_node) { (void)file_node; }
+static inline void vma_file_unref(void *file_node) { (void)file_node; }
+#else
 // Slab-accelerated allocation for VMA nodes
 // Falls back to kmalloc if the vma_cache hasn't been created yet (early boot).
 static inline struct vma *vma_node_alloc(void) {
@@ -37,6 +52,8 @@ static inline void vma_file_unref(void *file_node) {
   if (file_node)
     vfs_close((vfs_node_t *)file_node);
 }
+
+#endif
 
 static inline void vma_drop_file_ref(struct vma *v) {
   if (v && v->file_node)
@@ -308,6 +325,12 @@ int vma_add(struct vma_list *list, uint64_t start, uint64_t end, uint64_t prot,
             uint64_t flags, int fd, uint64_t offset, void *file_node,
             uint64_t file_size) {
   TSC_BEGIN(vma_add);
+#ifdef AVORY_VMA_ANONYMOUS_ONLY
+  if (file_node) {
+    TSC_END(vma_add);
+    return -1;
+  }
+#endif
   if (!list || start >= end) {
     TSC_END(vma_add);
     return -1;
@@ -1068,43 +1091,43 @@ static void vma_dump_recursive(struct vma *node) {
   // Inorder traversal to print in address order
   vma_dump_recursive(node->left);
 
-  klog_puts("  ");
-  klog_hex64(node->start);
-  klog_puts(" - ");
-  klog_hex64(node->end);
-  klog_puts(" ");
+  kprintf("%s", ("  "));
+  kprintf("0x%016llX", (unsigned long long)(node->start));
+  kprintf("%s", (" - "));
+  kprintf("0x%016llX", (unsigned long long)(node->end));
+  kprintf("%s", (" "));
 
   // Permissions
-  klog_puts((node->prot & 0x1) ? "r" : "-");
-  klog_puts((node->prot & 0x2) ? "w" : "-");
-  klog_puts((node->prot & 0x4) ? "x" : "-");
-  klog_puts(" ");
+  kprintf("%s", ((node->prot & 0x1) ? "r" : "-"));
+  kprintf("%s", ((node->prot & 0x2) ? "w" : "-"));
+  kprintf("%s", ((node->prot & 0x4) ? "x" : "-"));
+  kprintf("%s", (" "));
 
   // Flags
   if (node->flags & MAP_SHARED)
-    klog_puts("shared ");
+    kprintf("%s", ("shared "));
   if (node->flags & MAP_PRIVATE)
-    klog_puts("private ");
+    kprintf("%s", ("private "));
   if (node->flags & MAP_ANONYMOUS)
-    klog_puts("anon ");
+    kprintf("%s", ("anon "));
   if (node->flags & MAP_GROWSDOWN)
-    klog_puts("stack ");
+    kprintf("%s", ("stack "));
 
   if (node->fd != -1) {
-    klog_puts("fd=");
-    klog_uint64((uint64_t)node->fd);
-    klog_puts(" off=");
-    klog_hex64(node->offset);
+    kprintf("%s", ("fd="));
+    kprintf("%llu", (unsigned long long)((uint64_t)node->fd));
+    kprintf("%s", (" off="));
+    kprintf("0x%016llX", (unsigned long long)(node->offset));
   }
 
-  klog_puts("\n");
+  kprintf("%s", ("\n"));
 
   vma_dump_recursive(node->right);
 }
 
 void vma_dump(struct vma_list *list) {
   if (!list || !list->root) {
-    klog_puts("  (none)\n");
+    kprintf("%s", ("  (none)\n"));
     return;
   }
   vma_dump_recursive(list->root);

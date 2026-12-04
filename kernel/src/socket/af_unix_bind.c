@@ -25,7 +25,7 @@ static int unix_bind_abstract(unix_sock_t *usk, struct sockaddr_un *sun,
 
 static int unix_bind_fs(unix_sock_t *usk, struct sockaddr_un *sun, int addrlen) {
   if (unix_find_socket_by_addr(usk->parent, sun, addrlen)) {
-    klog_puts("[WARN] unix_bind_fs: address already in internal bound list\n");
+    kprintf("%s", ("[WARN] unix_bind_fs: address already in internal bound list\n"));
     return -EADDRINUSE;
   }
 
@@ -65,7 +65,7 @@ static int unix_bind_fs(unix_sock_t *usk, struct sockaddr_un *sun, int addrlen) 
   vfs_node_t *parent = vfs_resolve_path_at(cwd_node, parent_path);
   if (!parent) {
     if (cwd_owned) vfs_close(cwd_owned);
-    klog_puts("[WARN] unix_bind_fs: parent directory not found\n");
+    kprintf("%s", ("[WARN] unix_bind_fs: parent directory not found\n"));
     return -2; // ENOENT
   }
 
@@ -73,17 +73,17 @@ static int unix_bind_fs(unix_sock_t *usk, struct sockaddr_un *sun, int addrlen) 
   if (existing) {
     if (!unix_find_socket_by_addr(usk->parent, sun, addrlen)) {
       // Stale socket file – unlink and recreate
-      klog_puts("[INFO] unix_bind_fs: unlinking stale socket node: ");
-      klog_puts(sun->sun_path);
-      klog_puts("\n");
+      kprintf("%s", ("[INFO] unix_bind_fs: unlinking stale socket node: "));
+      kprintf("%s", (sun->sun_path));
+      kprintf("%s", ("\n"));
       /* vfs_unlink frees the node outright in ramfs/tmpfs; do not touch
        * `existing` after this. */
       vfs_unlink(parent, name);
       existing = NULL;
     } else {
-      klog_puts("[WARN] unix_bind_fs: address already in use: ");
-      klog_puts(sun->sun_path);
-      klog_puts("\n");
+      kprintf("%s", ("[WARN] unix_bind_fs: address already in use: "));
+      kprintf("%s", (sun->sun_path));
+      kprintf("%s", ("\n"));
       vfs_close(existing);
       vfs_close(parent);
       if (cwd_owned) vfs_close(cwd_owned);

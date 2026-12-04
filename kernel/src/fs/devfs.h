@@ -20,6 +20,8 @@ void devfs_unregister_node(const char *name, vfs_node_t *node);
 
 // Look up a device node by name (without the /dev/ prefix).
 vfs_node_t *devfs_lookup(const char *name);
+// True for the ramfs directory mounted on /dev at boot, or a view of it.
+bool devfs_is_root(vfs_node_t *dir);
 
 /**
  * devfs_setup_chardev() - Allocate and register a character device node.

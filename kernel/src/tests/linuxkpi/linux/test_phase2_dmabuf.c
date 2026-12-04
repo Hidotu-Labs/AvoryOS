@@ -341,23 +341,23 @@ static bool test_dma_buf_vmap(void) {
 
   ret = dma_buf_vmap(dmabuf, &map);
   if (ret != 0) {
-    klogf("[DBG] dma_buf_vmap ret=%d\n", ret);
+    kprintf("[DBG] dma_buf_vmap ret=%d\n", ret);
     dma_buf_put(dmabuf);
     return false;
   }
 
   if (iosys_map_is_null(&map)) {
-    klogf("[DBG] dma_buf_vmap returned null map\n");
+    kprintf("[DBG] dma_buf_vmap returned null map\n");
     ok = false;
   } else {
     ((unsigned char *)map.vaddr)[0] = 0x5A;
     ((unsigned char *)map.vaddr)[PAGE_SIZE * 3 + 7] = 0xA5;
     if (*(unsigned char *)page_address(bo->pages[0]) != 0x5A) {
-      klogf("[DBG] vmap: page0 readback mismatch\n");
+      kprintf("[DBG] vmap: page0 readback mismatch\n");
       ok = false;
     }
     if (*((unsigned char *)page_address(bo->pages[3]) + 7) != 0xA5) {
-      klogf("[DBG] vmap: page3 mismatch vaddr=%p p0=%llx p3=%llx "
+      kprintf("[DBG] vmap: page3 mismatch vaddr=%p p0=%llx p3=%llx "
             "via=%02x direct=%02x\n",
             map.vaddr, (unsigned long long)page_to_phys(bo->pages[0]),
             (unsigned long long)page_to_phys(bo->pages[3]),
@@ -474,12 +474,12 @@ void linuxkpi_test_phase2_dmabuf(void) {
       {"sync_file create/get_fence", test_sync_file},
   };
 
-  klog_puts("[LINUXKPI] Phase 2 dma-buf self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 2 dma-buf self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
   }
 }

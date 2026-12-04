@@ -1892,6 +1892,26 @@ static void ack_input_locked(struct tcp_tcb *t, uint32_t ack, uint8_t flags,
 /* Segment processing (lock held)                                      */
 /* ------------------------------------------------------------------ */
 
+/* Duplicate, out-of-window and zero-window ACKs are rate limited, never
+ * capped for the connection's lifetime.  A lifetime cap made a long transfer
+ * silently stop answering keepalives, zero-window probes and retransmissions
+ * once 64 had accumulated without in-order data in between, so the peer
+ * stalled or timed the connection out. */
+#define TCP_DUP_ACK_BURST     64
+#define TCP_DUP_ACK_WINDOW_MS 1000
+
+static bool dup_ack_allowed_locked(struct tcp_tcb *t, uint64_t now)
+{
+    if (now - t->ooo_ack_window >= TCP_DUP_ACK_WINDOW_MS) {
+        t->ooo_ack_window = now;
+        t->ooo_ack_count = 0;
+    }
+    if (t->ooo_ack_count >= TCP_DUP_ACK_BURST)
+        return false;
+    t->ooo_ack_count++;
+    return true;
+}
+
 static void input_locked(struct tcp_tcb *t, uint32_t seq, uint32_t ack,
                          uint8_t flags, const void *payload, size_t len,
                          uint32_t raw_wnd, struct tcp_rx_actions *act)
@@ -2013,10 +2033,8 @@ static void input_locked(struct tcp_tcb *t, uint32_t seq, uint32_t ack,
         if (trim >= len) {
             stats.duplicates++;
             t->dup_acks++;
-            if (t->ooo_ack_count < 64) {
+            if (dup_ack_allowed_locked(t, now))
                 act->send_ack = true;
-                t->ooo_ack_count++;
-            }
             return;
         }
         payload = (const uint8_t *)payload + trim;
@@ -2030,10 +2048,8 @@ static void input_locked(struct tcp_tcb *t, uint32_t seq, uint32_t ack,
 
         if (len > space) {
             t->dropped_rx++;
-            if (t->ooo_ack_count < 64) {
+            if (dup_ack_allowed_locked(t, now))
                 act->send_ack = true;
-                t->ooo_ack_count++;
-            }
             return;
         }
 
@@ -2066,10 +2082,8 @@ static void input_locked(struct tcp_tcb *t, uint32_t seq, uint32_t ack,
     } else if (len && seq_gt(seq, t->rcv_nxt)) {
         stats.out_of_order++;
         ooo_insert_locked(t, seq, payload, len);
-        if (t->ooo_ack_count < 64) {
+        if (dup_ack_allowed_locked(t, now))
             act->send_ack = true;
-            t->ooo_ack_count++;
-        }
     }
 
     if (flags & FIN) {
@@ -2094,11 +2108,10 @@ static void input_locked(struct tcp_tcb *t, uint32_t seq, uint32_t ack,
 
             act->send_ack = true;
             wake(t);
-        } else if (!t->peer_closed && t->ooo_ack_count < 64) {
+        } else if (!t->peer_closed && dup_ack_allowed_locked(t, now)) {
             /* Gap before the FIN: ACK now so the peer retransmits the hole
              * instead of waiting for its retransmission timeout. */
             act->send_ack = true;
-            t->ooo_ack_count++;
         }
     }
 }
@@ -2737,6 +2750,12 @@ void tcp_set_sndbuf(struct tcp_tcb *t, size_t bytes)
         bytes = TCP_MIN_SNDBUF;
     if (bytes > TCP_MAX_SNDBUF)
         bytes = TCP_MAX_SNDBUF;
+    /* The send ring is indexed by the 32-bit sequence number modulo its
+     * size. Only a power-of-two size keeps that mapping contiguous across the
+     * 2^32 sequence wrap; any other SO_SNDBUF value corrupted queued bytes
+     * once a long upload crossed it. */
+    while (bytes & (bytes - 1))
+        bytes &= bytes - 1;
 
     uint8_t *nb = kmalloc(bytes);
     if (!nb)
@@ -2961,6 +2980,6 @@ bool net_phase8_init(void)
 {
     tcp_init();
     net_core_start_timer();
-    klog_puts("[NET] TCP initialized (sliding window + congestion control)\n");
+    kprintf("%s", ("[NET] TCP initialized (sliding window + congestion control)\n"));
     return true;
 }

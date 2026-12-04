@@ -14,7 +14,7 @@ static int g_pcid_fail = 0;
 #define PCID_ASSERT(expr)                                                     \
   do {                                                                        \
     if (!(expr)) {                                                            \
-      klog_puts(KLOG_CLR_RED "[PCID TEST] FAIL: " #expr KLOG_CLR_RESET "\n"); \
+      kprintf("%s", (KLOG_CLR_RED "[PCID TEST] FAIL: " #expr KLOG_CLR_RESET "\n")); \
       g_pcid_fail = 1;                                                        \
       return;                                                                 \
     }                                                                         \
@@ -27,13 +27,13 @@ static void test_pcid_detection_and_cr4(void) {
 
   if (supported) {
     PCID_ASSERT((cr4 & (1ULL << 17)) != 0); // CR4.PCIDE must be enabled
-    klog_puts("  [PCID] Feature detected and CR4.PCIDE active (bit 17 = 1)\n");
+    kprintf("%s", ("  [PCID] Feature detected and CR4.PCIDE active (bit 17 = 1)\n"));
     if (cpu_has_invpcid()) {
-      klog_puts("  [PCID] INVPCID capability verified (CPUID.7.EBX bit 10)\n");
+      kprintf("%s", ("  [PCID] INVPCID capability verified (CPUID.7.EBX bit 10)\n"));
     }
   } else {
     PCID_ASSERT((cr4 & (1ULL << 17)) == 0);
-    klog_puts("  [PCID] PCID not supported by host CPU; legacy fallback verified\n");
+    kprintf("%s", ("  [PCID] PCID not supported by host CPU; legacy fallback verified\n"));
   }
 }
 
@@ -67,7 +67,7 @@ static void test_pcid_allocator_lifecycle(void) {
   pcid_free(id1);
   pcid_free(id3);
   pcid_free(id_new1);
-  klog_puts("  [PCID] Allocator lifecycle and ID recycling verified\n");
+  kprintf("%s", ("  [PCID] Allocator lifecycle and ID recycling verified\n"));
 }
 
 static void test_pcid_cr3_formatting_and_caching(void) {
@@ -90,7 +90,7 @@ static void test_pcid_cr3_formatting_and_caching(void) {
     cpu_pcid_invalidate(cpu, test_pcid);
     PCID_ASSERT(!cpu_pcid_is_cached(cpu, test_pcid));
   }
-  klog_puts("  [PCID] CR3 bitmask formatting & CPU cache tracking verified\n");
+  kprintf("%s", ("  [PCID] CR3 bitmask formatting & CPU cache tracking verified\n"));
 }
 
 static void test_pcid_benchmark(void) {
@@ -145,23 +145,23 @@ static void test_pcid_benchmark(void) {
   pcid_free(pcid_a);
   pcid_free(pcid_b);
 
-  klog_puts("  [PCID] Benchmark (1000 iterations):\n");
-  klog_puts("         CR3 Flush average:   ");
-  klog_uint64(flush_cycles);
-  klog_puts(" cycles/switch\n");
-  klog_puts("         CR3 NOFLUSH average: ");
-  klog_uint64(noflush_cycles);
-  klog_puts(" cycles/switch\n");
+  kprintf("%s", ("  [PCID] Benchmark (1000 iterations):\n"));
+  kprintf("%s", ("         CR3 Flush average:   "));
+  kprintf("%llu", (unsigned long long)(flush_cycles));
+  kprintf("%s", (" cycles/switch\n"));
+  kprintf("%s", ("         CR3 NOFLUSH average: "));
+  kprintf("%llu", (unsigned long long)(noflush_cycles));
+  kprintf("%s", (" cycles/switch\n"));
   if (flush_cycles > noflush_cycles) {
     uint64_t speedup_pct = ((flush_cycles - noflush_cycles) * 100) / flush_cycles;
-    klog_puts("         Switching latency reduction: ");
-    klog_uint64(speedup_pct);
-    klog_puts("%\n");
+    kprintf("%s", ("         Switching latency reduction: "));
+    kprintf("%llu", (unsigned long long)(speedup_pct));
+    kprintf("%s", ("%\n"));
   }
 }
 
 void test_pcid(void) {
-  klog_puts(KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET " Running PCID Hardware Tagging Test Suite...\n");
+  kprintf("%s", (KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET " Running PCID Hardware Tagging Test Suite...\n"));
   g_pcid_fail = 0;
 
   test_pcid_detection_and_cr4();
@@ -176,5 +176,5 @@ void test_pcid(void) {
   test_pcid_benchmark();
   if (g_pcid_fail) return;
 
-  klog_puts(KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET " PCID Hardware Tagging & Benchmark tests PASSED successfully!\n\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET " PCID Hardware Tagging & Benchmark tests PASSED successfully!\n\n"));
 }

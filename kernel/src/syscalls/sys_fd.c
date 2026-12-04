@@ -379,7 +379,7 @@ static void open_log_entry(int dirfd, const char *kpath, uint64_t flags,
     accmode = "WRONLY";
   else if ((flags & O_ACCMODE) == O_RDWR)
     accmode = "RDWR";
-  klogf("[SYSCALL] open dirfd=%d path=\"%s\" flags=0x%llx(%s%s%s%s%s%s%s) mode=0%llo\n",
+  kprintf("[SYSCALL] open dirfd=%d path=\"%s\" flags=0x%llx(%s%s%s%s%s%s%s) mode=0%llo\n",
         dirfd, kpath, (unsigned long long)flags, accmode,
         (flags & O_CREAT) ? "|CREAT" : "",
         (flags & O_EXCL) ? "|EXCL" : "",
@@ -396,10 +396,10 @@ static void open_log_result(const char *kpath, int64_t ret)
   if (!log_t || !syscall_log_allowed(log_t))
     return;
   if (ret >= 0)
-    klogf("[SYSCALL] open path=\"%s\" -> fd=%lld\n", kpath,
+    kprintf("[SYSCALL] open path=\"%s\" -> fd=%lld\n", kpath,
           (long long)ret);
   else
-    klogf("[SYSCALL] open path=\"%s\" -> errno=%lld\n", kpath,
+    kprintf("[SYSCALL] open path=\"%s\" -> errno=%lld\n", kpath,
           (long long)-ret);
 }
 #endif
@@ -442,7 +442,8 @@ uint64_t sys_open_path(int dirfd, const char *path, uint64_t flags,
   if (!path)
     return (uint64_t)-14; // EFAULT
 
-  /* Snapshot the user string once: the direct klog_puts(path)/strlen/strncmp
+  /* Snapshot the user string once: direct output of path bytes and repeated
+   * strlen/strncmp
    * pattern used to dereference the user pointer unbounded, faulting in the
    * kernel without an exception-table fixup when the string ran into an
    * unmapped page. All VFS work below uses the kernel copy. */
@@ -452,7 +453,7 @@ uint64_t sys_open_path(int dirfd, const char *path, uint64_t flags,
     {
       struct thread *log_t = sched_get_current();
       if (log_t && syscall_log_allowed(log_t))
-        klogf("[SYSCALL] open dirfd=%d path=\"<fault>\" flags=0x%llx\n",
+        kprintf("[SYSCALL] open dirfd=%d path=\"<fault>\" flags=0x%llx\n",
               dirfd, (unsigned long long)flags);
     }
 #endif
@@ -545,8 +546,8 @@ uint64_t sys_open_path(int dirfd, const char *path, uint64_t flags,
       node->device = pty;
       node->wait_queue = pty->master_waitq;
       pty->master_node = node;
-      klog_puts("[PTYMASTER] pair=");
-      klog_uint64((uint64_t)pty->index);
+      kprintf("%s", ("[PTYMASTER] pair="));
+      kprintf("%llu", (unsigned long long)((uint64_t)pty->index));
       if (flags & O_DIRECTORY) {
         kfree(node);
         return (uint64_t)-20; // ENOTDIR: ptmx is not a directory
@@ -844,7 +845,7 @@ device_vfs_lookup:
     vfs_node_ref(node);
     node_owned = true;
     if (flags & O_NONBLOCK)
-      node->flags |= FS_NONBLOCK;
+      vfs_node_set_nonblock(node, true);
   } else if (ascentdrm_is_card_node(node)) {
     vfs_node_t *prev = node;
     node = ascentdrm_create_client_node();
@@ -854,7 +855,7 @@ device_vfs_lookup:
     }
     node_owned = false; // fresh client node owns no resolver reference
     if (flags & O_NONBLOCK)
-      node->flags |= FS_NONBLOCK;
+      vfs_node_set_nonblock(node, true);
   }
 
   /* Linux fails open(file, O_DIRECTORY) with ENOTDIR here, so musl opendir()
@@ -902,11 +903,11 @@ open_done:
   t->fds[fd] = node; /* publish only after offset, flags and path are installed */
   spinlock_release(&t->files->lock);
   if (strcmp(node->name, "ptmx") == 0) {
-    klog_puts(" fd=");
-    klog_uint64((uint64_t)fd);
-    klog_puts(" tid=");
-    klog_uint64(t->tid);
-    klog_puts("\n");
+    kprintf("%s", (" fd="));
+    kprintf("%llu", (unsigned long long)((uint64_t)fd));
+    kprintf("%s", (" tid="));
+    kprintf("%llu", (unsigned long long)(t->tid));
+    kprintf("%s", ("\n"));
   }
 
 
@@ -1298,7 +1299,7 @@ static void trace_userspace_debug_write(struct thread *t, int fd,
   else
     return;
 
-  klog_puts(prefix);
+  kprintf("%s", (prefix));
   if (is_user_range(buf, count)) {
     char kbuf[256];
     size_t pos = 0;
@@ -1315,7 +1316,7 @@ static void trace_userspace_debug_write(struct thread *t, int fd,
           hit_nul = true;
           break;
         }
-        klog_putchar(kbuf[i]);
+        kprintf("%c", (kbuf[i]));
         last = kbuf[i];
       }
       pos += chunk;
@@ -1323,17 +1324,17 @@ static void trace_userspace_debug_write(struct thread *t, int fd,
         break;
     }
     if (last != '\n')
-      klog_putchar('\n');
+      kprintf("%c", ('\n'));
   } else {
     const char *s = (const char *)buf;
     for (size_t i = 0; i < count; i++) {
       char c = s[i];
       if (c == '\0')
         break;
-      klog_putchar(c);
+      kprintf("%c", (c));
     }
     if (((const char *)buf)[count - 1] != '\n')
-      klog_putchar('\n');
+      kprintf("%c", ('\n'));
   }
 }
 
@@ -1480,9 +1481,11 @@ static int64_t fd_write(int fd, const void *buf, size_t count) {
   struct fd_ref ref = fd_get_node(t, (uint64_t)fd, &offset, &flags);
   vfs_node_t *node = ref.node;
   if (!node) {
+#if SYSCALL_LOG
     static uint32_t missing_write_fd_logs;
     if (__atomic_add_fetch(&missing_write_fd_logs, 1, __ATOMIC_RELAXED) <= 8)
-      klogf("[FD-WRITE] missing fd=%d tid=%u tgid=%u\n", fd, t->tid, t->tgid);
+      kprintf("[FD-WRITE] missing fd=%d tid=%u tgid=%u\n", fd, t->tid, t->tgid);
+#endif
     return -9;
   }
 
@@ -1509,7 +1512,7 @@ static int64_t fd_write(int fd, const void *buf, size_t count) {
   if (bytes_written == -9) {
     static uint32_t bad_write_node_logs;
     if (__atomic_add_fetch(&bad_write_node_logs, 1, __ATOMIC_RELAXED) <= 8)
-      klogf("[FD-WRITE] backend EBADF fd=%d tid=%u tgid=%u node=%p "
+      kprintf("[FD-WRITE] backend EBADF fd=%d tid=%u tgid=%u node=%p "
             "magic=%x inode=%u type=%x refs=%u write=%p name='%s'\n",
             fd, t->tid, t->tgid, node, node->magic, node->inode,
             node->flags & FS_TYPE_MASK,
@@ -1589,14 +1592,25 @@ static uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t count,
           t->last_stderr[0] = '\0';
         }
       }
-      if (count > 0 && t->uname_seen_ms && !t->uname_force && !t->uname_diag_match) {
+      if (count > 0 && uname_policy_watch_write(t)) {
         if (fd == 2 && count < sizeof(t->last_stderr)) {
           uname_policy_on_write(t, 2, t->last_stderr, (size_t)count);
         } else {
+          /* Scan the first 4 KiB in overlapping 512-byte windows: a JVM
+           * crash report flushes as one large write and the line naming
+           * the platform is not always at the start. */
           char diag_buf[512];
-          size_t dlen = count < sizeof(diag_buf) ? (size_t)count : sizeof(diag_buf);
-          if (copy_from_user(diag_buf, (const void *)buf, dlen) == 0)
+          size_t limit = count < 4096 ? (size_t)count : 4096;
+          for (size_t off = 0; off < limit && !t->uname_diag_match;
+               off += sizeof(diag_buf) - 64) {
+            size_t dlen = limit - off < sizeof(diag_buf) ? limit - off
+                                                        : sizeof(diag_buf);
+            if (copy_from_user(diag_buf, (const char *)buf + off, dlen) != 0)
+              break;
             uname_policy_on_write(t, (int)fd, diag_buf, dlen);
+            if (off + dlen >= limit)
+              break;
+          }
         }
       }
     }
@@ -1925,7 +1939,7 @@ static uint64_t sys_writev(uint64_t fd, uint64_t iov_u, uint64_t iovcnt,
         memcpy(st->last_stderr, payload, keep);
         st->last_stderr[keep] = '\0';
       }
-      if (st->uname_seen_ms && !st->uname_force && !st->uname_diag_match)
+      if (uname_policy_watch_write(st))
         uname_policy_on_write(st, (int)fd, (const char *)payload, payload_size);
     }
   }
@@ -1994,28 +2008,28 @@ static uint64_t sys_writev(uint64_t fd, uint64_t iov_u, uint64_t iovcnt,
       struct thread *t = sched_get_current();
       vfs_node_t *wnode = (t && FD_IN_RANGE(t, fd)) ? t->fds[fd] : NULL;
       uint64_t woff = (t && FD_IN_RANGE(t, fd)) ? fd_offset_get(t, fd) : 0;
-      klog_puts("[WRITEV] zero write fd=");
-      klog_uint64(fd);
-      klog_puts(" len=");
-      klog_uint64(len);
-      klog_puts(" off=");
-      klog_uint64(woff);
-      klog_puts(" node=");
+      kprintf("%s", ("[WRITEV] zero write fd="));
+      kprintf("%llu", (unsigned long long)(fd));
+      kprintf("%s", (" len="));
+      kprintf("%llu", (unsigned long long)(len));
+      kprintf("%s", (" off="));
+      kprintf("%llu", (unsigned long long)(woff));
+      kprintf("%s", (" node="));
       if (wnode)
-        klog_puts(wnode->name);
+        kprintf("%s", (wnode->name));
       else
-        klog_puts("(invalid)");
-      klog_puts(" flags=");
+        kprintf("%s", ("(invalid)"));
+      kprintf("%s", (" flags="));
       if (wnode)
-        klog_uint64(wnode->flags);
+        kprintf("%llu", (unsigned long long)(wnode->flags));
       else
-        klog_puts("0");
-      klog_puts(" file_len=");
+        kprintf("%s", ("0"));
+      kprintf("%s", (" file_len="));
       if (wnode)
-        klog_uint64(wnode->length);
+        kprintf("%llu", (unsigned long long)(wnode->length));
       else
-        klog_puts("0");
-      klog_puts("\n");
+        kprintf("%s", ("0"));
+      kprintf("%s", ("\n"));
       if (payload && payload != stack_payload) kfree(payload);
       fd_release_kvec(kernel_iov, stack_kvec);
       fd_release_iov(iov, stack_iov);
@@ -2584,12 +2598,8 @@ static uint64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a3,
           sock->flags &= ~SOCK_NONBLOCK;
       }
     }
-    if (node) {
-      if (arg & O_NONBLOCK)
-        node->flags |= FS_NONBLOCK;
-      else
-        node->flags &= ~FS_NONBLOCK;
-    }
+    if (node)
+      vfs_node_set_nonblock(node, (arg & O_NONBLOCK) != 0);
     return 0;
   }
   case F_SETOWN:
@@ -2635,9 +2645,9 @@ static uint64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a3,
     char cmd_buf[32];
     snprintf(cmd_buf, sizeof(cmd_buf), "cmd=%lu", (unsigned long)cmd);
     sysdiag_record_unimplemented_feature("fcntl", cmd_buf, t, -22);
-    klog_puts("[SYSCALL] sys_fcntl: unhandled cmd=");
-    klog_uint64(cmd);
-    klog_puts("\n");
+    kprintf("%s", ("[SYSCALL] sys_fcntl: unhandled cmd="));
+    kprintf("%llu", (unsigned long long)(cmd));
+    kprintf("%s", ("\n"));
     return (uint64_t)-22;
   }
   }
@@ -2662,7 +2672,7 @@ static uint64_t sys_ftruncate(uint64_t fd, uint64_t length, uint64_t a2,
       slot = (uintptr_t)t->files->fds[fd];
       spinlock_release(&t->files->lock);
     }
-    klogf("[FTRUNCATE] EBADF fd=%llu slot=%p comm='%s' tid=%u\n",
+    kprintf("[FTRUNCATE] EBADF fd=%llu slot=%p comm='%s' tid=%u\n",
           (unsigned long long)fd, (void *)slot,
           (t && t->comm[0]) ? t->comm : "?", t ? t->tid : 0);
     return (uint64_t)-9;
@@ -2698,7 +2708,7 @@ static uint64_t sys_fallocate(uint64_t fd, uint64_t mode, uint64_t offset,
       slot = (uintptr_t)t->files->fds[fd];
       spinlock_release(&t->files->lock);
     }
-    klogf("[FALLOCATE] EBADF fd=%llu slot=%p comm='%s' tid=%u\n",
+    kprintf("[FALLOCATE] EBADF fd=%llu slot=%p comm='%s' tid=%u\n",
           (unsigned long long)fd, (void *)slot,
           (t && t->comm[0]) ? t->comm : "?", t ? t->tid : 0);
     return (uint64_t)-9;
@@ -3111,11 +3121,11 @@ uint64_t cgroup2_mount_at(const char *target, const char *fstype) {
     cgroup2_populate(cgroup_root, "cpu memory pids\n");
     vfs_close(cgroup_root);
   }
-  klog_puts("[  OK  ] cgroup2 mounted at ");
-  klog_puts(ctarget);
-  klog_puts(" fstype=");
-  klog_puts(fstype ? fstype : "?");
-  klog_puts("\n");
+  kprintf("%s", ("[  OK  ] cgroup2 mounted at "));
+  kprintf("%s", (ctarget));
+  kprintf("%s", (" fstype="));
+  kprintf("%s", (fstype ? fstype : "?"));
+  kprintf("%s", ("\n"));
   return 0;
 }
 
@@ -3259,6 +3269,14 @@ static uint64_t sys_mount(uint64_t source_ptr, uint64_t target_ptr,
     bool ns_ok = vfs_namespace_active() && capability_mount_ns_admin(task);
     if (!ns_ok && !capability_has_init_ns(task, CAP_SYS_ADMIN)) return (uint64_t)-1;
     vfs_node_t *base = task && task->cwd_node ? task->cwd_node : fs_root;
+    /* MS_REMOUNT (32): systemd-remount-fs remounts / and fstab entries rw;
+     * mounted filesystems are already writable when supported. */
+    if (flags & 32ULL) {
+        vfs_node_t *point = vfs_resolve_path_at(base, target);
+        if (!point) return (uint64_t)-2;
+        vfs_close(point);
+        return 0;
+    }
     if (fstype && (!strcmp(fstype, "fuse") || !strncmp(fstype, "fuse.", 5))) {
         if (!capability_has_init_ns(task, CAP_SYS_ADMIN)) return (uint64_t)-1;
         char options[1024];

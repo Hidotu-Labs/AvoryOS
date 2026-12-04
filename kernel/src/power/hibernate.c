@@ -182,7 +182,7 @@ int hibernate_invalidate_header(struct block_device *dev) {
   uint8_t sector_buf[HIBERNATE_MAX_SECTOR_SIZE];
   memset(sector_buf, 0, ssz);
   if (block_write_fua(dev, 0, 1, sector_buf) != 0) {
-    klog_puts("[S4] Warning: failed to invalidate hibernation header.\n");
+    kprintf("%s", ("[S4] Warning: failed to invalidate hibernation header.\n"));
     return -5;
   }
   return 0;
@@ -322,26 +322,26 @@ int power_s4_snapshot_and_sleep(uint64_t resume_rsp, uint64_t resume_rip) {
 
   struct block_device *dev = hibernate_find_target();
   if (!dev || !dev->write_sectors || !dev->read_sectors) {
-    klog_puts("[S4] Refusing hibernate: no valid resume block target.\n");
+    kprintf("%s", ("[S4] Refusing hibernate: no valid resume block target.\n"));
     return -19;
   }
   if (dev->partition_type == PART_TYPE_LINUX_ROOT ||
       dev->partition_type == PART_TYPE_ESP) {
-    klog_puts("[S4] Refusing hibernate: target is root/ESP partition.\n");
+    kprintf("%s", ("[S4] Refusing hibernate: target is root/ESP partition.\n"));
     return -22;
   }
 
   uint32_t ssz = dev->sector_size ? dev->sector_size : BLOCK_SECTOR_SIZE;
   if (ssz < sizeof(struct hibernate_header) || ssz > HIBERNATE_MAX_SECTOR_SIZE ||
       (HIBERNATE_PAGE_SIZE % ssz) != 0) {
-    klog_puts("[S4] Refusing hibernate: unsupported target sector size.\n");
+    kprintf("%s", ("[S4] Refusing hibernate: unsupported target sector size.\n"));
     return -22;
   }
 
   sys_sync_all_open_files();
 
   if (!cpu_quiesce_aps(HIBERNATE_AP_TIMEOUT_MS)) {
-    klog_puts("[S4] Refusing hibernate: an application processor is busy.\n");
+    kprintf("%s", ("[S4] Refusing hibernate: an application processor is busy.\n"));
     return -16;
   }
 
@@ -420,7 +420,7 @@ int power_s4_snapshot_and_sleep(uint64_t resume_rsp, uint64_t resume_rip) {
   uint64_t total_sectors_needed = 1 + extent_table_sectors + data_sectors;
 
   if (total_sectors_needed > dev->total_sectors) {
-    klog_puts("[S4] Refusing hibernate: target device is too small.\n");
+    kprintf("%s", ("[S4] Refusing hibernate: target device is too small.\n"));
     fail_rc = -28;
     goto fail_resume;
   }
@@ -486,7 +486,7 @@ int power_s4_snapshot_and_sleep(uint64_t resume_rsp, uint64_t resume_rip) {
   if (acpi_s4_supported()) {
     (void)acpi_enter_s4();
   } else {
-    klog_puts("[S4] ACPI _S4_ unavailable; falling back to S5 poweroff.\n");
+    kprintf("%s", ("[S4] ACPI _S4_ unavailable; falling back to S5 poweroff.\n"));
     acpi_poweroff();
   }
 
@@ -743,7 +743,7 @@ static int hibernate_read_bytes(struct block_device *dev, uint64_t start_sector,
 
 void power_s4_try_resume(void) {
   if (hibernate_cmdline_has_flag("noresume")) {
-    klog_puts("[S4] 'noresume' set; skipping hibernation resume.\n");
+    kprintf("%s", ("[S4] 'noresume' set; skipping hibernation resume.\n"));
     return;
   }
 
@@ -762,7 +762,7 @@ void power_s4_try_resume(void) {
   if (!hibernate_header_valid(&hdr, dev->total_sectors, ssz))
     return;
 
-  klog_puts("[S4] Valid hibernation image detected; loading...\n");
+  kprintf("%s", ("[S4] Valid hibernation image detected; loading...\n"));
 
   uint64_t hhdm = pmm_get_hhdm_offset();
   uint32_t sectors_per_page = HIBERNATE_PAGE_SIZE / ssz;
@@ -778,7 +778,7 @@ void power_s4_try_resume(void) {
 
   if (hibernate_read_bytes(dev, hdr.extent_table_sector, extents, ext_bytes,
                            ssz) != 0) {
-    klog_puts("[S4] Failed to read extent table.\n");
+    kprintf("%s", ("[S4] Failed to read extent table.\n"));
     pmm_free_pages(ext_phys, ext_alloc_pages);
     return;
   }
@@ -837,11 +837,11 @@ void power_s4_try_resume(void) {
 
   if (!read_ok || loaded != n || (~data_crc) != hdr.data_crc32) {
     if (!read_ok)
-      klog_puts("[S4] Image read failed; aborting resume.\n");
+      kprintf("%s", ("[S4] Image read failed; aborting resume.\n"));
     else if (loaded != n)
-      klog_puts("[S4] Image page count mismatch; aborting resume.\n");
+      kprintf("%s", ("[S4] Image page count mismatch; aborting resume.\n"));
     else
-      klog_puts("[S4] Image CRC32 verification failed; aborting resume.\n");
+      kprintf("%s", ("[S4] Image CRC32 verification failed; aborting resume.\n"));
     for (size_t i = 0; i < loaded; i++)
       pmm_free_page((void *)src_pages[i]);
     pmm_free_pages(dst_arr_phys, dst_arr_pages);
@@ -871,7 +871,7 @@ void power_s4_try_resume(void) {
       hibernate_alloc_disjoint_pages(1, extents, hdr.extent_count);
 
   if (!ht_phys || !state_phys || !chain_phys || !scratch_phys || !tramp_phys) {
-    klog_puts("[S4] Failed to allocate relocation buffers; aborting resume.\n");
+    kprintf("%s", ("[S4] Failed to allocate relocation buffers; aborting resume.\n"));
     if (ht_phys)
       pmm_free_pages(ht_phys, ht_pages);
     if (state_phys)
@@ -980,7 +980,7 @@ void power_s4_try_resume(void) {
   }
 
   if (!ops_ok) {
-    klog_puts("[S4] Failed to allocate ops page; aborting resume.\n");
+    kprintf("%s", ("[S4] Failed to allocate ops page; aborting resume.\n"));
     hibernate_free_ops_list(ops_list.head_phys, hhdm);
     pmm_free_pages(ht_phys, ht_pages);
     pmm_free_pages(state_phys, state_pages);
@@ -1012,7 +1012,7 @@ void power_s4_try_resume(void) {
 
   if (!pml4_tmp_phys || !pdpt_lo_phys || !pdpt_hhdm_phys || !pdpt_hi_phys ||
       !pd_hi_phys || !pt_hi_phys) {
-    klog_puts("[S4] Failed to allocate disjoint page tables; aborting resume.\n");
+    kprintf("%s", ("[S4] Failed to allocate disjoint page tables; aborting resume.\n"));
     return;
   }
 
@@ -1021,7 +1021,7 @@ void power_s4_try_resume(void) {
   uint64_t stub_page_pa =
       vmm_virt_to_phys(vmm_get_active_pml4(), stub_page_va);
   if (!stub_page_pa) {
-    klog_puts("[S4] Failed to resolve switch stub physical address.\n");
+    kprintf("%s", ("[S4] Failed to resolve switch stub physical address.\n"));
     return;
   }
 
@@ -1068,9 +1068,9 @@ void power_s4_try_resume(void) {
   (void)vmm_map_page(vmm_get_active_pml4(), (uint64_t)tramp_phys,
                      (uint64_t)tramp_phys, PAGE_FLAG_PRESENT | PAGE_FLAG_RW);
 
-  klog_puts("[S4] Quiescing APs, relocating memory, and jumping to saved context...\n");
+  kprintf("%s", ("[S4] Quiescing APs, relocating memory, and jumping to saved context...\n"));
   if (!cpu_quiesce_aps(HIBERNATE_AP_TIMEOUT_MS)) {
-    klog_puts("[S4] Failed to quiesce APs; aborting resume.\n");
+    kprintf("%s", ("[S4] Failed to quiesce APs; aborting resume.\n"));
     return;
   }
   hal_irq_disable();

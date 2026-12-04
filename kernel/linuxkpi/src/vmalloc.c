@@ -588,29 +588,13 @@ void *kvrealloc(const void *p, size_t oldsize, size_t newsize, gfp_t flags) {
  * processes are cloned.  The mappings are read-only and unmap nothing; they
  * are a small, permanent table reservation, not address-space use. */
 void linuxkpi_vmalloc_init(void) {
-  uint64_t zero_phys;
-
   if (vmap_ready)
     return;
 
-  zero_phys = asc_pmm_get_zero_page_phys();
-  if (!zero_phys)
+  if (!asc_vmm_prepopulate_pml4(asc_vmm_get_kernel_pml4(), KPI_VMAP_BASE,
+                                KPI_VMAP_PREPOP_ENTRIES, KPI_VMAP_PREPOP_STRIDE,
+                                ASC_PAGE_PRESENT | ASC_PAGE_RW | ASC_PAGE_NX))
     return;
-
-  for (uint64_t i = 0; i < KPI_VMAP_PREPOP_ENTRIES; i++) {
-    uint64_t va = KPI_VMAP_BASE + i * KPI_VMAP_PREPOP_STRIDE;
-    if (va >= KPI_VMAP_END)
-      break;
-    /* Clone paths copy the PML4 flags as well as the PDPT pointer. Prepare
-     * RW now so later writable mappings work in roots cloned while this
-     * slot was empty. Remove the temporary leaf immediately: an unallocated
-     * VMAP address must not expose a writable alias of the global zero page.
-     * Native reclamation retains the shared kernel PDPT even when empty. */
-    if (!asc_vmm_map_page(asc_vmm_get_kernel_pml4(), va, zero_phys,
-                          ASC_PAGE_PRESENT | ASC_PAGE_RW | ASC_PAGE_NX))
-      return;
-    asc_vmm_unmap_page(asc_vmm_get_kernel_pml4(), va);
-  }
 
   /* Reserve the mem_map arena at the start of the window.  page init runs
    * before this and publishes the arena extent; without the floor the first

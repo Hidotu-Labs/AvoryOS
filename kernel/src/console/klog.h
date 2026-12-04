@@ -1,10 +1,10 @@
 #ifndef CONSOLE_KLOG_H
 #define CONSOLE_KLOG_H
 
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "../lib/kprintf.h"
 
 /* Hot-path diagnostics are useful while debugging the kernel, but serial I/O
  * can noticeably stall short-lived processes/syscalls. */
@@ -13,11 +13,11 @@
 #endif
 
 #if KLOG_VERBOSE
-#define klog_debug_puts(s) klog_puts(s)
-#define klog_debug_uint64(n) klog_uint64(n)
-#define klog_debug_hex64(n) klog_hex64(n)
-#define klog_debug_hex32(n) klog_hex32(n)
-#define klog_debugf(fmt, ...) klogf(fmt, ##__VA_ARGS__)
+#define klog_debug_puts(s) kprintf("%s", (s))
+#define klog_debug_uint64(n) kprintf("%llu", (unsigned long long)(n))
+#define klog_debug_hex64(n) kprintf("0x%016llX", (unsigned long long)(n))
+#define klog_debug_hex32(n) kprintf("0x%08X", (unsigned)(n))
+#define klog_debugf(fmt, ...) kprintf(fmt, ##__VA_ARGS__)
 #else
 #define klog_debug_puts(s) ((void)0)
 #define klog_debug_uint64(n) ((void)0)
@@ -35,14 +35,6 @@
 #define KLOG_CLR_CYAN   "\x1b[36m"
 #define KLOG_CLR_WHITE  "\x1b[37m"
 
-void klog_putchar(char c);
-void klog_puts(const char *s);
-void klog_uint64(uint64_t num);
-void klog_int64(int64_t num);
-void klog_hex64(uint64_t num);
-void klog_hex32(uint32_t num);
-void klogf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-void vklogf(const char *fmt, va_list ap);
 void klog_proc_exec(uint32_t tid, const char *path);
 
 /* True when an exec path belongs to the browser (badwolf/WebKitGTK) or its
@@ -63,10 +55,10 @@ void klog_set_screen_logging(bool enabled);
  * "[klog] <tag>: N messages suppressed" line when the next window opens.
  *
  *   if (KLOG_RATELIMITED("SIGNALFD"))
- *     klogf("[SIGNALFD] ...\n", ...);
+ *     kprintf("[SIGNALFD] ...\n", ...);
  *
- * Wrap the whole multi-call line (klog_puts + klog_uint64 + ...) in the same
- * if, so a suppressed line is dropped as a unit. */
+ * Wrap all calls that compose a line in the same if, so a suppressed line is
+ * dropped as a unit. */
 struct klog_ratelimit {
   uint64_t window_start_ms;
   uint32_t printed;

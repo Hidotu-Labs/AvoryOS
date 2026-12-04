@@ -11,6 +11,8 @@
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
 #include "../sched/sched.h"
+#include "../sched/jobctl.h"
+#include "../sched/pid_namespace.h"
 #include "../sched/wait.h"
 #include "../socket/epoll.h"
 #include "../syscalls/syscall.h"
@@ -277,6 +279,7 @@ int pty_alloc_pair(void) {
   pty->termios.c_cc[2] = 0x7F; // VERASE (Backspace)
   pty->termios.c_cc[3] = 0x15; // VKILL (Ctrl-U)
   pty->termios.c_cc[4] = 0x04; // VEOF (Ctrl-D)
+  pty->termios.c_cc[10] = 0x1A; // VSUSP (Ctrl-Z)
 
   pty->winsize.ws_row = 24;
   pty->winsize.ws_col = 80;
@@ -290,9 +293,9 @@ int pty_alloc_pair(void) {
   spinlock_release(&pty_table_lock);
 
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] Allocated dynamic PTY pair ");
-  klog_uint64(idx);
-  klog_puts("\n");
+  kprintf("%s", ("[PTY] Allocated dynamic PTY pair "));
+  kprintf("%llu", (unsigned long long)(idx));
+  kprintf("%s", ("\n"));
 #endif
 
   return idx;
@@ -513,6 +516,20 @@ uint32_t ptmx_read(struct vfs_node *node, uint32_t offset, uint32_t size,
   return read;
 }
 
+/* ISIG: the signal a typed character generates (VINTR, VQUIT, VSUSP), or 0.
+ * A zero c_cc entry is _POSIX_VDISABLE and never matches. */
+static int pty_isig_signal(const pty_pair_t *pty, uint8_t c) {
+  if (!(pty->termios.c_lflag & ISIG) || !c || pty->pgid == 0)
+    return 0;
+  if (c == pty->termios.c_cc[0])
+    return SIGINT;
+  if (c == pty->termios.c_cc[1])
+    return SIGQUIT;
+  if (c == pty->termios.c_cc[10])
+    return SIGTSTP;
+  return 0;
+}
+
 uint32_t ptmx_write(struct vfs_node *node, uint32_t offset, uint32_t size,
                     uint8_t *buffer) {
   (void)offset;
@@ -522,11 +539,11 @@ uint32_t ptmx_write(struct vfs_node *node, uint32_t offset, uint32_t size,
     return (uint32_t)-9; // EBADF
 
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] ptmx_write: size=");
-  klog_uint64(size);
-  klog_puts(" first_byte=");
-  klog_hex64(buffer[0]);
-  klog_puts("\n");
+  kprintf("%s", ("[PTY] ptmx_write: size="));
+  kprintf("%llu", (unsigned long long)(size));
+  kprintf("%s", (" first_byte="));
+  kprintf("0x%016llX", (unsigned long long)(buffer[0]));
+  kprintf("%s", ("\n"));
 #endif
 
   bool wake_slave = false;
@@ -535,19 +552,19 @@ uint32_t ptmx_write(struct vfs_node *node, uint32_t offset, uint32_t size,
 
   spinlock_acquire(&pty->lock);
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] ptmx_write: slave_open_count=");
-  klog_uint64(pty->slave_open_count);
-  klog_puts(" ICANON=");
-  klog_uint64(pty->termios.c_lflag & ICANON ? 1 : 0);
-  klog_puts(" ECHO=");
-  klog_uint64(pty->termios.c_lflag & ECHO ? 1 : 0);
-  klog_puts("\n");
+  kprintf("%s", ("[PTY] ptmx_write: slave_open_count="));
+  kprintf("%llu", (unsigned long long)(pty->slave_open_count));
+  kprintf("%s", (" ICANON="));
+  kprintf("%llu", (unsigned long long)(pty->termios.c_lflag & ICANON ? 1 : 0));
+  kprintf("%s", (" ECHO="));
+  kprintf("%llu", (unsigned long long)(pty->termios.c_lflag & ECHO ? 1 : 0));
+  kprintf("%s", ("\n"));
 #endif
 
   if (pty->slave_open_count == 0 && pty->slave_ever_opened) {
     spinlock_release(&pty->lock);
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] ptmx_write: slave hung up, returning EIO\n");
+    kprintf("%s", ("[PTY] ptmx_write: slave hung up, returning EIO\n"));
 #endif
     return (uint32_t)-5; // EIO: slave side closed after being opened
   }
@@ -561,20 +578,13 @@ uint32_t ptmx_write(struct vfs_node *node, uint32_t offset, uint32_t size,
     if (pty->termios.c_lflag & ISIG) {
       // Scan for signal characters before bulk-writing
       for (uint32_t i = 0; i < size; i++) {
-        uint8_t c = buffer[i];
-        if (c == pty->termios.c_cc[0] && pty->pgid != 0) { // VINTR -> SIGINT
+        int sig = pty_isig_signal(pty, buffer[i]);
+        if (sig) {
           uint32_t pgid = pty->pgid;
           spinlock_release(&pty->lock);
           extern void signal_send_pgid(uint32_t pgid, int sig);
-          signal_send_pgid(pgid, 2); // SIGINT
+          signal_send_pgid(pgid, sig);
           return (uint32_t)size; // consumed
-        }
-        if (c == pty->termios.c_cc[1] && pty->pgid != 0) { // VQUIT -> SIGQUIT
-          uint32_t pgid = pty->pgid;
-          spinlock_release(&pty->lock);
-          extern void signal_send_pgid(uint32_t pgid, int sig);
-          signal_send_pgid(pgid, 3); // SIGQUIT
-          return (uint32_t)size;
         }
       }
     }
@@ -596,32 +606,21 @@ uint32_t ptmx_write(struct vfs_node *node, uint32_t offset, uint32_t size,
         c = '\n';
       }
 
-      // ISIG: check for signal-generating characters (VINTR, VQUIT)
-      if (pty->termios.c_lflag & ISIG) {
-        if (c == pty->termios.c_cc[0] && pty->pgid != 0) { // VINTR -> SIGINT
-          uint32_t pgid = pty->pgid;
-          spinlock_release(&pty->lock);
+      // ISIG: check for signal-generating characters (VINTR, VQUIT, VSUSP)
+      int isig = pty_isig_signal(pty, c);
+      if (isig) {
+        uint32_t pgid = pty->pgid;
+        spinlock_release(&pty->lock);
 #if PTY_DEBUG_LOGGING
-          klog_puts("[PTY] ISIG: sending SIGINT to pgid=");
-          klog_uint64(pgid);
-          klog_puts("\n");
+        kprintf("%s", ("[PTY] ISIG: sending signal "));
+        kprintf("%llu", (unsigned long long)((uint64_t)isig));
+        kprintf("%s", (" to pgid="));
+        kprintf("%llu", (unsigned long long)(pgid));
+        kprintf("%s", ("\n"));
 #endif
-          extern void signal_send_pgid(uint32_t pgid, int sig);
-          signal_send_pgid(pgid, 2); // SIGINT
-          return (uint32_t)(i + 1); // consumed up to and including this char
-        }
-        if (c == pty->termios.c_cc[1] && pty->pgid != 0) { // VQUIT -> SIGQUIT
-          uint32_t pgid = pty->pgid;
-          spinlock_release(&pty->lock);
-#if PTY_DEBUG_LOGGING
-          klog_puts("[PTY] ISIG: sending SIGQUIT to pgid=");
-          klog_uint64(pgid);
-          klog_puts("\n");
-#endif
-          extern void signal_send_pgid(uint32_t pgid, int sig);
-          signal_send_pgid(pgid, 3); // SIGQUIT
-          return (uint32_t)(i + 1);
-        }
+        extern void signal_send_pgid(uint32_t pgid, int sig);
+        signal_send_pgid(pgid, isig);
+        return (uint32_t)(i + 1); // consumed up to and including this char
       }
 
       // Support for canonical mode backspace (VERASE)
@@ -666,9 +665,9 @@ uint32_t ptmx_write(struct vfs_node *node, uint32_t offset, uint32_t size,
                          1);
             }
 #if PTY_DEBUG_LOGGING
-            klog_puts("[PTY] ptmx_write: echoing char ");
-            klog_hex64(c);
-            klog_puts(" to s2m buffer\n");
+            kprintf("%s", ("[PTY] ptmx_write: echoing char "));
+            kprintf("0x%016llX", (unsigned long long)(c));
+            kprintf("%s", (" to s2m buffer\n"));
 #endif
             ring_write(pty->slave_to_master, &pty->s2m_head, pty->s2m_tail, &c,
                        1);
@@ -685,24 +684,24 @@ uint32_t ptmx_write(struct vfs_node *node, uint32_t offset, uint32_t size,
   if (wake_slave && pty->slave_waitq &&
       ((wait_queue_t *)pty->slave_waitq)->head != NULL) {
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] ptmx_write: waking slave waitq\n");
+    kprintf("%s", ("[PTY] ptmx_write: waking slave waitq\n"));
 #endif
     wait_queue_wake_all((wait_queue_t *)pty->slave_waitq);
   }
   if (wake_master && pty->master_waitq &&
       ((wait_queue_t *)pty->master_waitq)->head != NULL) {
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] ptmx_write: waking master waitq\n");
+    kprintf("%s", ("[PTY] ptmx_write: waking master waitq\n"));
 #endif
     wait_queue_wake_all((wait_queue_t *)pty->master_waitq);
   }
 
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] ptmx_write: written=");
-  klog_uint64(written);
-  klog_puts(" m2s_newline_count=");
-  klog_uint64(pty->m2s_newline_count);
-  klog_puts("\n");
+  kprintf("%s", ("[PTY] ptmx_write: written="));
+  kprintf("%llu", (unsigned long long)(written));
+  kprintf("%s", (" m2s_newline_count="));
+  kprintf("%llu", (unsigned long long)(pty->m2s_newline_count));
+  kprintf("%s", ("\n"));
 #endif
 
   return written;
@@ -804,6 +803,21 @@ int ptmx_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
   pty_pair_t *pty = (pty_pair_t *)node->device;
   if (!pty)
     return -9; // EBADF
+
+  /* tcgetpgrp(master) names the slave's foreground job, as on Linux; 0 when
+   * none has been set. Terminals (VTE, velocitty) use it for the title and
+   * for "processes still running" on close. Returning ENOTTY sent the call
+   * to sys_ioctl's console fallback, which answered with the caller's own
+   * process group -- the terminal then believed its launcher
+   * (cinnamon-session) ran inside it, and closing the window signalled that
+   * group and took the desktop session down. */
+  if (request == TIOCGPGRP) {
+    if (!arg || !vmm_is_user_addr_range_valid(arg, sizeof(int)))
+      return -14;
+    uint32_t fg = __atomic_load_n(&pty->pgid, __ATOMIC_RELAXED);
+    int pgrp = fg ? (int)pid_namespace_visible(sched_get_current(), fg) : 0;
+    return copy_to_user((void *)arg, &pgrp, sizeof(pgrp)) ? -14 : 0;
+  }
 
   uint32_t pgid_to_signal = 0;
   int signal_to_send = 0;
@@ -1016,16 +1030,16 @@ void ptmx_close(struct vfs_node *node) {
     pty->allocated = false;
     should_destroy = true;
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] Deallocated PTY pair ");
-    klog_uint64((uint64_t)pty->index);
-    klog_puts(" (master closed, no slaves)\n");
+    kprintf("%s", ("[PTY] Deallocated PTY pair "));
+    kprintf("%llu", (unsigned long long)((uint64_t)pty->index));
+    kprintf("%s", (" (master closed, no slaves)\n"));
 #endif
   } else {
     // Keep master_open = true so slave can still write
     // The buffer will accumulate data until master is reopened
 #if PTY_DEBUG_LOGGING
-    klog_puts(
-        "[PTY] Master fd closed but slaves still open, keeping PTY alive\n");
+    kprintf("%s", (
+        "[PTY] Master fd closed but slaves still open, keeping PTY alive\n"));
 #endif
   }
 
@@ -1051,10 +1065,16 @@ uint32_t pty_slave_read(struct vfs_node *node, uint32_t offset, uint32_t size,
   if (!pty)
     return 0;
 
+  /* A background job reading its controlling terminal is stopped. */
+  int job_access = jobctl_tty_check(node, __atomic_load_n(&pty->pgid, __ATOMIC_RELAXED),
+                                    SIGTTIN);
+  if (job_access)
+    return (uint32_t)job_access;
+
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] slave_read: size=");
-  klog_uint64(size);
-  klog_puts("\n");
+  kprintf("%s", ("[PTY] slave_read: size="));
+  kprintf("%llu", (unsigned long long)(size));
+  kprintf("%s", ("\n"));
 #endif
 
   spinlock_acquire(&pty->lock);
@@ -1063,13 +1083,13 @@ uint32_t pty_slave_read(struct vfs_node *node, uint32_t offset, uint32_t size,
     bool can_read = false;
     bool empty = !pty->master_to_slave || ring_empty(pty->m2s_head, pty->m2s_tail);
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] slave_read: ring_empty=");
-    klog_uint64(empty ? 1 : 0);
-    klog_puts(" m2s_newline_count=");
-    klog_uint64(pty->m2s_newline_count);
-    klog_puts(" ICANON=");
-    klog_uint64(pty->termios.c_lflag & ICANON ? 1 : 0);
-    klog_puts("\n");
+    kprintf("%s", ("[PTY] slave_read: ring_empty="));
+    kprintf("%llu", (unsigned long long)(empty ? 1 : 0));
+    kprintf("%s", (" m2s_newline_count="));
+    kprintf("%llu", (unsigned long long)(pty->m2s_newline_count));
+    kprintf("%s", (" ICANON="));
+    kprintf("%llu", (unsigned long long)(pty->termios.c_lflag & ICANON ? 1 : 0));
+    kprintf("%s", ("\n"));
 #endif
 
     if (!empty) {
@@ -1089,7 +1109,7 @@ uint32_t pty_slave_read(struct vfs_node *node, uint32_t offset, uint32_t size,
     if (!pty->master_open) {
       spinlock_release(&pty->lock);
 #if PTY_DEBUG_LOGGING
-      klog_puts("[PTY] slave_read: master closed, EOF\n");
+      kprintf("%s", ("[PTY] slave_read: master closed, EOF\n"));
 #endif
       return 0; // EOF: Master closed
     }
@@ -1111,7 +1131,7 @@ uint32_t pty_slave_read(struct vfs_node *node, uint32_t offset, uint32_t size,
 
     // Wait for data
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] slave_read: blocking on waitq\n");
+    kprintf("%s", ("[PTY] slave_read: blocking on waitq\n"));
 #endif
     wait_queue_entry_t entry = {0};
     entry.thread = sched_get_current();
@@ -1138,7 +1158,7 @@ uint32_t pty_slave_read(struct vfs_node *node, uint32_t offset, uint32_t size,
     wait_queue_remove((wait_queue_t *)pty->slave_waitq, &entry);
     entry.thread->state = THREAD_RUNNING;
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] slave_read: woke up\n");
+    kprintf("%s", ("[PTY] slave_read: woke up\n"));
 #endif
   }
 
@@ -1165,9 +1185,7 @@ uint32_t pty_slave_read(struct vfs_node *node, uint32_t offset, uint32_t size,
 
   if (read > 0) {
     /*
-        klog_puts("[PTY] Slave read count=");
-        klog_uint64((uint64_t)read);
-        klog_puts("\n");
+        kprintf("[PTY] Slave read count=%llu\n", (unsigned long long)read);
     */
   }
 
@@ -1181,15 +1199,23 @@ uint32_t pty_slave_write(struct vfs_node *node, uint32_t offset, uint32_t size,
   pty_pair_t *pty = (pty_pair_t *)node->device;
   if (!pty) {
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] slave_write: no pty\n");
+    kprintf("%s", ("[PTY] slave_write: no pty\n"));
 #endif
     return 0;
   }
 
+  /* With TOSTOP, background jobs are stopped instead of writing. */
+  if (__atomic_load_n(&pty->termios.c_lflag, __ATOMIC_RELAXED) & TOSTOP) {
+    int job_access = jobctl_tty_check(
+        node, __atomic_load_n(&pty->pgid, __ATOMIC_RELAXED), SIGTTOU);
+    if (job_access)
+      return (uint32_t)job_access;
+  }
+
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] slave_write: size=");
-  klog_uint64(size);
-  klog_puts("\n");
+  kprintf("%s", ("[PTY] slave_write: size="));
+  kprintf("%llu", (unsigned long long)(size));
+  kprintf("%s", ("\n"));
 #endif
 
   uint32_t total_written = 0;
@@ -1203,7 +1229,7 @@ uint32_t pty_slave_write(struct vfs_node *node, uint32_t offset, uint32_t size,
 
     if (!pty->master_open) {
 #if PTY_DEBUG_LOGGING
-      klog_puts("[PTY] slave_write: master not open\n");
+      kprintf("%s", ("[PTY] slave_write: master not open\n"));
 #endif
       spinlock_release(&pty->lock);
       break; // Master gone - return what we've written so far
@@ -1317,9 +1343,9 @@ uint32_t pty_slave_write(struct vfs_node *node, uint32_t offset, uint32_t size,
   }
 
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] slave_write: total_written=");
-  klog_uint64(total_written);
-  klog_puts("\n");
+  kprintf("%s", ("[PTY] slave_write: total_written="));
+  kprintf("%llu", (unsigned long long)(total_written));
+  kprintf("%s", ("\n"));
 #endif
   if (total_written == 0 && size != 0)
     return (uint32_t)-5; // EIO: master gone, never return 0 for len != 0
@@ -1330,6 +1356,37 @@ int pty_slave_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
   pty_pair_t *pty = (pty_pair_t *)node->device;
   if (!pty)
     return -9; // EBADF
+
+  /* Terminal-changing requests from a background job raise SIGTTOU, as
+   * Linux's tty_check_change(). Signalling takes tid_lock and wakes threads,
+   * so it runs before pty->lock is taken. */
+  switch (request) {
+  case TCSETS: case TCSETSW: case TCSETSF:
+  case TCSETS2: case TCSETSW2: case TCSETSF2:
+  case TIOCSPGRP: case TCFLSH: case 0x540A /* TCXONC */: {
+    int job_access = jobctl_tty_check(
+        node, __atomic_load_n(&pty->pgid, __ATOMIC_RELAXED), SIGTTOU);
+    if (job_access)
+      return job_access;
+    break;
+  }
+  default:
+    break;
+  }
+  uint32_t new_foreground = 0;
+  if (request == TIOCSPGRP) {
+    int requested;
+    if (!arg || copy_from_user(&requested, (const void *)arg, sizeof(requested)))
+      return -14;
+    int valid = jobctl_tty_validate_pgrp(requested, &new_foreground);
+    if (valid)
+      return valid;
+  }
+  int visible_foreground = 0;
+  if (request == TIOCGPGRP) {
+    uint32_t fg = __atomic_load_n(&pty->pgid, __ATOMIC_RELAXED);
+    visible_foreground = fg ? (int)pid_namespace_visible(sched_get_current(), fg) : 0;
+  }
 
   uint32_t pgid_to_signal = 0;
   int signal_to_send = 0;
@@ -1395,23 +1452,17 @@ int pty_slave_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
     if (!pgrp || !vmm_is_user_addr_range_valid(arg, sizeof(int))) {
       ret = -14;
     } else {
-      *pgrp = (int)pty->pgid;
+      *pgrp = visible_foreground;
       ret = 0;
     }
     break;
   }
 
-  case TIOCSPGRP: {
-    // Set foreground process group
-    int *pgrp = (int *)arg;
-    if (!pgrp || !vmm_is_user_addr_range_valid(arg, sizeof(int))) {
-      ret = -14;
-    } else {
-      pty->pgid = (uint32_t)*pgrp;
-      ret = 0;
-    }
+  case TIOCSPGRP:
+    // Foreground process group, validated against the caller's session above
+    pty->pgid = new_foreground;
+    ret = 0;
     break;
-  }
 
   case 0x540A: { // TCXONC — terminal start/stop flow control
     ret = 0;
@@ -1426,9 +1477,9 @@ int pty_slave_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
       if (pty->pgid == 0)
         pty->pgid = t->pgid;
 #if PTY_DEBUG_LOGGING
-      klog_puts("[PTY] TIOCSCTTY: set ctty for tid=");
-      klog_uint64(t->tid);
-      klog_puts("\n");
+      kprintf("%s", ("[PTY] TIOCSCTTY: set ctty for tid="));
+      kprintf("%llu", (unsigned long long)(t->tid));
+      kprintf("%s", ("\n"));
 #endif
     }
     ret = 0;
@@ -1533,9 +1584,9 @@ void pty_slave_open(struct vfs_node *node) {
   if (t && !t->ctty) {
     t->ctty = node;
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] Set ctty for tid=");
-    klog_uint64(t->tid);
-    klog_puts("\n");
+    kprintf("%s", ("[PTY] Set ctty for tid="));
+    kprintf("%llu", (unsigned long long)(t->tid));
+    kprintf("%s", ("\n"));
 #endif
   }
 }
@@ -1563,9 +1614,9 @@ void pty_slave_close(struct vfs_node *node) {
     pty->allocated = false;
     should_destroy = true;
 #if PTY_DEBUG_LOGGING
-    klog_puts("[PTY] Deallocated PTY pair ");
-    klog_uint64((uint64_t)pty->index);
-    klog_puts(" (last slave closed)\n");
+    kprintf("%s", ("[PTY] Deallocated PTY pair "));
+    kprintf("%llu", (unsigned long long)((uint64_t)pty->index));
+    kprintf("%s", (" (last slave closed)\n"));
 #endif
   }
 
@@ -1637,9 +1688,9 @@ void pty_register_devices(void) {
 
   vfs_node_init(ptmx_node);
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] pty_slave_write addr=");
-  klog_hex64((uint64_t)pty_slave_write);
-  klog_puts("\n");
+  kprintf("%s", ("[PTY] pty_slave_write addr="));
+  kprintf("0x%016llX", (unsigned long long)((uint64_t)pty_slave_write));
+  kprintf("%s", ("\n"));
 #endif
   strcpy(ptmx_node->name, "ptmx");
   ptmx_node->flags = FS_CHARDEV;
@@ -1654,6 +1705,6 @@ void pty_register_devices(void) {
   fb_register_device_node("ptmx", ptmx_node);
 
 #if PTY_DEBUG_LOGGING
-  klog_puts("[PTY] Registered /dev/ptmx\n");
+  kprintf("%s", ("[PTY] Registered /dev/ptmx\n"));
 #endif
 }

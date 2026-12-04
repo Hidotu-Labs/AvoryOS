@@ -217,7 +217,7 @@ static int kpi_drm_client_setup_modeset(struct kpi_drm_console *con) {
     kpi_console_client = con;
   spin_unlock_irqrestore(&kpi_console_lock, flags);
 
-  klogf("[OK] LinuxKPI: drm_client fb console ready for %s (%ux%u pitch=%u)\n",
+  kprintf("[OK] LinuxKPI: drm_client fb console ready for %s (%ux%u pitch=%u)\n",
         dev->driver ? dev->driver->name : "drm", fb_w, fb_h, buffer->pitch);
   return 0;
 }

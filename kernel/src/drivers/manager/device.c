@@ -2,7 +2,7 @@
 #include "console/console.h"
 #include "console/klog.h"
 #include "drivers/pci/pci.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include "lib/string.h"
 #include "mm/heap.h"
 
@@ -70,9 +70,9 @@ static int pm_pci_suspend_unbound(struct device *dev) {
     if (state != 0x3U) {
       /* Some emulated/legacy endpoints expose PMCSR but ignore D3hot. The
        * command register already blocks their DMA and I/O/MMIO decode. */
-      klog_puts("[PM] PCI endpoint did not enter D3hot; bus mastering remains disabled for ");
-      klog_puts(dev->name ? dev->name : "?");
-      klog_puts("\n");
+      kprintf("%s", ("[PM] PCI endpoint did not enter D3hot; bus mastering remains disabled for "));
+      kprintf("%s", (dev->name ? dev->name : "?"));
+      kprintf("%s", ("\n"));
     }
   }
   dev->pm_pci_suspended = true;
@@ -714,9 +714,9 @@ int dm_suspend_devices(void) {
     pm_transition = false;
     spinlock_release(&core_lock);
     if (unsupported_device) {
-      klog_puts("[PM] S3 refused: unbound hardware device ");
-      klog_puts(unsupported_device->name ? unsupported_device->name : "?");
-      klog_puts(" has no suspend owner.\n");
+      kprintf("%s", ("[PM] S3 refused: unbound hardware device "));
+      kprintf("%s", (unsupported_device->name ? unsupported_device->name : "?"));
+      kprintf("%s", (" has no suspend owner.\n"));
     }
     pm_drop_snapshot();
     return preflight_error;
@@ -730,11 +730,11 @@ int dm_suspend_devices(void) {
     if (dev->state == DEVICE_UNBOUND && pm_pci_unbound_endpoint(dev)) {
       int result = pm_pci_suspend_unbound(dev);
       if (result) {
-        klog_puts("[PM] S3 refused: PCI core could not suspend unbound ");
-        klog_puts(dev->name ? dev->name : "?");
-        klog_puts(" (error ");
-        klog_uint64((uint64_t)(-(int64_t)result));
-        klog_puts(").\n");
+        kprintf("%s", ("[PM] S3 refused: PCI core could not suspend unbound "));
+        kprintf("%s", (dev->name ? dev->name : "?"));
+        kprintf("%s", (" (error "));
+        kprintf("%llu", (unsigned long long)((uint64_t)(-(int64_t)result)));
+        kprintf("%s", (").\n"));
         for (size_t j = pos; j < pm_device_count; j++) {
           struct device *done = pm_devices[j];
           if (done->pm_suspended) {
@@ -749,9 +749,9 @@ int dm_suspend_devices(void) {
         return result;
       }
       dev->pm_suspended = true;
-      klog_puts("[PM] PCI core suspended unbound endpoint ");
-      klog_puts(dev->name ? dev->name : "?");
-      klog_puts("\n");
+      kprintf("%s", ("[PM] PCI core suspended unbound endpoint "));
+      kprintf("%s", (dev->name ? dev->name : "?"));
+      kprintf("%s", ("\n"));
       continue;
     }
     if (dev->state != DEVICE_BOUND_KERNEL &&
@@ -760,11 +760,11 @@ int dm_suspend_devices(void) {
       continue;
     struct driver *drv = dev->driver;
     if (!drv || !drv->suspend || !drv->resume) {
-      klog_puts("[PM] S3 refused: device ");
-      klog_puts(dev->name ? dev->name : "?");
-      klog_puts(" driver ");
-      klog_puts(drv && drv->name ? drv->name : "?");
-      klog_puts(" has no complete suspend/resume callbacks.\n");
+      kprintf("%s", ("[PM] S3 refused: device "));
+      kprintf("%s", (dev->name ? dev->name : "?"));
+      kprintf("%s", (" driver "));
+      kprintf("%s", (drv && drv->name ? drv->name : "?"));
+      kprintf("%s", (" has no complete suspend/resume callbacks.\n"));
       // Never enter S3 with a bound device that cannot restore its state.
       for (size_t j = pos; j < pm_device_count; j++) {
         struct device *done = pm_devices[j];
@@ -781,11 +781,11 @@ int dm_suspend_devices(void) {
     }
     int result = drv->suspend(dev);
     if (result) {
-      klog_puts("[PM] S3 refused: device suspend failed for ");
-      klog_puts(dev->name ? dev->name : "?");
-      klog_puts(" (error ");
-      klog_uint64((uint64_t)(-(int64_t)result));
-      klog_puts(").\n");
+      kprintf("%s", ("[PM] S3 refused: device suspend failed for "));
+      kprintf("%s", (dev->name ? dev->name : "?"));
+      kprintf("%s", (" (error "));
+      kprintf("%llu", (unsigned long long)((uint64_t)(-(int64_t)result)));
+      kprintf("%s", (").\n"));
       for (size_t j = pos; j < pm_device_count; j++) {
         struct device *done = pm_devices[j];
         if (done->pm_suspended) {

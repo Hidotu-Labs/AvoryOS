@@ -17,11 +17,10 @@ static bool pcp_initialized = false;
 void pmm_pcp_init(void) {
   for (uint32_t i = 0; i < MAX_CPUS; i++) {
     pcp_caches[i].count = 0;
-    pcp_caches[i].active = 0;
     spinlock_init(&pcp_caches[i].lock);
   }
   pcp_initialized = true;
-  klog_puts("[PMM] Per-CPU Page Frame Allocator (PCP) initialized.\n");
+  kprintf("%s", ("[PMM] Per-CPU Page Frame Allocator (PCP) initialized.\n"));
 }
 
 size_t pmm_pcp_total_cached(void) {
@@ -45,24 +44,8 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
 
   struct pcp_cache *pcp = &pcp_caches[cpu->cpu_id];
 
-  /* Fast path: uncontended local hit. No spinlock, no atomic RMW! */
-  if (__builtin_expect(!spinlock_is_locked(&pcp->lock), 1)) {
-    pcp->active = 1;
-    __asm__ volatile("" ::: "memory");
-    if (__builtin_expect(!spinlock_is_locked(&pcp->lock), 1)) {
-      if (pcp->count > 0) {
-        void *page = pcp->pages[--pcp->count];
-        uint64_t pfn = (uint64_t)page / PAGE_SIZE;
-        __atomic_store_n(&pmm_refcounts[pfn - pmm_lowest_page], 1, __ATOMIC_RELEASE);
-        pcp->active = 0;
-        hal_irq_restore(flags);
-        return page;
-      }
-    }
-    pcp->active = 0;
-  }
-
-  /* Slow path: local cache is empty or remote drain is active. */
+  /* A remote pressure drain can move these frames back to the buddy.
+   * Hold the cache lock through the pop and reference-count handoff. */
   spinlock_acquire(&pcp->lock);
   if (pcp->count > 0) {
     void *page = pcp->pages[--pcp->count];
@@ -77,7 +60,7 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
   struct numa_node *n = numa_get_node(node);
 
   // Refill batch from local node's buddy zone
-  spinlock_acquire(&n->zone.lock);
+  pmm_zone_lock(&n->zone.lock);
   for (uint32_t i = 0; i < PCP_BATCH; i++) {
     void *p = buddy_alloc_page_locked(&n->zone);
     if (!p)
@@ -88,7 +71,7 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
                       0, __ATOMIC_RELEASE);
     pcp->pages[pcp->count++] = p;
   }
-  spinlock_release(&n->zone.lock);
+  pmm_zone_unlock(&n->zone.lock);
 
   // If local node was empty, try fallback nodes
   if (pcp->count == 0) {
@@ -100,7 +83,7 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
       if (!an->online)
         continue;
 
-      spinlock_acquire(&an->zone.lock);
+      pmm_zone_lock(&an->zone.lock);
       for (uint32_t i = 0; i < PCP_BATCH; i++) {
         void *p = buddy_alloc_page_locked(&an->zone);
         if (!p)
@@ -109,7 +92,7 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
                           0, __ATOMIC_RELEASE);
         pcp->pages[pcp->count++] = p;
       }
-      spinlock_release(&an->zone.lock);
+      pmm_zone_unlock(&an->zone.lock);
       if (pcp->count > 0)
         break;
     }
@@ -139,22 +122,6 @@ __attribute__((optimize("O3"))) bool pmm_pcp_free_page(void *ptr) {
 
   struct pcp_cache *pcp = &pcp_caches[cpu->cpu_id];
 
-  /* Fast path: uncontended local hit. No spinlock, no atomic RMW! */
-  if (__builtin_expect(!spinlock_is_locked(&pcp->lock), 1)) {
-    pcp->active = 1;
-    __asm__ volatile("" ::: "memory");
-    if (__builtin_expect(!spinlock_is_locked(&pcp->lock), 1)) {
-      if (pcp->count < PCP_CAPACITY) {
-        pcp->pages[pcp->count++] = ptr;
-        pcp->active = 0;
-        hal_irq_restore(flags);
-        return true;
-      }
-    }
-    pcp->active = 0;
-  }
-
-  /* Slow path: local cache is full or remote drain is active. */
   spinlock_acquire(&pcp->lock);
   if (pcp->count < PCP_CAPACITY) {
     pcp->pages[pcp->count++] = ptr;
@@ -178,9 +145,9 @@ __attribute__((optimize("O3"))) bool pmm_pcp_free_page(void *ptr) {
     void *drain_p = drain_batch[i];
     int drain_node = numa_phys_to_node((uint64_t)drain_p);
     struct numa_node *dn = numa_get_node(drain_node);
-    spinlock_acquire(&dn->zone.lock);
+    pmm_zone_lock(&dn->zone.lock);
     buddy_free_internal(&dn->zone, (uint64_t)drain_p, 0);
-    spinlock_release(&dn->zone.lock);
+    pmm_zone_unlock(&dn->zone.lock);
   }
 
   return true;
@@ -211,9 +178,9 @@ void pmm_pcp_drain_local(void) {
   for (uint32_t i = 0; i < count; i++) {
     int drain_node = numa_phys_to_node((uint64_t)drain_buf[i]);
     struct numa_node *dn = numa_get_node(drain_node);
-    spinlock_acquire(&dn->zone.lock);
+    pmm_zone_lock(&dn->zone.lock);
     buddy_free_internal(&dn->zone, (uint64_t)drain_buf[i], 0);
-    spinlock_release(&dn->zone.lock);
+    pmm_zone_unlock(&dn->zone.lock);
   }
 }
 
@@ -226,9 +193,6 @@ void pmm_pcp_drain_all(void) {
   for (uint32_t c = 0; c < MAX_CPUS; c++) {
     struct pcp_cache *pcp = &pcp_caches[c];
     spinlock_acquire(&pcp->lock);
-    while (__atomic_load_n(&pcp->active, __ATOMIC_ACQUIRE)) {
-      __asm__ volatile("pause" ::: "memory");
-    }
     uint32_t count = pcp->count;
     void *drain_buf[PCP_CAPACITY];
     for (uint32_t i = 0; i < count; i++) {
@@ -240,9 +204,9 @@ void pmm_pcp_drain_all(void) {
     for (uint32_t i = 0; i < count; i++) {
       int drain_node = numa_phys_to_node((uint64_t)drain_buf[i]);
       struct numa_node *dn = numa_get_node(drain_node);
-      spinlock_acquire(&dn->zone.lock);
+      pmm_zone_lock(&dn->zone.lock);
       buddy_free_internal(&dn->zone, (uint64_t)drain_buf[i], 0);
-      spinlock_release(&dn->zone.lock);
+      pmm_zone_unlock(&dn->zone.lock);
     }
   }
 }
@@ -310,7 +274,7 @@ static void zero_pool_verify(void *page) {
     if (!w[i])
       continue;
     if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 8) {
-      klogf("[PMM] zero-pool frame %#llx was dirty at +%#x: %#llx %#llx "
+      kprintf("[PMM] zero-pool frame %#llx was dirty at +%#x: %#llx %#llx "
             "%#llx %#llx - zeroing it (a kernel write hit a freed frame)\n",
             (unsigned long long)(uintptr_t)page,
             (unsigned)(i * sizeof(uint64_t)), (unsigned long long)w[i],
@@ -337,28 +301,6 @@ void *pmm_alloc_zeroed_page(void) {
   void *page = NULL;
   uint32_t id = cpu->cpu_id;
   struct pcp_cache *pcp = &pcp_caches[id];
-
-  if (__builtin_expect(!spinlock_is_locked(&pcp->lock), 1)) {
-    pcp->active = 1;
-    __asm__ volatile("" ::: "memory");
-    if (__builtin_expect(!spinlock_is_locked(&pcp->lock), 1)) {
-      if (zero_count[id] > 0) {
-        page = zero_pool[id][--zero_count[id]];
-        uint64_t pfn = (uint64_t)page / PAGE_SIZE;
-        __atomic_store_n(&pmm_refcounts[pfn - pmm_lowest_page], 1,
-                         __ATOMIC_RELEASE);
-        pcp->active = 0;
-        hal_irq_restore(flags);
-        __atomic_add_fetch(&zero_hits, 1, __ATOMIC_RELAXED);
-        zero_pool_verify(page);
-        struct thread *cur = sched_get_current();
-        if (cur)
-          cur->pmm_alloc_bytes += PAGE_SIZE;
-        return page;
-      }
-    }
-    pcp->active = 0;
-  }
 
   spinlock_acquire(&pcp->lock);
   if (zero_count[id] > 0) {
@@ -467,9 +409,6 @@ void pmm_zero_pool_drain_all(void) {
     void *drain_buf[ZERO_POOL_CAP];
     hal_irq_state_t flags = hal_irq_save();
     spinlock_acquire(&pcp_caches[c].lock);
-    while (__atomic_load_n(&pcp_caches[c].active, __ATOMIC_ACQUIRE)) {
-      __asm__ volatile("pause" ::: "memory");
-    }
     uint32_t count = zero_count[c] <= ZERO_POOL_CAP ? zero_count[c] : 0;
     for (uint32_t i = 0; i < count; i++)
       drain_buf[i] = zero_pool[c][i];

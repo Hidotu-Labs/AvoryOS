@@ -76,6 +76,22 @@ struct cpu_info {
   uint64_t stats_system_ms;
   uint64_t stats_idle_ms;
   uint64_t stats_last_ms;
+
+  /* Per-CPU work-stealing telemetry and backoff state (written by this CPU,
+   * read atomically by /proc/sched_debug; placed after fixed-offset ABI fields). */
+  uint64_t steal_scans;
+  uint64_t steal_skipped_backoff;
+  uint64_t steal_no_donor;
+  uint64_t steal_failed_candidate;
+  uint64_t steal_candidates_checked;
+  uint64_t steal_successes;
+  uint64_t steal_scan_cycles;
+  uint64_t steal_next_ms;
+  uint32_t steal_backoff_ms;
+  uint32_t steal_scan_cursor;
+  uint32_t steal_seen_seq;
+  bool steal_overload_announced;
+  bool steal_has_migratable;
 } __attribute__((aligned(64)));
 
 
@@ -122,23 +138,27 @@ struct cpu_info *cpu_get_current_slow(void);
 
 // Returns a pointer to the calling CPU's cpu_info (read from GS base).
 static inline struct cpu_info *cpu_get_current(void) {
+#if defined(__x86_64__)
   if (__builtin_expect(cpu_gs_installed, 1)) {
     struct cpu_info *info;
     __asm__ volatile("movq %%gs:%c1, %0" : "=r"(info)
                      : "i"(offsetof(struct cpu_info, self)));
     return info;
   }
+#endif
   return cpu_get_current_slow();
 }
 
 // Returns the current thread running on this CPU directly from GS base.
 static inline struct thread *cpu_get_current_thread(void) {
+#if defined(__x86_64__)
   if (__builtin_expect(cpu_gs_installed, 1)) {
     struct thread *t;
     __asm__ volatile("movq %%gs:%c1, %0" : "=r"(t)
                      : "i"(offsetof(struct cpu_info, current_thread)));
     return t;
   }
+#endif
   struct cpu_info *c = cpu_get_current_slow();
   return c ? c->current_thread : NULL;
 }

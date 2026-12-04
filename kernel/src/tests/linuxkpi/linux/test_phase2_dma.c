@@ -201,12 +201,12 @@ void linuxkpi_test_phase2_dma(void) {
       {"dma masks", test_dma_masks},
   };
 
-  klog_puts("[LINUXKPI] Phase 2 DMA self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 2 DMA self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
   }
 }

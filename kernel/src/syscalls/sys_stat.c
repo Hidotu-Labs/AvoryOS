@@ -678,7 +678,7 @@ static int64_t statfs_handle_missing(vfs_node_t *node, struct statfs_buf *buf) {
         return 0;
     }
     if (__atomic_add_fetch(&statfs_nohandler_count, 1, __ATOMIC_RELAXED) <= 8) {
-        klogf("[STATFS] no handler: type=%u inode=%u\n", type,
+        kprintf("[STATFS] no handler: type=%u inode=%u\n", type,
               node ? node->inode : 0);
     }
     return -38; /* ENOSYS */

@@ -2,7 +2,7 @@
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
 #include "../../cpu/irq.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/dma_alloc.h"
 #include "../../mm/pmm.h"
@@ -57,7 +57,7 @@ static void ehci_bios_handover(struct ehci_controller *hc) {
   uint8_t eecp_offset = (hccparams >> 8) & 0xFF;
 
   if (eecp_offset < 0x40) {
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: No EECP found (BIOS handover not needed).\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: No EECP found (BIOS handover not needed).\n"));
     return;
   }
 
@@ -69,7 +69,7 @@ static void ehci_bios_handover(struct ehci_controller *hc) {
                      legsup | EHCI_LEGACY_OS_OWNED);
 
   if (legsup & EHCI_LEGACY_BIOS_OWNED) {
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: BIOS owns controller. Waiting for handover...\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: BIOS owns controller. Waiting for handover...\n"));
     uint64_t deadline = lapic_timer_get_ms() + 1000;
     while (lapic_timer_get_ms() < deadline) {
       legsup = pci_config_read32(hc->pci_bus, hc->pci_slot, hc->pci_func,
@@ -106,7 +106,7 @@ static void ehci_controller_reset(struct ehci_controller *hc) {
   uint64_t reset_deadline = lapic_timer_get_ms() + 1000;
   while (ehci_read_op(hc, EHCI_REG_USBCMD) & EHCI_CMD_HCRESET) {
     if (lapic_timer_get_ms() >= reset_deadline) {
-      klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EHCI: Reset timed out!\n");
+      kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EHCI: Reset timed out!\n"));
       return;
     }
     hal_cpu_relax();
@@ -212,17 +212,17 @@ static void ehci_reset_port(struct ehci_controller *hc, uint8_t port) {
   // 8. If port is ENABLED, it's High-Speed (or QEMU FS/LS via built-in TT).
   // If port is NOT enabled, it's FS/LS requiring companion controller.
   if (!(status & EHCI_PORT_ENABLE)) {
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Port ");
-    klog_uint64(port);
-    klog_puts(": Not enabled after reset (FS/LS). Handing to companion...\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Port "));
+    kprintf("%llu", (unsigned long long)(port));
+    kprintf("%s", (": Not enabled after reset (FS/LS). Handing to companion...\n"));
     status |= EHCI_PORT_OWNER;
     ehci_write_op(hc, reg, status);
   } else {
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Port ");
-    klog_uint64(port);
-    klog_puts(": Device enabled (portsc=");
-    klog_hex32(status);
-    klog_puts(")\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Port "));
+    kprintf("%llu", (unsigned long long)(port));
+    kprintf("%s", (": Device enabled (portsc="));
+    kprintf("0x%08X", (unsigned)(status));
+    kprintf("%s", (")\n"));
   }
 }
 
@@ -425,15 +425,15 @@ struct ehci_int_pipe *ehci_setup_int_in(struct ehci_controller *hc,
 
   int_pipe_count++;
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Interrupt IN pipe: addr=");
-  klog_uint64(dev_addr);
-  klog_puts(", ep=");
-  klog_uint64(ep_num);
-  klog_puts(", mps=");
-  klog_uint64(max_packet);
-  klog_puts(", interval=");
-  klog_uint64(sched_interval);
-  klog_puts("ms\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Interrupt IN pipe: addr="));
+  kprintf("%llu", (unsigned long long)(dev_addr));
+  kprintf("%s", (", ep="));
+  kprintf("%llu", (unsigned long long)(ep_num));
+  kprintf("%s", (", mps="));
+  kprintf("%llu", (unsigned long long)(max_packet));
+  kprintf("%s", (", interval="));
+  kprintf("%llu", (unsigned long long)(sched_interval));
+  kprintf("%s", ("ms\n"));
 
   return pipe;
 }
@@ -514,11 +514,11 @@ static void ehci_irq_handler(struct registers *regs) {
     }
 
     if (active & EHCI_STS_ERROR) {
-      klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EHCI USB Error Interrupt\n");
+      kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EHCI USB Error Interrupt\n"));
     }
 
     if (active & EHCI_STS_HSE) {
-      klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EHCI: Host System Error!\n");
+      kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EHCI: Host System Error!\n"));
     }
 
     if (active & EHCI_STS_PCD) {
@@ -532,7 +532,7 @@ static void ehci_irq_handler(struct registers *regs) {
 void ehci_init(void) {
   ehci_count = 0;
   int_pipe_count = 0;
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Searching for EHCI controllers...\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Searching for EHCI controllers...\n"));
 
   for (uint32_t i = 0; i < pci_get_device_count(); i++) {
     struct pci_device *pdev = asc_pci_get_device(i);
@@ -583,7 +583,7 @@ void ehci_init(void) {
           pci_config_read32(hc->pci_bus, hc->pci_slot, hc->pci_func, 0x04);
       pci_config_write32(hc->pci_bus, hc->pci_slot, hc->pci_func, 0x04,
                          pci_cmd | 0x06);
-      klogf("[EHCI] probing %02x:%02x.%u vendor=0x%04X device=0x%04X\n",
+      kprintf("[EHCI] probing %02x:%02x.%u vendor=0x%04X device=0x%04X\n",
             hc->pci_bus, hc->pci_slot, hc->pci_func, hc->vendor_id,
             hc->device_id);
 
@@ -604,10 +604,10 @@ void ehci_init(void) {
 
       ehci_bios_handover(hc);
 
-      klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Resetting controller...\n");
+      kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Resetting controller...\n"));
       ehci_controller_reset(hc);
 
-      klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Initializing schedules...\n");
+      kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Initializing schedules...\n"));
       ehci_init_schedule(hc);
 
       // Register IRQ handler for EHCI interrupts
@@ -685,9 +685,9 @@ void ehci_hand_to_companion(void) {
 
       // This port has a connected device that didn't enable under EHCI
       // (FS/LS device). Hand it to the companion controller.
-       klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Handing port ");
-      klog_uint64(p);
-      klog_puts(" to companion controller\n");
+       kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Handing port "));
+      kprintf("%llu", (unsigned long long)(p));
+      kprintf("%s", (" to companion controller\n"));
       portsc |= EHCI_PORT_OWNER;
       ehci_write_op(hc, EHCI_REG_PORTSC + (p * 4), portsc);
     }
@@ -699,9 +699,9 @@ void ehci_hand_to_companion(void) {
 // which will trigger HID driver probe (keyboard/mouse).
 
 static void ehci_enumerate_ports(struct ehci_controller *hc) {
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Scanning ");
-  klog_uint64(hc->num_ports);
-  klog_puts(" ports...\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Scanning "));
+  kprintf("%llu", (unsigned long long)(hc->num_ports));
+  kprintf("%s", (" ports...\n"));
 
   for (uint8_t p = 0; p < hc->num_ports; p++) {
     uint32_t portsc = ehci_read_op(hc, EHCI_REG_PORTSC + (p * 4));
@@ -711,11 +711,11 @@ static void ehci_enumerate_ports(struct ehci_controller *hc) {
     if (!(portsc & EHCI_PORT_CONNECT))
       continue;
 
-    klog_puts("       Port ");
-    klog_uint64(p);
-    klog_puts(" connected (PORTSC=");
-    klog_hex32(portsc);
-    klog_puts("); resetting...\n");
+    kprintf("%s", ("       Port "));
+    kprintf("%llu", (unsigned long long)(p));
+    kprintf("%s", (" connected (PORTSC="));
+    kprintf("0x%08X", (unsigned)(portsc));
+    kprintf("%s", ("); resetting...\n"));
     ehci_reset_port(hc, p);
 
     // After reset, if it's still EHCI-enabled, enumerate it
@@ -726,11 +726,11 @@ static void ehci_enumerate_ports(struct ehci_controller *hc) {
       // usb_kbd_probe / usb_mouse_probe
       usb_device_discovered(&hc->hcd, p, USB_SPEED_HIGH);
     } else {
-      klog_puts("       Port ");
-      klog_uint64(p);
-      klog_puts(": Not enabled after reset (PORTSC=");
-      klog_hex32(portsc);
-      klog_puts(")\n");
+      kprintf("%s", ("       Port "));
+      kprintf("%llu", (unsigned long long)(p));
+      kprintf("%s", (": Not enabled after reset (PORTSC="));
+      kprintf("0x%08X", (unsigned)(portsc));
+      kprintf("%s", (")\n"));
     }
   }
 }

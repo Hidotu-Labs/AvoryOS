@@ -491,7 +491,7 @@ bool acpi_parse_fadt(void) {
 // Power control
 // ---------------------------------------------------------------------------
 
-#include "../io/io.h"
+#include <ascension/io/io.h>
 
 // PM1 control register SLP_EN bit. SLP_TYP comes from the DSDT's _S5 object.
 #define ACPI_PM1_SLP_EN (1u << 13)

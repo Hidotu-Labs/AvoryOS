@@ -6,7 +6,7 @@
 #define P2_ASSERT(expr)                                                       \
     do {                                                                      \
         if (!(expr)) {                                                        \
-            klog_puts("[EEVFD P2] FAIL: " #expr "\n");                        \
+            kprintf("%s", ("[EEVFD P2] FAIL: " #expr "\n"));                        \
             g_phase2_fail = 1;                                                \
             return;                                                           \
         }                                                                     \
@@ -168,27 +168,27 @@ static void test_eevfd_latency_preemption(void) {
 /* ────────────────────────────────────────────────────────────────────────── */
 
 void eevfd_test_phase2(void) {
-    klog_puts("[TEST] EEVFD Phase 2: Core Runqueue, Virtual Time & Selection...\n");
+    kprintf("%s", ("[TEST] EEVFD Phase 2: Core Runqueue, Virtual Time & Selection...\n"));
     g_phase2_fail = 0;
 
     test_eevfd_convergence();
     if (g_phase2_fail) {
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 2: CPU share convergence failed!\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 2: CPU share convergence failed!\n"));
         return;
     }
 
     test_eevfd_lag_bounding();
     if (g_phase2_fail) {
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 2: Lag bounding failed!\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 2: Lag bounding failed!\n"));
         return;
     }
 
     test_eevfd_latency_preemption();
     if (g_phase2_fail) {
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 2: Latency preemption failed!\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " EEVFD Phase 2: Latency preemption failed!\n"));
         return;
     }
 
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
-              " EEVFD Phase 2 Passed: 20,000-slice Convergence & Latency Tests.\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
+              " EEVFD Phase 2 Passed: 20,000-slice Convergence & Latency Tests.\n"));
 }

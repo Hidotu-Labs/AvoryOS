@@ -372,7 +372,8 @@ static int inet6_name(socket_t *sock, struct sockaddr *addr, int *len,
   if (!addr || !len || *len < (int)sizeof(struct sockaddr_in6)) return -22;
   struct inet6_sock *s = sock->sk;
   if (s->tcp) {
-    if (peer && !s->tcp->remote_port) return -107;
+    if (peer && (!tcp_has_connected_peer(s->tcp->state) || !s->tcp->remote_port))
+      return -107; /* ENOTCONN */
     const uint8_t *a = peer ? s->tcp->remote_ip6 : s->tcp->local_ip6;
     uint8_t mapped[16];
     if (s->tcp->address_family == 4) {

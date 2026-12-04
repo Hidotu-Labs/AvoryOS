@@ -40,10 +40,10 @@ static int r2_failures;
 
 static void r2_check(bool condition, const char *name) {
   if (condition)
-    klogf("[ OK ] R2 net bridge: %s\n", name);
+    kprintf("[ OK ] R2 net bridge: %s\n", name);
   else {
     r2_failures++;
-    klogf("[FAIL] R2 net bridge: %s\n", name);
+    kprintf("[FAIL] R2 net bridge: %s\n", name);
   }
 }
 
@@ -328,13 +328,13 @@ registered_device_drained:
 
 void linuxkpi_test_r2_net_bridge(void) {
   r2_failures = 0;
-  klog_puts("[R2 NET] starting isolated LinuxKPI bridge fixture\n");
+  kprintf("%s", ("[R2 NET] starting isolated LinuxKPI bridge fixture\n"));
   bool first = fixture_cycle(0, true);
   bool second = fixture_cycle(1, false);
   if (!first || !second)
     r2_failures++;
   if (r2_failures)
-    klogf("[R2 NET] FAIL failures=%d\n", r2_failures);
+    kprintf("[R2 NET] FAIL failures=%d\n", r2_failures);
   else
-    klog_puts("[R2 NET] PASS register/open, NAPI, RX, TX, backpressure, teardown, repeat\n");
+    kprintf("%s", ("[R2 NET] PASS register/open, NAPI, RX, TX, backpressure, teardown, repeat\n"));
 }

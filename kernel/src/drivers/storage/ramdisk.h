@@ -9,4 +9,9 @@
 // path can find and mount it as root.
 void ramdisk_init(struct limine_module_response *modules);
 
+#include <stddef.h>
+// Drop clean decoded LZ4 chunks (re-decoded on demand). Allocation-free and
+// lock-free; safe from OOM reclaim. Returns pages released.
+size_t ramdisk_reclaim_pages(size_t target_pages);
+
 #endif

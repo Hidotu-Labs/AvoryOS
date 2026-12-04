@@ -3,6 +3,7 @@
  * is necessary for bind mounts, '..', and read-only mounts of writable inodes.
  */
 #include "mount_namespace.h"
+#include "devfs.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../sched/namespace.h"
@@ -451,6 +452,23 @@ int vfs_namespace_unshare(struct thread *t) {
   return 0;
 }
 
+/* Driver character devices (tty1, kmsg, dri/...) live in the devfs registry;
+ * several share one node whose own name differs ("tty1" is the console node),
+ * so the /dev directory's finddir misses them. vfs_finddir_fast falls back to
+ * the registry for the real /dev; do the same for a namespace view of that
+ * same directory, so a sandboxed systemd-logind can open /dev/tty1 for
+ * TakeControl. A sandbox's private /dev (PrivateDevices tmpfs) is another
+ * inode and keeps its own contents. */
+static vfs_node_t *dev_registry_fallback(vfs_node_t *b, const char *name) {
+  /* systemd bind-mounts the boot devfs ramfs into service sandboxes. */
+  if (!devfs_is_root(b))
+    return NULL;
+  vfs_node_t *dev = devfs_lookup(name);
+  if (dev)
+    vfs_node_ref(dev);
+  return dev;
+}
+
 vfs_node_t *vfs_namespace_finddir(vfs_node_t *dir, char *name) {
   vfs_node_t *b = vfs_backing_node(dir);
   if (!b || !b->finddir)
@@ -468,6 +486,8 @@ vfs_node_t *vfs_namespace_finddir(vfs_node_t *dir, char *name) {
     return p;
   }
   vfs_node_t *raw = b->finddir(b, name);
+  if (!raw)
+    raw = dev_registry_fallback(b, name);
   if (!raw)
     return NULL;
   uint64_t id = dir->mount_id ? dir->mount_id : 1;
@@ -877,6 +897,8 @@ int vfs_namespace_remount(vfs_node_t *p, uint64_t flags) {
       break;
     }
   spinlock_release(&ns->lock);
+  if (r == 0)
+    vfs_mount_changed();
   return r;
 }
 int vfs_namespace_umount(vfs_node_t *p, unsigned flags) {
@@ -894,6 +916,8 @@ int vfs_namespace_umount(vfs_node_t *p, unsigned flags) {
       break;
     }
   spinlock_release(&ns->lock);
+  if (r == 0)
+    vfs_mount_changed();
   return r;
 }
 int vfs_namespace_chroot(vfs_node_t *root) {

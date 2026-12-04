@@ -24,17 +24,17 @@ int ext4_check_feature_flags(const ext2_superblock_t *sb,
                                       sb->s_feature_incompat,
                                       sb->s_feature_ro_compat,
                                       require_extents, read_only) != 0) {
-        klog_puts("[EXT4] Superblock feature/geometry check failed.\n");
+        kprintf("%s", ("[EXT4] Superblock feature/geometry check failed.\n"));
         return -1;
     }
     if (*read_only) {
-        klogf("[EXT4] Mounting read-only for unsupported ro-compat features: "
+        kprintf("[EXT4] Mounting read-only for unsupported ro-compat features: "
               "0x%x\n", sb->s_feature_ro_compat);
     }
     return 0;
 #else
     if (sb->s_log_block_size > 6) {
-        klog_puts("[EXT4] Unsupported block size in superblock.\n");
+        kprintf("%s", ("[EXT4] Unsupported block size in superblock.\n"));
         return -1;
     }
 
@@ -45,26 +45,26 @@ int ext4_check_feature_flags(const ext2_superblock_t *sb,
     uint32_t unknown_incompat =
         sb->s_feature_incompat & ~supported_incompat;
     if (unknown_incompat) {
-        klogf("[EXT4] Refusing unsupported incompat features: 0x%x\n",
+        kprintf("[EXT4] Refusing unsupported incompat features: 0x%x\n",
               unknown_incompat);
         return -1;
     }
     if (require_extents &&
         !(sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)) {
-        klog_puts("[EXT4] Refusing filesystem without extents support.\n");
+        kprintf("%s", ("[EXT4] Refusing filesystem without extents support.\n"));
         return -1;
     }
     if (sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) {
         uint32_t block_size = 1024u << sb->s_log_block_size;
         if (sb->s_desc_size < 64 || sb->s_desc_size > block_size ||
             (sb->s_desc_size & 7u)) {
-            klog_puts("[EXT4] Invalid 64-bit group descriptor size.\n");
+            kprintf("%s", ("[EXT4] Invalid 64-bit group descriptor size.\n"));
             return -1;
         }
     }
     if ((sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER) &&
         !(sb->s_feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL)) {
-        klog_puts("[EXT4] RECOVER is set but the journal feature is absent.\n");
+        kprintf("%s", ("[EXT4] RECOVER is set but the journal feature is absent.\n"));
         return -1;
     }
 
@@ -83,7 +83,7 @@ int ext4_check_feature_flags(const ext2_superblock_t *sb,
          (EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED)) != 0;
     *read_only = force_ro || (unknown_ro_compat != 0);
     if (*read_only) {
-        klogf("[EXT4] Mounting read-only for unsupported ro-compat features: "
+        kprintf("[EXT4] Mounting read-only for unsupported ro-compat features: "
               "0x%x\n", unknown_ro_compat);
     }
     return 0;
@@ -98,7 +98,7 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
     if (ext2_read_inode(mnt, node->inode, &inode)) {
         static uint32_t inode_errs;
         if (__atomic_add_fetch(&inode_errs, 1, __ATOMIC_RELAXED) <= 8)
-            klogf("[EXT4] inode %u read failed\n", node->inode);
+            kprintf("[EXT4] inode %u read failed\n", node->inode);
         return (uint32_t)-5;
     }
 
@@ -118,7 +118,7 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
         node->length = file_size;
         static uint32_t size_repairs;
         if (__atomic_add_fetch(&size_repairs, 1, __ATOMIC_RELAXED) <= 8)
-            klogf("[EXT4] repaired stale node size: inode=%u name='%s' "
+            kprintf("[EXT4] repaired stale node size: inode=%u name='%s' "
                   "vnode_size=%u inode_size=%u blocks=%u block_size=%u\n",
                   node->inode, node->name[0] ? node->name : "?", vnode_size,
                   inode.i_size, inode.i_blocks, mnt->block_size);
@@ -126,7 +126,7 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
     if (offset >= file_size) {
         static uint32_t eof_errs;
         if (__atomic_add_fetch(&eof_errs, 1, __ATOMIC_RELAXED) <= 8)
-            klogf("[EXT4] read past EOF: inode=%u name='%s' "
+            kprintf("[EXT4] read past EOF: inode=%u name='%s' "
                   "range=[%u,%llu) vnode_size=%u inode_size=%u "
                   "blocks=%u block_size=%u flags=0x%x\n",
                   node->inode, node->name[0] ? node->name : "?", offset,
@@ -143,7 +143,7 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
     if (!block_buf) {
         static uint32_t alloc_errs;
         if (__atomic_add_fetch(&alloc_errs, 1, __ATOMIC_RELAXED) <= 8)
-            klogf("[EXT4] block buffer allocation failed\n");
+            kprintf("[EXT4] block buffer allocation failed\n");
         return (uint32_t)-12;
     }
 
@@ -207,7 +207,7 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
             if (err != 0) {
                 static uint32_t data_errs;
                 if (__atomic_add_fetch(&data_errs, 1, __ATOMIC_RELAXED) <= 8)
-                    klogf("[EXT4] data read failed: off=%u lba=%llu sectors=%u err=%d\n",
+                    kprintf("[EXT4] data read failed: off=%u lba=%llu sectors=%u err=%d\n",
                           offset + bytes_read, (unsigned long long)lba,
                           sectors, err);
                 error = 5;
@@ -269,7 +269,7 @@ static uint32_t ext4_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t si
     if ((inode.i_mode & 0xF000) != EXT2_S_IFREG) {
         /* File data only: never append data blocks to a symlink, directory
          * or socket inode reached through a stale or mistyped node. */
-        klogf("[EXT4] refused data write to non-regular inode %u mode=%o\n",
+        kprintf("[EXT4] refused data write to non-regular inode %u mode=%o\n",
               node->inode, inode.i_mode);
         ext3_journal_stop(mnt);
         kfree(block_buf);
@@ -339,13 +339,13 @@ static uint32_t ext4_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t si
                                                       &allocated);
             if (allocation_error) {
                 error = allocation_error == -28 ? 28 : 5;
-                klog_puts("[EXT4] extent allocation failed inode=");
-                klog_uint64(node->inode);
-                klog_puts(" logical=");
-                klog_uint64(logical);
-                klog_puts(" size=");
-                klog_uint64(inode.i_size);
-                klog_puts("\n");
+                kprintf("%s", ("[EXT4] extent allocation failed inode="));
+                kprintf("%llu", (unsigned long long)(node->inode));
+                kprintf("%s", (" logical="));
+                kprintf("%llu", (unsigned long long)(logical));
+                kprintf("%s", (" size="));
+                kprintf("%llu", (unsigned long long)(inode.i_size));
+                kprintf("%s", ("\n"));
                 break;
             }
             disk_block = allocated;
@@ -399,13 +399,13 @@ static uint32_t ext4_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t si
         mnt->journal.phase = "write-data";
         if (ext2_write_block_nocache(mnt, disk_block, block_buf, NULL, NULL) != 0) {
             error = 5;
-            klog_puts("[EXT4] data write failed inode=");
-            klog_uint64(node->inode);
-            klog_puts(" logical=");
-            klog_uint64(logical);
-            klog_puts(" physical=");
-            klog_uint64(disk_block);
-            klog_puts("\n");
+            kprintf("%s", ("[EXT4] data write failed inode="));
+            kprintf("%llu", (unsigned long long)(node->inode));
+            kprintf("%s", (" logical="));
+            kprintf("%llu", (unsigned long long)(logical));
+            kprintf("%s", (" physical="));
+            kprintf("%llu", (unsigned long long)(disk_block));
+            kprintf("%s", ("\n"));
             break;
         }
         bytes_written += count;
@@ -448,30 +448,30 @@ int ext4_create_impl(vfs_node_t *node, char *name, uint16_t permission) {
 }
 
 void ext4_log_flags(ext4_mount_t *mnt) {
-    klog_puts("[EXT4] compat=0x");
-    klog_uint64(mnt->base.sb.s_feature_compat);
-    klog_puts(" incompat=0x");
-    klog_uint64(mnt->base.sb.s_feature_incompat);
-    klog_puts(" ro_compat=0x");
-    klog_uint64(mnt->base.sb.s_feature_ro_compat);
-    klog_puts(mnt->base.read_only ? " (read-only)\n" : "\n");
+    kprintf("%s", ("[EXT4] compat=0x"));
+    kprintf("%llu", (unsigned long long)(mnt->base.sb.s_feature_compat));
+    kprintf("%s", (" incompat=0x"));
+    kprintf("%llu", (unsigned long long)(mnt->base.sb.s_feature_incompat));
+    kprintf("%s", (" ro_compat=0x"));
+    kprintf("%llu", (unsigned long long)(mnt->base.sb.s_feature_ro_compat));
+    kprintf("%s", (mnt->base.read_only ? " (read-only)\n" : "\n"));
 }
 
 static ext4_mount_t *ext4_init_mount(struct block_device *dev) {
     uint32_t dev_ss = dev->sector_size ? dev->sector_size : 512;
     if (dev_ss != 512) {
-        klog_puts("[EXT4] Unsupported device sector size.\n");
+        kprintf("%s", ("[EXT4] Unsupported device sector size.\n"));
         return NULL;
     }
     uint8_t sb_buf[1024];
     if (dev->read_sectors(dev, 2, 2, sb_buf)) {
-        klog_puts("[EXT4] Failed to read superblock sectors.\n");
+        kprintf("%s", ("[EXT4] Failed to read superblock sectors.\n"));
         return NULL;
     }
 
     ext2_superblock_t *sb = (ext2_superblock_t *)sb_buf;
     if (sb->s_magic != EXT2_MAGIC) {
-        klog_puts("[EXT4] Invalid magic number.\n");
+        kprintf("%s", ("[EXT4] Invalid magic number.\n"));
         return NULL;
     }
 
@@ -515,7 +515,7 @@ static ext4_mount_t *ext4_init_mount(struct block_device *dev) {
         !base->inodes_per_group || base->inodes_per_group > bitmap_capacity ||
         (!has_64bit && (base->sb.s_blocks_per_group > UINT16_MAX ||
                         base->inodes_per_group > UINT16_MAX))) {
-        klog_puts("[EXT4] Invalid group geometry for descriptor format.\n");
+        kprintf("%s", ("[EXT4] Invalid group geometry for descriptor format.\n"));
         kfree(mnt);
         return NULL;
     }
@@ -529,31 +529,31 @@ static ext4_mount_t *ext4_init_mount(struct block_device *dev) {
     }
     base->groups_count = (uint32_t)groups_count;
 
-    klog_puts("[EXT4] Mounting... INCOMPAT: ");
-    if (base->sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) klog_puts("extents ");
-    klog_puts("\n");
+    kprintf("%s", ("[EXT4] Mounting... INCOMPAT: "));
+    if (base->sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) kprintf("%s", ("extents "));
+    kprintf("%s", ("\n"));
     ext4_log_flags(mnt);
 
-    klog_puts("[EXT4] Superblock validated:\n");
-    klog_puts("       Block size:   "); klog_uint64(base->block_size);  klog_puts(" bytes\n");
-    klog_puts("       Total blocks: "); klog_uint64(base->blocks_count); klog_puts("\n");
-    klog_puts("       Total inodes: "); klog_uint64(base->sb.s_inodes_count); klog_puts("\n");
-    klog_puts("       Block groups: "); klog_uint64(base->groups_count); klog_puts("\n");
-    klog_puts("       Inode size:   "); klog_uint64(base->inode_size);  klog_puts(" bytes\n");
+    kprintf("%s", ("[EXT4] Superblock validated:\n"));
+    kprintf("%s", ("       Block size:   ")); kprintf("%llu", (unsigned long long)(base->block_size));  kprintf("%s", (" bytes\n"));
+    kprintf("%s", ("       Total blocks: ")); kprintf("%llu", (unsigned long long)(base->blocks_count)); kprintf("%s", ("\n"));
+    kprintf("%s", ("       Total inodes: ")); kprintf("%llu", (unsigned long long)(base->sb.s_inodes_count)); kprintf("%s", ("\n"));
+    kprintf("%s", ("       Block groups: ")); kprintf("%llu", (unsigned long long)(base->groups_count)); kprintf("%s", ("\n"));
+    kprintf("%s", ("       Inode size:   ")); kprintf("%llu", (unsigned long long)(base->inode_size));  kprintf("%s", (" bytes\n"));
 
     if (ext2_load_bgdt(base) != 0) {
-        klog_puts("[EXT4] Failed to read BGDT.\n");
+        kprintf("%s", ("[EXT4] Failed to read BGDT.\n"));
         kfree(mnt);
         return NULL;
     }
 
     if (ext3_init_journal(base) != 0) {
-        klog_puts("[EXT4] Journal setup/recovery failed; refusing mount.\n");
+        kprintf("%s", ("[EXT4] Journal setup/recovery failed; refusing mount.\n"));
         ext2_free_bgdt(base);
         kfree(mnt);
         return NULL;
     }
-    klog_puts("[EXT4] Block Group Descriptor Table loaded.\n");
+    kprintf("%s", ("[EXT4] Block Group Descriptor Table loaded.\n"));
     return mnt;
 }
 
@@ -561,9 +561,9 @@ int ext4_mount(struct block_device *dev, vfs_node_t *mountpoint) {
     if (!dev || !mountpoint)
         return -1;
 
-    klog_puts("[EXT4] Probing block device '");
-    klog_puts(dev->name);
-    klog_puts("' for ext4 filesystem...\n");
+    kprintf("%s", ("[EXT4] Probing block device '"));
+    kprintf("%s", (dev->name));
+    kprintf("%s", ("' for ext4 filesystem...\n"));
 
     ext4_mount_t *mnt = ext4_init_mount(dev);
     if (!mnt)
@@ -573,14 +573,14 @@ int ext4_mount(struct block_device *dev, vfs_node_t *mountpoint) {
 
     ext2_inode_t root_inode;
     if (ext2_read_inode(base, EXT2_ROOT_INODE, &root_inode)) {
-        klog_puts("[EXT4] Failed to read root inode.\n");
+        kprintf("%s", ("[EXT4] Failed to read root inode.\n"));
         ext2_free_bgdt(base);
         kfree(mnt);
         return -1;
     }
 
     if ((root_inode.i_mode & 0xF000) != EXT2_S_IFDIR) {
-        klog_puts("[EXT4] Root inode is not a directory!\n");
+        kprintf("%s", ("[EXT4] Root inode is not a directory!\n"));
         ext2_free_bgdt(base);
         kfree(mnt);
         return -1;
@@ -624,9 +624,9 @@ int ext4_mount_root(struct block_device *dev) {
     if (!dev)
         return -1;
 
-    klog_puts("[EXT4] Probing block device '");
-    klog_puts(dev->name);
-    klog_puts("' for ext4 filesystem (as root)...\n");
+    kprintf("%s", ("[EXT4] Probing block device '"));
+    kprintf("%s", (dev->name));
+    kprintf("%s", ("' for ext4 filesystem (as root)...\n"));
 
     ext4_mount_t *mnt = ext4_init_mount(dev);
     if (!mnt)
@@ -636,14 +636,14 @@ int ext4_mount_root(struct block_device *dev) {
 
     ext2_inode_t root_inode;
     if (ext2_read_inode(base, EXT2_ROOT_INODE, &root_inode)) {
-        klog_puts("[EXT4] Failed to read root inode.\n");
+        kprintf("%s", ("[EXT4] Failed to read root inode.\n"));
         ext2_free_bgdt(base);
         kfree(mnt);
         return -1;
     }
 
     if ((root_inode.i_mode & 0xF000) != EXT2_S_IFDIR) {
-        klog_puts("[EXT4] Root inode is not a directory!\n");
+        kprintf("%s", ("[EXT4] Root inode is not a directory!\n"));
         ext2_free_bgdt(base);
         kfree(mnt);
         return -1;
@@ -663,11 +663,11 @@ int ext4_mount_root(struct block_device *dev) {
     fs_root = root_vfs;
 
     if (vfs_mount_ex(NULL, root_vfs, dev->name, "ext4", "/") != 0)
-        klog_puts("[WARN] Failed to register ext4 root mount metadata.\n");
+        kprintf("%s", ("[WARN] Failed to register ext4 root mount metadata.\n"));
 
     ext2_register_mount(base);
 
-    klog_puts("[OK] Ext4 filesystem mounted as root (/)\n");
+    kprintf("%s", ("[OK] Ext4 filesystem mounted as root (/)\n"));
     return 0;
 }
 int ext4_mkdir_impl(vfs_node_t *node, char *name, uint16_t permission) {

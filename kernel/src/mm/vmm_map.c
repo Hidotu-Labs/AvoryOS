@@ -338,27 +338,27 @@ static bool vmm_map_page_nolock(uint64_t *pml4, uint64_t virtual_addr,
 
   uint64_t *pdpt_virt = get_next_level(pml4_virt, pml4_index, true, 4);
   if (!pdpt_virt) {
-    klog_puts("[VMM] Error: Failed to get/create PDPT for vaddr 0x");
-    klog_uint64(virtual_addr);
-    klog_puts("\n");
+    kprintf("%s", ("[VMM] Error: Failed to get/create PDPT for vaddr 0x"));
+    kprintf("%llu", (unsigned long long)(virtual_addr));
+    kprintf("%s", ("\n"));
     return false;
   }
   pml4_virt[pml4_index] |= propagate_flags;
 
   uint64_t *pd_virt = get_next_level(pdpt_virt, pdpt_index, true, 3);
   if (!pd_virt) {
-    klog_puts("[VMM] Error: Failed to get/create PD for vaddr 0x");
-    klog_uint64(virtual_addr);
-    klog_puts("\n");
+    kprintf("%s", ("[VMM] Error: Failed to get/create PD for vaddr 0x"));
+    kprintf("%llu", (unsigned long long)(virtual_addr));
+    kprintf("%s", ("\n"));
     return false;
   }
   pdpt_virt[pdpt_index] |= propagate_flags;
 
   uint64_t *pt_virt = get_next_level(pd_virt, pd_index, true, 2);
   if (!pt_virt) {
-    klog_puts("[VMM] Error: Failed to get/create PT for vaddr 0x");
-    klog_uint64(virtual_addr);
-    klog_puts("\n");
+    kprintf("%s", ("[VMM] Error: Failed to get/create PT for vaddr 0x"));
+    kprintf("%llu", (unsigned long long)(virtual_addr));
+    kprintf("%s", ("\n"));
     return false;
   }
   pd_virt[pd_index] |= propagate_flags;
@@ -609,6 +609,28 @@ bool vmm_map_huge_page(uint64_t *pml4, uint64_t virtual_addr,
 unlock:
   vmm_lock_release();
   return success;
+}
+
+bool vmm_prepopulate_pml4(uint64_t *pml4, uint64_t start_va, size_t count,
+                          uint64_t stride, uint64_t flags) {
+  if (!pml4 || count == 0)
+    return true;
+  vmm_lock_acquire();
+  uint64_t *pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
+  uint64_t propagate_flags = flags & (PAGE_FLAG_USER | PAGE_FLAG_RW);
+  bool ok = true;
+  for (size_t i = 0; i < count; i++) {
+    uint64_t va = start_va + (uint64_t)i * stride;
+    size_t pml4_index = (va >> 39) & 0x1FF;
+    uint64_t *pdpt_virt = get_next_level(pml4_virt, pml4_index, true, 4);
+    if (!pdpt_virt) {
+      ok = false;
+      break;
+    }
+    pml4_virt[pml4_index] |= propagate_flags;
+  }
+  vmm_lock_release();
+  return ok;
 }
 
 // Map a contiguous range of pages under a single lock acquisition.

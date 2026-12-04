@@ -54,6 +54,11 @@ static const char *const xfce_pkgs[] = {
     NULL
 };
 
+static const char *const cinnamon_pkgs[] = {
+    "cinnamon", "cinnamon-translations", "gnome-terminal", "sddm",
+    NULL
+};
+
 static const char *const icewm_pkgs[] = {"icewm", "alacritty", "xterm", NULL};
 
 /* Top-level trees scanned for files no package owns. */
@@ -389,6 +394,7 @@ pkgsel_t *pkgsel_load(const installer_cfg_t *cfg, char *err_buf, size_t err_sz) 
     if (cfg->desktop != DE_CONSOLE) select_roots(sel, &names, xorg_pkgs, stack, &sp);
     if (cfg->desktop == DE_PLASMA) select_roots(sel, &names, plasma_pkgs, stack, &sp);
     else if (cfg->desktop == DE_XFCE4) select_roots(sel, &names, xfce_pkgs, stack, &sp);
+    else if (cfg->desktop == DE_CINNAMON) select_roots(sel, &names, cinnamon_pkgs, stack, &sp);
     else if (cfg->desktop == DE_ICEWM) select_roots(sel, &names, icewm_pkgs, stack, &sp);
     free(stack);
     hmap_free(&names, false);

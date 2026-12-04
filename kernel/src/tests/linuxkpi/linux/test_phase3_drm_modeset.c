@@ -336,7 +336,7 @@ static void p3m_pmm_trace_dump(const char *tag) {
   uint64_t zero_hits, zero_misses, zero_refill;
   size_t zero_cached;
 
-  klogf("[INFO] LinuxKPI: vkms GEM %s PMM trace n=%zu pcp=%zu "
+  kprintf("[INFO] LinuxKPI: vkms GEM %s PMM trace n=%zu pcp=%zu "
         "zero_pool=%zu\n",
         tag, p3m_pmm_trace_len, pmm_pcp_total_cached(),
         (pmm_zero_pool_stats(&zero_hits, &zero_misses, &zero_refill,
@@ -346,11 +346,11 @@ static void p3m_pmm_trace_dump(const char *tag) {
     long delta = (long)p3m_pmm_trace[i] - (long)p3m_pmm_trace[i - 1];
 
     if (delta)
-      klogf("[INFO] LinuxKPI: vkms GEM %s trace[%zu]=%+ld (free=%lu)\n",
+      kprintf("[INFO] LinuxKPI: vkms GEM %s trace[%zu]=%+ld (free=%lu)\n",
             tag, i, delta, p3m_pmm_trace[i]);
   }
   if (p3m_pmm_trace_len)
-    klogf("[INFO] LinuxKPI: vkms GEM %s trace end free=%lu\n", tag,
+    kprintf("[INFO] LinuxKPI: vkms GEM %s trace end free=%lu\n", tag,
           p3m_pmm_trace[p3m_pmm_trace_len - 1]);
 }
 
@@ -474,7 +474,7 @@ static int p3m_gem_loop(void *node, struct p3m_scratch *s,
   }
 
   *immediate = first_immediate;
-  klogf("[INFO] LinuxKPI: vkms GEM pass deltas immediate/settled: "
+  kprintf("[INFO] LinuxKPI: vkms GEM pass deltas immediate/settled: "
         "first %lu/%lu, second %lu/%lu\n",
         first_immediate, first_settled, second_immediate, *settled);
   pmm_sites_dump("gem loop end");
@@ -560,7 +560,7 @@ static void phase3_drm_modeset(void) {
   int ret, gem_ret;
 
   if (p3m_scratch_alloc(&s)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms atomic scratch allocation failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms atomic scratch allocation failed\n"));
     return;
   }
   for (int i = 0; i <= 5; i++) {
@@ -588,37 +588,37 @@ static void phase3_drm_modeset(void) {
     asc_vfs_kernel_close(cand);
   }
   if (!node) {
-    klog_puts("[SKIP] LinuxKPI: vkms atomic modeset tests (node absent)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: vkms atomic modeset tests (node absent)\n"));
     p3m_scratch_free(&s);
     return;
   }
 
   if (p3m_set_atomic_cap(node, &s)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms SET_CLIENT_CAP(ATOMIC) failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms SET_CLIENT_CAP(ATOMIC) failed\n"));
     goto out;
   }
 
   if (p3m_get_resources(node, &s, &crtc_id, &connector_id) ||
       p3m_get_planes(node, &s, plane_ids, &plane_count)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms atomic resource discovery failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms atomic resource discovery failed\n"));
     goto out;
   }
 
   if (p3m_connector_modes(node, &s, connector_id, &mode, &mode_count)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms connector mode discovery failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms connector mode discovery failed\n"));
     goto out;
   }
 
   if (p3m_obj_props(node, &s, connector_id, DRM_MODE_OBJECT_CONNECTOR,
                     &conn_props) ||
       p3m_obj_props(node, &s, crtc_id, DRM_MODE_OBJECT_CRTC, &crtc_props)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms connector/CRTC property query failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms connector/CRTC property query failed\n"));
     goto out;
   }
   if (p3m_prop_find(node, &s, &conn_props, "CRTC_ID", &conn_crtc_id, 0) ||
       p3m_prop_find(node, &s, &crtc_props, "MODE_ID", &crtc_mode_id, 0) ||
       p3m_prop_find(node, &s, &crtc_props, "ACTIVE", &crtc_active, 0)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms connector/CRTC props not found\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms connector/CRTC props not found\n"));
     goto out;
   }
 
@@ -652,11 +652,11 @@ static void phase3_drm_modeset(void) {
       p3m_prop_find(node, &s, &plane_props, "CRTC_Y", &p_crtc_y, 0) ||
       p3m_prop_find(node, &s, &plane_props, "CRTC_W", &p_crtc_w, 0) ||
       p3m_prop_find(node, &s, &plane_props, "CRTC_H", &p_crtc_h, 0)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms primary plane props not found\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms primary plane props not found\n"));
     goto out;
   }
 
-  klogf("[  OK  ] LinuxKPI: vkms atomic objects crtc=%u conn=%u plane=%u "
+  kprintf("[  OK  ] LinuxKPI: vkms atomic objects crtc=%u conn=%u plane=%u "
         "modes=%u (%ux%u)\n",
         crtc_id, connector_id, primary_plane, mode_count, mode.hdisplay,
         mode.vdisplay);
@@ -664,20 +664,20 @@ static void phase3_drm_modeset(void) {
   /* GEM invariants first: the modeset below keeps a dumb buffer alive. */
   gem_ret = p3m_gem_loop(node, &s, &gem_imm, &gem_delta);
   if (gem_ret < 0) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms GEM loop create/map/close failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms GEM loop create/map/close failed\n"));
     goto out;
   }
   if (gem_ret > 0)
-    klogf("[ FAIL ] LinuxKPI: vkms GEM loop PMM drift %lu pages on the warm "
+    kprintf("[ FAIL ] LinuxKPI: vkms GEM loop PMM drift %lu pages on the warm "
           "second pass of 256 iterations (first-pass immediate %lu)\n",
           gem_delta, gem_imm);
   else
-    klogf("[  OK  ] LinuxKPI: vkms GEM loop 2x256 iterations, distinct live "
+    kprintf("[  OK  ] LinuxKPI: vkms GEM loop 2x256 iterations, distinct live "
           "handles, PMM stable (first-pass immediate delta %lu)\n",
           gem_imm);
 
   if (p3m_dumb_create(node, &s, &dumb_handle, &dumb_pitch)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms modeset CREATE_DUMB failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms modeset CREATE_DUMB failed\n"));
     goto out;
   }
 
@@ -691,7 +691,7 @@ static void phase3_drm_modeset(void) {
     fb->handles[0] = dumb_handle;
     fb->pitches[0] = dumb_pitch;
     if (p3m_ioctl(node, DRM_IOCTL_MODE_ADDFB2) || !fb->fb_id) {
-      klog_puts("[ FAIL ] LinuxKPI: vkms ADDFB2 failed\n");
+      kprintf("%s", ("[ FAIL ] LinuxKPI: vkms ADDFB2 failed\n"));
       goto out;
     }
     fb_id = fb->fb_id;
@@ -704,13 +704,13 @@ static void phase3_drm_modeset(void) {
     cb->data = P3M_VA + P3M_OFF_MODE;
     cb->length = sizeof(struct drm_mode_modeinfo);
     if (p3m_ioctl(node, DRM_IOCTL_MODE_CREATEPROPBLOB) || !cb->blob_id) {
-      klog_puts("[ FAIL ] LinuxKPI: vkms MODE_CREATEPROPBLOB failed\n");
+      kprintf("%s", ("[ FAIL ] LinuxKPI: vkms MODE_CREATEPROPBLOB failed\n"));
       goto out;
     }
     blob_id = cb->blob_id;
   }
 
-  klogf("[  OK  ] LinuxKPI: vkms dumb buffer handle=%u pitch=%u fb_id=%u "
+  kprintf("[  OK  ] LinuxKPI: vkms dumb buffer handle=%u pitch=%u fb_id=%u "
         "blob_id=%u\n",
         dumb_handle, dumb_pitch, fb_id, blob_id);
 
@@ -777,28 +777,28 @@ static void phase3_drm_modeset(void) {
                                 DRM_MODE_PAGE_FLIP_EVENT);
   }
   if (ret) {
-    klogf("[ FAIL ] LinuxKPI: vkms atomic enable commit -> %d\n", ret);
+    kprintf("[ FAIL ] LinuxKPI: vkms atomic enable commit -> %d\n", ret);
     goto out;
   }
-  klog_puts("[  OK  ] LinuxKPI: vkms atomic enable commit (ALLOW_MODESET)\n");
+  kprintf("%s", ("[  OK  ] LinuxKPI: vkms atomic enable commit (ALLOW_MODESET)\n"));
 
   {
     uint32_t seq = p3m_wait_flip_event(node, &s);
 
     if (!seq) {
-      klog_puts("[ FAIL ] LinuxKPI: vkms page-flip event poll/read failed\n");
+      kprintf("%s", ("[ FAIL ] LinuxKPI: vkms page-flip event poll/read failed\n"));
       goto out;
     }
-    klogf("[  OK  ] LinuxKPI: vkms page-flip event via poll/read (seq=%u)\n",
+    kprintf("[  OK  ] LinuxKPI: vkms page-flip event via poll/read (seq=%u)\n",
           seq);
   }
 
   ret = p3m_wait_vblank(node, &s);
   if (ret) {
-    klogf("[ FAIL ] LinuxKPI: vkms WAIT_VBLANK -> %d\n", ret);
+    kprintf("[ FAIL ] LinuxKPI: vkms WAIT_VBLANK -> %d\n", ret);
     goto out;
   }
-  klog_puts("[  OK  ] LinuxKPI: vkms WAIT_VBLANK relative 1 returned\n");
+  kprintf("%s", ("[  OK  ] LinuxKPI: vkms WAIT_VBLANK relative 1 returned\n"));
 
   /* Atomic disable: detach the connector and plane, then clear the CRTC
    * MODE_ID/ACTIVE.  The connector must be part of the commit or
@@ -839,10 +839,10 @@ static void phase3_drm_modeset(void) {
                             DRM_MODE_ATOMIC_ALLOW_MODESET);
   }
   if (ret) {
-    klogf("[ FAIL ] LinuxKPI: vkms atomic disable commit -> %d\n", ret);
+    kprintf("[ FAIL ] LinuxKPI: vkms atomic disable commit -> %d\n", ret);
     goto out;
   }
-  klog_puts("[  OK  ] LinuxKPI: vkms atomic disable commit\n");
+  kprintf("%s", ("[  OK  ] LinuxKPI: vkms atomic disable commit\n"));
 
 out:
   /* Teardown in reverse order; entries may not have been created. */
@@ -852,20 +852,20 @@ out:
     memset(db, 0, sizeof(*db));
     db->blob_id = blob_id;
     if (p3m_ioctl(node, DRM_IOCTL_MODE_DESTROYPROPBLOB))
-      klog_puts("[WARN] LinuxKPI: vkms blob destroy failed\n");
+      kprintf("%s", ("[WARN] LinuxKPI: vkms blob destroy failed\n"));
   }
   if (fb_id) {
     uint32_t *fbid = P3M_STRUCT(&s);
 
     *fbid = fb_id;
     if (p3m_ioctl(node, DRM_IOCTL_MODE_RMFB))
-      klog_puts("[WARN] LinuxKPI: vkms RMFB failed\n");
+      kprintf("%s", ("[WARN] LinuxKPI: vkms RMFB failed\n"));
   }
   if (fb_id) {
     uint32_t h = dumb_handle;
 
     if (p3m_gem_close(node, &s, h))
-      klog_puts("[WARN] LinuxKPI: vkms mode-set GEM close failed\n");
+      kprintf("%s", ("[WARN] LinuxKPI: vkms mode-set GEM close failed\n"));
   }
 
   p3m_scratch_free(&s);
@@ -873,6 +873,6 @@ out:
 }
 
 void linuxkpi_test_phase3_drm_modeset(void) {
-  klog_puts("[LINUXKPI] Phase 3 DRM atomic modeset/vblank self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 3 DRM atomic modeset/vblank self-test\n"));
   phase3_drm_modeset();
 }

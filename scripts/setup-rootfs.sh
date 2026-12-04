@@ -112,6 +112,10 @@ axon_rootfs_install_list "${ROOTFS_DIR}" \
     --assume-installed ntsync-autoload
 check_glibc_244
 
+# Give desktop URL openers a default browser for application sign-in links.
+install -D -m 0644 "${ROOT_DIR}/config/xdg/mimeapps.list" \
+    "${ROOTFS_DIR}/usr/share/applications/mimeapps.list"
+
 # The kernel starts the system through /sbin/init. Arch uses usrmerge, so
 # /sbin points into /usr/bin; install BusyBox's init applet link in the rootfs
 # before image population instead of patching the ext4 image afterward.
@@ -122,50 +126,9 @@ fi
 ln -sfn /usr/bin/busybox "${ROOTFS_DIR}/sbin/init"
 
 # WirePlumber comes from Arch and can need a newer Lua ABI than Axon's native
-# interpreter. Supply its versioned runtime alongside the native one, using
-# the package and checksum from the same repository index as the desktop.
-LUA_MODULE="${ROOTFS_DIR}/usr/lib/wireplumber-0.5/libwireplumber-module-lua-scripting.so"
-LUA_SONAME="$(LC_ALL=C readelf -d "${LUA_MODULE}" | sed -n 's/.*(NEEDED).*\[\(liblua\.so\.[0-9.]*\)\].*/\1/p')"
-if [[ ! "${LUA_SONAME}" =~ ^liblua\.so\.[0-9]+\.[0-9]+$ ]]; then
-    echo "[!] Cannot identify WirePlumber's required Lua ABI." >&2
-    exit 1
-fi
-if [ ! -e "${ROOTFS_DIR}/usr/lib/${LUA_SONAME}" ] ||
-   ! LC_ALL=C readelf -d "${ROOTFS_DIR}/usr/lib/${LUA_SONAME}" 2>/dev/null | grep -Fq "[${LUA_SONAME}]"; then
-    LUA_DB="${ROOTFS_DIR}/var/lib/axon/sync/extra.db"
-    LUA_DESC="$(tar -tf "${LUA_DB}" | awk '/^lua-[0-9][^/]*\/desc$/ { print }')"
-    LUA_METADATA="$(tar -xOf "${LUA_DB}" "${LUA_DESC}")"
-    LUA_FILENAME="$(printf '%s\n' "${LUA_METADATA}" | awk '$0 == "%FILENAME%" { getline; print; exit }')"
-    LUA_SHA256="$(printf '%s\n' "${LUA_METADATA}" | awk '$0 == "%SHA256SUM%" { getline; print; exit }')"
-    [[ "${LUA_FILENAME}" =~ ^lua-[a-zA-Z0-9.+_-]+\.pkg\.tar\.zst$ && "${LUA_SHA256}" =~ ^[0-9a-f]{64}$ ]] || {
-        echo "[!] Invalid Arch Lua package metadata." >&2
-        exit 1
-    }
-    LUA_ARCHIVE="${ROOTFS_DIR}/var/cache/axon/pkg/${LUA_FILENAME}"
-    if [ ! -f "${LUA_ARCHIVE}" ]; then
-        mkdir -p "$(dirname "${LUA_ARCHIVE}")"
-        for lua_mirror in fastly.mirror.pkgbuild.com geo.mirror.pkgbuild.com; do
-            if curl --fail --location --max-time 60 \
-                "https://${lua_mirror}/extra/os/x86_64/${LUA_FILENAME}" -o "${LUA_ARCHIVE}.tmp"; then
-                mv "${LUA_ARCHIVE}.tmp" "${LUA_ARCHIVE}"
-                break
-            fi
-        done
-    fi
-    printf '%s  %s\n' "${LUA_SHA256}" "${LUA_ARCHIVE}" | sha256sum -c -
-    mapfile -t LUA_MEMBERS < <(tar -tf "${LUA_ARCHIVE}" | awk -v soname="${LUA_SONAME}" \
-        'index($0, "usr/lib/" soname ".") == 1 && $0 ~ /[0-9]$/ { print }')
-    [ "${#LUA_MEMBERS[@]}" -eq 1 ] || {
-        echo "[!] Arch Lua package does not supply ${LUA_SONAME}." >&2
-        exit 1
-    }
-    LUA_TEMP="$(mktemp "${ROOTFS_DIR}/usr/lib/.lua-runtime.XXXXXX")"
-    tar -xOf "${LUA_ARCHIVE}" "${LUA_MEMBERS[0]}" > "${LUA_TEMP}"
-    LC_ALL=C readelf -d "${LUA_TEMP}" | grep -Fq "[${LUA_SONAME}]"
-    chmod 0755 "${LUA_TEMP}"
-    mv "${LUA_TEMP}" "${ROOTFS_DIR}/${LUA_MEMBERS[0]}"
-    ln -sfn "$(basename "${LUA_MEMBERS[0]}")" "${ROOTFS_DIR}/usr/lib/${LUA_SONAME}"
-fi
+# interpreter; supply its versioned runtime alongside the native one.
+axon_rootfs_supply_arch_lua "${ROOTFS_DIR}" \
+    "${ROOTFS_DIR}/usr/lib/wireplumber-0.5/libwireplumber-module-lua-scripting.so"
 
 # Profiles are selected at boot from the negotiated DRM identity.
 install -d "${ROOTFS_DIR}/usr/share/avory-xorg" "${ROOTFS_DIR}/usr/bin"
@@ -206,16 +169,19 @@ for cmd in ping ping6 ifconfig route ip udhcpc nslookup traceroute; do
         ln -sfn /usr/bin/busybox "${ROOTFS_DIR}/usr/bin/${cmd}"
     fi
 done
-# Programs known to need uname "Linux"; rcS loads it, the kernel adds to it.
+# Programs known to need uname "Linux"; the uname unit restores it at boot and
+# the kernel adds to it.
 [ -f "${ROOTFS_DIR}/var/lib/avoryos/uname-linux" ] ||
     install -D -m 0644 "${ROOT_DIR}/config/init/uname-linux" "${ROOTFS_DIR}/var/lib/avoryos/uname-linux"
+install -D -m 0755 "${ROOT_DIR}/config/systemd/avory-uname-linux.sh" \
+    "${ROOTFS_DIR}/usr/libexec/avory-uname-linux"
 
-# Experimental systemd entry (init=/usr/lib/systemd/systemd). BusyBox init
-# stays the default /sbin/init; these units only load under that entry.
-# rcS is not used there: each daemon it starts is a native unit (udevd, dbus,
-# polkit by socket/bus activation; resolved, seatd and NetworkManager enabled
-# below), plus AvoryOS units for early init. Audio uses the stock per-user
-# PipeWire units that pam_systemd starts with each login.
+# systemd is the default init (PID 1 via init=/usr/lib/systemd/systemd).
+# BusyBox init remains as a rescue fallback only. Each daemon rcS used to start
+# is a native unit (udevd, dbus, polkit by socket/bus activation; resolved,
+# seatd, NetworkManager and networkd enabled below), plus AvoryOS units for the
+# work rcS did itself. Audio uses the stock per-user PipeWire units that
+# pam_systemd starts with each login.
 SYSTEMD_ETC="${ROOTFS_DIR}/etc/systemd/system"
 rm -f "${SYSTEMD_ETC}/avoryos-rcs.service" \
     "${SYSTEMD_ETC}/multi-user.target.wants/avoryos-rcs.service" \
@@ -223,7 +189,8 @@ rm -f "${SYSTEMD_ETC}/avoryos-rcs.service" \
     "${SYSTEMD_ETC}/avory-wireplumber.service" \
     "${SYSTEMD_ETC}/avory-pipewire-pulse.service" \
     "${SYSTEMD_ETC}/multi-user.target.wants/avory-pipewire.service"
-for unit in avory-login.service avory-early-init.service; do
+for unit in avory-login.service avory-early-init.service \
+    avory-resolv-conf.service avory-uname-linux.service avory-uname-linux-saver.service; do
     install -D -m 0644 "${ROOT_DIR}/config/systemd/${unit}" \
         "${SYSTEMD_ETC}/${unit}"
 done
@@ -247,11 +214,19 @@ ln -sfn /usr/lib/systemd/system/seatd.service \
     "${SYSTEMD_ETC}/multi-user.target.wants/seatd.service"
 ln -sfn /usr/lib/systemd/system/systemd-resolved.service \
     "${SYSTEMD_ETC}/sysinit.target.wants/systemd-resolved.service"
+for unit in avory-resolv-conf.service avory-uname-linux.service avory-uname-linux-saver.service; do
+    ln -sfn "../${unit}" "${SYSTEMD_ETC}/sysinit.target.wants/${unit}"
+done
 install -D -m 0644 "${ROOT_DIR}/config/systemd/20-wired.network" \
     "${ROOTFS_DIR}/etc/systemd/network/20-wired.network"
 if [ -f "${ROOTFS_DIR}/usr/lib/systemd/system/systemd-networkd.service" ]; then
     ln -sfn /usr/lib/systemd/system/systemd-networkd.service \
         "${SYSTEMD_ETC}/multi-user.target.wants/systemd-networkd.service"
+fi
+# rcS started NetworkManager as well (desktop applets and Wi-Fi need it).
+if [ -f "${ROOTFS_DIR}/usr/lib/systemd/system/NetworkManager.service" ]; then
+    ln -sfn /usr/lib/systemd/system/NetworkManager.service \
+        "${SYSTEMD_ETC}/multi-user.target.wants/NetworkManager.service"
 fi
 # Start user PipeWire services eagerly on login instead of relying solely on
 # socket activation during Plasma startup.
@@ -267,6 +242,15 @@ done
 ln -sfn /dev/null "${ROOTFS_DIR}/etc/systemd/system/getty@tty1.service"
 rm -f "${ROOTFS_DIR}/etc/systemd/system/getty.target.wants/getty@tty1.service"
 rm -rf "${ROOTFS_DIR}/etc/systemd/system/getty@tty1.service.d"
+# The kernel has no loadable modules (drivers are built in), so modprobe can
+# only fail. Under systemd the early modprobe@{drm,configfs,fuse} instances
+# race each other, and a lost one leaves its start job hanging with no limit,
+# blocking sysinit.target. Mask the template and modules-load outright, and
+# the fusectl/configfs mounts that Require= them (neither fs exists here).
+for unit in modprobe@.service systemd-modules-load.service \
+    sys-fs-fuse-connections.mount sys-kernel-config.mount; do
+    ln -sfn /dev/null "${SYSTEMD_ETC}/${unit}"
+done
 install -D -m 0644 "${ROOT_DIR}/config/systemd/logind.conf.d/avoryos.conf" \
     "${ROOTFS_DIR}/etc/systemd/logind.conf.d/avoryos.conf"
 install -D -m 0644 "${ROOT_DIR}/config/sddm/10-theme.conf" \

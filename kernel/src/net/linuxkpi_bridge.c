@@ -1,4 +1,6 @@
 #include "net/linuxkpi_bridge.h"
+#include "console/klog.h"
+#include "socket/af_netlink.h"
 #include "lib/string.h"
 #include "mm/heap.h"
 #include "sched/sched.h"
@@ -378,6 +380,22 @@ static void bridge_stop(struct net_device *native) {
   }
 }
 
+/* Without RTM_NEWLINK on carrier changes, NetworkManager/networkd never see a
+ * cable plugged in after boot and never start DHCP on it. */
+static bool bridge_link_work(struct net_deferred_work *work) {
+  struct lkpi_net_bridge *bridge = (struct lkpi_net_bridge *)((char *)work -
+      offsetof(struct lkpi_net_bridge, link_work));
+  struct net_device *native = &bridge->native;
+  if (!__atomic_load_n(&native->registered, __ATOMIC_ACQUIRE))
+    return false;
+  bool up = bridge_link_up(native);
+  __atomic_add_fetch(&native->stats.link_changes, 1, __ATOMIC_RELAXED);
+  kprintf("[NET] %s link %s\n", native->name, up ? "up" : "down");
+  if (net_device_is_default(native))
+    netlink_notify_link(native);
+  return false;
+}
+
 static const struct net_device_ops bridge_native_ops = {
   .start = bridge_start,
   .transmit = bridge_transmit,
@@ -395,6 +413,7 @@ int lkpi_net_bridge_register(struct lkpi_net_bridge *bridge,
   memset(bridge, 0, sizeof(*bridge));
   spinlock_init(&bridge->tx_lock);
   net_deferred_work_init(&bridge->tx_work, bridge_tx_work);
+  net_deferred_work_init(&bridge->link_work, bridge_link_work);
   bridge->ops = ops;
   bridge->context = context;
   bridge->native.ops = &bridge_native_ops;
@@ -413,6 +432,7 @@ int lkpi_net_bridge_register(struct lkpi_net_bridge *bridge,
 int lkpi_net_bridge_unregister(struct lkpi_net_bridge *bridge) {
   if (!bridge || !bridge->native.registered)
     return -1;
+  net_deferred_work_cancel(&bridge->link_work);
   bridge_stop(&bridge->native);
   return net_device_unregister(&bridge->native);
 }
@@ -428,6 +448,11 @@ void lkpi_net_bridge_tx_wake(struct lkpi_net_bridge *bridge) {
   spinlock_release(&bridge->tx_lock);
   if (pending)
     net_deferred_work_schedule(&bridge->tx_work);
+}
+
+void lkpi_net_bridge_link_changed(struct lkpi_net_bridge *bridge) {
+  if (bridge && __atomic_load_n(&bridge->native.registered, __ATOMIC_ACQUIRE))
+    net_deferred_work_schedule(&bridge->link_work);
 }
 
 bool lkpi_net_bridge_add_napi(struct lkpi_net_bridge *bridge,
@@ -602,6 +627,11 @@ int linuxkpi_native_net_transmit(struct linuxkpi_native_net *net,
 void linuxkpi_native_net_tx_wake(struct linuxkpi_native_net *net) {
   if (net)
     lkpi_net_bridge_tx_wake(&net->bridge);
+}
+
+void linuxkpi_native_net_link_changed(struct linuxkpi_native_net *net) {
+  if (net)
+    lkpi_net_bridge_link_changed(&net->bridge);
 }
 
 void linuxkpi_native_net_stats(struct linuxkpi_native_net *net,

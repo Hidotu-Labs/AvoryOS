@@ -232,6 +232,6 @@ void linuxkpi_x86_cpu_init(void) {
   }
 
   if (boot_cpu_data.x86_capability[4] & (1u << 31))
-    klog_puts("[INFO] LinuxKPI: boot CPU features: X86_FEATURE_HYPERVISOR "
-              "set (passthrough detection works)\n");
+    kprintf("%s", "[INFO] LinuxKPI: boot CPU features: X86_FEATURE_HYPERVISOR "
+            "set (passthrough detection works)\n");
 }

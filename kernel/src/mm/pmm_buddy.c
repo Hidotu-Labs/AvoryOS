@@ -1,7 +1,7 @@
 #include "mm/pmm_internal.h"
 #include "console/klog.h"
 #include "lib/string.h"
-#include "lib/tsc.h"
+#include "hal/hal.h"
 
 struct buddy_zone b_zone;
 
@@ -75,15 +75,15 @@ void buddy_report_corruption(const char *what, size_t order,
   uint64_t n =
       __atomic_add_fetch(&buddy_corruption_reports, 1, __ATOMIC_RELAXED);
   if (n <= 8) {
-    klog_puts(KLOG_CLR_RED "[PMM] CORRUPTION: " KLOG_CLR_RESET);
-    klog_puts(what);
-    klog_puts(" in free_list[");
-    klog_uint64(order);
-    klog_puts("] node=");
-    klog_hex64((uint64_t)node);
-    klog_puts(" caller=");
-    klog_hex64((uint64_t)__builtin_return_address(0));
-    klog_puts(" - cutting the list at the last good link\n");
+    kprintf("%s", (KLOG_CLR_RED "[PMM] CORRUPTION: " KLOG_CLR_RESET));
+    kprintf("%s", (what));
+    kprintf("%s", (" in free_list["));
+    kprintf("%llu", (unsigned long long)(order));
+    kprintf("%s", ("] node="));
+    kprintf("0x%016llX", (unsigned long long)((uint64_t)node));
+    kprintf("%s", (" caller="));
+    kprintf("0x%016llX", (unsigned long long)((uint64_t)__builtin_return_address(0)));
+    kprintf("%s", (" - cutting the list at the last good link\n"));
   }
 }
 
@@ -128,35 +128,35 @@ static void buddy_report_node_detail(const struct buddy_zone *zone,
   const struct buddy_block *block = (const struct buddy_block *)node;
   if (__atomic_load_n(&buddy_corruption_reports, __ATOMIC_RELAXED) > 8)
     return;
-  klog_puts(" reason=");
-  klog_puts(buddy_node_bad_reason(zone, node, order));
+  kprintf("%s", (" reason="));
+  kprintf("%s", (buddy_node_bad_reason(zone, node, order)));
   if (pmm_kernel_ptr_is_managed(node)) {
-    klog_puts(" stored_order=");
-    klog_uint64(block->order);
-    klog_puts(" next=");
-    klog_hex64((uint64_t)block->node.next);
-    klog_puts(" prev=");
-    klog_hex64((uint64_t)block->node.prev);
+    kprintf("%s", (" stored_order="));
+    kprintf("%llu", (unsigned long long)(block->order));
+    kprintf("%s", (" next="));
+    kprintf("0x%016llX", (unsigned long long)((uint64_t)block->node.next));
+    kprintf("%s", (" prev="));
+    kprintf("0x%016llX", (unsigned long long)((uint64_t)block->node.prev));
     uint64_t addr = (uint64_t)node;
     uint64_t pfn = (addr - pmm_physical_memory_offset) / PAGE_SIZE;
     if (pfn >= pmm_lowest_page && pfn < pmm_highest_page) {
-      klog_puts(" bitmap_alloc_bit=");
-      klog_uint64(pmm_bitmap_test(pmm_bitmap, pfn - pmm_lowest_page) ? 1 : 0);
-      klog_puts(" refcount=");
-      klog_uint64(__atomic_load_n(&pmm_refcounts[pfn - pmm_lowest_page],
-                                  __ATOMIC_RELAXED));
+      kprintf("%s", (" bitmap_alloc_bit="));
+      kprintf("%llu", (unsigned long long)(pmm_bitmap_test(pmm_bitmap, pfn - pmm_lowest_page) ? 1 : 0));
+      kprintf("%s", (" refcount="));
+      kprintf("%llu", (unsigned long long)(__atomic_load_n(&pmm_refcounts[pfn - pmm_lowest_page],
+                                  __ATOMIC_RELAXED)));
     }
     const struct list_head *head = &zone->free_list[order];
-    klog_puts(" zone="); klog_hex64((uint64_t)zone);
-    klog_puts(" head.next="); klog_hex64((uint64_t)head->next);
-    klog_puts(" head.prev="); klog_hex64((uint64_t)head->prev);
+    kprintf("%s", (" zone=")); kprintf("0x%016llX", (unsigned long long)((uint64_t)zone));
+    kprintf("%s", (" head.next=")); kprintf("0x%016llX", (unsigned long long)((uint64_t)head->next));
+    kprintf("%s", (" head.prev=")); kprintf("0x%016llX", (unsigned long long)((uint64_t)head->prev));
     if (buddy_link_readable(block->node.next, head)) {
-      klog_puts(" next.prev=");
-      klog_hex64((uint64_t)block->node.next->prev);
+      kprintf("%s", (" next.prev="));
+      kprintf("0x%016llX", (unsigned long long)((uint64_t)block->node.next->prev));
     }
     if (buddy_link_readable(block->node.prev, head)) {
-      klog_puts(" prev.next=");
-      klog_hex64((uint64_t)block->node.prev->next);
+      kprintf("%s", (" prev.next="));
+      kprintf("0x%016llX", (unsigned long long)((uint64_t)block->node.prev->next));
     }
     uint64_t phys = (uint64_t)node - pmm_physical_memory_offset;
     uint64_t first = zone->trace_seq > BUDDY_TRACE_SLOTS
@@ -167,11 +167,11 @@ static void buddy_report_node_detail(const struct buddy_zone *zone,
       uint64_t size = PAGE_SIZE << event->order;
       if (phys < event->phys || phys - event->phys >= size)
         continue;
-      klog_puts("\n [PMM-HISTORY] seq="); klog_uint64(seq);
-      klog_puts(" op="); klog_puts(event->operation);
-      klog_puts(" phys="); klog_hex64(event->phys);
-      klog_puts(" order="); klog_uint64(event->order);
-      klog_puts(" caller="); klog_hex64(event->caller);
+      kprintf("%s", ("\n [PMM-HISTORY] seq=")); kprintf("%llu", (unsigned long long)(seq));
+      kprintf("%s", (" op=")); kprintf("%s", (event->operation));
+      kprintf("%s", (" phys=")); kprintf("0x%016llX", (unsigned long long)(event->phys));
+      kprintf("%s", (" order=")); kprintf("%llu", (unsigned long long)(event->order));
+      kprintf("%s", (" caller=")); kprintf("0x%016llX", (unsigned long long)(event->caller));
     }
   }
 }
@@ -226,7 +226,7 @@ static bool buddy_list_nonempty(struct buddy_zone *zone, size_t order) {
 
     buddy_report_corruption("first link", order, first);
     buddy_report_node_detail(zone, first, order);
-    klog_puts("\n");
+    kprintf("%s", ("\n"));
     if (pmm_kernel_ptr_is_managed(first)) {
       struct list_head *next = first->next;
       if (steps < pmm_page_count && next != first && next != head &&
@@ -263,7 +263,7 @@ static void buddy_list_validate(struct buddy_zone *zone, size_t order) {
     if (++steps > pmm_page_count || !buddy_zone_node_valid(zone, pos, order)) {
       buddy_report_corruption("link", order, pos);
       buddy_report_node_detail(zone, pos, order);
-      klog_puts("\n");
+      kprintf("%s", ("\n"));
       prev->next = head;
       head->prev = prev;
       buddy_list_account(zone, order, steps - 1);
@@ -286,7 +286,7 @@ void buddy_zone_init(struct buddy_zone *zone) {
   zone->trace_seq = 0;
   /* The TSC keeps counting across a guest reboot, so boot N+1 gets a tag
    * that differs from any header the previous boot left in DRAM. */
-  zone->magic = (uint32_t)rdtsc() | 1u;
+  zone->magic = (uint32_t)hal_cpu_cycle_count() | 1u;
 }
 
 /* Early boot already chooses aligned, disjoint free blocks and initializes
@@ -350,7 +350,7 @@ __attribute__((optimize("O3"))) void *buddy_alloc_internal(struct buddy_zone *zo
   if (order >= MAX_ORDER)
     return NULL;
 
-  spinlock_acquire(&zone->lock);
+  pmm_zone_lock(&zone->lock);
 
   size_t cur_order = order;
   while (cur_order < MAX_ORDER && !buddy_list_nonempty(zone, cur_order)) {
@@ -359,7 +359,7 @@ __attribute__((optimize("O3"))) void *buddy_alloc_internal(struct buddy_zone *zo
 
   if (cur_order == MAX_ORDER) {
     buddy_publish_free_pages(zone);
-    spinlock_release(&zone->lock);
+    pmm_zone_unlock(&zone->lock);
     return NULL; // OOM
   }
 
@@ -386,7 +386,7 @@ __attribute__((optimize("O3"))) void *buddy_alloc_internal(struct buddy_zone *zo
 
   buddy_unmark_returned(pfn);
   buddy_publish_free_pages(zone);
-  spinlock_release(&zone->lock);
+  pmm_zone_unlock(&zone->lock);
   return (void *)(pfn * PAGE_SIZE);
 }
 
@@ -433,7 +433,7 @@ void *buddy_alloc_pages_range(struct buddy_zone *zone, size_t count,
   if (order >= MAX_ORDER)
     return NULL;
 
-  spinlock_acquire(&zone->lock);
+  pmm_zone_lock(&zone->lock);
 
   for (size_t cur_order = order; cur_order < MAX_ORDER; cur_order++) {
     struct buddy_block *found_block = NULL;
@@ -486,13 +486,13 @@ void *buddy_alloc_pages_range(struct buddy_zone *zone, size_t count,
 
       buddy_unmark_returned(pfn);
       buddy_publish_free_pages(zone);
-      spinlock_release(&zone->lock);
+      pmm_zone_unlock(&zone->lock);
       return (void *)(pfn * PAGE_SIZE);
     }
   }
 
   buddy_publish_free_pages(zone);
-  spinlock_release(&zone->lock);
+  pmm_zone_unlock(&zone->lock);
   return NULL;
 }
 

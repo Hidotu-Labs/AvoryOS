@@ -1,0 +1,18 @@
+# Replaces the rcS step that copies DHCP nameservers from the kernel lease
+# into /etc/resolv.conf before systemd-resolved reads it. /proc/net/pnp only
+# exists when the in-kernel DHCP client ran, so without a lease this is a no-op
+# and the static resolv.conf stays in place.
+[Unit]
+Description=Publish kernel DHCP nameservers to resolv.conf
+DefaultDependencies=no
+After=local-fs.target
+Before=systemd-resolved.service
+ConditionPathExists=/proc/net/pnp
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'if grep -q "^nameserver " /proc/net/pnp; then grep "^nameserver " /proc/net/pnp > /etc/resolv.conf; fi'
+
+[Install]
+WantedBy=sysinit.target

@@ -1,7 +1,7 @@
 #include "serial.h"
 #include "../console/klog.h"
 #include "../cpu/tsc.h"
-#include "../io/io.h"
+#include <ascension/io/io.h>
 #include "../lib/string.h"
 #include "../lib/tsc.h"
 #include "../lock/spinlock.h"
@@ -142,7 +142,7 @@ void serial_resume(void) {
  *    and the hang detector still get a turn between slices). */
 #define SERIAL_TICK_DRAIN_BYTES 128u
 #define SERIAL_ASYNC_DRAIN_BYTES 128u
-#define SERIAL_IDLE_DRAIN_BYTES 2048u
+#define SERIAL_IDLE_DRAIN_BYTES 64u
 
 /* Move up to `budget` bytes from the ring to the UART, one FIFO burst per
  * THRE check, stopping as soon as the UART stops accepting.  Caller holds
@@ -556,28 +556,28 @@ static void bench_report(const char *name, uint32_t bytes, uint32_t calls,
                          uint64_t cycles) {
   uint64_t ns = tsc_cycles_to_ns(cycles);
 
-  klog_puts("[COM1-BENCH] ");
-  klog_puts(name);
-  klog_puts(": ");
-  klog_uint64(bytes);
-  klog_puts(" B, ");
-  klog_uint64(calls);
-  klog_puts(calls == 1 ? " call, " : " calls, ");
-  klog_uint64(calls ? bytes / calls : 0);
-  klog_puts(" B/call");
+  kprintf("%s", ("[COM1-BENCH] "));
+  kprintf("%s", (name));
+  kprintf("%s", (": "));
+  kprintf("%llu", (unsigned long long)(bytes));
+  kprintf("%s", (" B, "));
+  kprintf("%llu", (unsigned long long)(calls));
+  kprintf("%s", (calls == 1 ? " call, " : " calls, "));
+  kprintf("%llu", (unsigned long long)(calls ? bytes / calls : 0));
+  kprintf("%s", (" B/call"));
   if (ns) {
-    klog_puts(", ");
-    klog_uint64(ns / 1000);
-    klog_puts(" us, ");
+    kprintf("%s", (", "));
+    kprintf("%llu", (unsigned long long)(ns / 1000));
+    kprintf("%s", (" us, "));
     /* bytes / ns * 1e9 / 1000 = bytes * 1e6 / ns (KB/s) */
-    klog_uint64((uint64_t)bytes * 1000000ULL / ns);
-    klog_puts(" KB/s");
+    kprintf("%llu", (unsigned long long)((uint64_t)bytes * 1000000ULL / ns));
+    kprintf("%s", (" KB/s"));
   } else {
-    klog_puts(", ");
-    klog_uint64(cycles);
-    klog_puts(" cycles");
+    kprintf("%s", (", "));
+    kprintf("%llu", (unsigned long long)(cycles));
+    kprintf("%s", (" cycles"));
   }
-  klog_puts("\n");
+  kprintf("%s", ("\n"));
 }
 
 /* The old tick policy in one call: THRE check, then at most one FIFO burst -
@@ -632,11 +632,11 @@ static void bench_tick_pair(void) {
   bench_report("tick-new ", new_drained, new_calls, new_cycles);
 
   /* One tick per ms, so a byte per tick is a KB/s (1000 ticks/s). */
-  klog_puts("[COM1-BENCH] tick at 1 ms: old ");
-  klog_uint64(old_calls ? old_drained / old_calls : 0);
-  klog_puts(" KB/s, new ");
-  klog_uint64(new_calls ? new_drained / new_calls : 0);
-  klog_puts(" KB/s\n");
+  kprintf("%s", ("[COM1-BENCH] tick at 1 ms: old "));
+  kprintf("%llu", (unsigned long long)(old_calls ? old_drained / old_calls : 0));
+  kprintf("%s", (" KB/s, new "));
+  kprintf("%llu", (unsigned long long)(new_calls ? new_drained / new_calls : 0));
+  kprintf("%s", (" KB/s\n"));
 }
 
 /* What the idle-loop pump moves: the BSP has nothing else to run, so slices
@@ -687,11 +687,11 @@ static void bench_mirror_push(void) {
   uint32_t delivered = pushed > pending ? pushed - pending : 0;
 
   bench_report("mirror-push", delivered, calls, cycles);
-  klog_puts("[COM1-BENCH] mirror-push: pushed ");
-  klog_uint64(pushed);
-  klog_puts(" B, backlog left ");
-  klog_uint64(pending);
-  klog_puts(" B\n");
+  kprintf("%s", ("[COM1-BENCH] mirror-push: pushed "));
+  kprintf("%llu", (unsigned long long)(pushed));
+  kprintf("%s", (" B, backlog left "));
+  kprintf("%llu", (unsigned long long)(pending));
+  kprintf("%s", (" B\n"));
   serial_flush_sync();
 }
 
@@ -741,9 +741,9 @@ void serial_bench_maybe_run(void) {
   if (!kernel_boot_cmdline || !strstr(kernel_boot_cmdline, "serial_bench"))
     return;
 
-  klog_puts("[COM1-BENCH] COM1 drain benchmark: ring ");
-  klog_uint64(SERIAL_BUF_SIZE / 1024);
-  klog_puts(" KB, FIFO 16 B, tick drain measured back to back\n");
+  kprintf("%s", ("[COM1-BENCH] COM1 drain benchmark: ring "));
+  kprintf("%llu", (unsigned long long)(SERIAL_BUF_SIZE / 1024));
+  kprintf("%s", (" KB, FIFO 16 B, tick drain measured back to back\n"));
 
   serial_flush_sync();
 
@@ -754,5 +754,5 @@ void serial_bench_maybe_run(void) {
   bench_port_costs();
 
   serial_flush_sync();
-  klog_puts("[COM1-BENCH] done\n");
+  kprintf("%s", ("[COM1-BENCH] done\n"));
 }

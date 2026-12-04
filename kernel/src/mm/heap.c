@@ -64,7 +64,7 @@ void kfree(void *ptr) {
   /* Heap allocations live in managed HHDM RAM. Reject wild pointers before
    * probing their page header, which must never be an arbitrary ring-0 read. */
   if (!pmm_kernel_ptr_is_managed(ptr)) {
-    klogf("[ERROR] kfree: rejected pointer outside managed heap space ptr=0x%016llX caller=0x%016llX\n",
+    kprintf("[ERROR] kfree: rejected pointer outside managed heap space ptr=0x%016llX caller=0x%016llX\n",
           (unsigned long long)(uintptr_t)ptr,
           (unsigned long long)(uintptr_t)caller);
     return;
@@ -83,7 +83,7 @@ void kfree(void *ptr) {
     return;
   }
 
-  klogf("[ERROR] kfree: invalid allocation ptr=0x%016llX page=0x%016llX magic=0x%016llX caller=0x%016llX\n",
+  kprintf("[ERROR] kfree: invalid allocation ptr=0x%016llX page=0x%016llX magic=0x%016llX caller=0x%016llX\n",
         (unsigned long long)(uintptr_t)ptr,
         (unsigned long long)page_base,
         (unsigned long long)magic_check,

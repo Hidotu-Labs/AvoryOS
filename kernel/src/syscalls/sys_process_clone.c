@@ -3,7 +3,7 @@
 #include "../acpi/acpi.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../cpu/gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/fpu.h"
 #include "../cpu/msr.h"
 #include "../drivers/storage/nvme.h"
@@ -231,16 +231,32 @@ static void fork_probe_maybe_dump(void) {
     uint64_t hits = 0, misses = 0, refilled = 0;
     size_t cached = 0;
     pmm_zero_pool_stats(&hits, &misses, &refilled, &cached);
-    klog_puts("[PMM] zero-pool hits=");
-    klog_uint64(hits);
-    klog_puts(" misses=");
-    klog_uint64(misses);
-    klog_puts(" refilled=");
-    klog_uint64(refilled);
-    klog_puts(" cached=");
-    klog_uint64((uint64_t)cached);
-    klog_puts("\n");
+    kprintf("%s", ("[PMM] zero-pool hits="));
+    kprintf("%llu", (unsigned long long)(hits));
+    kprintf("%s", (" misses="));
+    kprintf("%llu", (unsigned long long)(misses));
+    kprintf("%s", (" refilled="));
+    kprintf("%llu", (unsigned long long)(refilled));
+    kprintf("%s", (" cached="));
+    kprintf("%llu", (unsigned long long)((uint64_t)cached));
+    kprintf("%s", ("\n"));
   }
+}
+
+/* The caller holds mm->lock on entry and return. A failed page-table
+ * clone discards its partial child, so reclaim can run before retrying
+ * against the current VMA tree. */
+static uint64_t fork_clone_mappings(uint64_t *pml4, struct mm_struct *mm) {
+  uint64_t cr3 = vmm_clone_user_mappings_vma(pml4, &mm->vmas);
+  if (cr3)
+    return cr3;
+
+  spinlock_release(&mm->lock);
+  vmm_drain_deferred_work();
+  vmm_defer_drain(16);
+  pmm_pcp_drain_all();
+  spinlock_acquire(&mm->lock);
+  return vmm_clone_user_mappings_vma(pml4, &mm->vmas);
 }
 
 // sys_fork (raw handler — receives full register frame)
@@ -273,8 +289,7 @@ uint64_t sys_fork(struct syscall_regs *regs) {
 
   spinlock_acquire(&parent->mm->lock);
   TSC_BEGIN(fork_clone);
-  uint64_t child_cr3 = vmm_clone_user_mappings_vma(
-      parent_pml4_phys, &parent->mm->vmas);
+  uint64_t child_cr3 = fork_clone_mappings(parent_pml4_phys, parent->mm);
   TSC_END(fork_clone);
   /* Never publish a child that would enter fork_child_entry with CR3 == 0.
    * The VMM clone returns zero when it cannot allocate the child page tables. */
@@ -358,7 +373,11 @@ uint64_t sys_fork(struct syscall_regs *regs) {
   // 6. Copy file descriptors from parent to child (with reference counting)
   TSC_BEGIN(fork_fds);
   if (parent) {
-    sched_copy_files(child, parent);
+    if (!sched_copy_files(child, parent)) {
+      while (!sched_reap_thread(child))
+        sched_yield();
+      return (uint64_t)-12;
+    }
     memcpy(child->cwd_path, parent->cwd_path, sizeof(child->cwd_path));
     // sched_create_kernel_thread() already inherited and referenced the
     // parent's CWD. Do not take a second, unmatched reference here.
@@ -568,8 +587,7 @@ static uint64_t sys_clone_internal(struct syscall_regs *regs, uint64_t flags,
 
     spinlock_acquire(&parent->mm->lock);
     TSC_BEGIN(fork_clone);
-    child_cr3 = vmm_clone_user_mappings_vma(
-        (uint64_t *)parent->cr3, &parent->mm->vmas);
+    child_cr3 = fork_clone_mappings((uint64_t *)parent->cr3, parent->mm);
     TSC_END(fork_clone);
     if (!child_cr3) {
       spinlock_release(&parent->mm->lock);
@@ -618,8 +636,8 @@ static uint64_t sys_clone_internal(struct syscall_regs *regs, uint64_t flags,
     return (uint64_t)-12;
   }
 
-  /* Replace the generic kernel-thread MM only after every clone-owned
-   * allocation has succeeded. From this point initialization cannot fail. */
+  /* Install the clone MM so the normal child reaper can release it if
+   * subsequent descriptor or namespace setup fails. */
   if (child->mm) {
     if (child->mm->pcid) {
       pcid_free(child->mm->pcid);
@@ -636,6 +654,14 @@ static uint64_t sys_clone_internal(struct syscall_regs *regs, uint64_t flags,
   child->mm = child_mm;
   child->is_forked_child = true;
   child->fork_ctx = child_regs;
+  bool files_ready = (flags & CLONE_FILES) ? sched_share_files(child, parent)
+                                          : sched_copy_files(child, parent);
+  if (!files_ready) {
+    PIDFD_UNRESERVE();
+    while (!sched_reap_thread(child))
+      sched_yield();
+    return (uint64_t)-12;
+  }
   child->parent = parent;
   child->cpu_affinity = parent->cpu_affinity;
   process_inherit_scheduler(child, parent);
@@ -679,12 +705,6 @@ static uint64_t sys_clone_internal(struct syscall_regs *regs, uint64_t flags,
   child->rseq_len = 0;
   child->rseq_sig = 0;
   child->rseq_last_cpu_id = 0xFFFFFFFFu;
-
-  if (flags & CLONE_FILES) {
-    sched_share_files(child, parent);
-  } else {
-    sched_copy_files(child, parent);
-  }
 
   memcpy(child->cwd_path, parent->cwd_path, sizeof(child->cwd_path));
   child->uid = parent->uid;
@@ -857,8 +877,12 @@ uint64_t sys_vfork(struct syscall_regs *regs) {
   uts_namespace_inherit(child, parent);
   ipc_namespace_inherit(child, parent);
   child->tgid = child->tid;
+  if (!sched_copy_files(child, parent)) {
+    while (!sched_reap_thread(child))
+      sched_yield();
+    return (uint64_t)-12;
+  }
   child->clone_flags = CLONE_VFORK | CLONE_VM | SIGCHLD;
-  sched_copy_files(child, parent);
   memcpy(child->cwd_path, parent->cwd_path, sizeof(child->cwd_path));
   // sched_create_kernel_thread() already inherited and referenced the
   // parent's CWD. Do not take a second, unmatched reference here.

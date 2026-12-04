@@ -2488,9 +2488,9 @@ int exfat_mount(struct block_device *dev, vfs_node_t *mountpoint,
   mountpoint->finddir = exfat_finddir_impl;
   mountpoint->statfs = exfat_statfs_impl;
 
-  klog_puts(!writable ? "[OK] exFAT filesystem mounted (read-only).\n"
+  kprintf("%s", (!writable ? "[OK] exFAT filesystem mounted (read-only).\n"
       : (overwrite_only ? "[OK] exFAT filesystem mounted (overwrite).\n"
-                        : "[OK] exFAT filesystem mounted (read-write).\n"));
+                        : "[OK] exFAT filesystem mounted (read-write).\n")));
   return 0;
 }
 

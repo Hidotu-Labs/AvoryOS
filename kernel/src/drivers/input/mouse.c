@@ -4,7 +4,7 @@
 #include "../../cpu/isr.h"
 #include "../../fb/framebuffer.h"
 #include "../../fs/vfs.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../lock/spinlock.h"
 #include "../../mm/heap.h"
@@ -21,12 +21,25 @@
 static mouse_state_t global_mouse_state = {0, 0, false, false, false};
 static bool prev_left = false, prev_right = false, prev_middle = false;
 static bool prev_side = false, prev_extra = false;
+
+/* The PS/2 aux port (laptop touchpad) and USB mice all feed the one evdev
+ * pointer.  Each report carries only its own device's buttons, so keep them
+ * per source and report the union: otherwise a touchpad packet with no
+ * buttons released a drag held on the USB mouse (and vice versa), and the
+ * next USB report pressed it again under xfwm4's move grab. */
+enum { MOUSE_SRC_PS2, MOUSE_SRC_USB, MOUSE_SRC_COUNT };
+static uint32_t source_buttons[MOUSE_SRC_COUNT];
+/* PS/2 IRQ12 and the USB HCD IRQ/watchdog can run on different CPUs; the
+ * shared position and prev_* edge state must not interleave. */
+static spinlock_t mouse_apply_lock = SPINLOCK_INIT;
 static uint8_t mouse_cycle = 0;
 static uint8_t mouse_packet[3];
 static bool mouse_absolute;
 
 void mouse_configure_absolute(bool enabled) { mouse_absolute = enabled; }
 bool mouse_has_absolute_axes(void) { return mouse_absolute; }
+
+static void mouse_apply_ps2(int32_t dx, int32_t dy, uint32_t buttons);
 
 static int mouse_wait(uint8_t type) {
   uint32_t timeout = 100000;
@@ -45,7 +58,7 @@ static int mouse_wait(uint8_t type) {
     }
   }
   if (timeout == 0) {
-    klog_puts("[MOUSE] Warning: mouse_wait timeout!\n");
+    kprintf("%s", ("[MOUSE] Warning: mouse_wait timeout!\n"));
     return -2;
   }
   return 0;
@@ -113,13 +126,30 @@ static void mouse_callback(struct registers *regs) {
     // Screen Y axis: down is positive
     dy = -dy;
 
-    mouse_apply_report(dx, dy, 0, 0, buttons);
+    mouse_apply_ps2(dx, dy, buttons);
     break;
   }
 }
 
+static void mouse_apply_locked(int32_t dx, int32_t dy, int32_t wheel,
+                               int32_t hwheel, uint32_t buttons,
+                               bool absolute);
+
 static void mouse_apply(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
-                        uint32_t buttons, bool absolute) {
+                        uint32_t buttons, bool absolute, int source) {
+  uint64_t flags;
+  spinlock_acquire_save(&mouse_apply_lock, &flags);
+  source_buttons[source] = buttons;
+  uint32_t all = 0;
+  for (int i = 0; i < MOUSE_SRC_COUNT; i++)
+    all |= source_buttons[i];
+  mouse_apply_locked(dx, dy, wheel, hwheel, all, absolute);
+  spinlock_release_restore(&mouse_apply_lock, flags);
+}
+
+static void mouse_apply_locked(int32_t dx, int32_t dy, int32_t wheel,
+                               int32_t hwheel, uint32_t buttons,
+                               bool absolute) {
   // Update the shared absolute state (the PS/2 and USB paths both feed it).
   uint32_t width = fb_get_width();
   uint32_t height = fb_get_height();
@@ -193,24 +223,29 @@ static void mouse_apply(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
   }
 }
 
+static void mouse_apply_ps2(int32_t dx, int32_t dy, uint32_t buttons) {
+  mouse_apply(dx, dy, 0, 0, buttons, false, MOUSE_SRC_PS2);
+}
+
+/* Public entry points are the USB HID path. */
 void mouse_apply_report(int32_t dx, int32_t dy, int32_t wheel, int32_t hwheel,
                         uint32_t buttons) {
-  mouse_apply(dx, dy, wheel, hwheel, buttons, false);
+  mouse_apply(dx, dy, wheel, hwheel, buttons, false, MOUSE_SRC_USB);
 }
 
 void mouse_apply_absolute_report(int32_t x, int32_t y, int32_t wheel,
                                  int32_t hwheel, uint32_t buttons) {
-  mouse_apply(x, y, wheel, hwheel, buttons, true);
+  mouse_apply(x, y, wheel, hwheel, buttons, true, MOUSE_SRC_USB);
 }
 
 void mouse_init(void) {
   // Check if PS/2 controller exists at all
   if (inb(MOUSE_STATUS_PORT) == 0xFF) {
-    klog_puts("[MOUSE] PS/2 controller not found or floating bus. Skipping.\n");
+    kprintf("%s", ("[MOUSE] PS/2 controller not found or floating bus. Skipping.\n"));
     return;
   }
 
-  klog_puts("[INFO] Initializing PS/2 Mouse...\n");
+  kprintf("%s", ("[INFO] Initializing PS/2 Mouse...\n"));
 
   // Enable the auxiliary mouse device
   if (mouse_wait(1) != 0)
@@ -242,7 +277,7 @@ void mouse_init(void) {
   // Register interrupt handler
   irq_install_handler(12, mouse_callback, 0);
 
-  klog_puts("[OK] PS/2 Mouse Initialized.\n");
+  kprintf("%s", ("[OK] PS/2 Mouse Initialized.\n"));
 }
 
 mouse_state_t mouse_get_state(void) { return global_mouse_state; }

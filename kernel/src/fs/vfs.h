@@ -425,6 +425,8 @@ static inline bool vfs_node_unref(vfs_node_t *node) {
   return __atomic_sub_fetch(&node->refcount, 1, __ATOMIC_ACQ_REL) == 0;
 }
 struct dirent *vfs_readdir(vfs_node_t *node, uint64_t cookie);
+/* Set/clear FS_NONBLOCK on node and, for a namespace view, its backing. */
+void vfs_node_set_nonblock(vfs_node_t *node, bool nonblock);
 struct dirent *vfs_readdir_buffer(void);
 vfs_node_t *vfs_finddir(vfs_node_t *node, char *name);
 vfs_node_t *vfs_finddir_fast(vfs_node_t *node, const char *name, uint16_t len,
@@ -458,6 +460,7 @@ int vfs_poll(vfs_node_t *node, int events);
 void vfs_node_init(vfs_node_t *node);
 /* Set the owned parent used by openat(dirfd, "..") and magic-link walks. */
 void vfs_node_set_parent(vfs_node_t *node, vfs_node_t *parent);
+vfs_node_t *vfs_node_parent_ref(vfs_node_t *node);
 int vfs_mount(vfs_node_t *mountpoint, vfs_node_t *target);
 /* `path` is the mountpoint as userspace sees it ("/run", "/tmp", ...).  It is
  * what /proc/mounts reports and what mountinfo(1)-style consumers match on;
@@ -477,6 +480,8 @@ int vfs_mount_inplace(vfs_node_t *node, vfs_node_t *saved,
                       void (*fs_free)(vfs_node_t *),
                       int (*fs_busy)(vfs_node_t *));
 int vfs_inplace_unmount(vfs_node_t *point, unsigned flags);
+uint64_t vfs_get_mount_generation(void);
+void vfs_mount_changed(void);
 int vfs_statfs(vfs_node_t *node, void *buf);
 
 /* In-memory extended attributes (fs/xattr.c). Generic per-node store backing

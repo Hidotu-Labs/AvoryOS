@@ -1,6 +1,6 @@
 #include "../console/console.h"
 #include "../console/klog.h"
-#include "../cpu/gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/fpu.h"
 #include "../cpu/isr.h"
 #include "../cpu/msr.h"
@@ -14,6 +14,7 @@
 #include "../syscalls/syscall.h"
 #define TSC_PROBES_ENABLE
 #include "../lib/tsc.h"
+#include "../kinit/boot_prof.h"
 #include "elf.h"
 #include "sched.h"
 
@@ -95,15 +96,15 @@ void process_jump_usermode(uint64_t rip, uint64_t user_rsp, uint64_t pml4) {
     uint64_t rip_phys = vmm_virt_to_phys((uint64_t *)pml4, rip);
     if (rip_phys) {
       uint8_t *code = (uint8_t *)(rip_phys + hhdm);
-      klog_puts("[PROC] RIP Dump: ");
+      kprintf("%s", ("[PROC] RIP Dump: "));
       for (int i = 0; i < 128; i++) {
         uint8_t b = code[i];
         const char *hex = "0123456789ABCDEF";
-        klog_putchar(hex[(b >> 4) & 0xF]);
-        klog_putchar(hex[b & 0xF]);
-        klog_putchar(' ');
+        kprintf("%c", (hex[(b >> 4) & 0xF]));
+        kprintf("%c", (hex[b & 0xF]));
+        kprintf("%c", (' '));
       }
-      klog_puts("\n");
+      kprintf("%s", ("\n"));
     }
   }
 
@@ -112,12 +113,12 @@ void process_jump_usermode(uint64_t rip, uint64_t user_rsp, uint64_t pml4) {
     uint64_t rsp_phys = vmm_virt_to_phys((uint64_t *)pml4, user_rsp);
     if (rsp_phys) {
       uint64_t *stack = (uint64_t *)(rsp_phys + hhdm);
-      klog_puts("[PROC] RSP Dump: ");
+      kprintf("%s", ("[PROC] RSP Dump: "));
       for (int i = 0; i < 32; i++) {
-        klog_uint64(stack[i]);
-        klog_putchar(' ');
+        kprintf("%llu", (unsigned long long)(stack[i]));
+        kprintf("%c", (' '));
       }
-      klog_puts("\n");
+      kprintf("%s", ("\n"));
     }
   }
 
@@ -230,9 +231,9 @@ static vfs_node_t *elf_open_path(const char *path) {
                                                  : fs_root);
   vfs_node_t *file = vfs_resolve_path_at(base, path);
   if (!file) {
-    klog_puts("[PROC] ELF load failed: File not found: ");
-    klog_puts(path);
-    klog_puts("\n");
+    kprintf("%s", ("[PROC] ELF load failed: File not found: "));
+    kprintf("%s", (path));
+    kprintf("%s", ("\n"));
   }
   return file;
 }
@@ -840,6 +841,24 @@ uint64_t process_build_initial_stack(uint64_t stack_top, const char *path,
 
   uint64_t final_sp = pointer_area_bottom;
 
+  /* The loader registered a small GROWSDOWN stack VMA.  A large argv/envp
+   * (a Java classpath can be well over 16 KiB) must still sit inside it:
+   * glibc's pthread_getattr_np() locates the main stack in /proc/self/maps,
+   * and the JVM sizes its guard pages from that. */
+  struct thread *stack_owner = sched_get_current();
+  if (stack_owner && stack_owner->mm) {
+    struct vma_list *vmas = &stack_owner->mm->vmas;
+    struct vma *sv = vma_find(vmas, stack_top - 1);
+    uint64_t want = (final_sp & ~(uint64_t)(PAGE_SIZE - 1)) - PAGE_SIZE;
+    if (sv && (sv->flags & MAP_GROWSDOWN) && want < sv->start) {
+      uint64_t end = sv->end, prot = sv->prot, flags = sv->flags;
+      uint64_t old_start = sv->start;
+      vma_remove(vmas, old_start, end);
+      if (vma_add(vmas, want, end, prot, flags, -1, 0, NULL, 0) != 0)
+        vma_add(vmas, old_start, end, prot, flags, -1, 0, NULL, 0);
+    }
+  }
+
   /* Most launches fit their pointer table in 1 KiB. Larger argv/envp
    * tables use one allocation. Fill argv/envp addresses directly into their
    * final slots, eliminating two temporary arrays and their heap traffic. */
@@ -998,14 +1017,14 @@ uint64_t process_build_initial_stack(uint64_t stack_top, const char *path,
     static uint32_t stack_dumps;
     if (proc_dump_enabled() && stack_dumps < 4) {
       stack_dumps++;
-      klog_puts("[PROC] Stack built:\n");
-      klog_puts("  argc=");
-      klog_uint64(argc);
-      klog_puts("  random_addr=");
-      klog_uint64(at_random_addr);
-      klog_puts("  final_sp=");
-      klog_uint64(final_sp);
-      klog_puts("\n");
+      kprintf("%s", ("[PROC] Stack built:\n"));
+      kprintf("%s", ("  argc="));
+      kprintf("%llu", (unsigned long long)(argc));
+      kprintf("%s", ("  random_addr="));
+      kprintf("%llu", (unsigned long long)(at_random_addr));
+      kprintf("%s", ("  final_sp="));
+      kprintf("%llu", (unsigned long long)(final_sp));
+      kprintf("%s", ("\n"));
     }
   }
 
@@ -1089,9 +1108,9 @@ static void process_fixup_libc_auxv(uint64_t *pml4, uint64_t user_sp,
     if (name[0] == '_' && name[1] == '_' && name[2] == 'l' && name[3] == 'i' &&
         name[4] == 'b' && name[5] == 'c' && name[6] == '\0') {
 
-      klog_puts("[PROC] Found '__libc' symbol at value: ");
-      klog_uint64(st_value);
-      klog_puts("\n");
+      kprintf("%s", ("[PROC] Found '__libc' symbol at value: "));
+      kprintf("%llu", (unsigned long long)(st_value));
+      kprintf("%s", ("\n"));
 
       // Found __libc at st_value. Compute auxv address from the stack.
       // Stack layout at user_sp: argc, argv[0..argc-1], NULL, envp[], NULL,
@@ -1113,11 +1132,11 @@ static void process_fixup_libc_auxv(uint64_t *pml4, uint64_t user_sp,
       // Write auxv pointer into __libc + 8
       uint64_t libc_auxv_va = load_base + st_value + 8;
 
-      klog_puts("[PROC] Fixed __libc.auxv at ");
-      klog_uint64(libc_auxv_va);
-      klog_puts(" -> ");
-      klog_uint64(auxv_user_addr);
-      klog_puts("\n");
+      kprintf("%s", ("[PROC] Fixed __libc.auxv at "));
+      kprintf("%llu", (unsigned long long)(libc_auxv_va));
+      kprintf("%s", (" -> "));
+      kprintf("%llu", (unsigned long long)(auxv_user_addr));
+      kprintf("%s", ("\n"));
 
       uint64_t libc_phys = vmm_virt_to_phys(pml4, libc_auxv_va & ~0xFFFULL);
       if (!libc_phys)
@@ -1134,14 +1153,15 @@ static void process_fixup_libc_auxv(uint64_t *pml4, uint64_t user_sp,
 bool process_exec_argv(const char **argv) {
   if (!argv || !argv[0])
     return false;
+  boot_prof_mark("process_exec_argv_start");
 
-  klog_puts("[PROC] Executing main session: ");
-  klog_puts(argv[0]);
-  klog_puts("\n");
+  kprintf("%s", ("[PROC] Executing main session: "));
+  kprintf("%s", (argv[0]));
+  kprintf("%s", ("\n"));
 
   uint64_t *pml4 = vmm_create_pml4();
   if (!pml4) {
-    klog_puts("[PROC] Failed to allocate new PML4\n");
+    kprintf("%s", ("[PROC] Failed to allocate new PML4\n"));
     return false;
   }
 
@@ -1165,9 +1185,9 @@ bool process_exec_argv(const char **argv) {
     return false;
   }
 
-  klog_puts("[PROC] ELF mapped successfully. Jumping to Ring 3 (RIP: ");
-  klog_uint64(elf_info.entry);
-  klog_puts(")\n");
+  kprintf("%s", ("[PROC] ELF mapped successfully. Jumping to Ring 3 (RIP: "));
+  kprintf("%llu", (unsigned long long)(elf_info.entry));
+  kprintf("%s", (")\n"));
 
   // Map vsyscall page so HotSpot JVM (and glibc) can access gettimeofday,
   // time, and getcpu at the canonical Linux vsyscall address.
@@ -1193,7 +1213,7 @@ bool process_exec_argv(const char **argv) {
   uint64_t user_rsp = process_build_initial_stack(
       ASCENTOS_USER_STACK_TOP, NULL, (const char **)argv, NULL, &elf_info);
   if (!user_rsp) {
-    klog_puts("[PROC] Exec failed: could not build initial stack\n");
+    kprintf("%s", ("[PROC] Exec failed: could not build initial stack\n"));
     return false;
   }
 
@@ -1240,6 +1260,8 @@ bool process_exec_argv(const char **argv) {
   uint64_t actual_entry =
       elf_info.interp_base ? elf_info.interp_entry : elf_info.entry;
   fpu_reset_current();
+  boot_prof_mark("exec_jump_usermode");
+  boot_prof_dump();
   process_jump_usermode(actual_entry, user_rsp, (uint64_t)pml4);
   return true;
 }
@@ -1326,16 +1348,16 @@ void process_dump_core(struct thread *t, struct registers *regs, int sig) {
   }
   strcat(path, tid_str);
 
-  klog_puts("[CORE] Dumping to ");
-  klog_puts(path);
-  klog_puts("...\n");
+  kprintf("%s", ("[CORE] Dumping to "));
+  kprintf("%s", (path));
+  kprintf("%s", ("...\n"));
 
   vfs_node_t *tmp_dir = vfs_resolve_path("/tmp");
   if (!tmp_dir)
     return;
 
   if (vfs_create(tmp_dir, &path[5], 0644) != 0) {
-    klog_puts("[CORE] Failed to create core file\n");
+    kprintf("%s", ("[CORE] Failed to create core file\n"));
     vfs_close(tmp_dir);
     return;
   }
@@ -1378,6 +1400,6 @@ void process_dump_core(struct thread *t, struct registers *regs, int sig) {
 out:
   vfs_close(file);
   if (truncated)
-    klog_puts("[CORE] Dump truncated at 4 MiB\n");
-  klog_puts("[CORE] Dump complete.\n");
+    kprintf("%s", ("[CORE] Dump truncated at 4 MiB\n"));
+  kprintf("%s", ("[CORE] Dump complete.\n"));
 }

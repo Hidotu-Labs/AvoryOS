@@ -33,7 +33,7 @@ int linuxkpi_psp_reinit_ring_create(struct psp_context *psp,
     ret = psp_wait_for(psp, reg, 0x80000000, 0x80000000, false);
     if (ret)
       return ret;
-    klogf("[INFO] LinuxKPI: PSP reinit stop enter prior=%x\n", RREG32(reg));
+    kprintf("[INFO] LinuxKPI: PSP reinit stop enter prior=%x\n", RREG32(reg));
     if (!psp->funcs->ring_stop)
       return -EOPNOTSUPP;
     ret = psp->funcs->ring_stop(psp, type);
@@ -42,7 +42,7 @@ int linuxkpi_psp_reinit_ring_create(struct psp_context *psp,
      */
     if (!ret)
       ret = psp_wait_for(psp, reg, 0x80000000, 0x8000ffff, false);
-    klogf("[INFO] LinuxKPI: PSP reinit stop exit response=%x ret=%d\n",
+    kprintf("[INFO] LinuxKPI: PSP reinit stop exit response=%x ret=%d\n",
           RREG32(reg), ret);
     if (ret)
       return ret;

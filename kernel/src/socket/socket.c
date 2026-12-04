@@ -434,7 +434,7 @@ socket_t *socket_create_in_namespace(int domain, int type, int protocol, struct 
   // Allocate socket structure
   socket_t *sock = kmalloc(sizeof(socket_t));
   if (!sock) {
-    klog_puts("[ERR] socket: failed to allocate socket structure\n");
+    kprintf("%s", ("[ERR] socket: failed to allocate socket structure\n"));
     return NULL;
   }
 
@@ -466,7 +466,7 @@ socket_t *socket_create_in_namespace(int domain, int type, int protocol, struct 
   if (idx < 0) {
     net_namespace_put(sock->net_ns);
     kfree(sock);
-    klog_puts("[ERR] socket: socket table full\n");
+    kprintf("%s", ("[ERR] socket: socket table full\n"));
     return NULL;
   }
 
@@ -1246,7 +1246,7 @@ void socket_init(void) {
   af_inet6_init();
   af_qrtr_init();
 
-  klog_puts("[OK] Socket subsystem initialized (max sockets: ");
-  klog_uint64(SOCKET_MAX_COUNT);
-  klog_puts(")\n");
+  kprintf("%s", ("[OK] Socket subsystem initialized (max sockets: "));
+  kprintf("%llu", (unsigned long long)(SOCKET_MAX_COUNT));
+  kprintf("%s", (")\n"));
 }

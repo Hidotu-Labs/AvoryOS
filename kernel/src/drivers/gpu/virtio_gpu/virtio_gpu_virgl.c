@@ -12,9 +12,15 @@
 #include <linuxkpi/native_vfs.h>
 #include "mm/devframe.h"
 #include "mm/tlb_shootdown.h"
+#include "apic/lapic_timer.h"
 
 #define MAX_CAP_SIZE (64U * 1024U - 24U)
 #define MAX_SUBMIT (1024U * 1024U)
+/* 1 restores the old CPU wait for other GL contexts' fences on shared BOs
+ * in EXECBUFFER (see exec()). Off by default, as on Linux. */
+#ifndef VIRGL_EXEC_CROSS_CONTEXT_WAIT
+#define VIRGL_EXEC_CROSS_CONTEXT_WAIT 0
+#endif
 #define MAX_RESOURCE (256U * 1024U * 1024U)
 struct vg_map { uint64_t offset; uint32_t handle, pad; };
 struct vg_param { uint64_t param, value; };
@@ -116,6 +122,13 @@ static int virgl_attach_backing(uint32_t resource_id, struct drm_gem_object *obj
             runs++;
     }
 
+    /* QEMU rejects more than 16384 entries with ERR_UNSPEC; report it as
+     * an allocation failure instead of a host error. */
+    if (runs > 16384) {
+        kprintf("[VIRGL] attach backing: %u runs for %u pages exceeds host limit\n",
+              runs, pages);
+        return -12;
+    }
     size_t req_size = sizeof(struct virtio_gpu_resource_attach_backing) +
                       (size_t)(runs - 1) * sizeof(struct virtio_gpu_mem_entry);
     struct virtio_gpu_resource_attach_backing *backing = kmalloc(req_size);
@@ -277,7 +290,7 @@ static void venus_shm_init(uint64_t bytes) {
     uint64_t words = (pages + 63) / 64;
     uint64_t *bits = kcalloc(words, sizeof(*bits));
     if (!bits) {
-        klog_puts("[VENUS] shm allocator unavailable: bitmap allocation failed\n");
+        kprintf("%s", ("[VENUS] shm allocator unavailable: bitmap allocation failed\n"));
         return;
     }
     /* Bits past the window end are permanently reserved. */
@@ -286,7 +299,7 @@ static void venus_shm_init(uint64_t bytes) {
     venus_shm_pages = pages;
     venus_shm_bits = bits;
     spinlock_release(&venus_shm_lock);
-    klogf("[VENUS] shm allocator: %llu pages (%llu MiB)\n",
+    kprintf("[VENUS] shm allocator: %llu pages (%llu MiB)\n",
           (unsigned long long)pages, (unsigned long long)(bytes >> 20));
 }
 
@@ -462,13 +475,13 @@ int virtio_gpu_blob_map(uint32_t res_id, uint64_t size, uint64_t *shm_offset, ui
     }
     if (type != VIRTIO_GPU_RESP_OK_MAP_INFO) {
         /* Explicit host refusal: nothing was mapped. */
-        klogf("[VENUS] RESOURCE_MAP_BLOB refused: res=%u size=%llu shm_off=0x%llx type=%#x\n",
+        kprintf("[VENUS] RESOURCE_MAP_BLOB refused: res=%u size=%llu shm_off=0x%llx type=%#x\n",
               res_id, (unsigned long long)size, (unsigned long long)off, type);
         venus_shm_free(off, pages);
         return -5;
     }
     if ((resp.map_info & VIRTIO_GPU_MAP_CACHE_MASK) > VIRTIO_GPU_MAP_CACHE_WC) {
-        klogf("[VENUS] map_info %#x has an unknown cache type; unmapping\n", resp.map_info);
+        kprintf("[VENUS] map_info %#x has an unknown cache type; unmapping\n", resp.map_info);
         if (!virtio_gpu_blob_unmap(res_id, size, off))
             return -5;
         return -95;
@@ -495,12 +508,12 @@ int virtio_gpu_blob_unmap(uint32_t res_id, uint64_t size, uint64_t shm_offset) {
 
 bool virtio_gpu_venus_wire_selftest(void) {
     if (!caps[VIRTIO_GPU_CAPSET_VENUS].size || !virtio_gpu_blob_supported()) {
-        klog_puts("[VENUS] wire self-test skipped: Venus capset or blob support absent\n");
+        kprintf("%s", ("[VENUS] wire self-test skipped: Venus capset or blob support absent\n"));
         return false;
     }
     const uint64_t size = 64ULL * 1024;
     if (virtio_gpu_shm_size() < 2 * size) {
-        klog_puts("[VENUS] wire self-test skipped: shm window too small\n");
+        kprintf("%s", ("[VENUS] wire self-test skipped: shm window too small\n"));
         return false;
     }
     uint32_t ctx = __atomic_add_fetch(&next_context, 1, __ATOMIC_RELAXED);
@@ -561,11 +574,11 @@ cleanup:;
         stage = stage ? stage : "cleanup (host state retained)";
     }
     if (ok) {
-        klogf("[VENUS] PASS: CTX_CREATE capset=4, 2 HOST3D blobs mapped at shm 0x%llx/0x%llx "
+        kprintf("[VENUS] PASS: CTX_CREATE capset=4, 2 HOST3D blobs mapped at shm 0x%llx/0x%llx "
               "map_info=0x%x/0x%x, unmapped and unreferenced\n",
               (unsigned long long)off[0], (unsigned long long)off[1], info[0], info[1]);
     } else {
-        klogf("[VENUS] FAIL: %s\n", stage ? stage : "unknown");
+        kprintf("[VENUS] FAIL: %s\n", stage ? stage : "unknown");
     }
     return ok;
 }
@@ -611,7 +624,7 @@ void virtio_gpu_virgl_init(uint64_t features, uint32_t count) {
             }
             kfree(vreply);
         }
-        klogf("[VIRTIO-GPU] Capset 4 (Venus): version=%u size=%u fetched=%u wire=%u vk_xml=0x%x\n",
+        kprintf("[VIRTIO-GPU] Capset 4 (Venus): version=%u size=%u fetched=%u wire=%u vk_xml=0x%x\n",
               caps[VIRTIO_GPU_CAPSET_VENUS].version,
               caps[VIRTIO_GPU_CAPSET_VENUS].size,
               fetched ? 1U : 0U, wire_ver, vk_xml_ver);
@@ -619,9 +632,9 @@ void virtio_gpu_virgl_init(uint64_t features, uint32_t count) {
     if (caps[VIRTIO_GPU_CAPSET_VENUS].size && virtio_gpu_blob_supported())
         venus_shm_init(virtio_gpu_shm_size());
     enabled = caps[1].size != 0;
-    if (enabled) klog_puts(virtio_gpu_render_queued() ?
+    if (enabled) kprintf("%s", (virtio_gpu_render_queued() ?
         "[VIRTIO-GPU] Virgl rendering enabled (preallocated queued host fences)\n" :
-        "[VIRTIO-GPU] Virgl rendering enabled (synchronous fallback)\n");
+        "[VIRTIO-GPU] Virgl rendering enabled (synchronous fallback)\n"));
 }
 bool virtio_gpu_virgl_enabled(void) { return enabled; }
 void virtio_gpu_virgl_close(struct drm_file *file) {
@@ -757,7 +770,7 @@ int virtio_gpu_virgl_restore_after_reset(uint64_t features, uint32_t count) {
         if (s->blob_mem == VIRTIO_GPU_BLOB_MEM_HOST3D) {
             /* Host memory does not survive a device reset, so this blob cannot
              * be rebuilt. The recovery reports failure. */
-            klogf("[VIRGL] S3 recovery: host blob %u not restored\n", s->id);
+            kprintf("[VIRGL] S3 recovery: host blob %u not restored\n", s->id);
             ret = -5;
             put(s->obj);
             continue;
@@ -826,7 +839,7 @@ int virtio_gpu_virgl_restore_after_reset(uint64_t features, uint32_t count) {
     kfree(snaps);
     kfree(ctx_inits);
     kfree(ctx_ids);
-    klogf("[VIRGL] S3 recovery: restored %u context(s) and %u 3D resource(s) (ret=%d)\n",
+    kprintf("[VIRGL] S3 recovery: restored %u context(s) and %u 3D resource(s) (ret=%d)\n",
           n_ctx, n_res, ret);
     return ret;
 }
@@ -855,15 +868,15 @@ static int create(struct drm_file *file, struct vg_create *p) {
     if (p->bo_handle || !p->size || p->size > MAX_RESOURCE || !p->width ||
         !p->height || !p->depth || !p->array_size || p->last_level > 15 ||
         p->flags & ~1U) {
-        klogf("[VIRGL] create rejected: size=%u %ux%ux%u layers=%u last_level=%u flags=%#x bo=%u\n",
+        kprintf("[VIRGL] create rejected: size=%u %ux%ux%u layers=%u last_level=%u flags=%#x bo=%u\n",
               p->size, p->width, p->height, p->depth, p->array_size,
               p->last_level, p->flags, p->bo_handle);
         return -22;
     }
     int ret = context(file);
-    if (ret) { klogf("[VIRGL] ctx create failed: %d\n", ret); return ret; }
+    if (ret) { kprintf("[VIRGL] ctx create failed: %d\n", ret); return ret; }
     struct drm_gem_object *obj = ascentdrm_gem_object_create_sg(file->dev, p->size);
-    if (!obj) { klogf("[VIRGL] create: no memory for size=%u\n", p->size); return -12; }
+    if (!obj) { kprintf("[VIRGL] create: no memory for size=%u\n", p->size); return -12; }
     struct virgl_resource *res = kmalloc(sizeof(*res));
     if (!res) { put(obj); return -12; }
     *res = (struct virgl_resource){
@@ -891,7 +904,7 @@ static int create(struct drm_file *file, struct vg_create *p) {
     obj->free = free_resource;
     ret = command(&req, sizeof(req));
     if (ret) {
-        klogf("[VIRGL] RESOURCE_CREATE_3D rejected by host: id=%u target=%u fmt=%u bind=%#x %ux%ux%u\n",
+        kprintf("[VIRGL] RESOURCE_CREATE_3D rejected by host: id=%u target=%u fmt=%u bind=%#x %ux%ux%u\n",
               res->id, p->target, p->format, p->bind, p->width, p->height, p->depth);
         put(obj);
         return ret;
@@ -1012,14 +1025,14 @@ static void device_blob_teardown(void *owner) {
     tlb_shootdown_all();
     if (res->mapped) {
         if (virtio_gpu_blob_unmap(res->id, obj->size, res->shm_offset)) {
-            klogf("[VIRGL] device blob %u kept: host did not confirm UNMAP\n", res->id);
+            kprintf("[VIRGL] device blob %u kept: host did not confirm UNMAP\n", res->id);
             return;
         }
         res->mapped = false;
         devframe_unregister(obj);
     }
     if (virtio_gpu_blob_unref(res->id)) {
-        klogf("[VIRGL] device blob %u kept: host did not confirm UNREF\n", res->id);
+        kprintf("[VIRGL] device blob %u kept: host did not confirm UNREF\n", res->id);
         return;
     }
     spinlock_acquire(&virgl_track_lock);
@@ -1054,7 +1067,7 @@ static void device_blob_teardown(void *owner) {
 static void device_blob_free(struct drm_device *dev, struct drm_gem_object *obj) {
     (void)dev;
     if (!devframe_defer(obj, device_blob_teardown))
-        klogf("[VIRGL] device blob %u leaked: teardown could not be queued\n",
+        kprintf("[VIRGL] device blob %u leaked: teardown could not be queued\n",
               resource(obj)->id);
 }
 
@@ -1180,7 +1193,7 @@ static int blob_create_host(struct drm_file *file, struct vg_blob *p) {
     ret = virtio_gpu_blob_create(file->virgl_context, res->id, res->blob_mem,
                                  res->blob_flags, p->blob_id, p->size, NULL, 0);
     if (ret) {
-        klogf("[VIRGL] host blob create rejected: id=%u size=%llu ret=%d\n",
+        kprintf("[VIRGL] host blob create rejected: id=%u size=%llu ret=%d\n",
               res->id, (unsigned long long)p->size, ret);
         kfree(res);
         device_blob_discard(obj);
@@ -1246,7 +1259,7 @@ static int blob_create(struct drm_file *file, struct vg_blob *p) {
         kfree(ents);
     }
     if (ret) {
-        klogf("[VIRGL] blob create rejected by host: id=%u size=%llu ret=%d\n",
+        kprintf("[VIRGL] blob create rejected by host: id=%u size=%llu ret=%d\n",
               res->id, (unsigned long long)p->size, ret);
         put(obj);
         return ret;
@@ -1278,7 +1291,7 @@ static int exec(struct drm_file *file, struct vg_exec *p, uint32_t abi_size) {
     if (p->flags & ~7U || !p->size || p->size > MAX_SUBMIT || (p->size & 3) ||
         p->count >= DRM_MAX_HANDLES_PER_FILE ||
         (abi_size > 32 && (p->ring_idx >= 64 || p->num_in || p->num_out))) {
-        klogf("[VIRGL] exec rejected: flags=%#x size=%u count=%u ring=%u in=%u out=%u abi=%u\n",
+        kprintf("[VIRGL] exec rejected: flags=%#x size=%u count=%u ring=%u in=%u out=%u abi=%u\n",
               p->flags, p->size, p->count, p->ring_idx, p->num_in, p->num_out, abi_size);
         return -22;
     }
@@ -1325,10 +1338,20 @@ static int exec(struct drm_file *file, struct vg_exec *p, uint32_t abi_size) {
         if (!res) { ret = -22; goto out; }
         if ((ret = attach(file, res))) goto out;
     }
-    /* Shared textures used by another GL context need their producer fence;
-     * batches within one context retain ordinary GL command ordering. */
-    ret = virtio_gpu_render_wait(objects, p->count, file->virgl_context);
-    if (ret) goto out;
+    /* Virgl GL contexts need no CPU-side cross-context wait: every SUBMIT_3D
+     * goes down the one controlq and the host decodes them in order, which
+     * is all Linux's virtio-gpu relies on (its EXECBUFFER never blocks on
+     * other contexts' fences). Waiting here ran under the global ioctl gate:
+     * the compositor's frame blocked on a client's last frame retiring on the
+     * host (QEMU retires virgl fences on a poll timer), and every other GL
+     * client blocked behind it -- the whole Wayland desktop lagged at ~54 fps
+     * with the GPU idle. Venus keeps the wait; its rings are host-ordered per
+     * queue, not across contexts. */
+    if (VIRGL_EXEC_CROSS_CONTEXT_WAIT ||
+        file->virgl_capset == VIRTIO_GPU_CAPSET_VENUS) {
+        ret = virtio_gpu_render_wait(objects, p->count, file->virgl_context);
+        if (ret) goto out;
+    }
     struct virtio_gpu_cmd_submit packet = {0};
     packet.hdr = header(VIRTIO_GPU_CMD_SUBMIT_3D, file->virgl_context);
     packet.size = p->size;
@@ -1457,7 +1480,7 @@ static int ioctl_locked(struct drm_file *file, uint32_t request, uint64_t arg) {
         /* Accept any struct size from our prefix up to the union size, so a
          * newer userspace header with trailing fields still gets through. */
         if (size < sizeof(struct vg_blob) || size > sizeof(struct vg_exec)) {
-            klogf("[VIRGL] blob ioctl: unexpected struct size %u\n", size);
+            kprintf("[VIRGL] blob ioctl: unexpected struct size %u\n", size);
             return -22;
         }
         expected = size;
@@ -1508,7 +1531,7 @@ static int ioctl_locked(struct drm_file *file, uint32_t request, uint64_t arg) {
     case 0x4a:
         ret = blob_create(file, &p.blob);
         if (ret)
-            klogf("[VIRGL] blob create failed: ret=%d blob_mem=%u flags=%u size=%llu "
+            kprintf("[VIRGL] blob create failed: ret=%d blob_mem=%u flags=%u size=%llu "
                   "cmd_size=%u blob_id=%llu\n", ret, p.blob.blob_mem, p.blob.blob_flags,
                   (unsigned long long)p.blob.size, p.blob.cmd_size,
                   (unsigned long long)p.blob.blob_id);
@@ -1605,20 +1628,96 @@ static int wait_ioctl(struct drm_file *file, uint32_t request, uint64_t arg) {
     return ret;
 }
 
-int virtio_gpu_virgl_ioctl(struct drm_file *file, uint32_t request, uint64_t arg) {
+/* Per-ioctl cost, for /proc/virglstats. `gate` is time spent waiting for the
+ * global context/resource gate (other clients' ioctls); `total` includes it.
+ * Relaxed counters: a torn snapshot only skews one sample. */
+#define VIRGL_STAT_FIRST 0x41U
+#define VIRGL_STAT_COUNT 11U
+static struct {
+    uint64_t calls, total_ns, max_ns, gate_ns, gate_max_ns, slow;
+} virgl_ioctl_stats[VIRGL_STAT_COUNT];
+static const char *const virgl_ioctl_names[VIRGL_STAT_COUNT] = {
+    "map", "execbuffer", "getparam", "resource_create", "resource_info",
+    "transfer_from_host", "transfer_to_host", "wait", "get_caps",
+    "resource_create_blob", "context_init",
+};
+
+static void virgl_stat_max(uint64_t *slot, uint64_t value) {
+    uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (value > old &&
+           !__atomic_compare_exchange_n(slot, &old, value, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+static void virgl_stat_record(uint32_t nr, uint64_t total_ns, uint64_t gate_ns) {
+    if (nr < VIRGL_STAT_FIRST || nr >= VIRGL_STAT_FIRST + VIRGL_STAT_COUNT)
+        return;
+    __typeof__(virgl_ioctl_stats[0]) *s = &virgl_ioctl_stats[nr - VIRGL_STAT_FIRST];
+    __atomic_add_fetch(&s->calls, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s->total_ns, total_ns, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s->gate_ns, gate_ns, __ATOMIC_RELAXED);
+    virgl_stat_max(&s->max_ns, total_ns);
+    virgl_stat_max(&s->gate_max_ns, gate_ns);
+    /* Longer than a 60 Hz frame: this one call alone cost the compositor
+     * (or the client it serves) a frame. */
+    if (total_ns > 16666666ULL)
+        __atomic_add_fetch(&s->slow, 1, __ATOMIC_RELAXED);
+}
+
+int virtio_gpu_virgl_stats_format(char *buf, int cap) {
+    int len = snprintf(buf, (size_t)cap,
+                       "%-20s %10s %12s %10s %12s %10s %8s\n", "ioctl", "calls",
+                       "avg_us", "max_us", "gate_avg_us", "gate_max_us", "slow");
+    for (uint32_t i = 0; i < VIRGL_STAT_COUNT && len > 0 && len < cap; i++) {
+        uint64_t calls = __atomic_load_n(&virgl_ioctl_stats[i].calls, __ATOMIC_RELAXED);
+        if (!calls)
+            continue;
+        uint64_t total = __atomic_load_n(&virgl_ioctl_stats[i].total_ns, __ATOMIC_RELAXED);
+        uint64_t gate = __atomic_load_n(&virgl_ioctl_stats[i].gate_ns, __ATOMIC_RELAXED);
+        len += snprintf(buf + len, (size_t)(cap - len),
+                        "%-20s %10llu %12llu %10llu %12llu %10llu %8llu\n",
+                        virgl_ioctl_names[i], (unsigned long long)calls,
+                        (unsigned long long)(total / calls / 1000ULL),
+                        (unsigned long long)(virgl_ioctl_stats[i].max_ns / 1000ULL),
+                        (unsigned long long)(gate / calls / 1000ULL),
+                        (unsigned long long)(virgl_ioctl_stats[i].gate_max_ns / 1000ULL),
+                        (unsigned long long)virgl_ioctl_stats[i].slow);
+    }
+    if (len >= cap)
+        len = cap - 1;
+    return len < 0 ? 0 : len;
+}
+
+static int virgl_ioctl_dispatch(struct drm_file *file, uint32_t request, uint64_t arg,
+                                uint64_t *gate_ns) {
     /* WAIT snapshots a retained BO's fence prefix. Sleeping while owning
      * the global context/resource gate stalls submissions from every client,
      * including Xorg and the compositor. It needs no metadata mutation gate. */
     if ((request & 0xff) == 0x48) return wait_ioctl(file, request, arg);
+    uint64_t gate_start = lapic_timer_get_ns();
     int ret = ioctl_gate_acquire();
+    *gate_ns = lapic_timer_get_ns() - gate_start;
     if (ret) return ret;
     ret = ioctl_locked(file, request, arg);
     ioctl_gate_release();
+    return ret;
+}
+
+int virtio_gpu_virgl_ioctl(struct drm_file *file, uint32_t request, uint64_t arg) {
+    uint64_t start = lapic_timer_get_ns(), gate_ns = 0;
+    int ret = virgl_ioctl_dispatch(file, request, arg, &gate_ns);
+    virgl_stat_record(request & 0xff, lapic_timer_get_ns() - start, gate_ns);
     /* With Venus present, log every failing ioctl so an ICD init failure can be
      * traced from the serial log without a userspace debug build. */
     /* GET_CAPS -EINVAL is Mesa's vdrm probing capsets the host lacks (as on
      * Linux); it repeats on every Vulkan/GL start, so it is not logged. */
-    if (ret && venus_present() && !((request & 0xff) == 0x49 && ret == -22))
-        klogf("[VIRGL] venus-era ioctl 0x%02x failed: %d\n", request & 0xff, ret);
+    /* WAIT with VIRTGPU_WAIT_NOWAIT answering -EBUSY is a "still busy?" query,
+     * not a failure: Mesa's BO cache asks it of every candidate buffer, so it
+     * fires hundreds of times a second while rendering. Logging each one to
+     * the serial console from inside the client's ioctl cost frames. */
+    if (ret && venus_present() && !((request & 0xff) == 0x49 && ret == -22) &&
+        !((request & 0xff) == 0x48 && ret == -16))
+        kprintf("[VIRGL] venus-era ioctl 0x%02x failed: %d\n", request & 0xff, ret);
     return ret;
 }

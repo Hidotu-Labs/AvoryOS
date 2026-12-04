@@ -9,12 +9,12 @@
 #include "cpu/features.h"
 #include "cpu/fault.h"
 #include "cpu/fpu.h"
-#include "cpu/gdt.h"
-#include "cpu/idt.h"
+#include <ascension/arch/x86_64/gdt.h>
+#include <ascension/arch/x86_64/idt.h>
 #include "cpu/isr.h"
 #include "cpu/tsc.h"
 #include "drivers/timer/pit.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include "lib/string.h"
 #include "lib/tsc.h"
 #include "mm/pmm.h"
@@ -119,6 +119,179 @@ static inline uint64_t rdmsr(uint32_t msr) {
   uint32_t lo, hi;
   __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
   return ((uint64_t)hi << 32) | lo;
+}
+
+/* ── Cross-CPU TSC synchronisation ─────────────────────────────────────────
+ *
+ * Every clock in the kernel and the vDSO is "raw TSC of the current CPU minus
+ * the BSP's boot_tsc". Firmware does not always start the cores' TSCs
+ * together: on an AMD Stoney laptop the second core ran ~74 ms behind the
+ * BSP, so CLOCK_MONOTONIC jumped backwards whenever a thread migrated. Xorg
+ * timestamps input on one thread and checks grab times on another, so
+ * xfwm4's XUngrabPointer() at the end of a window move was rejected as
+ * stale and the pointer stayed grabbed with the move cursor.
+ *
+ * Each AP measures its offset from the BSP with a ping-pong over a shared
+ * cache line, keeping the sample with the shortest round trip (error is at
+ * most half of it), and corrects its own TSC. This runs on every AP start,
+ * including S3 resume, which re-INITs the APs through cpu_init_aps(). */
+#define MSR_IA32_TSC 0x10
+#define MSR_IA32_TSC_ADJUST 0x3B
+#define TSC_SYNC_SAMPLES 64
+#define TSC_SYNC_ROUNDS 3
+#define TSC_SYNC_NONE 0xFFFFFFFFu
+
+static struct {
+  uint32_t target;  // cpu_id the BSP is serving, TSC_SYNC_NONE otherwise
+  uint32_t req;     // AP: number of the sample it is asking for
+  uint32_t ack;     // BSP: number of the sample answered in bsp_tsc
+  uint32_t done;    // AP: finished, the BSP may move on
+  uint64_t bsp_tsc;
+} __attribute__((aligned(64))) tsc_sync = {.target = TSC_SYNC_NONE};
+
+static inline uint64_t tsc_sync_read(void) {
+  __asm__ volatile("mfence; lfence" ::: "memory");
+  uint64_t t = rdtsc();
+  __asm__ volatile("lfence" ::: "memory");
+  return t;
+}
+
+static bool tsc_sync_has_adjust(void) {
+  uint32_t max_leaf, ebx, ecx, edx;
+  __asm__ volatile("cpuid"
+                   : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                   : "a"(0), "c"(0));
+  if (max_leaf < 7)
+    return false;
+  uint32_t eax;
+  __asm__ volatile("cpuid"
+                   : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                   : "a"(7), "c"(0));
+  return (ebx & (1u << 1)) != 0;
+}
+
+/* Offsets within this are measurement noise and are left alone. */
+static uint64_t tsc_sync_tolerance(void) {
+  uint64_t khz = tsc_get_freq_khz();
+  return khz ? khz / 500 : 4000; // 2 us
+}
+
+/* BSP side: answer sample requests from one AP until it reports done. */
+static void tsc_sync_serve(uint32_t cpu_id) {
+  __atomic_store_n(&tsc_sync.req, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&tsc_sync.ack, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&tsc_sync.done, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&tsc_sync.target, cpu_id, __ATOMIC_RELEASE);
+
+  uint64_t khz = tsc_get_freq_khz();
+  uint64_t start = rdtsc();
+  uint64_t limit = khz ? khz * 1000 : 0; // 1 s
+  uint32_t served = 0;
+  hal_irq_state_t flags = hal_irq_save();
+  for (uint64_t spins = 0;
+       !__atomic_load_n(&tsc_sync.done, __ATOMIC_ACQUIRE); spins++) {
+    uint32_t r = __atomic_load_n(&tsc_sync.req, __ATOMIC_ACQUIRE);
+    if (r != served) {
+      __atomic_store_n(&tsc_sync.bsp_tsc, tsc_sync_read(), __ATOMIC_RELAXED);
+      __atomic_store_n(&tsc_sync.ack, r, __ATOMIC_RELEASE);
+      served = r;
+      continue;
+    }
+    if ((limit && rdtsc() - start > limit) || (!limit && spins > 500000000ULL))
+      break;
+    hal_cpu_relax();
+  }
+  hal_irq_restore(flags);
+  __atomic_store_n(&tsc_sync.target, TSC_SYNC_NONE, __ATOMIC_RELEASE);
+}
+
+/* AP side: one batch of samples. *offset = BSP TSC - this CPU's TSC. */
+static bool tsc_sync_measure(uint32_t *seq, int64_t *offset, uint64_t *rtt_out) {
+  uint64_t best_rtt = UINT64_MAX;
+  int64_t best = 0;
+  for (uint32_t i = 0; i < TSC_SYNC_SAMPLES; i++) {
+    uint32_t n = ++*seq;
+    uint64_t t0 = tsc_sync_read();
+    __atomic_store_n(&tsc_sync.req, n, __ATOMIC_RELEASE);
+    uint64_t spins = 0;
+    while (__atomic_load_n(&tsc_sync.ack, __ATOMIC_ACQUIRE) != n) {
+      if (++spins > 100000000ULL)
+        return false; // BSP gave up on us
+      hal_cpu_relax();
+    }
+    uint64_t bsp = __atomic_load_n(&tsc_sync.bsp_tsc, __ATOMIC_RELAXED);
+    uint64_t t1 = tsc_sync_read();
+    uint64_t rtt = t1 - t0;
+    if (rtt < best_rtt) {
+      best_rtt = rtt;
+      best = (int64_t)(bsp - (t0 + rtt / 2));
+    }
+  }
+  *offset = best;
+  *rtt_out = best_rtt;
+  return true;
+}
+
+static void tsc_sync_ap(struct cpu_info *cpu) {
+  /* Wait for the BSP to reach this CPU (it serves APs one at a time once
+   * they are all online). Bounded so a BSP that never comes cannot wedge
+   * the AP; spins rather than TSC because the TSC is what is in question. */
+  for (uint64_t spins = 0;
+       __atomic_load_n(&tsc_sync.target, __ATOMIC_ACQUIRE) != cpu->cpu_id;
+       spins++) {
+    if (spins > 500000000ULL) {
+      kprintf("[TSC] CPU %u: BSP never started sync; TSC left as is\n",
+              cpu->cpu_id);
+      return;
+    }
+    hal_cpu_relax();
+  }
+
+  bool adjust = tsc_sync_has_adjust();
+  int64_t tol = (int64_t)tsc_sync_tolerance();
+  uint32_t seq = 0;
+  int64_t first = 0, off = 0;
+  uint64_t rtt = 0;
+  int corrections = 0;
+  bool ok = true;
+
+  hal_irq_state_t flags = hal_irq_save();
+  for (int round = 0; round < TSC_SYNC_ROUNDS; round++) {
+    if (!tsc_sync_measure(&seq, &off, &rtt)) {
+      ok = false;
+      break;
+    }
+    if (round == 0)
+      first = off;
+    if (off >= -tol && off <= tol)
+      break;
+    if (adjust)
+      wrmsr(MSR_IA32_TSC_ADJUST, rdmsr(MSR_IA32_TSC_ADJUST) + (uint64_t)off);
+    else
+      wrmsr(MSR_IA32_TSC, rdtsc() + (uint64_t)off);
+    corrections++;
+  }
+  if (ok && corrections)
+    ok = tsc_sync_measure(&seq, &off, &rtt);
+  __atomic_store_n(&tsc_sync.done, 1, __ATOMIC_RELEASE);
+  hal_irq_restore(flags);
+
+  uint64_t khz = tsc_get_freq_khz();
+  long long first_us = khz ? (long long)(first * 1000 / (int64_t)khz) : 0;
+  if (!ok) {
+    kprintf("[TSC] CPU %u: sync with BSP timed out (offset %lld cycles)\n",
+            cpu->cpu_id, (long long)first);
+  } else if (!corrections) {
+    kprintf("[TSC] CPU %u: in sync with BSP (offset %lld cycles, rtt %llu)\n",
+            cpu->cpu_id, (long long)first, (unsigned long long)rtt);
+  } else {
+    bool good = off >= -tol && off <= tol;
+    kprintf("[TSC] CPU %u: was %lld cycles (%lld us) off the BSP; corrected "
+            "via %s, residual %lld cycles%s\n",
+            cpu->cpu_id, (long long)first, first_us,
+            adjust ? "TSC_ADJUST" : "TSC write", (long long)off,
+            good ? "" : " (STILL OUT OF SYNC)");
+  }
 }
 
 static bool cpu_supports_mtrr(void) {
@@ -333,7 +506,7 @@ __attribute__((no_stack_protector)) void ap_main(struct cpu_info *bootstrap) {
   cpu_set_gs_base(bootstrap);
   idt_load();
   cpu_restore_s3_mtrrs();
-  klog_puts("AP IN MAIN!\n");
+  kprintf("%s", ("AP IN MAIN!\n"));
   DBG("[AP] entered long mode\n");
 
   /* APs now enter concurrently. Serialize the routines that publish shared
@@ -345,12 +518,12 @@ __attribute__((no_stack_protector)) void ap_main(struct cpu_info *bootstrap) {
 
   struct cpu_info *current = cpu_get_current();
 
-  // 1.5 Switch to the dedicated kernel stack and page tables.
-  // This is CRITICAL: APs must be off all bootloader memory (including tables)
+  // 1.5 Switch to the kernel page tables (trampoline.asm already entered
+  // ap_main on current->stack_top, so calling cpu_switch_stack() here would
+  // reset RSP to stack_top mid-frame and push ap_main's locals above it).
 
   cpu_set_active_cr3(current->kernel_cr3);
   __asm__ volatile("mov %0, %%cr3" ::"r"(current->kernel_cr3) : "memory");
-  cpu_switch_stack(current->stack_top);
   cpu_pcid_invalidate_all(current);
   DBG("[AP] cpu %u: cr3 + kernel stack ok\n", current->cpu_id);
 
@@ -375,12 +548,16 @@ __attribute__((no_stack_protector)) void ap_main(struct cpu_info *bootstrap) {
   // Mark as online to unblock the BSP's boot loop
   __atomic_store_n(&current->status, CPU_STATUS_ONLINE, __ATOMIC_RELEASE);
 
-  klog_puts("     AP Woke up! CPU ");
-  klog_uint64(current->cpu_id);
-  klog_puts(" (APIC ID ");
-  klog_hex32(current->apic_id);
-  klog_puts(") ONLINE.\n");
+  kprintf("%s", ("     AP Woke up! CPU "));
+  kprintf("%llu", (unsigned long long)(current->cpu_id));
+  kprintf("%s", (" (APIC ID "));
+  kprintf("0x%08X", (unsigned)(current->apic_id));
+  kprintf("%s", (") ONLINE.\n"));
   DBG("[AP] cpu %u: ONLINE, entering idle\n", current->cpu_id);
+
+  // 4.5. Line this core's TSC up with the BSP's before anything here uses
+  // time (TSC-deadline timer, scheduler, user clock_gettime via the vDSO).
+  tsc_sync_ap(current);
 
   // 5. Initialize the LAPIC timer for this core after boot/resume logging so
   // scheduler ticks do not preempt ap_main() mid-klog.
@@ -651,8 +828,8 @@ void cpu_init_aps(void) {
   if (trampoline_size > PAGE_SIZE ||
       !vmm_map_page(vmm_get_active_pml4(), tramp_phys, tramp_phys,
                     PAGE_FLAG_RW | PAGE_FLAG_PRESENT)) {
-    klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
-              " S3/AP low-memory trampoline setup failed.\n");
+    kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
+              " S3/AP low-memory trampoline setup failed.\n"));
     goto publish_gs_fastpath;
   }
   memcpy((void *)tramp_virt, trampoline_start, trampoline_size);
@@ -694,8 +871,8 @@ void cpu_init_aps(void) {
         (size_t)(trampoline_ap_records_end - trampoline_ap_records) /
         sizeof(*records);
     if (cpu_count - 1 > record_capacity) {
-      klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
-                " AP count exceeds trampoline handoff capacity.\n");
+      kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
+                " AP count exceeds trampoline handoff capacity.\n"));
       goto publish_gs_fastpath;
     }
 
@@ -723,6 +900,12 @@ void cpu_init_aps(void) {
         record_count, lapic_is_x2apic() ? "x2APIC (MSR)" : "xAPIC (MMIO)",
         (unsigned)tramp_phys);
 
+    uint32_t hv_eax = 0, hv_ebx = 0, hv_ecx = 0, hv_edx = 0;
+    __asm__ volatile("cpuid"
+                     : "=a"(hv_eax), "=b"(hv_ebx), "=c"(hv_ecx), "=d"(hv_edx)
+                     : "a"(1), "c"(0));
+    bool in_hypervisor = (hv_ecx & (1U << 31)) != 0;
+
     // INIT is asserted for every AP first. The one mandatory 10 ms wait then
     // covers the whole machine, rather than being repeated for each AP.
     for (uint32_t i = 1; i < cpu_count; i++) {
@@ -735,7 +918,7 @@ void cpu_init_aps(void) {
       if (!ap_wait_icr_idle(1000))
         DBG("[SMP] AP %u: INIT delivery status stuck busy\n", cpus[i].cpu_id);
     }
-    ap_delay_us(10000);
+    ap_delay_us(in_hypervisor ? 100 : 10000);
 
     // INIT Level De-assert is only valid in xAPIC mode; Intel SDM §12.12.9
     // prohibits it in x2APIC mode.
@@ -749,7 +932,7 @@ void cpu_init_aps(void) {
           DBG("[SMP] AP %u: INIT deassert delivery status stuck busy\n",
               cpus[i].cpu_id);
       }
-      ap_delay_us(200);
+      ap_delay_us(in_hypervisor ? 20 : 200);
     }
 
     for (uint32_t i = 1; i < cpu_count; i++) {
@@ -761,22 +944,24 @@ void cpu_init_aps(void) {
         DBG("[SMP] AP %u: first SIPI delivery status stuck busy\n",
             cpus[i].cpu_id);
     }
-    ap_delay_us(200);
+    ap_delay_us(in_hypervisor ? 50 : 200);
 
-    for (uint32_t i = 1; i < cpu_count; i++) {
-      if (!cpu_is_ap_target(i))
-        continue;
-      lapic_write_icr(cpus[i].apic_id,
-                      LAPIC_ICR_STARTUP | LAPIC_ICR_EDGE | vector);
-      if (!ap_wait_icr_idle(1000))
-        DBG("[SMP] AP %u: second SIPI delivery status stuck busy\n",
-            cpus[i].cpu_id);
+    if (!in_hypervisor || !ap_wait_all_online(2)) {
+      for (uint32_t i = 1; i < cpu_count; i++) {
+        if (!cpu_is_ap_target(i))
+          continue;
+        lapic_write_icr(cpus[i].apic_id,
+                        LAPIC_ICR_STARTUP | LAPIC_ICR_EDGE | vector);
+        if (!ap_wait_icr_idle(1000))
+          DBG("[SMP] AP %u: second SIPI delivery status stuck busy\n",
+              cpus[i].cpu_id);
+      }
+      ap_delay_us(in_hypervisor ? 50 : 200);
+
+      // All APs now have private stacks and records, so they can enter together.
+      // Use one timeout for the batch, then park only APs that missed it.
+      (void)ap_wait_all_online(1000);
     }
-    ap_delay_us(200);
-
-    // All APs now have private stacks and records, so they can enter together.
-    // Use one timeout for the batch, then park only APs that missed it.
-    (void)ap_wait_all_online(1000);
 
     uint32_t online = 1; // the BSP
     uint32_t failed = 0;
@@ -797,6 +982,13 @@ void cpu_init_aps(void) {
         print_hex32(cpus[i].apic_id);
         console_puts(") did not come online.\n");
       }
+    }
+
+    /* Every AP that came up is now spinning in tsc_sync_ap(); serve them one
+     * at a time. Parked (failed) APs are skipped. */
+    for (uint32_t i = 1; i < cpu_count; i++) {
+      if (cpu_is_ap_target(i) && ap_is_online(&cpus[i]))
+        tsc_sync_serve(cpus[i].cpu_id);
     }
 
     if (failed > 0) {

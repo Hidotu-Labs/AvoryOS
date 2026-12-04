@@ -612,9 +612,9 @@ static int avm_dev_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg) {
     avm_irq_vm_init(vm);
     vm->refs = 1;
     vm->asid = avm_smp_alloc_asid();
-    klog_puts("[AVM] vm asid=");
-    klog_uint64(vm->asid);
-    klog_puts("\n");
+    kprintf("%s", ("[AVM] vm asid="));
+    kprintf("%llu", (unsigned long long)(vm->asid));
+    kprintf("%s", ("\n"));
     int err = avm_mem_vm_init(vm);
     if (err) {
       kfree(vm);
@@ -653,7 +653,7 @@ void avm_init(void) {
   }
 
   if (svm_supported() && svm_cpu_enable() == 0)
-    klog_puts("[AVM] /dev/avm ready; AMD SVM enabled on the boot CPU\n");
+    kprintf("%s", ("[AVM] /dev/avm ready; AMD SVM enabled on the boot CPU\n"));
   else
-    klog_puts("[AVM] /dev/avm registered; SVM not usable on this CPU\n");
+    kprintf("%s", ("[AVM] /dev/avm registered; SVM not usable on this CPU\n"));
 }

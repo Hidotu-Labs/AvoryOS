@@ -64,7 +64,7 @@ static int phase3_check_devnode(const char *path) {
 
   node = asc_vfs_kernel_open(path);
   if (!node) {
-    klogf("[SKIP] LinuxKPI: %s not present\n", path);
+    kprintf("[SKIP] LinuxKPI: %s not present\n", path);
     return 0;
   }
 
@@ -74,7 +74,7 @@ static int phase3_check_devnode(const char *path) {
    * DRI driver; an instance without it silently falls back to llvmpipe
    * (Phase 6 C7). */
   if (asc_vfs_node_inode(node) == 0) {
-    klogf("[ FAIL ] LinuxKPI: %s per-open node lost its dev_t\n", path);
+    kprintf("[ FAIL ] LinuxKPI: %s per-open node lost its dev_t\n", path);
     asc_vfs_kernel_close(node);
     return -1;
   }
@@ -84,13 +84,13 @@ static int phase3_check_devnode(const char *path) {
    * later wake_up(event_wait) can wake sys_poll() waiters. */
   revents = asc_vfs_kernel_poll(node, 0x1 /* POLLIN */ | 0x4 /* POLLOUT */);
   if (revents != 0) {
-    klogf("[ FAIL ] LinuxKPI: %s poll -> %d (expected 0)\n", path, revents);
+    kprintf("[ FAIL ] LinuxKPI: %s poll -> %d (expected 0)\n", path, revents);
     asc_vfs_kernel_close(node);
     return -1;
   }
 
   if (phase3_scratch_alloc(&scratch)) {
-    klogf("[ FAIL ] LinuxKPI: %s scratch page allocation failed\n", path);
+    kprintf("[ FAIL ] LinuxKPI: %s scratch page allocation failed\n", path);
     asc_vfs_kernel_close(node);
     return -1;
   }
@@ -99,7 +99,7 @@ static int phase3_check_devnode(const char *path) {
   memset(ver, 0, sizeof(*ver));
   ret = asc_vfs_kernel_ioctl(node, DRM_IOCTL_VERSION, PHASE3_SCRATCH_VA);
   if (ret) {
-    klogf("[ FAIL ] LinuxKPI: %s DRM_IOCTL_VERSION -> %d\n", path, ret);
+    kprintf("[ FAIL ] LinuxKPI: %s DRM_IOCTL_VERSION -> %d\n", path, ret);
     goto fail;
   }
   /* Copy the results out before GET_CAP reuses the scratch page. */
@@ -113,12 +113,12 @@ static int phase3_check_devnode(const char *path) {
   cap->capability = DRM_CAP_TIMESTAMP_MONOTONIC;
   ret = asc_vfs_kernel_ioctl(node, DRM_IOCTL_GET_CAP, PHASE3_SCRATCH_VA);
   if (ret || cap->value != 1) {
-    klogf("[ FAIL ] LinuxKPI: %s DRM_IOCTL_GET_CAP -> %d value=%llu\n", path,
+    kprintf("[ FAIL ] LinuxKPI: %s DRM_IOCTL_GET_CAP -> %d value=%llu\n", path,
           ret, (unsigned long long)cap->value);
     goto fail;
   }
 
-  klogf("[  OK  ] LinuxKPI: %s VERSION %d.%d.%d name_len=%d, GET_CAP ok\n",
+  kprintf("[  OK  ] LinuxKPI: %s VERSION %d.%d.%d name_len=%d, GET_CAP ok\n",
         path, vmajor, vminor, vpatch, vname_len);
 
   phase3_scratch_free(&scratch);
@@ -140,20 +140,20 @@ static void *phase3_dummy_open(void *metadata) {
  * native registry primitive it relies on here. */
 static void phase3_check_devnode_removal(void) {
   if (asc_vfs_register_devnode_at("dri", "testrm", 0, phase3_dummy_open)) {
-    klog_puts("[ FAIL ] LinuxKPI: devnode register-for-removal failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: devnode register-for-removal failed\n"));
     return;
   }
   if (!asc_vfs_devnode_lookup("dri", "testrm")) {
-    klog_puts("[ FAIL ] LinuxKPI: devnode not found after register\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: devnode not found after register\n"));
     asc_vfs_unregister_devnode_at("dri", "testrm");
     return;
   }
   asc_vfs_unregister_devnode_at("dri", "testrm");
   if (asc_vfs_devnode_lookup("dri", "testrm")) {
-    klog_puts("[ FAIL ] LinuxKPI: devnode still present after unregister\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: devnode still present after unregister\n"));
     return;
   }
-  klog_puts("[  OK  ] LinuxKPI: devnode register/unregister correct\n");
+  kprintf("%s", ("[  OK  ] LinuxKPI: devnode register/unregister correct\n"));
 }
 
 /* Dynamic sysfs: class dirs/device dirs and real attribute show/store. */
@@ -211,7 +211,7 @@ static void phase3_check_sysfs(int vkms_minor) {
   for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
     node = asc_vfs_kernel_open(paths[i]);
     if (!node) {
-      klogf("[ FAIL ] LinuxKPI: %s missing\n", paths[i]);
+      kprintf("[ FAIL ] LinuxKPI: %s missing\n", paths[i]);
       return;
     }
     asc_vfs_kernel_close(node);
@@ -220,17 +220,17 @@ static void phase3_check_sysfs(int vkms_minor) {
   /* DRM's class attribute must be materialized with a working show(). */
   node = asc_vfs_kernel_open("/sys/class/drm/version");
   if (!node) {
-    klog_puts("[ FAIL ] LinuxKPI: /sys/class/drm/version missing\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: /sys/class/drm/version missing\n"));
     return;
   }
   len = (int)asc_vfs_kernel_read(node, 0, sizeof(buf) - 1, (unsigned char *)buf);
   asc_vfs_kernel_close(node);
   if (len <= 0) {
-    klog_puts("[ FAIL ] LinuxKPI: /sys/class/drm/version read failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: /sys/class/drm/version read failed\n"));
     return;
   }
   buf[len] = '\0';
-  klogf("[  OK  ] LinuxKPI: dynamic sysfs ok (/sys/class/drm/version = %s)",
+  kprintf("[  OK  ] LinuxKPI: dynamic sysfs ok (/sys/class/drm/version = %s)",
         buf);
 }
 
@@ -249,11 +249,11 @@ static void phase3_check_gem_dumb(const char *path, const char *label) {
 
   node = asc_vfs_kernel_open(path);
   if (!node) {
-    klogf("[SKIP] LinuxKPI: %s GEM test (node absent)\n", label);
+    kprintf("[SKIP] LinuxKPI: %s GEM test (node absent)\n", label);
     return;
   }
   if (phase3_scratch_alloc(&scratch)) {
-    klogf("[ FAIL ] LinuxKPI: %s GEM scratch allocation failed\n", label);
+    kprintf("[ FAIL ] LinuxKPI: %s GEM scratch allocation failed\n", label);
     asc_vfs_kernel_close(node);
     return;
   }
@@ -265,7 +265,7 @@ static void phase3_check_gem_dumb(const char *path, const char *label) {
   cd->bpp = 32;
   ret = asc_vfs_kernel_ioctl(node, DRM_IOCTL_MODE_CREATE_DUMB, PHASE3_SCRATCH_VA);
   if (ret || !cd->handle || cd->pitch < 64 * 4 || !cd->size) {
-    klogf("[ FAIL ] LinuxKPI: %s CREATE_DUMB ret=%d handle=%u pitch=%u\n",
+    kprintf("[ FAIL ] LinuxKPI: %s CREATE_DUMB ret=%d handle=%u pitch=%u\n",
           label, ret, cd->handle, cd->pitch);
     goto out;
   }
@@ -277,7 +277,7 @@ static void phase3_check_gem_dumb(const char *path, const char *label) {
   md->handle = handle;
   ret = asc_vfs_kernel_ioctl(node, DRM_IOCTL_MODE_MAP_DUMB, PHASE3_SCRATCH_VA);
   if (ret || !md->offset) {
-    klogf("[ FAIL ] LinuxKPI: %s MAP_DUMB ret=%d offset=%llu\n", label, ret,
+    kprintf("[ FAIL ] LinuxKPI: %s MAP_DUMB ret=%d offset=%llu\n", label, ret,
           (unsigned long long)md->offset);
     goto out;
   }
@@ -287,11 +287,11 @@ static void phase3_check_gem_dumb(const char *path, const char *label) {
   gc->handle = handle;
   ret = asc_vfs_kernel_ioctl(node, DRM_IOCTL_GEM_CLOSE, PHASE3_SCRATCH_VA);
   if (ret) {
-    klogf("[ FAIL ] LinuxKPI: %s GEM_CLOSE ret=%d\n", label, ret);
+    kprintf("[ FAIL ] LinuxKPI: %s GEM_CLOSE ret=%d\n", label, ret);
     goto out;
   }
 
-  klogf("[  OK  ] LinuxKPI: %s GEM create/map/close (handle=%u pitch=%u)\n",
+  kprintf("[  OK  ] LinuxKPI: %s GEM create/map/close (handle=%u pitch=%u)\n",
         label, handle, pitch);
 
 out:
@@ -312,11 +312,11 @@ static void phase3_check_vkms_resources(const char *vkms_path) {
 
   node = asc_vfs_kernel_open(vkms_path);
   if (!node) {
-    klogf("[SKIP] LinuxKPI: %s resource test (node absent)\n", vkms_path);
+    kprintf("[SKIP] LinuxKPI: %s resource test (node absent)\n", vkms_path);
     return;
   }
   if (phase3_scratch_alloc(&scratch)) {
-    klog_puts("[ FAIL ] LinuxKPI: vkms resource scratch allocation failed\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: vkms resource scratch allocation failed\n"));
     asc_vfs_kernel_close(node);
     return;
   }
@@ -326,7 +326,7 @@ static void phase3_check_vkms_resources(const char *vkms_path) {
   ret = asc_vfs_kernel_ioctl(node, DRM_IOCTL_MODE_GETRESOURCES,
                              PHASE3_SCRATCH_VA);
   if (ret || !res->count_crtcs || !res->count_connectors) {
-    klogf("[ FAIL ] LinuxKPI: vkms GETRESOURCES ret=%d crtcs=%u conns=%u\n",
+    kprintf("[ FAIL ] LinuxKPI: vkms GETRESOURCES ret=%d crtcs=%u conns=%u\n",
           ret, res->count_crtcs, res->count_connectors);
     goto out;
   }
@@ -342,7 +342,7 @@ static void phase3_check_vkms_resources(const char *vkms_path) {
   ret = asc_vfs_kernel_ioctl(node, DRM_IOCTL_MODE_GETRESOURCES,
                              PHASE3_SCRATCH_VA);
   if (ret) {
-    klogf("[ FAIL ] LinuxKPI: vkms GETRESOURCES(ids) ret=%d\n", ret);
+    kprintf("[ FAIL ] LinuxKPI: vkms GETRESOURCES(ids) ret=%d\n", ret);
     goto out;
   }
   ids = (uint32_t *)((char *)scratch.kva + 128);
@@ -353,12 +353,12 @@ static void phase3_check_vkms_resources(const char *vkms_path) {
   ret = asc_vfs_kernel_ioctl(node, DRM_IOCTL_MODE_GETCONNECTOR,
                              PHASE3_SCRATCH_VA);
   if (ret || !con->connector_id) {
-    klogf("[ FAIL ] LinuxKPI: vkms GETCONNECTOR ret=%d id=%u\n", ret,
+    kprintf("[ FAIL ] LinuxKPI: vkms GETCONNECTOR ret=%d id=%u\n", ret,
           con->connector_id);
     goto out;
   }
 
-  klogf("[  OK  ] LinuxKPI: vkms resources crtcs=%u connectors=%u "
+  kprintf("[  OK  ] LinuxKPI: vkms resources crtcs=%u connectors=%u "
         "connector_id=%u modes=%u connection=%u\n",
         crtcs, connectors, con->connector_id, con->count_modes,
         con->connection);
@@ -374,7 +374,7 @@ void linuxkpi_test_phase3_drm(void) {
 
   snprintf(vkms_path, sizeof(vkms_path), "/dev/dri/card%d",
            vkms_minor >= 0 ? vkms_minor : 1);
-  klog_puts("[LINUXKPI] Phase 3 DRM devnode self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 3 DRM devnode self-test\n"));
 
   phase3_check_devnode_removal();
   phase3_check_sysfs(vkms_minor);

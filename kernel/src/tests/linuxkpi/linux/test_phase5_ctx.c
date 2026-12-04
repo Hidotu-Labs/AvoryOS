@@ -35,12 +35,12 @@
 static int p5x_failures;
 
 static void p5x_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: ctx %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: ctx %s\n", what);
 }
 
 static void p5x_fail(const char *what, long v) {
   p5x_failures++;
-  klogf("[FAIL] LinuxKPI: ctx %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: ctx %s (%ld)\n", what, v);
 }
 
 struct p5x_irq_ctx {
@@ -75,7 +75,7 @@ void linuxkpi_test_phase5_ctx(void) {
 
   p5x_failures = 0;
   memset(&ctx, 0, sizeof(ctx));
-  klog_puts("[LINUXKPI] Phase 5 context self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 context self-test\n"));
 
   /* 1: process-context invariants. */
   if (preempt_count() == 0 && !in_interrupt() && !in_atomic() &&
@@ -126,7 +126,7 @@ void linuxkpi_test_phase5_ctx(void) {
   /* 5: a real IRQ handler observes IRQ context. */
   edu = pci_get_device(P5X_EDU_VENDOR, P5X_EDU_DEVICE, NULL);
   if (!edu) {
-    klog_puts("[SKIP] LinuxKPI: ctx IRQ-context check (no edu device)\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: ctx IRQ-context check (no edu device)\n"));
   } else if (pci_enable_device(edu) != 0 ||
              pci_request_region(edu, 0, "p5ctx") != 0) {
     p5x_fail("edu enable/region", 0);
@@ -176,7 +176,7 @@ void linuxkpi_test_phase5_ctx(void) {
     pci_dev_put(edu);
 
   if (p5x_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: ctx suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: ctx suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: ctx suite had %d failure(s)\n", p5x_failures);
+    kprintf("[FAIL] LinuxKPI: ctx suite had %d failure(s)\n", p5x_failures);
 }

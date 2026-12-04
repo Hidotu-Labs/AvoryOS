@@ -51,10 +51,24 @@ static inline void spinlock_init(spinlock_t *lock) {
   lock->saved_flags = 0;
 }
 
-/* The RFLAGS interrupt-enable bit, for deciding whether a waiter may open an
- * interrupt window while it spins.  (hal.h exposes no predicate for a saved
- * state, and re-reading RFLAGS would race the save itself.) */
 #define SPINLOCK_RFLAGS_IF (1ULL << 9)
+
+/* IRQ state is sampled before masking in hal_irq_save(). */
+static inline bool spinlock_irq_was_enabled(hal_irq_state_t state) {
+#if defined(__aarch64__)
+  return (state & (1UL << 7)) == 0; // DAIF.I
+#else
+  return (state & SPINLOCK_RFLAGS_IF) != 0; // RFLAGS.IF
+#endif
+}
+
+static inline void spinlock_relax(void) {
+#if defined(__x86_64__)
+  __asm__ volatile("pause" ::: "memory");
+#else
+  hal_cpu_relax();
+#endif
+}
 
 /* Lock-free local TLB service; never enables IRQs or schedules the waiter. */
 void tlb_shootdown_poll(void);
@@ -79,7 +93,7 @@ void vfs_rcu_poll(void);
  * the lock is held. */
 static inline void spinlock_acquire(spinlock_t *lock) {
   hal_irq_state_t flags = hal_irq_save();
-  bool may_open = (flags & SPINLOCK_RFLAGS_IF) != 0;
+  bool may_open = spinlock_irq_was_enabled(flags);
 
   if (__builtin_expect(__atomic_test_and_set(&lock->locked, __ATOMIC_ACQUIRE),
                        0)) {
@@ -90,13 +104,13 @@ static inline void spinlock_acquire(spinlock_t *lock) {
       if (may_open) {
         hal_irq_enable();
         while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED))
-          __asm__ volatile("pause" ::: "memory");
+          spinlock_relax();
         hal_irq_disable();
       } else {
         while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) {
           tlb_shootdown_poll();
           vfs_rcu_poll();
-          __asm__ volatile("pause" ::: "memory");
+          spinlock_relax();
         }
       }
     }
@@ -121,7 +135,7 @@ static inline void spinlock_release(spinlock_t *lock) {
 static inline void spinlock_acquire_save(spinlock_t *lock, uint64_t *flags) {
   /* Same mask-first ordering as spinlock_acquire; see the comment there. */
   hal_irq_state_t saved = hal_irq_save();
-  bool may_open = (saved & SPINLOCK_RFLAGS_IF) != 0;
+  bool may_open = spinlock_irq_was_enabled(saved);
 
   if (__builtin_expect(__atomic_test_and_set(&lock->locked, __ATOMIC_ACQUIRE),
                        0)) {
@@ -130,13 +144,13 @@ static inline void spinlock_acquire_save(spinlock_t *lock, uint64_t *flags) {
       if (may_open) {
         hal_irq_enable();
         while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED))
-          __asm__ volatile("pause" ::: "memory");
+          spinlock_relax();
         hal_irq_disable();
       } else {
         while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) {
           tlb_shootdown_poll();
           vfs_rcu_poll();
-          __asm__ volatile("pause" ::: "memory");
+          spinlock_relax();
         }
       }
     }
@@ -207,7 +221,7 @@ static inline void rawspinlock_acquire(rawspinlock_t *lock) {
       while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) {
         tlb_shootdown_poll();
         vfs_rcu_poll();
-        __asm__ volatile("pause" ::: "memory");
+        spinlock_relax();
       }
     }
     LOCKDIAG_SPIN_END(lock);

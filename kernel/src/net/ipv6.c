@@ -491,7 +491,7 @@ bool net_phase11_init(void) {
   config.link_local[15] = device_mac[5];
 
   send_router_solicitation();
-  klog_puts("[NET] IPv6 link-local, NDP and SLAAC initialized\n");
+  kprintf("%s", ("[NET] IPv6 link-local, NDP and SLAAC initialized\n"));
   return true;
 }
 

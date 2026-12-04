@@ -20,7 +20,7 @@ install. Do not select the live installation medium as the target.
 
 The installer installs the Limine boot files for UEFI and BIOS and generates
 entries with the installed root selector. Desktop choices are based on
-packages actually present in the live image: KDE Plasma, XFCE, IceWM, or
+packages actually present in the live image: KDE Plasma, Cinnamon, XFCE, IceWM, or
 console-only.
 
 Package installation is offline: the installer resolves packages and

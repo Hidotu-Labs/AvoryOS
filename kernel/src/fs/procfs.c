@@ -1,4 +1,5 @@
 #include "mm/zram.h"
+#include "../build_info.h"
 #include "../sched/capability.h"
 #include "../sched/net_namespace.h"
 #include "../sched/pid_namespace.h"
@@ -351,6 +352,35 @@ static uint32_t procfs_numainfo_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_tlbstats_read(vfs_node_t *node, uint32_t offset,
                                      uint32_t size, uint8_t *buffer);
 
+/* /proc/virglstats - per-ioctl cost of the virgl DRM ABI. A high gate_avg_us
+ * means clients are queued behind each other's synchronous host commands. */
+static uint32_t procfs_virglstats_read(vfs_node_t *node, uint32_t offset,
+                                       uint32_t size, uint8_t *buffer) {
+  char buf[1536];
+  int len = virtio_gpu_virgl_stats_format(buf, (int)sizeof(buf));
+  node->length = (uint32_t)len;
+  if (offset >= (uint32_t)len)
+    return 0;
+  if (offset + size > (uint32_t)len)
+    size = (uint32_t)len - offset;
+  memcpy(buffer, buf + offset, size);
+  return size;
+}
+
+/* /proc/drmstalls - recent frame hitches and what the compositor was doing. */
+static uint32_t procfs_drmstalls_read(vfs_node_t *node, uint32_t offset,
+                                      uint32_t size, uint8_t *buffer) {
+  char buf[4096];
+  int len = virtio_gpu_stall_format(buf, (int)sizeof(buf));
+  node->length = (uint32_t)len;
+  if (offset >= (uint32_t)len)
+    return 0;
+  if (offset + size > (uint32_t)len)
+    size = (uint32_t)len - offset;
+  memcpy(buffer, buf + offset, size);
+  return size;
+}
+
 static uint32_t procfs_drmstats_read(vfs_node_t *node, uint32_t offset,
                                      uint32_t size, uint8_t *buffer) {
   char buf[4096];
@@ -469,6 +499,33 @@ static uint32_t procfs_drmstats_read(vfs_node_t *node, uint32_t offset,
       (unsigned long long)gpu_stats.edid_reads,
       (unsigned long long)gpu_stats.edid_failures,
       (unsigned long long)gpu_stats.edid_modes);
+  if (len > 0 && len < (int)sizeof(buf))
+    len += snprintf(buf + len, sizeof(buf) - len,
+      "virgl_presents: %llu\nvirgl_render_wait_ns: %llu\nvirgl_render_wait_max_ns: %llu\n"
+      "virgl_selects: %llu\nvirgl_select_ns: %llu\nvirgl_select_max_ns: %llu\n"
+      "virgl_flushes: %llu\nvirgl_flush_ns: %llu\nvirgl_flush_max_ns: %llu\n"
+      "flip_events: %llu\nflip_latency_ns: %llu\nflip_latency_max_ns: %llu\n"
+      "flip_vblank_wait_ns: %llu\nflip_interval_ns: %llu\nflip_interval_slow: %llu\n"
+      "flip_busy: %llu\natomic_vblank_elapsed: %llu\n",
+      (unsigned long long)gpu_stats.virgl_presents,
+      (unsigned long long)gpu_stats.virgl_render_wait_ns,
+      (unsigned long long)gpu_stats.virgl_render_wait_max_ns,
+      (unsigned long long)gpu_stats.virgl_selects,
+      (unsigned long long)gpu_stats.virgl_select_ns,
+      (unsigned long long)gpu_stats.virgl_select_max_ns,
+      (unsigned long long)gpu_stats.virgl_flushes,
+      (unsigned long long)gpu_stats.virgl_flush_ns,
+      (unsigned long long)gpu_stats.virgl_flush_max_ns,
+      (unsigned long long)gpu_stats.flip_events,
+      (unsigned long long)gpu_stats.flip_latency_ns,
+      (unsigned long long)gpu_stats.flip_latency_max_ns,
+      (unsigned long long)gpu_stats.flip_vblank_wait_ns,
+      (unsigned long long)gpu_stats.flip_interval_ns,
+      (unsigned long long)gpu_stats.flip_interval_slow,
+      (unsigned long long)gpu_stats.flip_busy,
+      (unsigned long long)gpu_stats.atomic_vblank_elapsed);
+  if (len >= (int)sizeof(buf))
+    len = (int)sizeof(buf) - 1;
 
   node->length = (uint32_t)len;
   if (offset >= (uint32_t)len)
@@ -683,36 +740,63 @@ uint32_t procfs_cpuinfo_read(vfs_node_t *node, uint32_t offset, uint32_t size,
 
 uint32_t procfs_sched_debug_read(vfs_node_t *node, uint32_t offset,
                                  uint32_t size, uint8_t *buffer) {
-  char *buf = kmalloc(4096);
+  const size_t buf_cap = 16384;
+  char *buf = kmalloc(buf_cap);
   if (!buf)
     return 0;
 
   int pos = 0;
-  pos += snprintf(buf + pos, 4096 - pos,
+  pos += snprintf(buf + pos, buf_cap - (size_t)pos,
                   "Sched Debug: EEVFD (Earliest Eligible Virtual Deadline First)\n"
                   "============================================================\n");
 
+  uint64_t tot_scans = 0, tot_skipped = 0, tot_no_donor = 0;
+  uint64_t tot_fail_cand = 0, tot_cands = 0, tot_stolen = 0, tot_cycles = 0;
   uint32_t cpus = cpu_get_count();
-  for (uint32_t i = 0; i < cpus && pos < 3800; i++) {
+  for (uint32_t i = 0; i < cpus && (size_t)pos < buf_cap - 512; i++) {
     struct cpu_info *cpu = cpu_get_info(i);
     if (!cpu || cpu->status == CPU_STATUS_OFFLINE)
       continue;
 
+    uint64_t scans = __atomic_load_n(&cpu->steal_scans, __ATOMIC_RELAXED);
+    uint64_t skipped = __atomic_load_n(&cpu->steal_skipped_backoff, __ATOMIC_RELAXED);
+    uint64_t no_donor = __atomic_load_n(&cpu->steal_no_donor, __ATOMIC_RELAXED);
+    uint64_t fail_cand = __atomic_load_n(&cpu->steal_failed_candidate, __ATOMIC_RELAXED);
+    uint64_t cands = __atomic_load_n(&cpu->steal_candidates_checked, __ATOMIC_RELAXED);
+    uint64_t stolen = __atomic_load_n(&cpu->steal_successes, __ATOMIC_RELAXED);
+    uint64_t cycles = __atomic_load_n(&cpu->steal_scan_cycles, __ATOMIC_RELAXED);
+    uint64_t time_us = tsc_cycles_to_ns(cycles) / 1000ULL;
+    tot_scans += scans;
+    tot_skipped += skipped;
+    tot_no_donor += no_donor;
+    tot_fail_cand += fail_cand;
+    tot_cands += cands;
+    tot_stolen += stolen;
+    tot_cycles += cycles;
+
     hal_irq_state_t flags = hal_irq_save();
     spinlock_acquire(&cpu->queue_lock);
 
-    pos += snprintf(buf + pos, 4096 - pos,
+    pos += snprintf(buf + pos, buf_cap - (size_t)pos,
                     "\nCPU#%u: vtime=%llu nr_running=%u total_weight=%llu\n"
+                    "  steal: scans=%llu skipped=%llu no_donor=%llu fail_cand=%llu cands=%llu stolen=%llu time_us=%llu\n"
                     "  %-6s %-6s %-6s %-8s %-12s %-12s %-6s %-10s\n",
                     cpu->cpu_id,
                     (unsigned long long)cpu->eevfd.vtime,
                     cpu->eevfd.nr_running,
                     (unsigned long long)cpu->eevfd.total_weight,
+                    (unsigned long long)scans,
+                    (unsigned long long)skipped,
+                    (unsigned long long)no_donor,
+                    (unsigned long long)fail_cand,
+                    (unsigned long long)cands,
+                    (unsigned long long)stolen,
+                    (unsigned long long)time_us,
                     "TID", "COMM", "NICE", "WEIGHT", "VRUNTIME", "DEADLINE", "STATE", "RUNTIME");
 
     if (cpu->current_thread && !cpu->current_thread->is_idle) {
       struct thread *t = cpu->current_thread;
-      pos += snprintf(buf + pos, 4096 - pos,
+      pos += snprintf(buf + pos, buf_cap - (size_t)pos,
                       "  %-6u %-6s %-6d %-8u %-12llu %-12llu %-6s %-10llu\n",
                       t->tid, t->comm, (int)t->nice_value, t->se.weight,
                       (unsigned long long)(t->se.vruntime / 1000000ULL),
@@ -722,10 +806,10 @@ uint32_t procfs_sched_debug_read(vfs_node_t *node, uint32_t offset,
     }
 
     struct rb_node *n = rb_first(&cpu->eevfd.tasks_tree);
-    while (n && pos < 3900) {
+    while (n && (size_t)pos < buf_cap - 256) {
       struct sched_entity *se = rb_entry(n, struct sched_entity, rb_node);
       struct thread *t = rb_entry(se, struct thread, se);
-      pos += snprintf(buf + pos, 4096 - pos,
+      pos += snprintf(buf + pos, buf_cap - (size_t)pos,
                       "  %-6u %-6s %-6d %-8u %-12llu %-12llu %-6s %-10llu\n",
                       t->tid, t->comm, (int)t->nice_value, se->weight,
                       (unsigned long long)(se->vruntime / 1000000ULL),
@@ -737,6 +821,18 @@ uint32_t procfs_sched_debug_read(vfs_node_t *node, uint32_t offset,
 
     spinlock_release(&cpu->queue_lock);
     hal_irq_restore(flags);
+  }
+
+  if ((size_t)pos < buf_cap - 128) {
+    pos += snprintf(buf + pos, buf_cap - (size_t)pos,
+                    "\nSTEAL_TOTAL: scans=%llu skipped=%llu no_donor=%llu fail_cand=%llu cands=%llu stolen=%llu time_us=%llu\n",
+                    (unsigned long long)tot_scans,
+                    (unsigned long long)tot_skipped,
+                    (unsigned long long)tot_no_donor,
+                    (unsigned long long)tot_fail_cand,
+                    (unsigned long long)tot_cands,
+                    (unsigned long long)tot_stolen,
+                    (unsigned long long)(tsc_cycles_to_ns(tot_cycles) / 1000ULL));
   }
 
   node->length = (uint32_t)pos;
@@ -952,8 +1048,30 @@ static uint32_t procfs_storage_perf_read(vfs_node_t *node, uint32_t offset,
 }
 
 #define PROCFS_MAX_MOUNTS 256
-#define PROCFS_MOUNTS_BUFSZ 65536
-#define PROCFS_MOUNTINFO_BUFSZ 65536
+#define PROCFS_MOUNT_BUFSZ 65536
+#define PROCFS_MOUNT_LINE_MAX 512
+
+/* systemd services and UDisks repeatedly read their mount tables during
+ * session startup. Size the temporary snapshot to the namespace instead
+ * of asking the physical allocator for the maximum on every read. */
+static vfs_mount_info_t *procfs_mount_snapshot(uint32_t pid, int *count) {
+  for (int capacity = 16; capacity <= PROCFS_MAX_MOUNTS; capacity *= 2) {
+    vfs_mount_info_t *mounts = kmalloc_fallback(capacity * sizeof(*mounts));
+    if (!mounts)
+      return NULL;
+    *count = pid ? sched_get_mount_snapshot(pid, mounts, capacity)
+                 : vfs_get_mounts(mounts, capacity);
+    if (*count < capacity || capacity == PROCFS_MAX_MOUNTS)
+      return mounts;
+    kfree(mounts);
+  }
+  return NULL;
+}
+
+static size_t procfs_mount_buffer_size(int count) {
+  size_t cap = ((size_t)count + 1) * PROCFS_MOUNT_LINE_MAX;
+  return cap < PROCFS_MOUNT_BUFSZ ? cap : PROCFS_MOUNT_BUFSZ;
+}
 
 /* Canonicalize a mount-table source for libmount/Solid/UDisks matching.
  * Bare kernel names ("nvme0n1p1") never match UDisks' "/dev/..." Device
@@ -985,20 +1103,16 @@ static void procfs_mount_options(uint64_t flags, char options[80]) {
 
 uint32_t procfs_mounts_read(vfs_node_t *node, uint32_t offset, uint32_t size,
                             uint8_t *buffer) {
-  const size_t cap = PROCFS_MOUNTS_BUFSZ;
-  char *buf = kmalloc(cap);
-  if (!buf)
+  int count;
+  vfs_mount_info_t *mounts = procfs_mount_snapshot(node->impl, &count);
+  if (!mounts)
     return 0;
-
-  /* Heap-allocate the namespace mount table to keep it off the stack. */
-  vfs_mount_info_t *mounts =
-      kmalloc(sizeof(vfs_mount_info_t) * PROCFS_MAX_MOUNTS);
-  if (!mounts) {
-    kfree(buf);
+  const size_t cap = procfs_mount_buffer_size(count);
+  char *buf = kmalloc_fallback(cap);
+  if (!buf) {
+    kfree(mounts);
     return 0;
   }
-  int count = node->impl ? sched_get_mount_snapshot(node->impl, mounts, PROCFS_MAX_MOUNTS)
-                         : vfs_get_mounts(mounts, PROCFS_MAX_MOUNTS);
   size_t pos = 0;
 
   for (int i = 0; i < count; i++) {
@@ -1276,8 +1390,8 @@ uint32_t procfs_version_read(vfs_node_t *node, uint32_t offset, uint32_t size,
                              uint8_t *buffer) {
   char buf[256];
   int len = snprintf(buf, sizeof(buf),
-      "Ascension version 2.0.0-beta (gcc) "
-      "#1 SMP AscentOS\n");
+      "%s version %s (gcc) #1 SMP %s %s\n",
+      AVORY_BUILD_NAME, AVORY_BUILD_VERSION, AVORY_BUILD_TAG, avory_build_id);
 
   node->length = (uint32_t)len;
   if (offset >= (uint32_t)len)
@@ -1502,10 +1616,10 @@ static uint32_t procfs_pid_stat_read(vfs_node_t *node, uint32_t offset,
       "0 0 0 0 0 0 0 0 0 0 0 0 0\n",
       pid_namespace_visible(sched_get_current(), pid),
       t.comm[0] ? t.comm : "unknown",
-      thread_state_char(t.state),
+      t.job_stop_signal ? 'T' : thread_state_char(t.state),
       pid_namespace_visible(sched_get_current(), t.parent_tid),
       pid_namespace_visible(sched_get_current(), t.pgid),
-      pid_namespace_visible(sched_get_current(), t.pgid),
+      pid_namespace_visible(sched_get_current(), t.sid ? t.sid : t.pgid),
       (unsigned long long)(t.nr_faults - t.maj_flt),
       (unsigned long long)t.maj_flt,
       (unsigned long long)user_jiffies,
@@ -1520,6 +1634,58 @@ static uint32_t procfs_pid_stat_read(vfs_node_t *node, uint32_t offset,
     size = (uint32_t)len - offset;
   memcpy(buffer, buf + offset, size);
   return size;
+}
+
+/* /proc/<pid>/task/<tid>/pollhist - the thread's last poll/ppoll waits,
+ * oldest first: how long it was awake before the wait, how long it really
+ * slept, the timeout it asked for, and which fd ended the wait (-1 =
+ * timeout). An event loop that wakes late shows slept_us close to its
+ * timeout with wake_fd -1; one woken on time shows the fd that fired. */
+static uint32_t procfs_pid_pollhist_read(vfs_node_t *node, uint32_t offset,
+                                         uint32_t size, uint8_t *buffer) {
+  if (!procfs_pid_ptrace_access(node->impl)) return 0;
+  struct sched_thread_snapshot *t = kmalloc(sizeof(*t));
+  if (!t)
+    return 0;
+  if (!sched_get_thread_snapshot(node->impl, t)) {
+    kfree(t);
+    return 0;
+  }
+  char *buf = kmalloc(2048);
+  if (!buf) {
+    kfree(t);
+    return 0;
+  }
+  int len = snprintf(buf, 2048, "%10s %10s %10s %10s %6s %7s\n", "end_ms",
+                     "awake_us", "slept_us", "timeout_ms", "result", "wake_fd");
+  uint32_t next = t->poll_hist_next;
+  uint32_t count = next < THREAD_POLL_HIST ? next : THREAD_POLL_HIST;
+  uint64_t prev_end = 0;
+  for (uint32_t i = 0; i < count && len < 2000; i++) {
+    const struct thread_poll_record *r =
+        &t->poll_hist[(next - count + i) % THREAD_POLL_HIST];
+    uint64_t start = r->end_us - r->slept_us;
+    long long awake = prev_end && start >= prev_end ? (long long)(start - prev_end) : -1;
+    len += snprintf(buf + len, 2048 - len, "%10llu %10lld %10u %10d %6d %7d\n",
+                    (unsigned long long)(r->end_us / 1000ULL), awake,
+                    r->slept_us, r->timeout_ms, r->result, r->wake_fd);
+    prev_end = r->end_us;
+  }
+  kfree(t);
+  if (len < 0)
+    len = 0;
+  if (len > 2047)
+    len = 2047;
+  node->length = (uint32_t)len;
+  uint32_t ret = 0;
+  if (offset < (uint32_t)len) {
+    ret = size;
+    if (offset + ret > (uint32_t)len)
+      ret = (uint32_t)len - offset;
+    memcpy(buffer, buf + offset, ret);
+  }
+  kfree(buf);
+  return ret;
 }
 
 // /proc/<pid>/syscall - last dispatched syscall + args + return value.
@@ -1656,7 +1822,7 @@ static uint32_t procfs_pid_status_read(vfs_node_t *node, uint32_t offset,
       "FaultTypes:\tread %llu/%lluus write %llu/%lluus cow %llu/%lluus\n"
       "Syscalls:\t%llu %llu us since exec\n",
       t.comm[0] ? t.comm : "unknown",
-      thread_state_char(t.state),
+      t.job_stop_signal ? 'T' : thread_state_char(t.state),
       pid_namespace_visible(sched_get_current(), t.tgid ? t.tgid : t.tid),
       pid_namespace_visible(sched_get_current(), t.tid),
       pid_namespace_visible(sched_get_current(), t.parent_tid),
@@ -1737,17 +1903,26 @@ static uint32_t procfs_pid_cmdline_read(vfs_node_t *node, uint32_t offset,
  * distinct from cmdline: comm is capped at 15 characters and holds a bare
  * name, never a path.
  */
-/* /proc/<pid>/cgroup — hybrid stub: v1 multi-controller line + v2 root line.
+/* /proc/<pid>/cgroup — hybrid: v1 multi-controller stub line + real v2 line.
  * v1 named hierarchies appear as "name=NAME"; queries may use bare ("elogind")
  * or prefixed ("name=elogind") form depending on call site. List bare cpu/
  * memory/pids/systemd/elogind/openrc plus name= variants so any legacy query
- * matches. All at root "/". */
+ * matches; that stub stays at "/". The "0::" line is the process's real
+ * cgroup2 path: systemd derives its own cgroup root from it, and a user
+ * manager told "/" tries to join /init.scope and dies with EACCES. */
 static uint32_t procfs_pid_cgroup_read(vfs_node_t *node, uint32_t offset,
                                        uint32_t size, uint8_t *buffer) {
   if (!procfs_pid_visible(node->impl)) return 0;
-  static const char cgroup_line[] = "2:cpu,memory,pids,systemd,elogind,openrc,name=elogind,name=systemd:/\n"
-                                    "0::/\n";
-  uint32_t len = (uint32_t)(sizeof(cgroup_line) - 1);
+  static const char v1_line[] = "2:cpu,memory,pids,systemd,elogind,openrc,name=elogind,name=systemd:/\n0::";
+  char cgroup_line[sizeof(v1_line) + 512];
+  memcpy(cgroup_line, v1_line, sizeof(v1_line) - 1);
+  uint32_t len = sizeof(v1_line) - 1;
+  struct sched_thread_snapshot t;
+  uint32_t tgid = node->impl;
+  if (sched_get_thread_snapshot(node->impl, &t) && t.tgid)
+    tgid = t.tgid;
+  len += cgroupfs_format_path(tgid, cgroup_line + len, sizeof(cgroup_line) - len - 1);
+  cgroup_line[len++] = '\n';
 
   if (node)
     node->length = len;
@@ -1975,21 +2150,31 @@ static bool maps_fd_still_maps(struct thread *t, int fd, void *file_node) {
 }
 
 static bool maps_node_path(vfs_node_t *node, char *out, size_t cap) {
-  const char *names[32];
-  int depth = 0;
-  for (vfs_node_t *n = node; n && depth < 32; n = n->parent_node) {
-    if (n->name[0] && strcmp(n->name, "/") != 0)
-      names[depth++] = n->name;
+  if (node->view_backing)
+    return vfs_namespace_node_path(node, out, cap);
+
+  size_t start = cap - 1;
+  out[start] = '\0';
+  vfs_node_ref(node);
+  for (unsigned depth = 0; node && depth < 32; depth++) {
+    size_t len = strlen(node->name);
+    if (len && !(len == 1 && node->name[0] == '/')) {
+      if (len >= start)
+        break;
+      start -= len;
+      memcpy(out + start, node->name, len);
+      out[--start] = '/';
+    }
+    vfs_node_t *parent = vfs_node_parent_ref(node);
+    vfs_close(node);
+    node = parent;
   }
-  if (!depth)
+  if (node || start == cap - 1) {
+    vfs_close(node);
+    out[0] = '\0';
     return false;
-  size_t pos = 0;
-  for (int i = depth - 1; i >= 0; i--) {
-    int w = snprintf(out + pos, cap - pos, "/%s", names[i]);
-    if (w < 0 || (size_t)w >= cap - pos)
-      return false;
-    pos += (size_t)w;
   }
+  memmove(out, out + start, cap - start);
   return true;
 }
 
@@ -2050,8 +2235,10 @@ static uint32_t procfs_pid_maps_read(vfs_node_t *node, uint32_t offset,
     snaps[i].fd = v->fd;
     snaps[i].file_node = v->file_node;
     if (v->file_node && vfs_node_is_alive((vfs_node_t *)v->file_node)) {
+      vfs_node_ref((vfs_node_t *)v->file_node);
       snaps[i].inode = ((vfs_node_t *)v->file_node)->inode;
     } else {
+      snaps[i].file_node = NULL;
       snaps[i].inode = 0;
     }
   }
@@ -2067,6 +2254,8 @@ static uint32_t procfs_pid_maps_read(vfs_node_t *node, uint32_t offset,
   size_t buf_cap = (size_t)collected * 256 + 256;
   char *buf = kmalloc(buf_cap);
   if (!buf) {
+    for (int i = 0; i < collected; i++)
+      vfs_close((vfs_node_t *)snaps[i].file_node);
     kfree(snaps);
     return 0;
   }
@@ -2101,11 +2290,7 @@ static uint32_t procfs_pid_maps_read(vfs_node_t *node, uint32_t offset,
           maps_node_path((vfs_node_t *)s->file_node, path_buf, sizeof(path_buf));
       }
     } else if (s->file_node && vfs_node_is_alive((vfs_node_t *)s->file_node)) {
-      vfs_node_t *vn = (vfs_node_t *)s->file_node;
-      if (vn->name[0]) {
-        strncpy(path_buf, vn->name, sizeof(path_buf) - 1);
-        path_buf[sizeof(path_buf) - 1] = '\0';
-      }
+      maps_node_path((vfs_node_t *)s->file_node, path_buf, sizeof(path_buf));
     }
 
     // Format line: address perms offset dev inode pathname\n
@@ -2132,6 +2317,8 @@ static uint32_t procfs_pid_maps_read(vfs_node_t *node, uint32_t offset,
     }
   }
 
+  for (int i = 0; i < collected; i++)
+    vfs_close((vfs_node_t *)snaps[i].file_node);
   kfree(snaps);
 
   node->length = (uint32_t)pos;
@@ -2682,6 +2869,60 @@ static int procfs_pid_root_readlink(vfs_node_t *node, char *buf, uint32_t size) 
   return 1;
 }
 
+extern void epoll_notify_event(struct vfs_node *node, uint32_t events);
+
+#define PROCFS_MOUNTINFO_WATCHERS_MAX 16
+static spinlock_t procfs_mountinfo_lock = SPINLOCK_INIT;
+static vfs_node_t *procfs_mountinfo_watchers[PROCFS_MOUNTINFO_WATCHERS_MAX];
+
+static void procfs_mountinfo_watch_register(vfs_node_t *node) {
+  spinlock_acquire(&procfs_mountinfo_lock);
+  int free_slot = -1;
+  for (int i = 0; i < PROCFS_MOUNTINFO_WATCHERS_MAX; i++) {
+    vfs_node_t *w = procfs_mountinfo_watchers[i];
+    if (w == node) {
+      spinlock_release(&procfs_mountinfo_lock);
+      return;
+    }
+    if (!w || !procfs_pid_visible(w->impl)) {
+      procfs_mountinfo_watchers[i] = NULL;
+      if (free_slot < 0)
+        free_slot = i;
+    }
+  }
+  if (free_slot >= 0)
+    procfs_mountinfo_watchers[free_slot] = node;
+  spinlock_release(&procfs_mountinfo_lock);
+}
+
+static int procfs_pid_mountinfo_poll(vfs_node_t *node, int events) {
+  if (!node || !procfs_pid_visible(node->impl))
+    return 0;
+  procfs_mountinfo_watch_register(node);
+  uint64_t cur_gen = vfs_get_mount_generation();
+  uint64_t seen_gen = (uint64_t)(uintptr_t)node->device;
+  int revents = POLLIN;
+  if (cur_gen != seen_gen)
+    revents |= POLLPRI | POLLERR;
+  return (revents & (events | POLLERR));
+}
+
+void procfs_notify_mountinfo(void) {
+  vfs_node_t *targets[PROCFS_MOUNTINFO_WATCHERS_MAX];
+  int n = 0;
+  spinlock_acquire(&procfs_mountinfo_lock);
+  for (int i = 0; i < PROCFS_MOUNTINFO_WATCHERS_MAX; i++) {
+    vfs_node_t *w = procfs_mountinfo_watchers[i];
+    if (w && procfs_pid_visible(w->impl))
+      targets[n++] = w;
+    else
+      procfs_mountinfo_watchers[i] = NULL;
+  }
+  spinlock_release(&procfs_mountinfo_lock);
+  for (int i = 0; i < n; i++)
+    epoll_notify_event(targets[i], POLLPRI | POLLERR);
+}
+
 /* /proc/<pid>/mountinfo — libmount's kernel monitor opens _PATH_PROC_MOUNTINFO
  * (/proc/self/mountinfo). Without it open() fails with ENOENT and every KDE
  * Solid / systemsettings mount query takes untested error paths. Emit minimal
@@ -2689,20 +2930,18 @@ static int procfs_pid_root_readlink(vfs_node_t *node, char *buf, uint32_t size) 
 static uint32_t procfs_pid_mountinfo_read(vfs_node_t *node, uint32_t offset,
                                           uint32_t size, uint8_t *buffer) {
   if (!procfs_pid_visible(node->impl)) return 0;
-  (void)node;
-  const size_t cap = PROCFS_MOUNTINFO_BUFSZ;
-  char *buf = kmalloc(cap);
-  if (!buf)
+  if (offset == 0)
+    node->device = (void *)(uintptr_t)vfs_get_mount_generation();
+  int count;
+  vfs_mount_info_t *mounts = procfs_mount_snapshot(node->impl, &count);
+  if (!mounts)
     return 0;
-
-  /* Heap-allocate the namespace mount table to keep it off the stack. */
-  vfs_mount_info_t *mounts =
-      kmalloc(sizeof(vfs_mount_info_t) * PROCFS_MAX_MOUNTS);
-  if (!mounts) {
-    kfree(buf);
+  const size_t cap = procfs_mount_buffer_size(count);
+  char *buf = kmalloc_fallback(cap);
+  if (!buf) {
+    kfree(mounts);
     return 0;
   }
-  int count = sched_get_mount_snapshot(node->impl, mounts, PROCFS_MAX_MOUNTS);
   size_t pos = 0;
 
   for (int i = 0; i < count && pos < cap - 256; i++) {
@@ -2767,20 +3006,16 @@ static uint32_t procfs_pid_mountinfo_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_pid_mountstats_read(vfs_node_t *node, uint32_t offset,
                                            uint32_t size, uint8_t *buffer) {
   if (!procfs_pid_visible(node->impl)) return 0;
-  (void)node;
-  const size_t cap = PROCFS_MOUNTINFO_BUFSZ;
-  char *buf = kmalloc(cap);
-  if (!buf)
+  int count;
+  vfs_mount_info_t *mounts = procfs_mount_snapshot(node->impl, &count);
+  if (!mounts)
     return 0;
-
-  /* Heap-allocate the namespace mount table to keep it off the stack. */
-  vfs_mount_info_t *mounts =
-      kmalloc(sizeof(vfs_mount_info_t) * PROCFS_MAX_MOUNTS);
-  if (!mounts) {
-    kfree(buf);
+  const size_t cap = procfs_mount_buffer_size(count);
+  char *buf = kmalloc_fallback(cap);
+  if (!buf) {
+    kfree(mounts);
     return 0;
   }
-  int count = sched_get_mount_snapshot(node->impl, mounts, PROCFS_MAX_MOUNTS);
   size_t pos = 0;
 
   for (int i = 0; i < count && pos < cap - 256; i++) {
@@ -2882,6 +3117,20 @@ static vfs_node_t *procfs_task_finddir(vfs_node_t *node, char *name) {
   dir->impl = tid;
   procfs_make_pid_ramfs_ephemeral(dir);
   dir->flags |= FS_DENTRY_NOCACHE;
+  /* top -H / ps -L read a thread's user from this directory's owner and its
+   * VIRT/RES from statm; without them every thread showed as root with 0. */
+  procfs_pid_owner_refresh(dir, tid);
+  vfs_node_t *statm = kmalloc(sizeof(*statm));
+  if (statm) {
+    procfs_node_init(statm);
+    strcpy(statm->name, "statm");
+    statm->flags = FS_FILE;
+    statm->mask = 0444;
+    statm->impl = tid;
+    statm->length = 64;
+    statm->read = procfs_pid_statm_read;
+    ramfs_mount_node(dir, statm);
+  }
   vfs_node_t *stat = kmalloc(sizeof(*stat));
   if (stat) {
     procfs_node_init(stat);
@@ -2929,6 +3178,17 @@ static vfs_node_t *procfs_task_finddir(vfs_node_t *node, char *name) {
     syscall->length = 256;
     syscall->read = procfs_pid_syscall_read;
     ramfs_mount_node(dir, syscall);
+  }
+  vfs_node_t *pollhist = kmalloc(sizeof(*pollhist));
+  if (pollhist) {
+    procfs_node_init(pollhist);
+    strcpy(pollhist->name, "pollhist");
+    pollhist->flags = FS_FILE;
+    pollhist->mask = 0444;
+    pollhist->impl = tid;
+    pollhist->length = 2048;
+    pollhist->read = procfs_pid_pollhist_read;
+    ramfs_mount_node(dir, pollhist);
   }
   return dir;
 }
@@ -3173,7 +3433,9 @@ static vfs_node_t *make_pid_dir(uint32_t pid) {
     mountinfo_node->mask = 0444;
     mountinfo_node->impl = pid;
     mountinfo_node->length = 65536;
+    mountinfo_node->device = (void *)(uintptr_t)vfs_get_mount_generation();
     mountinfo_node->read = procfs_pid_mountinfo_read;
+    mountinfo_node->poll = procfs_pid_mountinfo_poll;
     ramfs_mount_node(dir, mountinfo_node);
   }
 
@@ -3629,7 +3891,7 @@ void procfs_init(void) {
       gpu_debug_node->write=procfs_gpu_debug_write;
       gpu_debug_node->length=512*1024;
       ramfs_mount_node(procfs_root,gpu_debug_node);
-      klog_puts("[GPUDBG] native recorder active; /proc/gpu_debug (1 metadata, 2 pixel checks, dump freezes to serial)\n");
+      kprintf("%s", ("[GPUDBG] native recorder active; /proc/gpu_debug (1 metadata, 2 pixel checks, dump freezes to serial)\n"));
     }
 
     // Add /proc/meminfo
@@ -3805,6 +4067,30 @@ void procfs_init(void) {
       drmstats_node->read = procfs_drmstats_read;
       drmstats_node->length = 4096;
       ramfs_mount_node(procfs_root, drmstats_node);
+    }
+
+    // Add /proc/drmstalls
+    vfs_node_t *drmstalls_node = kmalloc(sizeof(vfs_node_t));
+    if (drmstalls_node) {
+      procfs_node_init(drmstalls_node);
+      strncpy(drmstalls_node->name, "drmstalls", 127);
+      drmstalls_node->flags = FS_FILE | FS_PERSISTENT;
+      drmstalls_node->mask = 0444;
+      drmstalls_node->read = procfs_drmstalls_read;
+      drmstalls_node->length = 4096;
+      ramfs_mount_node(procfs_root, drmstalls_node);
+    }
+
+    // Add /proc/virglstats
+    vfs_node_t *virglstats_node = kmalloc(sizeof(vfs_node_t));
+    if (virglstats_node) {
+      procfs_node_init(virglstats_node);
+      strncpy(virglstats_node->name, "virglstats", 127);
+      virglstats_node->flags = FS_FILE | FS_PERSISTENT;
+      virglstats_node->mask = 0444;
+      virglstats_node->read = procfs_virglstats_read;
+      virglstats_node->length = 1536;
+      ramfs_mount_node(procfs_root, virglstats_node);
     }
 
     // Add /proc/tlbstats: what TLB invalidation costs (mm/tlb_shootdown.c)
@@ -4478,7 +4764,6 @@ void procfs_net_init(vfs_node_t *procfs_root) {
 static uint32_t procfs_sys_overflowuid_read(vfs_node_t *node, uint32_t offset,
                                             uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/kernel/overflowuid\n");
     const char *val = "65534\n";
     uint32_t len = 6;
     if (offset >= len) return 0;
@@ -4490,7 +4775,6 @@ static uint32_t procfs_sys_overflowuid_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_overflowgid_read(vfs_node_t *node, uint32_t offset,
                                             uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/kernel/overflowgid\n");
     const char *val = "65534\n";
     uint32_t len = 6;
     if (offset >= len) return 0;
@@ -4502,7 +4786,6 @@ static uint32_t procfs_sys_overflowgid_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_pid_max_read(vfs_node_t *node, uint32_t offset,
                                         uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/kernel/pid_max\n");
     const char *val = "32768\n";
     uint32_t len = 6;
     if (offset >= len) return 0;
@@ -4514,7 +4797,6 @@ static uint32_t procfs_sys_pid_max_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_hostname_read(vfs_node_t *node, uint32_t offset,
                                          uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/kernel/hostname\n");
     char val[67], domain[65];
     uts_namespace_read(sched_get_current(), val, domain);
     uint32_t len = (uint32_t)strlen(val);
@@ -4601,7 +4883,6 @@ static uint32_t procfs_sys_uname_linux_write(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_osrelease_read(vfs_node_t *node, uint32_t offset,
                                           uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/kernel/osrelease\n");
     const char *val = "2.5.0-beta\n";
     uint32_t len = 11;
     if (offset >= len) return 0;
@@ -4613,7 +4894,6 @@ static uint32_t procfs_sys_osrelease_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_ostype_read(vfs_node_t *node, uint32_t offset,
                                        uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/kernel/ostype\n");
     const char *val = "Linux\n";
     uint32_t len = 6;
     if (offset >= len) return 0;
@@ -4625,7 +4905,6 @@ static uint32_t procfs_sys_ostype_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_version_read(vfs_node_t *node, uint32_t offset,
                                         uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/kernel/version\n");
     const char *val = "#1 SMP\n";
     uint32_t len = 7;
     if (offset >= len) return 0;
@@ -4659,7 +4938,6 @@ static uint32_t procfs_sys_ngroups_max_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_max_user_ns_read(vfs_node_t *node, uint32_t offset,
                                             uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/user/max_user_namespaces\n");
     /* Advertised value. The kernel does not count namespaces; nesting is
      * bounded by USER_NS_MAX_LEVEL. */
     const char *val = "1024\n";
@@ -4673,7 +4951,6 @@ static uint32_t procfs_sys_max_user_ns_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_unprivileged_userns_clone_read(vfs_node_t *node, uint32_t offset,
                                                           uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/kernel/unprivileged_userns_clone\n");
     const char *val = "1\n";
     uint32_t len = 2;
     if (offset >= len) return 0;
@@ -4685,7 +4962,6 @@ static uint32_t procfs_sys_unprivileged_userns_clone_read(vfs_node_t *node, uint
 static uint32_t procfs_sys_file_max_read(vfs_node_t *node, uint32_t offset,
                                          uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/fs/file-max\n");
     const char *val = "1048576\n";
     uint32_t len = 8;
     if (offset >= len) return 0;
@@ -4795,7 +5071,6 @@ static uint32_t procfs_sys_inotify_limit_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_mount_max_read(vfs_node_t *node, uint32_t offset,
                                           uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/fs/mount-max\n");
     const char *val = "100000\n";
     uint32_t len = 7;
     if (offset >= len) return 0;
@@ -4807,7 +5082,6 @@ static uint32_t procfs_sys_mount_max_read(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_max_map_count_read(vfs_node_t *node, uint32_t offset,
                                               uint32_t size, uint8_t *buffer) {
     (void)node;
-    klog_puts("[PROCFS] read /proc/sys/vm/max_map_count\n");
     const char *val = "65530\n";
     uint32_t len = 6;
     if (offset >= len) return 0;
@@ -4866,7 +5140,7 @@ static uint32_t procfs_sys_drop_caches_write(vfs_node_t *node, uint32_t offset,
         if (c == '3') {
             ksm_scan_pass();
         }
-        klog_puts("[PROCFS] drop_caches completed\n");
+        kprintf("%s", ("[PROCFS] drop_caches completed\n"));
     }
     return size;
 }

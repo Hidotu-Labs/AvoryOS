@@ -23,7 +23,7 @@ static int g_1a_fail = 0;
 #define T1A_ASSERT(expr)                                            \
     do {                                                            \
         if (!(expr)) {                                              \
-            klog_puts("  [1a] FAIL: " #expr "\n");                 \
+            kprintf("%s", ("  [1a] FAIL: " #expr "\n"));                 \
             g_1a_fail = 1;                                          \
         }                                                           \
     } while (0)
@@ -482,9 +482,9 @@ static void test_1a_bitmap(void)
 /* ── public entry point ────────────────────────────────────────────────── */
 void linuxkpi_test_1a(void)
 {
-    klog_puts(KLOG_CLR_CYAN
+    kprintf("%s", (KLOG_CLR_CYAN
               "[TEST ] Phase 1a — LinuxKPI Types/Limits/Align/Cache/Log2/Bitops/Bitmap\n"
-              KLOG_CLR_RESET);
+              KLOG_CLR_RESET));
 
     test_1a_types();
     test_1a_limits();
@@ -495,12 +495,12 @@ void linuxkpi_test_1a(void)
     test_1a_bitmap();
 
     if (g_1a_fail) {
-        klog_puts(KLOG_CLR_RED
+        kprintf("%s", (KLOG_CLR_RED
                   "[ FAIL] Phase 1a LinuxKPI stress test — see failures above\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
     } else {
-        klog_puts(KLOG_CLR_GREEN
+        kprintf("%s", (KLOG_CLR_GREEN
                   "[  OK ] Phase 1a LinuxKPI stress test PASSED\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
     }
 }

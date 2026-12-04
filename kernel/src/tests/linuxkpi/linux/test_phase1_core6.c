@@ -538,13 +538,13 @@ void linuxkpi_test_phase1_core(void) {
       {"integration sequence", test_integration},
   };
 
-  klog_puts("[LINUXKPI] Phase 1 chunk-6 core self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 1 chunk-6 core self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
-    klogf("[ RUN   ] LinuxKPI: %s\n", tests[i].name);
+    kprintf("[ RUN   ] LinuxKPI: %s\n", tests[i].name);
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
   }
 }

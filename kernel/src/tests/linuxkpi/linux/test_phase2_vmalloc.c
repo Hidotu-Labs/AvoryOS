@@ -51,7 +51,7 @@ static bool test_vmalloc_cycles(void) {
 
   unsigned long after = asc_pmm_get_free_pages();
   if (after != before)
-    klogf("[INFO] LinuxKPI: vmalloc cycles PMM before=%lu after=%lu delta=%ld\n",
+    kprintf("[INFO] LinuxKPI: vmalloc cycles PMM before=%lu after=%lu delta=%ld\n",
           before, after, (long)before - (long)after);
   return after == before;
 }
@@ -213,12 +213,12 @@ void linuxkpi_test_phase2_vmalloc(void) {
       {"kvmalloc/kvfree", test_kvmalloc},
   };
 
-  klog_puts("[LINUXKPI] Phase 2 vmalloc self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 2 vmalloc self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
   }
 }

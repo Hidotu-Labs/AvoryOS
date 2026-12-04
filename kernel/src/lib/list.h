@@ -1,6 +1,8 @@
 #ifndef LIB_LIST_H
 #define LIB_LIST_H
 
+#include <ascension/lib/kernel_address.h>
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -44,8 +46,8 @@ static inline void __list_del(struct list_head *prev, struct list_head *next) {
 static inline void list_del(struct list_head *entry) {
     if (!entry || !entry->next || !entry->prev) return;
     // Validate pointers are in kernel higher-half space to catch corruption
-    if ((uint64_t)entry->next < 0xFFFF800000000000ULL ||
-        (uint64_t)entry->prev < 0xFFFF800000000000ULL) return;
+    if ((uint64_t)entry->next < KERNEL_ADDRESS_MIN ||
+        (uint64_t)entry->prev < KERNEL_ADDRESS_MIN) return;
     __list_del(entry->prev, entry->next);
     entry->next = NULL;
     entry->prev = NULL;
@@ -99,12 +101,12 @@ static inline void list_splice_tail_init(struct list_head *list, struct list_hea
     list_entry((ptr)->next, type, member)
 
 #define list_for_each(pos, head) \
-    for (pos = (head)->next; pos && pos != (head) && (uint64_t)pos >= 0xFFFF800000000000ULL; pos = pos->next)
+    for (pos = (head)->next; pos && pos != (head) && (uint64_t)pos >= KERNEL_ADDRESS_MIN; pos = pos->next)
 
 #define list_for_each_safe(pos, n, head) \
-    for (pos = (head)->next, n = (pos && (uint64_t)pos >= 0xFFFF800000000000ULL ? pos->next : NULL); \
-         pos && pos != (head) && (uint64_t)pos >= 0xFFFF800000000000ULL; \
-         pos = n, n = (pos && (uint64_t)pos >= 0xFFFF800000000000ULL ? pos->next : NULL))
+    for (pos = (head)->next, n = (pos && (uint64_t)pos >= KERNEL_ADDRESS_MIN ? pos->next : NULL); \
+         pos && pos != (head) && (uint64_t)pos >= KERNEL_ADDRESS_MIN; \
+         pos = n, n = (pos && (uint64_t)pos >= KERNEL_ADDRESS_MIN ? pos->next : NULL))
 
 #define list_for_each_entry(pos, head, member)                          \
     for (pos = list_entry((head)->next, typeof(*pos), member);          \

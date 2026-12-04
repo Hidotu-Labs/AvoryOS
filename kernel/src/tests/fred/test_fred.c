@@ -29,18 +29,18 @@ void test_fred(void) {
 
   if (!cpu_has_fred()) {
     if (cpu_has_fred_flag || (cr4 & CR4_FRED)) {
-      klog_puts(KLOG_CLR_RED
+      kprintf("%s", (KLOG_CLR_RED
                 "[FRED TEST] FAIL: FRED active without CPUID bit\n"
-                KLOG_CLR_RESET);
+                KLOG_CLR_RESET));
       return;
     }
-    klog_puts("[FRED TEST] SKIP: CPU does not advertise FRED.\n");
+    kprintf("%s", ("[FRED TEST] SKIP: CPU does not advertise FRED.\n"));
     return;
   }
 
   if (!cpu_has_fred_flag || !(cr4 & CR4_FRED)) {
-    klog_puts(KLOG_CLR_RED "[FRED TEST] FAIL: CR4.FRED not enabled\n"
-              KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FRED TEST] FAIL: CR4.FRED not enabled\n"
+              KLOG_CLR_RESET));
     return;
   }
 
@@ -50,22 +50,22 @@ void test_fred(void) {
   uint64_t stklvls = rdmsr(IA32_FRED_STKLVLS);
 
   if ((cfg & ~0xFFFULL) != ((uint64_t)fred_entry_user & ~0xFFFULL)) {
-    klog_puts(KLOG_CLR_RED "[FRED TEST] FAIL: IA32_FRED_CONFIG mismatch\n"
-              KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FRED TEST] FAIL: IA32_FRED_CONFIG mismatch\n"
+              KLOG_CLR_RESET));
     return;
   }
 
   if (!rsp0 || (rsp0 & 0x3FULL) || !rsp1 || (rsp1 & 0x3FULL)) {
-    klog_puts(KLOG_CLR_RED "[FRED TEST] FAIL: unaligned FRED RSP0/RSP1\n"
-              KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FRED TEST] FAIL: unaligned FRED RSP0/RSP1\n"
+              KLOG_CLR_RESET));
     return;
   }
 
   uint64_t expected_stklvls =
       (1ULL << (2 * 2)) | (1ULL << (8 * 2)) | (1ULL << (18 * 2));
   if (stklvls != expected_stklvls) {
-    klog_puts(KLOG_CLR_RED "[FRED TEST] FAIL: IA32_FRED_STKLVLS mismatch\n"
-              KLOG_CLR_RESET);
+    kprintf("%s", (KLOG_CLR_RED "[FRED TEST] FAIL: IA32_FRED_STKLVLS mismatch\n"
+              KLOG_CLR_RESET));
     return;
   }
 
@@ -76,9 +76,9 @@ void test_fred(void) {
   register_interrupt_handler(3, 0);
 
   if (g_fred_bp_hits != 1) {
-    klog_puts(KLOG_CLR_RED
+    kprintf("%s", (KLOG_CLR_RED
               "[FRED TEST] FAIL: Ring-0 int3 did not round-trip via FRED\n"
-              KLOG_CLR_RESET);
+              KLOG_CLR_RESET));
     return;
   }
 
@@ -93,17 +93,17 @@ void test_fred(void) {
   isr_init_exceptions();
 
   if (g_fred_nmi_hits != 1) {
-    klog_puts(KLOG_CLR_RED
+    kprintf("%s", (KLOG_CLR_RED
               "[FRED TEST] FAIL: Self-NMI did not deliver via FRED\n"
-              KLOG_CLR_RESET);
+              KLOG_CLR_RESET));
     return;
   }
   if (g_fred_nmi_rsp > rsp1 || g_fred_nmi_rsp < (rsp1 - 8192)) {
-    klog_puts(KLOG_CLR_RED
+    kprintf("%s", (KLOG_CLR_RED
               "[FRED TEST] FAIL: NMI did not switch to IA32_FRED_RSP1\n"
-              KLOG_CLR_RESET);
+              KLOG_CLR_RESET));
     return;
   }
 
-  klog_puts(KLOG_CLR_GREEN "[FRED TEST] PASS\n" KLOG_CLR_RESET);
+  kprintf("%s", (KLOG_CLR_GREEN "[FRED TEST] PASS\n" KLOG_CLR_RESET));
 }

@@ -155,12 +155,12 @@ void linuxkpi_test_phase1_libs(void) {
       {"rbtree native bridge", test_rbtree_native_bridge},
   };
 
-  klog_puts("[LINUXKPI] Phase 1 library import self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 1 library import self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s (upstream) correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s (upstream) correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s (upstream) wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s (upstream) wrong result\n", tests[i].name);
   }
 }

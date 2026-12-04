@@ -63,9 +63,9 @@ void tsc_calibrate(void) {
     if (g_tsc_mhz == 0)
         g_tsc_mhz = 1; /* guard against zero division */
 
-    klog_puts("[TSC] Calibrated: ~");
-    klog_uint64(g_tsc_mhz);
-    klog_puts(" MHz (loop-based estimate)\n");
+    kprintf("%s", ("[TSC] Calibrated: ~"));
+    kprintf("%llu", (unsigned long long)(g_tsc_mhz));
+    kprintf("%s", (" MHz (loop-based estimate)\n"));
 }
 
 /* Allow the LAPIC timer (or any other precise source) to override the MHz. */
@@ -185,7 +185,7 @@ void tsc_probe_dump(void) {
     uint64_t mhz = g_tsc_mhz;
     spinlock_release(&g_probe_lock);
     if (count == 0) {
-        klog_puts("[TSC] No probes recorded.\n");
+        kprintf("%s", ("[TSC] No probes recorded.\n"));
         kfree(buffers);
         return;
     }
@@ -221,6 +221,6 @@ void tsc_probe_dump(void) {
     }
     snprintf(report + used, sizeof(buffers->report) - used,
              "[TSC] ========================================\n\n");
-    klog_puts(report);
+    kprintf("%s", (report));
     kfree(buffers);
 }

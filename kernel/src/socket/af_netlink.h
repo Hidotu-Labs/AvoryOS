@@ -23,5 +23,8 @@ void netlink_broadcast(int protocol, uint32_t group, const void *data, size_t le
 void netlink_broadcast_drm_hotplug(const char *devpath, uint32_t connector);
 struct net_device;
 void netlink_notify_link(struct net_device *dev);
+struct ipv4_config;
+void netlink_notify_ipv4_config(const struct ipv4_config *before,
+                                const struct ipv4_config *after);
 
 #endif // AF_NETLINK_H

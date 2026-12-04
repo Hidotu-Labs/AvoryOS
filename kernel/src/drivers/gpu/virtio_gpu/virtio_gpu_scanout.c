@@ -4,6 +4,7 @@
 #include "mm/heap.h"
 #include "lib/string.h"
 #include <linuxkpi/gpu_diag.h>
+#include <linux/vmalloc.h>
 
 bool vgpu_scanout_source_valid(const struct vgpu_scanout_source *s) {
     if (!s || !s->pixels || !s->width || !s->height || !s->view_width || !s->view_height ||
@@ -16,6 +17,15 @@ bool vgpu_scanout_source_valid(const struct vgpu_scanout_source *s) {
     uint64_t start = (uint64_t)s->y * s->pitch + (uint64_t)s->x * 4;
     uint64_t bytes = (uint64_t)(s->view_height - 1) * s->pitch + (uint64_t)s->view_width * 4;
     return start <= s->size - s->offset && bytes <= s->size - s->offset - start;
+}
+
+static void release_image_storage(struct vgpu_scanout_image *image) {
+    if (image->contiguous)
+        dma_free(image->contiguous);
+    else
+        vfree(image->pixels);
+    image->contiguous = NULL;
+    image->pixels = NULL;
 }
 
 static bool surface_contains(const struct vgpu_scanout_surface *surface, uint32_t id) {
@@ -49,10 +59,7 @@ void vgpu_scanout_collect(struct vgpu_scanout_head *head, const struct vgpu_scan
                 image->resource_id = 0;
                 image->counted = false;
             }
-            if (image->storage) {
-                dma_free(image->storage);
-                image->storage = NULL;
-            }
+            release_image_storage(image);
         }
         *link = s->next;
         kfree(s);
@@ -82,8 +89,11 @@ static struct vgpu_scanout_surface *surface_new(struct vgpu_scanout_head *head,
         struct vgpu_scanout_image *image = &s->images[i];
         image->width = width;
         image->height = height;
-        image->storage = dma_alloc(bytes, 0);
-        if (!image->storage)
+        /* The device can fetch a list of physical runs. Keep the contiguous
+         * fast path, but allow fragmented RAM without losing presentation. */
+        image->contiguous = dma_alloc(bytes, DMA_FLAG_ANYWHERE);
+        image->pixels = image->contiguous ? image->contiguous->virt : vmalloc(bytes);
+        if (!image->pixels)
             goto fail;
         /* Assign cleanup ownership before submitting CREATE: even a failed
          * response can have created a host object, especially after timeout. */
@@ -91,7 +101,7 @@ static struct vgpu_scanout_surface *surface_new(struct vgpu_scanout_head *head,
         if (!image->resource_id || !ops->create(image->resource_id, width, height))
             goto fail;
         image->counted = true;
-        if (!ops->attach(image->resource_id, image->storage->phys, bytes))
+        if (!ops->attach(image->resource_id, image, bytes))
             goto fail;
     }
     return s;
@@ -133,13 +143,12 @@ struct vgpu_scanout_image *vgpu_scanout_prepare(struct vgpu_scanout_head *head,
 }
 bool vgpu_scanout_copy(struct vgpu_scanout_image *image,
                        const struct vgpu_scanout_source *s) {
-    if (!image || !image->storage || !vgpu_scanout_source_valid(s) ||
-        image->width != s->view_width || image->height != s->view_height ||
-        image->storage->size < (uint64_t)s->view_width * s->view_height * 4)
+    if (!image || !image->pixels || !vgpu_scanout_source_valid(s) ||
+        image->width != s->view_width || image->height != s->view_height)
         return false;
     const uint8_t *src = (const uint8_t *)s->pixels + s->offset +
                          (uint64_t)s->y * s->pitch + (uint64_t)s->x * 4;
-    uint8_t *dst = image->storage->virt;
+    uint8_t *dst = image->pixels;
     size_t row = (size_t)s->view_width * 4;
     bool check = gpu_diag_take_sample();
     uint64_t before = check ? gpu_diag_hash_rect(src,row,s->view_height,s->pitch) : 0;
@@ -209,7 +218,7 @@ static struct vgpu_scanout_damage scanout_changed_rect(
     struct vgpu_scanout_damage changed = {0};
     const uint8_t *source_pixels = (const uint8_t *)source->pixels + source->offset +
         (uint64_t)(source->y + region.y) * source->pitch + (uint64_t)(source->x + region.x) * 4;
-    const uint8_t *staged_pixels = (const uint8_t *)image->storage->virt +
+    const uint8_t *staged_pixels = (const uint8_t *)image->pixels +
         ((uint64_t)region.y * image->width + region.x) * 4;
     for (uint32_t row = 0; row < region.height; row++) {
         const uint8_t *incoming = source_pixels + (uint64_t)row * source->pitch;
@@ -242,7 +251,7 @@ bool vgpu_scanout_copy_damage(struct vgpu_scanout_head *head,
     struct vgpu_scanout_surface *surface = image_surface(head, image);
     if (!surface || !vgpu_scanout_source_valid(source) ||
         image->width != source->view_width || image->height != source->view_height ||
-        !image->storage || image->storage->size < (uint64_t)image->width * image->height * 4)
+        !image->pixels)
         return false;
     const struct vgpu_scanout_source *previous = &surface->source;
     bool same = surface->source_valid && source_id && surface->source_id == source_id &&
@@ -283,12 +292,10 @@ bool vgpu_scanout_copy_damage(struct vgpu_scanout_head *head,
         if (!vgpu_scanout_copy(image, source))
             return false;
     } else if (upload.width && upload.height) {
-        if (!image->storage || image->storage->size < (uint64_t)image->width * image->height * 4)
-            return false;
         const uint8_t *src = (const uint8_t *)source->pixels + source->offset +
             (uint64_t)(source->y + upload.y) * source->pitch + (uint64_t)(source->x + upload.x) * 4;
         size_t pitch = (size_t)image->width * 4;
-        uint8_t *dst = (uint8_t *)image->storage->virt + (size_t)upload.y * pitch + (size_t)upload.x * 4;
+        uint8_t *dst = (uint8_t *)image->pixels + (size_t)upload.y * pitch + (size_t)upload.x * 4;
         bool check = gpu_diag_take_sample();
         size_t row_bytes = (size_t)upload.width * 4;
         uint64_t before = check ? gpu_diag_hash_rect(src, row_bytes, upload.height, source->pitch) : 0;
@@ -420,10 +427,8 @@ static void discard_retired_after_reset(struct vgpu_scanout_head *head) {
     while (head->retired) {
         struct vgpu_scanout_surface *surface = head->retired;
         head->retired = surface->next;
-        for (unsigned i = 0; i < 2; i++) {
-            if (surface->images[i].storage)
-                dma_free(surface->images[i].storage);
-        }
+        for (unsigned i = 0; i < 2; i++)
+            release_image_storage(&surface->images[i]);
         kfree(surface);
     }
 }
@@ -436,12 +441,12 @@ static bool restore_surface(struct vgpu_scanout_surface *surface,
     uint32_t bytes = surface->width * surface->height * 4U;
     for (unsigned i = 0; i < 2; i++) {
         struct vgpu_scanout_image *image = &surface->images[i];
-        if (!image->storage || !image->resource_id)
+        if (!image->pixels || !image->resource_id)
             return false;
         if (!ops->create(image->resource_id, surface->width, surface->height))
             return false;
         image->counted = true;
-        if (!ops->attach(image->resource_id, image->storage->phys, bytes))
+        if (!ops->attach(image->resource_id, image, bytes))
             return false;
         /* Only the selected image is visible immediately after resume. Its
          * backing bytes survived in guest DMA memory, so restore those pixels

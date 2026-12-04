@@ -53,7 +53,7 @@ bool vmm_get_last_fault_reject(struct vmm_fault_reject *out) {
 
 bool vmm_is_user_addr_range_valid(uint64_t addr, size_t size) {
   if (addr > USER_SPACE_LIMIT || (addr + size) > 0x800000000000ULL) {
-    klog_puts("[VMM] Range validation failed: out of bounds\n");
+    kprintf("%s", ("[VMM] Range validation failed: out of bounds\n"));
     return false;
   }
 
@@ -73,20 +73,20 @@ bool vmm_is_user_addr_range_valid(uint64_t addr, size_t size) {
       v = vma_find_growdown(&current->mm->vmas, page, 8 * 1024 * 1024);
 
     if (!v) {
-      klog_puts("[VMM] Range validation failed (No VMA) at ");
-      klog_hex64(page);
-      klog_puts(" in thread ");
-      klog_uint64(current->tid);
-      klog_puts("\n[VMM] Active VMAs:\n");
+      kprintf("%s", ("[VMM] Range validation failed (No VMA) at "));
+      kprintf("0x%016llX", (unsigned long long)(page));
+      kprintf("%s", (" in thread "));
+      kprintf("%llu", (unsigned long long)(current->tid));
+      kprintf("%s", ("\n[VMM] Active VMAs:\n"));
       vma_dump(&current->mm->vmas);
       spinlock_release(&current->mm->lock);
       return false;
     }
 
     if (v->prot == PROT_NONE) {
-      klog_puts("[VMM] Range validation failed (PROT_NONE) at 0x");
-      klog_uint64(page);
-      klog_puts("\n");
+      kprintf("%s", ("[VMM] Range validation failed (PROT_NONE) at 0x"));
+      kprintf("%llu", (unsigned long long)(page));
+      kprintf("%s", ("\n"));
       spinlock_release(&current->mm->lock);
       return false;
     }

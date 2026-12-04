@@ -5,6 +5,7 @@
 #include "epoll.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
+#include "../fs/mount_namespace.h"
 #include "../fs/vfs.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"
@@ -145,7 +146,7 @@ static bool epoll_expand_items_locked(eventpoll_t *ep, uint32_t needed_fd) {
 eventpoll_t *epoll_create(void) {
   int idx = epoll_table_alloc();
   if (idx < 0) {
-    klog_puts("[ERR] epoll: epoll table full\n");
+    kprintf("%s", ("[ERR] epoll: epoll table full\n"));
     return NULL;
   }
 
@@ -188,7 +189,7 @@ eventpoll_t *epoll_create(void) {
 
 void epoll_destroy(eventpoll_t *ep) {
   if (!ep) {
-    klog_puts("[WARN] epoll_destroy: NULL instance\n");
+    kprintf("%s", ("[WARN] epoll_destroy: NULL instance\n"));
     return;
   }
 
@@ -206,7 +207,8 @@ void epoll_destroy(eventpoll_t *ep) {
     for (int i = 0; i < hi; i++) {
       epitem_t *epi = ep->items[i];
       if (epi) {
-        spinlock_acquire(&epi->node->ep_lock);
+        vfs_node_t *source = vfs_backing_node(epi->node);
+        spinlock_acquire(&source->ep_lock);
         spinlock_acquire(&ep->lock);
         __atomic_store_n(&epi->removed, true, __ATOMIC_RELEASE);
         if (__atomic_load_n(&epi->on_ready_list, __ATOMIC_ACQUIRE)) {
@@ -222,7 +224,7 @@ void epoll_destroy(eventpoll_t *ep) {
         if (i < EPOLL_MAX_WATCHED && epoll_fd_watchers[i] > 0)
           __atomic_sub_fetch(&epoll_fd_watchers[i], 1, __ATOMIC_RELEASE);
         spinlock_release(&ep->lock);
-        spinlock_release(&epi->node->ep_lock);
+        spinlock_release(&source->ep_lock);
         epitem_free(epi);
       }
     }
@@ -390,7 +392,7 @@ static void ep_rescan_items(eventpoll_t *ep) {
         if (!__atomic_load_n(&rb->on_ready_list, __ATOMIC_ACQUIRE) &&
             __atomic_fetch_add(&missed_logs, 1, __ATOMIC_RELAXED) < 40) {
           struct thread *ct = sched_get_current();
-          klogf("[EPOLL] rescan recovered a missed wake: comm='%s' tid=%u "
+          kprintf("[EPOLL] rescan recovered a missed wake: comm='%s' tid=%u "
                 "node='%s' events=%#x\n",
                 ct ? ct->comm : "?", ct ? ct->tid : 0,
                 rb->node ? rb->node->name : "?",
@@ -416,7 +418,8 @@ int epoll_ctl_del(eventpoll_t *ep, int fd) {
   if (epi) epitem_pin(epi, 0);
   spinlock_release(&ep->lock);
   if (!epi) return -2;
-  spinlock_acquire(&epi->node->ep_lock);
+  vfs_node_t *source = vfs_backing_node(epi->node);
+  spinlock_acquire(&source->ep_lock);
   spinlock_acquire(&ep->lock);
   bool owned = ((uint32_t)fd < ep->items_capacity && ep->items[fd] == epi) &&
       !__atomic_load_n(&epi->removed, __ATOMIC_ACQUIRE);
@@ -438,7 +441,7 @@ int epoll_ctl_del(eventpoll_t *ep, int fd) {
     list_del(&epi->ep_node_link);
   }
   spinlock_release(&ep->lock);
-  spinlock_release(&epi->node->ep_lock);
+  spinlock_release(&source->ep_lock);
   if (owned) epitem_free(epi); // drop table ownership, then our snapshot
   epitem_unpin(0);
   return owned ? 0 : -2;
@@ -458,7 +461,10 @@ int epoll_ctl_add(eventpoll_t *ep, int fd, struct epoll_event *event) {
   else node = NULL;
   spinlock_release(&t->files->lock);
   if (!node) return -9;
-  if (node == ep->vfs_node) { vfs_close(node); return -22; }
+  /* A mount view retains the opened file, but drivers signal readiness on
+   * its backing node. Watch that same source without losing fd identity. */
+  vfs_node_t *source = vfs_backing_node(node);
+  if (source == ep->vfs_node) { vfs_close(node); return -22; }
   epitem_t *epi = epitem_alloc();
   if (!epi) { vfs_close(node); return -12; }
   epi->node = node;
@@ -475,19 +481,19 @@ int epoll_ctl_add(eventpoll_t *ep, int fd, struct epoll_event *event) {
   spinlock_release(&ep->lock);
   if (stale) epoll_ctl_del(ep, fd);
 
-  spinlock_acquire(&node->ep_lock);
+  spinlock_acquire(&source->ep_lock);
   spinlock_acquire(&ep->lock);
   if ((uint32_t)fd >= ep->items_capacity) {
     if (!epoll_expand_items_locked(ep, (uint32_t)fd)) {
       spinlock_release(&ep->lock);
-      spinlock_release(&node->ep_lock);
+      spinlock_release(&source->ep_lock);
       epitem_free(epi);
       return -12; // ENOMEM
     }
   }
   if (ep->items[fd]) {
     spinlock_release(&ep->lock);
-    spinlock_release(&node->ep_lock);
+    spinlock_release(&source->ep_lock);
     epitem_free(epi);
     return -17;
   }
@@ -497,13 +503,13 @@ int epoll_ctl_add(eventpoll_t *ep, int fd, struct epoll_event *event) {
   if (fd < EPOLL_MAX_WATCHED)
     __atomic_add_fetch(&epoll_fd_watchers[fd], 1, __ATOMIC_RELEASE);
   __atomic_fetch_add(&ep->generation, 1, __ATOMIC_RELEASE);
-  if (node->ep_watchers.next == NULL || node->ep_watchers.prev == NULL) {
-    INIT_LIST_HEAD(&node->ep_watchers);
+  if (source->ep_watchers.next == NULL || source->ep_watchers.prev == NULL) {
+    INIT_LIST_HEAD(&source->ep_watchers);
   }
-  list_add_tail(&epi->ep_node_link, &node->ep_watchers);
+  list_add_tail(&epi->ep_node_link, &source->ep_watchers);
   epitem_pin(epi, 0);
   spinlock_release(&ep->lock);
-  spinlock_release(&node->ep_lock);
+  spinlock_release(&source->ep_lock);
   if (ep_check_events(epi)) ep_add_to_ready_list(ep, epi);
   epitem_unpin(0);
   return 0;
@@ -957,6 +963,8 @@ void epoll_notify_event(struct vfs_node *node, uint32_t events) {
   if (!node || (uint64_t)node < 0xFFFF800000000000ULL)
     return;
 
+  node = vfs_backing_node(node);
+
   // Lazy-init check for node notification list
   if (node->ep_watchers.next == NULL || (uint64_t)node->ep_watchers.next < 0xFFFF800000000000ULL ||
       node->ep_watchers.next == &node->ep_watchers)
@@ -1058,9 +1066,9 @@ void epoll_init(void) {
   memset((void *)epoll_fd_watchers, 0, sizeof(epoll_fd_watchers));
   spinlock_init(&epoll_table_lock);
 
-  klog_puts("[OK] Epoll subsystem initialized (max instances: ");
-  klog_uint64(EPOLL_MAX_INSTANCES);
-  klog_puts(", max watched FDs: ");
-  klog_uint64(EPOLL_MAX_WATCHED);
-  klog_puts(")\n");
+  kprintf("%s", ("[OK] Epoll subsystem initialized (max instances: "));
+  kprintf("%llu", (unsigned long long)(EPOLL_MAX_INSTANCES));
+  kprintf("%s", (", max watched FDs: "));
+  kprintf("%llu", (unsigned long long)(EPOLL_MAX_WATCHED));
+  kprintf("%s", (")\n"));
 }

@@ -502,15 +502,9 @@ uint64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags,
   fd = (uint32_t)fd;
 
   /*
-    klog_puts("[MMAP] addr=");
-    klog_uint64(addr);
-    klog_puts(" len=");
-    klog_uint64(length);
-    klog_puts(" prot=0x");
-    klog_uint64(prot);
-    klog_puts(" flags=0x");
-    klog_uint64(flags);
-    klog_puts("\n");
+    kprintf("[MMAP] addr=%llu len=%llu prot=0x%llu flags=0x%llu\n",
+            (unsigned long long)addr, (unsigned long long)length,
+            (unsigned long long)prot, (unsigned long long)flags);
   */
 
   // Validate prot and flags
@@ -616,7 +610,7 @@ uint64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags,
       else {
         struct vma *pov = vma_find_overlap(&current_thread->mm->vmas, vaddr,
                                            vaddr + aligned_len);
-        klogf("[MMAP-DIAG] MAP_FIXED placeholder vma_add failed addr=0x%llx len=0x%llx drops=%u pov=[0x%llx,0x%llx)\n",
+        kprintf("[MMAP-DIAG] MAP_FIXED placeholder vma_add failed addr=0x%llx len=0x%llx drops=%u pov=[0x%llx,0x%llx)\n",
               (unsigned long long)vaddr, (unsigned long long)aligned_len,
               drops.count, (unsigned long long)(pov ? pov->start : 0),
               (unsigned long long)(pov ? pov->end : 0));
@@ -833,7 +827,7 @@ uint64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags,
         if (gap_reserved)
           mmap_gap_release(current_thread->mm, vaddr, aligned_len);
         if (fixed && (result == MAP_FAILED || result == E_NOMEM))
-          klogf("[MMAP-DIAG] node->mmap failed name='%s' ret=0x%llx addr=0x%llx len=0x%llx off=0x%llx\n",
+          kprintf("[MMAP-DIAG] node->mmap failed name='%s' ret=0x%llx addr=0x%llx len=0x%llx off=0x%llx\n",
                 node->name, (unsigned long long)result,
                 (unsigned long long)vaddr, (unsigned long long)aligned_len,
                 (unsigned long long)offset);
@@ -855,7 +849,7 @@ uint64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags,
         spinlock_release(&current_thread->mm->lock);
         if (vma_idx < 0) {
           if (fixed)
-            klogf("[MMAP-DIAG] vma_add failed (node->mmap) name='%s' addr=0x%llx len=0x%llx gap=%d ov=[0x%llx,0x%llx) prot=0x%llx flags=0x%llx fd=%d\n",
+            kprintf("[MMAP-DIAG] vma_add failed (node->mmap) name='%s' addr=0x%llx len=0x%llx gap=%d ov=[0x%llx,0x%llx) prot=0x%llx flags=0x%llx fd=%d\n",
                   node->name, (unsigned long long)result,
                   (unsigned long long)aligned_len, gap_reserved ? 1 : 0,
                   (unsigned long long)ov_s, (unsigned long long)ov_e,
@@ -929,7 +923,7 @@ uint64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags,
     spinlock_release(&current_thread->mm->lock);
     if (vma_idx < 0) {
       if (fixed)
-        klogf("[MMAP-DIAG] vma_add failed (pagecache) name='%s' addr=0x%llx len=0x%llx ov=[0x%llx,0x%llx)\n",
+        kprintf("[MMAP-DIAG] vma_add failed (pagecache) name='%s' addr=0x%llx len=0x%llx ov=[0x%llx,0x%llx)\n",
               node->name, (unsigned long long)vaddr,
               (unsigned long long)aligned_len,
               (unsigned long long)ov_s, (unsigned long long)ov_e);

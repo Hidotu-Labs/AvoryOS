@@ -1281,9 +1281,9 @@ static uint64_t sys_futex(uint64_t uaddr_val, uint64_t op_val, uint64_t val_arg,
     return futex_pi_unlock(uaddr, private);
 
   default:
-    klog_puts("[FUTEX] Unsupported op: ");
-    klog_uint64(op_val);
-    klog_puts("\n");
+    kprintf("%s", ("[FUTEX] Unsupported op: "));
+    kprintf("%llu", (unsigned long long)(op_val));
+    kprintf("%s", ("\n"));
     return (uint64_t)(-(int64_t)EINVAL);
   }
 }

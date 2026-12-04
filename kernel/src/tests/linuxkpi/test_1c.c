@@ -22,7 +22,7 @@ static int g_1c_fail = 0;
 #define T1C_ASSERT(expr)                                        \
     do {                                                        \
         if (!(expr)) {                                          \
-            klog_puts("  [1c] FAIL: " #expr "\n");             \
+            kprintf("%s", ("  [1c] FAIL: " #expr "\n"));             \
             g_1c_fail = 1;                                      \
         }                                                       \
     } while (0)
@@ -402,16 +402,16 @@ static void test_1c_vmalloc(void)
         T1C_ASSERT(((u8 *)vp)[4095] == 0xBB);
         vfree(vp);
     } else {
-        klog_puts("  [1c] vmalloc stub returns NULL (Phase 2 not yet wired)\n");
+        kprintf("%s", ("  [1c] vmalloc stub returns NULL (Phase 2 not yet wired)\n"));
     }
 }
 
 /* ── public entry point ────────────────────────────────────────────────── */
 void linuxkpi_test_1c(void)
 {
-    klog_puts(KLOG_CLR_CYAN
+    kprintf("%s", (KLOG_CLR_CYAN
               "[TEST ] Phase 1c — LinuxKPI slab/string/page/mm/vmalloc\n"
-              KLOG_CLR_RESET);
+              KLOG_CLR_RESET));
 
     test_1c_slab();
     test_1c_string();
@@ -420,12 +420,12 @@ void linuxkpi_test_1c(void)
     test_1c_vmalloc();
 
     if (g_1c_fail) {
-        klog_puts(KLOG_CLR_RED
+        kprintf("%s", (KLOG_CLR_RED
                   "[ FAIL] Phase 1c LinuxKPI stress test — see failures above\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
     } else {
-        klog_puts(KLOG_CLR_GREEN
+        kprintf("%s", (KLOG_CLR_GREEN
                   "[  OK ] Phase 1c LinuxKPI stress test PASSED\n"
-                  KLOG_CLR_RESET);
+                  KLOG_CLR_RESET));
     }
 }

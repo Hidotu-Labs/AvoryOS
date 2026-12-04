@@ -234,7 +234,7 @@ void linuxkpi_page_init(void) {
   vmemmap_base = VMAP_WINDOW_BASE;
   linuxkpi_vmemmap_size = bytes;
   page_model_ready = true;
-  klogf("[KPI] texture fixes active: WC-sfence/shrink-reclaim/ww-backoff/fault-seq\n");
+  kprintf("[KPI] texture fixes active: WC-sfence/shrink-reclaim/ww-backoff/fault-seq\n");
 
   /* Chunk pages are allocated and mapped lazily by pfn_to_page() the first
    * time a page in that 64-descriptor chunk is handed out, so a 4 GiB
@@ -345,7 +345,7 @@ struct page *alloc_pages(gfp_t gfp_mask, unsigned int order) {
     /* Rate-limit: first 8 failures carry order/gfp/free pages so the next
      * green-flash run correlates symptom to allocator pressure. */
     if (n <= 8) {
-      klogf("[KPI-PAGE] alloc_pages order=%u count=%lu gfp=0x%x DMA32=%d "
+      kprintf("[KPI-PAGE] alloc_pages order=%u count=%lu gfp=0x%x DMA32=%d "
             "failed (fail #%lu, free=%lu)\n",
             order, (unsigned long)count, (unsigned)gfp_mask,
             !!(gfp_mask & __GFP_DMA32), n,

@@ -100,6 +100,10 @@ static uint64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol,
   if (dom == AF_NETLINK && proto == NETLINK_AUDIT)
     return (uint64_t)-EPROTONOSUPPORT;
 
+  /* Runtimes probe for Multipath TCP and use this errno to fall back to TCP. */
+  if ((dom == AF_INET || dom == AF_INET6) && proto == IPPROTO_MPTCP)
+    return (uint64_t)-EPROTONOSUPPORT;
+
   // Create socket
   socket_t *sock = socket_create(dom, typ, proto);
   if (!sock) {
@@ -614,7 +618,22 @@ static size_t compat_cmsg_from_native(const uint8_t *in, size_t in_len,
   return op;
 }
 
-static uint64_t compat_socket_msg(int fd, uint64_t pointer, int flags, bool receive) {
+static bool socket_msg_is_partial(const struct iovec *iov, size_t iovlen,
+                                  ssize_t sent) {
+  if (sent < 0)
+    return false;
+
+  size_t remaining = (size_t)sent;
+  for (size_t i = 0; i < iovlen; i++) {
+    if (iov[i].iov_len > remaining)
+      return true;
+    remaining -= iov[i].iov_len;
+  }
+  return false;
+}
+
+static uint64_t compat_socket_msg(int fd, uint64_t pointer, int flags,
+                                  bool receive, bool *partial) {
   struct compat_msghdr narrow;
   if (copy_from_user(&narrow, (void *)pointer, sizeof(narrow))) return (uint64_t)-14;
   if (narrow.iovlen > 1024) return (uint64_t)-90;
@@ -700,6 +719,8 @@ static uint64_t compat_socket_msg(int fd, uint64_t pointer, int flags, bool rece
   };
   result = receive ? sock->ops->recvmsg(sock, &msg, flags)
                    : sock->ops->sendmsg(sock, &msg, flags);
+  if (partial)
+    *partial = socket_msg_is_partial(uiov, narrow.iovlen, result);
 
   if (receive && result >= 0) {
     size_t remaining = (size_t)result;
@@ -916,19 +937,27 @@ static int socket_msg_bounce_init(socket_t *sock, struct socket_msg_bounce *b,
         if (stream_stepdown && len > 16384)
           len = 16384;
         void *kbuf = NULL;
-        if (len <= sizeof(b->inline_data) - b->inline_data_used) {
+        size_t inline_left = sizeof(b->inline_data) - b->inline_data_used;
+        if (len <= inline_left) {
           kbuf = b->inline_data + b->inline_data_used;
           b->inline_data_used += len;
         } else {
           kbuf = stream_stepdown ? kmalloc(len) : kmalloc_fallback(len);
         }
         if (!kbuf && stream_stepdown) {
-          for (size_t try_len = len >> 1; try_len >= 4096; try_len >>= 1) {
+          /* A 4 KiB payload plus the heap header still needs two adjacent
+           * frames. Allow single-frame and slab-sized buffers under pressure. */
+          for (size_t try_len = len >> 1; try_len >= 1024; try_len >>= 1) {
             kbuf = kmalloc(try_len);
             if (kbuf) {
               len = try_len;
               break;
             }
+          }
+          if (!kbuf && inline_left > 0) {
+            len = inline_left;
+            kbuf = b->inline_data + b->inline_data_used;
+            b->inline_data_used += len;
           }
           if (!kbuf && i > 0) {
             b->kmsg.msg_iovlen = i;
@@ -965,16 +994,11 @@ static int socket_msg_bounce_init(socket_t *sock, struct socket_msg_bounce *b,
   return 0;
 }
 
-// Syscall: sendmsg(int sockfd, struct msghdr *msg, int flags)
-static uint64_t sys_sendmsg(uint64_t sockfd, uint64_t msg_ptr, uint64_t flags,
-                            uint64_t _arg3, uint64_t _arg4, uint64_t _arg5) {
-  (void)_arg3;
-  (void)_arg4;
-  (void)_arg5;
-
+static uint64_t socket_send_user_msg(uint64_t sockfd, uint64_t msg_ptr,
+                                     uint64_t flags, bool *partial) {
   struct thread *caller = sched_get_current();
   if (caller && caller->seccomp_compat_dispatch)
-    return compat_socket_msg((int)sockfd, msg_ptr, (int)flags, false);
+    return compat_socket_msg((int)sockfd, msg_ptr, (int)flags, false, partial);
 
   int fd = (int)sockfd;
 
@@ -997,6 +1021,8 @@ static uint64_t sys_sendmsg(uint64_t sockfd, uint64_t msg_ptr, uint64_t flags,
   // Use family-specific sendmsg if available
   if (sock->ops && sock->ops->sendmsg) {
     ssize_t r = sock->ops->sendmsg(sock, &b.kmsg, (int)flags);
+    if (partial)
+      *partial = socket_msg_is_partial(b.uiov, b.iovlen, r);
     socket_msg_bounce_free(&b);
     return (uint64_t)r;
   }
@@ -1010,11 +1036,9 @@ static uint64_t sys_sendmsg(uint64_t sockfd, uint64_t msg_ptr, uint64_t flags,
 
     ssize_t ret = socket_send(sock, b.kiov[i].iov_base, b.kiov[i].iov_len, (int)flags);
     if (ret < 0) {
-      socket_msg_bounce_free(&b);
-      if (total_sent > 0) {
-        return (uint64_t)total_sent;
-      }
-      return (uint64_t)ret;
+      if (total_sent == 0)
+        total_sent = ret;
+      break;
     }
 
     total_sent += ret;
@@ -1025,8 +1049,18 @@ static uint64_t sys_sendmsg(uint64_t sockfd, uint64_t msg_ptr, uint64_t flags,
     }
   }
 
+  if (partial)
+    *partial = socket_msg_is_partial(b.uiov, b.iovlen, total_sent);
   socket_msg_bounce_free(&b);
   return (uint64_t)total_sent;
+}
+
+static uint64_t sys_sendmsg(uint64_t sockfd, uint64_t msg_ptr, uint64_t flags,
+                           uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return socket_send_user_msg(sockfd, msg_ptr, flags, NULL);
 }
 
 // Syscall: recvmsg(int sockfd, struct msghdr *msg, int flags)
@@ -1038,7 +1072,7 @@ static uint64_t sys_recvmsg(uint64_t sockfd, uint64_t msg_ptr, uint64_t flags,
 
   struct thread *caller = sched_get_current();
   if (caller && caller->seccomp_compat_dispatch)
-    return compat_socket_msg((int)sockfd, msg_ptr, (int)flags, true);
+    return compat_socket_msg((int)sockfd, msg_ptr, (int)flags, true, NULL);
 
   int fd = (int)sockfd;
 
@@ -1199,7 +1233,8 @@ static uint64_t sys_sendmmsg(uint64_t sockfd, uint64_t msgvec_ptr, uint64_t vlen
 
   for (unsigned int i = 0; i < count; i++) {
     uint64_t entry = msgvec_ptr + (uint64_t)i * stride;
-    uint64_t ret = sys_sendmsg(sockfd, entry, flags, 0, 0, 0);
+    bool partial = false;
+    uint64_t ret = socket_send_user_msg(sockfd, entry, flags, &partial);
     if ((int64_t)ret < 0) {
       if (sent_msgs > 0)
         return (uint64_t)sent_msgs;
@@ -1209,6 +1244,9 @@ static uint64_t sys_sendmmsg(uint64_t sockfd, uint64_t msgvec_ptr, uint64_t vlen
     if (copy_to_user((void *)(entry + len_off), &mlen, sizeof(mlen)) != 0)
       return (uint64_t)-14;
     sent_msgs++;
+    /* A short stream write must be resumed before sending the next message. */
+    if (partial)
+      break;
   }
 
   return (uint64_t)sent_msgs;
@@ -1732,5 +1770,5 @@ void syscall_register_socket(void) {
   syscall_register(SYS_GETSOCKNAME, sys_getsockname);
   syscall_register(SYS_GETPEERNAME, sys_getpeername);
 
-  klog_puts("[OK] Socket syscalls registered\n");
+  kprintf("%s", ("[OK] Socket syscalls registered\n"));
 }

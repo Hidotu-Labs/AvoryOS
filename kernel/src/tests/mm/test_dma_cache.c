@@ -71,6 +71,6 @@ void test_dma_cache(void) {
   } else {
     ok = false;
   }
-  klog_puts(ok ? "[  OK  ] Native DMA: coherent WB, explicit UC and WB restoration\n" :
-                "[ FAIL ] Native DMA: cache type did not follow ownership\n");
+  kprintf("%s", (ok ? "[  OK  ] Native DMA: coherent WB, explicit UC and WB restoration\n" :
+                "[ FAIL ] Native DMA: cache type did not follow ownership\n"));
 }

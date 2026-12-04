@@ -244,19 +244,19 @@ static void p4s_test_wakeup_probe(void) {
     p4s_ok("wakeup probe: fence waiter woken");
   else {
     p4s_fail("wakeup probe ret", p4s_probe_ret);
-    klogf("[INFO] sched fence signaled=%d\n",
+    kprintf("[INFO] sched fence signaled=%d\n",
           dma_fence_is_signaled(&f->base) ? 1 : 0);
   }
   dma_fence_put(&f->base);
 }
 
 static void p4s_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: sched %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: sched %s\n", what);
 }
 
 static void p4s_fail(const char *what, long v) {
   p4s_failures++;
-  klogf("[FAIL] LinuxKPI: sched %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: sched %s (%ld)\n", what, v);
 }
 
 static struct p4s_job *p4s_job_new(struct drm_sched_entity *entity,
@@ -351,7 +351,7 @@ static void p4s_test_basic(void) {
     p4s_ok("one job signals and completes");
   } else {
     p4s_fail("one job wait", ret);
-    klogf("[INFO] sched run_job=%d signal_work=%d timedout=%d\n",
+    kprintf("[INFO] sched run_job=%d signal_work=%d timedout=%d\n",
           atomic_read(&p4s_run_calls), atomic_read(&p4s_signal_calls),
           atomic_read(&p4s_timedout));
     p4s_broken = true;
@@ -501,7 +501,7 @@ static void p4s_test_stress(void) {
              atomic_read(&p4s_freed) - before_freed - P4S_STRESS_JOBS);
 
   final = (long)asc_pmm_get_free_pages_total();
-  klogf("[  OK  ] LinuxKPI: sched stress PMM delta=%ld\n", final - baseline);
+  kprintf("[  OK  ] LinuxKPI: sched stress PMM delta=%ld\n", final - baseline);
 
   drm_sched_entity_fini(&entity);
   drm_sched_fini(&sched);
@@ -510,7 +510,7 @@ static void p4s_test_stress(void) {
 void linuxkpi_test_phase4_sched(void) {
   p4s_failures = 0;
   p4s_broken = false;
-  klog_puts("[LINUXKPI] Phase 4 drm_sched self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 4 drm_sched self-test\n"));
 
   p4s_test_timeout_probe();
   p4s_test_prepared_timeout_probe();
@@ -521,14 +521,14 @@ void linuxkpi_test_phase4_sched(void) {
     p4s_test_timeout();
     p4s_test_stress();
   } else {
-    klog_puts("[SKIP] LinuxKPI: sched order/timeout/stress after basic failure\n");
+    kprintf("%s", ("[SKIP] LinuxKPI: sched order/timeout/stress after basic failure\n"));
   }
 
-  klogf("[INFO] LinuxKPI: sched calls run_job=%d signal_work=%d freed=%d\n",
+  kprintf("[INFO] LinuxKPI: sched calls run_job=%d signal_work=%d freed=%d\n",
         atomic_read(&p4s_run_calls), atomic_read(&p4s_signal_calls),
         atomic_read(&p4s_freed));
   if (p4s_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: sched suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: sched suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: sched suite had %d failure(s)\n", p4s_failures);
+    kprintf("[FAIL] LinuxKPI: sched suite had %d failure(s)\n", p4s_failures);
 }

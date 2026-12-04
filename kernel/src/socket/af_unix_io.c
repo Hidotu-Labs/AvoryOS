@@ -220,48 +220,36 @@ static void unix_wake_recv_waiters(unix_sock_t *peer) {
 
 static bool unix_ensure_recv_buf(unix_sock_t *usk, size_t needed) {
   if (!usk) return false;
-  if (!usk->recv_buf) {
-    size_t req = (usk->parent && usk->parent->rcvbuf > 0) ? (size_t)usk->parent->rcvbuf : SOCKET_DEFAULT_RCVBUF;
-    if (needed > req)
-      req = needed;
-    size_t sz = unix_round_pow2(req);
-    usk->recv_buf = kmalloc_fallback(sz);
-    while (!usk->recv_buf && sz > UNIX_RECV_BUF_MIN) {
-      sz >>= 1;
-      usk->recv_buf = kmalloc_fallback(sz);
-    }
-    if (!usk->recv_buf) return false;
-    usk->recv_buf_size = sz;
-    usk->recv_buf_mask = sz - 1;
-    usk->recv_buf_head = 0;
-    usk->recv_buf_tail = 0;
-    usk->recv_buf_count = 0;
-  } else if (needed > usk->recv_buf_size && usk->recv_buf_size < 4 * 1024 * 1024) {
-    size_t new_sz = unix_round_pow2(needed);
-    if (new_sz <= usk->recv_buf_size)
-      new_sz = usk->recv_buf_size * 2;
-    if (new_sz > 4 * 1024 * 1024)
-      new_sz = 4 * 1024 * 1024;
-    uint8_t *new_buf = kmalloc_fallback(new_sz);
-    if (new_buf) {
-      size_t count = usk->recv_buf_count;
-      size_t head = usk->recv_buf_head;
-      size_t size = usk->recv_buf_size;
-      size_t first = size - head;
-      if (first > count) first = count;
-      memcpy(new_buf, usk->recv_buf + head, first);
-      if (count > first)
-        memcpy(new_buf + first, usk->recv_buf, count - first);
-      kfree(usk->recv_buf);
-      usk->recv_buf = new_buf;
-      usk->recv_buf_size = new_sz;
-      usk->recv_buf_mask = new_sz - 1;
-      usk->recv_buf_head = 0;
-      usk->recv_buf_tail = count;
-      if (usk->parent)
-        usk->parent->rcvbuf = (int)new_sz;
-    }
+  size_t count = usk->recv_buf_count;
+  size_t limit = (usk->parent && usk->parent->rcvbuf > 0)
+      ? (size_t)usk->parent->rcvbuf : SOCKET_DEFAULT_RCVBUF;
+  /* A single large send can still grow the ring beyond the requested
+   * limit. Smaller writes grow it only as queued data fills the ring. */
+  size_t target = needed;
+  if (count < limit && needed < limit - count)
+    target = count + needed;
+  else if (needed < limit)
+    target = limit;
+  size_t size = unix_round_pow2(target);
+  if (size <= usk->recv_buf_size)
+    return true;
+
+  uint8_t *new_buf = kmalloc_fallback(size);
+  while (!new_buf && !usk->recv_buf && size > UNIX_RECV_BUF_MIN) {
+    size >>= 1;
+    new_buf = kmalloc_fallback(size);
   }
+  if (!new_buf)
+    return usk->recv_buf != NULL;
+  if (count)
+    unix_ring_consume(usk->recv_buf, usk->recv_buf_size, usk->recv_buf_head,
+                      new_buf, count);
+  kfree(usk->recv_buf);
+  usk->recv_buf = new_buf;
+  usk->recv_buf_size = size;
+  usk->recv_buf_mask = size - 1;
+  usk->recv_buf_head = 0;
+  usk->recv_buf_tail = count;
   return true;
 }
 
@@ -558,7 +546,7 @@ ssize_t unix_send_impl(socket_t *sock, const void *buf, size_t len, int flags) {
   if (sent == 0 && closed) {
     struct thread *cur = sched_get_current();
     if (cur && strncmp(cur->comm, "Daedaluz", 8) == 0)
-      klogf("[AF_UNIX-DIAG] send EPIPE tid=%u sock_closing=%d peer_closing=%d\n",
+      kprintf("[AF_UNIX-DIAG] send EPIPE tid=%u sock_closing=%d peer_closing=%d\n",
             cur->tid, sock->closing ? 1 : 0, peer_sock->closing ? 1 : 0);
     return -32; // EPIPE
   }
@@ -744,7 +732,7 @@ ssize_t unix_recv_impl(socket_t *sock, void *buf, size_t len, int flags) {
         if (received == 0) {
           struct thread *cur = sched_get_current();
           if (cur && strncmp(cur->comm, "Daedaluz", 8) == 0)
-            klogf("[AF_UNIX-DIAG] recv EOF peer_shut tid=%u state=%d\n",
+            kprintf("[AF_UNIX-DIAG] recv EOF peer_shut tid=%u state=%d\n",
                   cur->tid, sock->state);
         }
         return (ssize_t)received;
@@ -1970,7 +1958,7 @@ no_data:
   {
     struct thread *cur = sched_get_current();
     if (cur && strncmp(cur->comm, "Daedaluz", 8) == 0)
-      klogf("[AF_UNIX-DIAG] recvmsg EOF tid=%u state=%d closing=%d read_shut=%d peer=%p\n",
+      kprintf("[AF_UNIX-DIAG] recvmsg EOF tid=%u state=%d closing=%d read_shut=%d peer=%p\n",
             cur->tid, sock->state, sock->closing ? 1 : 0,
             usk->read_shutdown ? 1 : 0, (void *)usk->peer);
   }

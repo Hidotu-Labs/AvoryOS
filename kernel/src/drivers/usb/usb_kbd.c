@@ -4,7 +4,7 @@
 #include "../../lock/lockdiag.h"
 #include "../../console/console.h"
 #include "../../console/klog.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/dma_alloc.h"
 #include "../../mm/heap.h"
@@ -264,6 +264,10 @@ struct usb_kbd_state {
 static struct usb_kbd_state keyboards[MAX_USB_KEYBOARDS];
 static int kbd_count = 0;
 static volatile uint8_t usb_kbd_polling = 0;
+/* A poll that loses the gate leaves this set so the holder polls again;
+ * otherwise a completion seen only by the losing IRQ was never consumed and
+ * the keyboard went silent (see usb_mouse_repoll). */
+static volatile bool usb_kbd_repoll;
 
 // HID report → input events translation
 
@@ -335,7 +339,7 @@ static void usb_kbd_decode_report(struct usb_kbd_state *kbd,
   if (!kbd->report_format_known && available == 9) {
     kbd->report_has_id = true;
     kbd->report_format_known = true;
-    klog_puts("[USB-KBD] 9-byte HID report has a leading Report ID\n");
+    kprintf("%s", ("[USB-KBD] 9-byte HID report has a leading Report ID\n"));
     console_puts("[USB-KBD] 9-byte HID report has a leading Report ID\n");
   }
 
@@ -351,13 +355,13 @@ static void usb_kbd_decode_report(struct usb_kbd_state *kbd,
     if (available > 8 && buf[0] != 0 && buf[1] == 0 && buf[2] == 0) {
       kbd->report_has_id = true;
       kbd->report_format_known = true;
-      klog_puts("[USB-KBD] HID report has leading Report ID=");
-      klog_hex32(buf[0]);
-      klog_puts("\n");
+      kprintf("%s", ("[USB-KBD] HID report has leading Report ID="));
+      kprintf("0x%08X", (unsigned)(buf[0]));
+      kprintf("%s", ("\n"));
     } else if (buf[1] == 0 && buf[2] >= 4) {
       kbd->report_has_id = false;
       kbd->report_format_known = true;
-      klog_puts("[USB-KBD] HID report uses standard 8-byte boot format\n");
+      kprintf("%s", ("[USB-KBD] HID report uses standard 8-byte boot format\n"));
       console_puts("[USB-KBD] HID report uses standard 8-byte boot format\n");
     }
   }
@@ -677,11 +681,11 @@ static void usb_kbd_setup_interrupt_xfer(struct usb_kbd_state *kbd) {
     hc->frame_list[i] = kbd->int_qh_phys | TD_LINK_QH;
   }
 
-  klog_puts("[USB-KBD] Interrupt transfer scheduled (interval=");
-  klog_uint64(sched_interval);
-  klog_puts("ms, endpoint=");
-  klog_uint64(kbd->ep_number);
-  klog_puts(")\n");
+  kprintf("%s", ("[USB-KBD] Interrupt transfer scheduled (interval="));
+  kprintf("%llu", (unsigned long long)(sched_interval));
+  kprintf("%s", ("ms, endpoint="));
+  kprintf("%llu", (unsigned long long)(kbd->ep_number));
+  kprintf("%s", (")\n"));
 }
 
 // Resubmit the interrupt TD after processing
@@ -780,7 +784,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
     }
   }
   if (res < 0) {
-    klog_puts("[USB-KBD] Failed to get config descriptor header\n");
+    kprintf("%s", ("[USB-KBD] Failed to get config descriptor header\n"));
     kfree(config_buf);
     return false;
   }
@@ -802,7 +806,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
     }
   }
   if (res < 0) {
-    klog_puts("[USB-KBD] Failed to get full config descriptor\n");
+    kprintf("%s", ("[USB-KBD] Failed to get full config descriptor\n"));
     kfree(config_buf);
     return false;
   }
@@ -828,13 +832,13 @@ bool usb_kbd_probe(struct usb_device *dev) {
           (struct usb_interface_descriptor *)&config_buf[offset];
       current = NULL;
 
-      klog_puts("[USB-KBD] Interface: class=");
-      klog_hex32(iface->interface_class);
-      klog_puts(" subclass=");
-      klog_hex32(iface->interface_subclass);
-      klog_puts(" protocol=");
-      klog_hex32(iface->interface_protocol);
-      klog_puts("\n");
+      kprintf("%s", ("[USB-KBD] Interface: class="));
+      kprintf("0x%08X", (unsigned)(iface->interface_class));
+      kprintf("%s", (" subclass="));
+      kprintf("0x%08X", (unsigned)(iface->interface_subclass));
+      kprintf("%s", (" protocol="));
+      kprintf("0x%08X", (unsigned)(iface->interface_protocol));
+      kprintf("%s", ("\n"));
 
       if (iface->interface_class == USB_CLASS_HID &&
           (iface->interface_protocol == USB_PROTOCOL_KEYBOARD ||
@@ -860,13 +864,13 @@ bool usb_kbd_probe(struct usb_device *dev) {
         current->max_packet = ep->max_packet_size;
         current->interval = ep->interval;
 
-        klog_puts("[USB-KBD] Found Interrupt IN endpoint: addr=");
-        klog_hex32(current->ep_addr);
-        klog_puts(" maxpkt=");
-        klog_uint64(current->max_packet);
-        klog_puts(" interval=");
-        klog_uint64(current->interval);
-        klog_puts("ms\n");
+        kprintf("%s", ("[USB-KBD] Found Interrupt IN endpoint: addr="));
+        kprintf("0x%08X", (unsigned)(current->ep_addr));
+        kprintf("%s", (" maxpkt="));
+        kprintf("%llu", (unsigned long long)(current->max_packet));
+        kprintf("%s", (" interval="));
+        kprintf("%llu", (unsigned long long)(current->interval));
+        kprintf("%s", ("ms\n"));
       }
     }
 
@@ -887,7 +891,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
 
   if (candidate_count == 0) {
     if (dev->desc.device_class == USB_CLASS_HID) {
-      klog_puts("[USB-KBD] HID device found but not a boot keyboard\n");
+      kprintf("%s", ("[USB-KBD] HID device found but not a boot keyboard\n"));
     }
     return false;
   }
@@ -902,7 +906,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
 
     res = usb_control_transfer(dev, &req, NULL, 0);
     if (res < 0) {
-      klog_puts("[USB-KBD] SET_CONFIGURATION failed\n");
+      kprintf("%s", ("[USB-KBD] SET_CONFIGURATION failed\n"));
       return false;
     }
     dev->configuration_value = config_value;
@@ -910,8 +914,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
   }
 
   // Small settle delay
-  for (int i = 0; i < 5000; i++)
-    io_wait();
+  lapic_timer_sleep(1);
 
   // 4. Pick the best keyboard interface:
   //    Prefer explicit Boot Keyboard (protocol=1), with alt_setting=0 first.
@@ -932,13 +935,12 @@ bool usb_kbd_probe(struct usb_device *dev) {
       for (int attempt = 0; attempt < 2 && !match; attempt++) {
         match = usb_hid_usage_matches(dev, candidates[i].iface_num, 0x06);
         if (!match && attempt == 0) {
-          for (int j = 0; j < 2000; j++)
-            io_wait();
+          lapic_timer_sleep(1);
         }
       }
-      klog_puts(match
+      kprintf("%s", (match
                     ? "[USB-KBD] protocol-0 interface matched by report descriptor\n"
-                    : "[USB-KBD] protocol-0 interface has no keyboard usage in its report descriptor\n");
+                    : "[USB-KBD] protocol-0 interface has no keyboard usage in its report descriptor\n"));
       if (match) {
         if (!chosen || (chosen->alt_setting != 0 && candidates[i].alt_setting == 0))
           chosen = &candidates[i];
@@ -948,7 +950,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
 
   if (!chosen) {
     if (dev->desc.device_class == USB_CLASS_HID) {
-      klog_puts("[USB-KBD] HID device found but not a boot keyboard\n");
+      kprintf("%s", ("[USB-KBD] HID device found but not a boot keyboard\n"));
     }
     return false;
   }
@@ -958,7 +960,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
   uint16_t ep_max_packet = chosen->max_packet;
   uint8_t ep_interval = chosen->interval;
 
-  klog_puts("[USB-KBD] USB Boot Keyboard detected!\n");
+  kprintf("%s", ("[USB-KBD] USB Boot Keyboard detected!\n"));
 
   if (chosen->alt_setting != 0) {
     struct usb_control_request alt_req;
@@ -968,7 +970,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
     alt_req.index = iface_num;
     alt_req.length = 0;
     if (usb_control_transfer(dev, &alt_req, NULL, 0) < 0)
-      klog_puts("[USB-KBD] SET_INTERFACE failed (non-fatal)\n");
+      kprintf("%s", ("[USB-KBD] SET_INTERFACE failed (non-fatal)\n"));
   }
 
   // 5. Do NOT send SET_PROTOCOL.  Linux's usbhid never sends it, and the
@@ -989,7 +991,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
 
   res = usb_control_transfer(dev, &req, NULL, 0);
   if (res < 0) {
-    klog_puts("[USB-KBD] SET_IDLE failed (non-fatal)\n");
+    kprintf("%s", ("[USB-KBD] SET_IDLE failed (non-fatal)\n"));
   }
 
   // 7. Allocate DMA buffer for interrupt transfer reports.  Keep it below
@@ -998,7 +1000,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
   uint64_t phys;
   void *buf = dma_alloc_page_flags(DMA_FLAG_32BIT, &phys);
   if (!buf) {
-    klog_puts("[USB-KBD] Failed to allocate DMA buffer\n");
+    kprintf("%s", ("[USB-KBD] Failed to allocate DMA buffer\n"));
     return false;
   }
 
@@ -1038,7 +1040,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
   }
   if (kbd->generic_pipe) {
     pipe_ready = true;
-    klog_puts("[USB-KBD] Generic HCD interrupt pipe active\n");
+    kprintf("%s", ("[USB-KBD] Generic HCD interrupt pipe active\n"));
   } else if (kbd->hc != NULL) {
     // UHCI path
     usb_kbd_setup_interrupt_xfer(kbd);
@@ -1054,7 +1056,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
         if (kbd->ehci_pipe)
           pipe_ready = true;
         else
-          klog_puts("[USB-KBD] Failed to set up EHCI interrupt pipe\n");
+          kprintf("%s", ("[USB-KBD] Failed to set up EHCI interrupt pipe\n"));
         break;
       }
     }
@@ -1070,7 +1072,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
           if (kbd->ohci_pipe)
             pipe_ready = true;
           else
-            klog_puts("[USB-KBD] Failed to set up OHCI interrupt pipe\n");
+            kprintf("%s", ("[USB-KBD] Failed to set up OHCI interrupt pipe\n"));
           break;
         }
       }
@@ -1078,7 +1080,7 @@ bool usb_kbd_probe(struct usb_device *dev) {
   }
 
   if (!pipe_ready) {
-    klog_puts("[USB-KBD] No interrupt pipe available for keyboard\n");
+    kprintf("%s", ("[USB-KBD] No interrupt pipe available for keyboard\n"));
     dma_free_page(buf);
     kbd->report_buf = NULL;
     kbd->report_buf_phys = 0;
@@ -1088,11 +1090,11 @@ bool usb_kbd_probe(struct usb_device *dev) {
 
   __atomic_store_n(&kbd->active, true, __ATOMIC_RELEASE);
 
-  klog_puts("[USB-KBD] Keyboard driver attached (addr=");
-  klog_uint64(dev->address);
-  klog_puts(", ep=");
-  klog_uint64(kbd->ep_number);
-  klog_puts(")\n");
+  kprintf("%s", ("[USB-KBD] Keyboard driver attached (addr="));
+  kprintf("%llu", (unsigned long long)(dev->address));
+  kprintf("%s", (", ep="));
+  kprintf("%llu", (unsigned long long)(kbd->ep_number));
+  kprintf("%s", (")\n"));
 
   return true;
 }
@@ -1119,7 +1121,7 @@ void usb_kbd_disconnect(struct usb_device *dev) {
       kbd->report_buf_phys = 0;
     }
     kbd->dev = NULL;
-    klog_puts("[USB-KBD] Keyboard detached\n");
+    kprintf("%s", ("[USB-KBD] Keyboard detached\n"));
   }
 }
 
@@ -1148,10 +1150,24 @@ const char *usb_kbd_report_format(void) {
 // Polling
 // Called from the UHCI/OHCI IRQ handler to check if any keyboard has new data.
 
+static void usb_kbd_poll_locked(void);
+
 void usb_kbd_poll(void) {
+  __atomic_store_n(&usb_kbd_repoll, true, __ATOMIC_RELEASE);
   if (__atomic_test_and_set(&usb_kbd_polling, __ATOMIC_ACQUIRE))
     return;
+  for (;;) {
+    usb_kbd_poll_locked();
+    __atomic_clear(&usb_kbd_polling, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&usb_kbd_repoll, __ATOMIC_ACQUIRE))
+      return;
+    if (__atomic_test_and_set(&usb_kbd_polling, __ATOMIC_ACQUIRE))
+      return; // The new holder sees the request.
+  }
+}
 
+static void usb_kbd_poll_locked(void) {
+  __atomic_store_n(&usb_kbd_repoll, false, __ATOMIC_SEQ_CST);
   for (int i = 0; i < kbd_count; i++) {
     struct usb_kbd_state *kbd = &keyboards[i];
     if (!__atomic_load_n(&kbd->active, __ATOMIC_ACQUIRE))
@@ -1251,7 +1267,7 @@ void usb_kbd_poll(void) {
     }
 
     if (kbd->int_td->status & TD_STATUS_HALTED) {
-      klog_puts("[USB-KBD] Transfer error, retrying...\n");
+      kprintf("%s", ("[USB-KBD] Transfer error, retrying...\n"));
       usb_kbd_resubmit_td(kbd);
       continue;
     }
@@ -1280,8 +1296,6 @@ void usb_kbd_poll(void) {
 
     usb_kbd_resubmit_td(kbd);
   }
-
-  __atomic_clear(&usb_kbd_polling, __ATOMIC_RELEASE);
 }
 
 // Diagnostics (/proc/usb)

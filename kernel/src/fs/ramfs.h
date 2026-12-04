@@ -27,6 +27,7 @@ void ramfs_init(void);
 void ramfs_mount_node(vfs_node_t *root, vfs_node_t *node);
 void ramfs_mount_on(vfs_node_t *node);
 void ramfs_mount_at(char *path);
+void ramfs_mount_at_type(const char *path, const char *dev_name, const char *fs_type);
 
 // Exposed ramfs read/write for kernel-internal pipe buffers
 uint32_t ramfs_read(vfs_node_t *node, uint32_t offset, uint32_t size,

@@ -58,15 +58,15 @@ void ramfs_free_file_data(ramfs_file_t *file) {
       if (__atomic_add_fetch(&ramfs_bad_free_reports, 1,
                              __ATOMIC_RELAXED) <= 8) {
         struct thread *t = sched_get_current();
-        klog_puts("[RAMFS] backing ownership lost before free phys=");
-        klog_hex64(phys);
-        klog_puts(" capacity="); klog_uint64(file->capacity);
-        klog_puts(" zero_ref_page="); klog_uint64(i);
-        klog_puts(" caller=");
-        klog_hex64((uint64_t)__builtin_return_address(0));
-        klog_puts(" tid="); klog_uint64(t ? t->tid : 0);
-        klog_puts(" comm="); klog_puts(t ? t->comm : "?");
-        klog_puts("\n");
+        kprintf("%s", ("[RAMFS] backing ownership lost before free phys="));
+        kprintf("0x%016llX", (unsigned long long)(phys));
+        kprintf("%s", (" capacity=")); kprintf("%llu", (unsigned long long)(file->capacity));
+        kprintf("%s", (" zero_ref_page=")); kprintf("%llu", (unsigned long long)(i));
+        kprintf("%s", (" caller="));
+        kprintf("0x%016llX", (unsigned long long)((uint64_t)__builtin_return_address(0)));
+        kprintf("%s", (" tid=")); kprintf("%llu", (unsigned long long)(t ? t->tid : 0));
+        kprintf("%s", (" comm=")); kprintf("%s", (t ? t->comm : "?"));
+        kprintf("%s", ("\n"));
       }
     }
 
@@ -398,7 +398,7 @@ static uint32_t ramfs_kmsg_write(struct vfs_node *node, uint32_t offset,
   if (!buffer || !size)
     return 0;
   for (uint32_t i = 0; i < size; i++)
-    klog_putchar((char)buffer[i]);
+    kprintf("%c", ((char)buffer[i]));
   return size;
 }
 
@@ -794,13 +794,13 @@ void ramfs_mount_on(vfs_node_t *node) {
     node->statfs = ramfs_statfs;
 }
 
-void ramfs_mount_at(char *path) {
-  vfs_node_t *mountpoint = vfs_resolve_path(path);
+void ramfs_mount_at_type(const char *path, const char *dev_name, const char *fs_type) {
+  vfs_node_t *mountpoint = vfs_resolve_path((char *)path);
   if (!mountpoint) {
     // If it doesn't exist, try to create it in the root (legacy fallback)
     if (fs_root && fs_root->mkdir) {
-      fs_root->mkdir(fs_root, path + (path[0] == '/' ? 1 : 0), 0755);
-      mountpoint = vfs_resolve_path(path);
+      fs_root->mkdir(fs_root, (char *)(path + (path[0] == '/' ? 1 : 0)), 0755);
+      mountpoint = vfs_resolve_path((char *)path);
     }
   }
 
@@ -811,9 +811,9 @@ void ramfs_mount_at(char *path) {
      * must be searchable by unprivileged services (notably SDDM probing
      * /dev/dri); vfs_node_init leaves the mode at zero. */
     ram_root->mask = 0755;
-    char *name = path;
-    char *last_slash = 0;
-    for (char *p = path; *p; p++)
+    const char *name = path;
+    const char *last_slash = 0;
+    for (const char *p = path; *p; p++)
       if (*p == '/')
         last_slash = p;
     if (last_slash)
@@ -821,7 +821,11 @@ void ramfs_mount_at(char *path) {
     strncpy(ram_root->name, name, 127);
 
     ramfs_mount_on(ram_root);
-    vfs_mount_ex(mountpoint, ram_root, "ramfs", "ramfs", path);
+    vfs_mount_ex(mountpoint, ram_root, dev_name, fs_type, path);
     vfs_close(mountpoint);
   }
+}
+
+void ramfs_mount_at(char *path) {
+  ramfs_mount_at_type(path, "ramfs", "ramfs");
 }

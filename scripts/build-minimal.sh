@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the minimal AvoryOS root filesystem and disk image with Axon packages:
-# Bash/Coreutils, Xorg, XFCE4, and D-Bus.
+# Bash/Coreutils, Xorg, SDDM + Cinnamon, and D-Bus.
 #
 # The regular setup-rootfs target builds the full desktop rootfs. This script
 # keeps an independent minimal rootfs under build/minimal/.
@@ -34,8 +34,19 @@ install_packages() {
     make -C "${AXON_SOURCE_DIR}" axon
     axon_rootfs_sync "${ROOTFS_DIR}"
     axon_rootfs_bootstrap "${ROOTFS_DIR}"
+    # Cinnamon pulls in systemd. Minimal boots BusyBox init, so tmpfiles and
+    # the journal catalog are never used, and both hooks fail in the build
+    # chroot (no /proc mounted). Mask them like pacman would.
+    mkdir -p "${ROOTFS_DIR}/etc/pacman.d/hooks"
+    for _hook in 21-systemd-tmpfiles.hook 25-systemd-catalog.hook; do
+        ln -sfn /dev/null "${ROOTFS_DIR}/etc/pacman.d/hooks/${_hook}"
+    done
+    unset _hook
     axon_rootfs_install_list "${ROOTFS_DIR}" \
         "${ROOT_DIR}/scripts/minimal-rootfs-packages.txt"
+    # libinput (muffin -> Cinnamon) links Arch's Lua 5.5 runtime, which the
+    # ascension "lua" package does not ship.
+    axon_rootfs_supply_arch_lua "${ROOTFS_DIR}" "${ROOTFS_DIR}/usr/lib/libinput.so.10"
     bash "${ROOT_DIR}/scripts/configure-pacman.sh" "${ROOTFS_DIR}"
 }
 
@@ -171,6 +182,21 @@ configure_rootfs() {
     awk -F: 'BEGIN { OFS = ":" } $1 == "root" { $7 = "/bin/bash" } { print }' \
         "${ROOTFS_DIR}/etc/passwd" > "${ROOTFS_DIR}/etc/passwd.new"
     mv -f "${ROOTFS_DIR}/etc/passwd.new" "${ROOTFS_DIR}/etc/passwd"
+
+    # Arch's filesystem package ships root locked (root:* in shadow), so SDDM
+    # could never log root in. Give it the same password as the full image:
+    # "root". Other shadow records (sddm, polkitd, ...) are left as they are.
+    _salt=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+    _root_hash=$(printf 'root\n' | openssl passwd -6 -salt "$_salt" -stdin)
+    case "$_root_hash" in '$6$'*) ;; *) die "Could not create the root password hash." ;; esac
+    _day=$(( $(date +%s) / 86400 ))
+    (umask 077
+     { printf 'root:%s:%s::::::\n' "$_root_hash" "$_day"
+       grep -v '^root:' "${ROOTFS_DIR}/etc/shadow" 2>/dev/null || true
+     } > "${ROOTFS_DIR}/etc/shadow.new")
+    mv -f "${ROOTFS_DIR}/etc/shadow.new" "${ROOTFS_DIR}/etc/shadow"
+    chmod 0600 "${ROOTFS_DIR}/etc/shadow"
+    unset _salt _root_hash _day
 
     cat > "${ROOTFS_DIR}/etc/hostname" <<'EOF'
 avoryos-minimal
@@ -519,8 +545,19 @@ EOF
 ::sysinit:/usr/local/bin/avory-net-init
 ::sysinit:/usr/local/bin/avory-xorg-init
 
-# Xorg + XFCE4 on tty1 (the only tty the AvoryOS kernel exposes)
-tty1::respawn:/usr/local/bin/startx-xfce4
+# Installer boot entry: run the installer on tty1 before the desktop starts.
+::sysinit:/bin/sh -c 'grep -qw avory_installer /proc/cmdline && HOME=/root setsid -c -w /usr/sbin/avory-installer <>/dev/tty1 >&0 2>&1; true'
+
+# Session plumbing SDDM expects from systemd/logind: the system bus, writable
+# sddm dirs (the image is packed root-owned) and per-user XDG runtime dirs.
+::sysinit:/usr/bin/dbus-daemon --system --fork
+::sysinit:/bin/mkdir -p /var/lib/sddm/.config /var/lib/sddm/.cache /var/lib/sddm/.local/share /var/log/sddm /run/sddm
+::sysinit:/bin/chown -R sddm:sddm /var/lib/sddm /var/log/sddm /run/sddm
+::sysinit:/bin/sh -c 'awk -F: "\$3 == 0 || (\$3 >= 1000 && \$3 < 60000) { print \$3 }" /etc/passwd | xargs -r -I{} install -d -m 0700 -o {} /run/user/{}'
+
+# SDDM (Xorg) + Cinnamon on tty1 (the only tty the AvoryOS kernel exposes).
+# Unset BusyBox init's HOME=/ so sddm-helper resolves each user's home.
+tty1::respawn:/usr/bin/env -u HOME /usr/bin/sddm
 
 # Shutdown & reboot
 ::shutdown:/bin/umount -a -r
@@ -545,85 +582,107 @@ exec "/sbin/${mode}"
 EOF
     chmod 0755 "${ROOTFS_DIR}/sbin/shutdown"
 
-    # X session launcher: start the system bus, then give XFCE4 a session bus.
-    rm -f "${ROOTFS_DIR}/usr/local/bin/startx-icewm"
-    cat > "${ROOTFS_DIR}/usr/local/bin/startx-xfce4" <<'EOF'
-#!/bin/sh
-# AvoryOS Minimal: start Xorg + XFCE4 on tty1.  busybox init respawns this
-# script whenever the X session exits, so the desktop comes back by itself.
-export HOME=/root
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-export TERM=linux
-export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
+    # Display manager: SDDM starts Xorg on tty1 and logs into Cinnamon.
+    # inittab runs sddm directly; busybox init respawns it if it exits.
+    rm -f "${ROOTFS_DIR}/usr/local/bin/startx-icewm" \
+          "${ROOTFS_DIR}/usr/local/bin/startx-xfce4"
+    rm -rf "${ROOTFS_DIR}/etc/xdg/xfce4" "${ROOTFS_DIR}/root/.config/xfce4"
 
-export XDG_RUNTIME_DIR=/run/user/0
-mkdir -p "$XDG_RUNTIME_DIR"
-chmod 0700 "$XDG_RUNTIME_DIR"
+    # SDDM greeter account. Arch creates it via sysusers.d, which nothing runs
+    # here, so add it directly (keep the package's static IDs when it has any).
+    _sddm_id=$(awk '$1 ~ /^u/ && $2 == "sddm" { split($3, a, ":"); print a[1]; exit }' \
+        "${ROOTFS_DIR}/usr/lib/sysusers.d/sddm.conf" 2>/dev/null)
+    case "${_sddm_id}" in ''|*[!0-9]*) _sddm_id=642 ;; esac
+    if ! grep -q '^sddm:' "${ROOTFS_DIR}/etc/group"; then
+        printf 'sddm:x:%s:\n' "${_sddm_id}" >> "${ROOTFS_DIR}/etc/group"
+    fi
+    if ! grep -q '^sddm:' "${ROOTFS_DIR}/etc/passwd"; then
+        printf 'sddm:x:%s:%s:SDDM Greeter Account:/var/lib/sddm:/usr/bin/nologin\n' \
+            "${_sddm_id}" "${_sddm_id}" >> "${ROOTFS_DIR}/etc/passwd"
+    fi
+    if [ -f "${ROOTFS_DIR}/etc/shadow" ] && ! grep -q '^sddm:' "${ROOTFS_DIR}/etc/shadow"; then
+        echo 'sddm:!*:::::::' >> "${ROOTFS_DIR}/etc/shadow"
+    fi
+    unset _sddm_id
+    mkdir -p "${ROOTFS_DIR}/var/lib/sddm" "${ROOTFS_DIR}/etc/sddm.conf.d"
 
-if grep -qw avory_installer /proc/cmdline 2>/dev/null; then
-    /usr/sbin/avory-installer || /bin/avory-installer
-    exec /bin/bash -l
-fi
+    # Root is the only login on the live image. SDDM hides UIDs below 1000 by
+    # default; show root (and any installer-created users) but not the
+    # nologin service accounts. Preselect root + Cinnamon in the greeter.
+    cat > "${ROOTFS_DIR}/etc/sddm.conf.d/10-avory-minimal.conf" <<'EOF'
+[General]
+DisplayServer=x11
+Numlock=none
 
-# Start the system bus before the desktop session.
-if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&1; then
-    mkdir -p /run/dbus
-    dbus-daemon --system --fork 2>/dev/null || true
-fi
+[Theme]
+Current=avory
 
-# A crashed X server can leave its lock behind; a respawn must not trip over it.
-rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+[Users]
+MinimumUid=0
+MaximumUid=60513
+HideShells=/usr/bin/nologin,/sbin/nologin,/usr/sbin/nologin,/bin/false,/usr/bin/false
+RememberLastUser=true
+RememberLastSession=true
 
-[ -x /usr/local/bin/avory-xorg-init ] && /usr/local/bin/avory-xorg-init || true
-
-CONF=/etc/X11/xorg.conf.d/10-modesetting.conf
-t0=$(date +%s 2>/dev/null || echo 0)
-startx
-rc=$?
-t1=$(date +%s 2>/dev/null || echo 0)
-elapsed=$((t1 - t0))
-if { [ "$rc" -ne 0 ] || [ "$elapsed" -lt 35 ]; } && [ -f "$CONF" ] && grep -q '"glamor"' "$CONF"; then
-    [ -f /var/log/Xorg.0.log ] && cp -f /var/log/Xorg.0.log /var/log/Xorg.0.log.glamor
-    sed -e 's/"glamor"/"none"/g' \
-        -e 's/"SWcursor"[[:space:]]*"false"/"SWcursor"    "true"/g' \
-        -e '/"PageFlip"/d' \
-        "$CONF" > "${CONF}.tmp" && mv -f "${CONF}.tmp" "$CONF"
-    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
-    t0=$(date +%s 2>/dev/null || echo 0)
-    startx
-    rc=$?
-    t1=$(date +%s 2>/dev/null || echo 0)
-    elapsed=$((t1 - t0))
-fi
-if [ "$rc" -ne 0 ] || [ "$elapsed" -lt 35 ]; then
-    echo "=== Xorg/XFCE4 failed (rc=$rc elapsed=${elapsed}s); stopping respawn ==="
-    command -v drm-identify >/dev/null 2>&1 && drm-identify 2>&1 || true
-    [ -r /tmp/xfce4-session-0.log ] && tail -n 25 /tmp/xfce4-session-0.log
-    [ -r /var/log/Xorg.0.log ] && grep -E '\(EE\)|\(WW\)|modeset|amdgpu|nouveau|glamor|Fatal' /var/log/Xorg.0.log | tail -n 25
-    echo "=== Dropping to rescue shell on tty1 (run startx-xfce4 to retry) ==="
-    exec /bin/bash -l
-fi
-exit "$rc"
+[X11]
+MinimumVT=1
+SessionDir=/usr/share/xsessions
+DisplayCommand=/usr/local/bin/avory-sddm-display
+SessionLogFile=/tmp/xorg-session.log
 EOF
-    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/startx-xfce4"
+    cat > "${ROOTFS_DIR}/var/lib/sddm/state.conf" <<'EOF'
+[Last]
+Session=/usr/share/xsessions/cinnamon.desktop
+User=root
+EOF
+    # AvoryOS greeter theme (config/sddm/themes/avory): Qt6 QtQuick +
+    # SddmComponents only. Background and power icons come from the bundled
+    # elarun theme (CC-BY-SA, shipped by the sddm package).
+    _avory_theme="${ROOTFS_DIR}/usr/share/sddm/themes/avory"
+    _elarun="${ROOTFS_DIR}/usr/share/sddm/themes/elarun"
+    rm -rf "$_avory_theme"
+    install -d "${_avory_theme}/images"
+    install -m 0644 "${ROOT_DIR}"/config/sddm/themes/avory/* "$_avory_theme/"
+    for _img in background.png system_reboot.png system_shutdown.png; do
+        [ -f "${_elarun}/images/${_img}" ] &&
+            install -m 0644 "${_elarun}/images/${_img}" "${_avory_theme}/images/"
+    done
+    [ -f "${_elarun}/angle-down.png" ] &&
+        install -m 0644 "${_elarun}/angle-down.png" "${_avory_theme}/"
+    unset _avory_theme _elarun _img
+    # SDDM launches the Qt5 sddm-greeter unless the theme declares
+    # QtVersion=6, and Minimal has no Qt5. The bundled themes only import
+    # QtQuick 2.0 + SddmComponents 2.0, both available for Qt6, so mark them.
+    for _meta in "${ROOTFS_DIR}"/usr/share/sddm/themes/*/metadata.desktop; do
+        [ -f "$_meta" ] || continue
+        grep -q '^QtVersion=' "$_meta" ||
+            sed -i '/^\[SddmGreeterTheme\]/a QtVersion=6' "$_meta"
+    done
+    unset _meta
+    # Minimal is X11-only; don't offer Cinnamon's experimental Wayland session.
+    rm -f "${ROOTFS_DIR}/usr/share/wayland-sessions/cinnamon-wayland.desktop"
 
-    cat > "${ROOTFS_DIR}/root/.xinitrc" <<'EOF'
-#!/bin/sh
-# AvoryOS Minimal X11 session: XFCE4.
-# Root's home is "/" on AvoryOS: join the XDG defaults through "${HOME%/}"
-# so the session never exports //.cache-style paths (WebKitGTK rejects those
-# sandbox roots; Epiphany aborts on the resulting critical).
-_avory_home="${HOME:-/}"
-_avory_home="${_avory_home%/}"
-export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${_avory_home}/.config}"
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${_avory_home}/.cache}"
-export XDG_DATA_HOME="${XDG_DATA_HOME:-${_avory_home}/.local/share}"
-export XDG_STATE_HOME="${XDG_STATE_HOME:-${_avory_home}/.local/state}"
-unset _avory_home
-export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
-if [ -r /etc/X11/xinit/xinitrc.d/44-nouveau-env.sh ]; then
-    . /etc/X11/xinit/xinitrc.d/44-nouveau-env.sh
+    # Arch's sddm Xsession falls back to dbus-launch, which is built without
+    # X11 support; give the session a bus with dbus-run-session instead.
+    _sddm_xsession="${ROOTFS_DIR}/usr/share/sddm/scripts/Xsession"
+    if [ -f "$_sddm_xsession" ] && ! grep -q "dbus-run-session" "$_sddm_xsession"; then
+        sed -i 's|^[[:space:]]*exec \$@$|    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] \&\& command -v dbus-run-session >/dev/null 2>\&1; then\n        exec dbus-run-session -- $@\n    fi\n    exec $@|' "$_sddm_xsession"
+    fi
+    unset _sddm_xsession
+
+    # No logind: give login sessions an XDG_RUNTIME_DIR (inittab creates
+    # /run/user/<uid> for root and every regular account at boot).
+    cat > "${ROOTFS_DIR}/etc/profile.d/avory-xdg-runtime.sh" <<'EOF'
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ] && [ -O "/run/user/$(id -u)" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 fi
+EOF
+    chmod 0644 "${ROOTFS_DIR}/etc/profile.d/avory-xdg-runtime.sh"
+
+    # Runs as root on the greeter's X server before SDDM shows it: connect the
+    # render GPU to output-only GPUs on the PRIME (VirtualDisplay) profile.
+    cat > "${ROOTFS_DIR}/usr/local/bin/avory-sddm-display" <<'EOF'
+#!/bin/sh
 if [ -r /etc/X11/xorg.conf.d/10-modesetting.conf ] &&
    grep -q 'Identifier[[:space:]]*"VirtualDisplay"' /etc/X11/xorg.conf.d/10-modesetting.conf &&
    command -v xrandr >/dev/null 2>&1; then
@@ -640,41 +699,48 @@ if [ -r /etc/X11/xorg.conf.d/10-modesetting.conf ] &&
                 xrandr --output "$_prime_out" --auto --primary 2>/dev/null || true
         fi
     fi
-    unset _prime_src _prime_sinks _prime_sink _prime_out
 fi
 if [ -f /etc/X11/xinit/Xresources ]; then
     xrdb -merge /etc/X11/xinit/Xresources 2>/dev/null || true
 fi
-_xfce_log="/tmp/xfce4-session-$(id -u).log"
+exit 0
+EOF
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-sddm-display"
+
+    # Older images launched SDDM through a wrapper script.
+    rm -f "${ROOTFS_DIR}/usr/local/bin/avory-sddm"
+
+    # startx fallback from the rescue shell: Cinnamon without SDDM.
+    cat > "${ROOTFS_DIR}/root/.xinitrc" <<'EOF'
+#!/bin/sh
+# AvoryOS Minimal X11 session (startx fallback): Cinnamon.
+# Join the XDG defaults through "${HOME%/}" so a HOME of "/" never exports
+# //.cache-style paths (WebKitGTK rejects those sandbox roots).
+_avory_home="${HOME:-/}"
+_avory_home="${_avory_home%/}"
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${_avory_home}/.config}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${_avory_home}/.cache}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-${_avory_home}/.local/share}"
+export XDG_STATE_HOME="${XDG_STATE_HOME:-${_avory_home}/.local/state}"
+unset _avory_home
+export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
+if [ -r /etc/X11/xinit/xinitrc.d/44-nouveau-env.sh ]; then
+    . /etc/X11/xinit/xinitrc.d/44-nouveau-env.sh
+fi
+/usr/local/bin/avory-sddm-display
+_cinnamon_log="/tmp/cinnamon-session-$(id -u).log"
 if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --all 2>/dev/null || true
 fi
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
-    exec dbus-run-session -- startxfce4 >>"$_xfce_log" 2>&1
+    exec dbus-run-session -- cinnamon-session-cinnamon >>"$_cinnamon_log" 2>&1
 fi
-exec startxfce4 >>"$_xfce_log" 2>&1
+exec cinnamon-session-cinnamon >>"$_cinnamon_log" 2>&1
 EOF
     chmod 0755 "${ROOTFS_DIR}/root/.xinitrc"
 
-    mkdir -p "${ROOTFS_DIR}/etc/xdg/xfce4/xfconf/xfce-perchannel-xml" \
-             "${ROOTFS_DIR}/root/.config/xfce4/xfconf/xfce-perchannel-xml"
-    cat > "${ROOTFS_DIR}/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<channel name="xfwm4" version="1.0">
-  <property name="general" type="empty">
-    <property name="use_compositing" type="bool" value="false"/>
-    <property name="vblank_mode" type="string" value="off"/>
-  </property>
-</channel>
-EOF
-    cp -f "${ROOTFS_DIR}/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml" \
-          "${ROOTFS_DIR}/root/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
-
     if [ -f "${ROOTFS_DIR}/etc/X11/xinit/xserverrc" ]; then
         chmod 0755 "${ROOTFS_DIR}/etc/X11/xinit/xserverrc"
-    fi
-    if [ -f "${ROOTFS_DIR}/etc/xdg/xfce4/xinitrc" ] && ! grep -q "dbus-run-session" "${ROOTFS_DIR}/etc/xdg/xfce4/xinitrc"; then
-        sed -i 's|^[[:space:]]*exec \${XFCE4_SESSION_COMPOSITOR:-xfce4-session}$|  if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] \&\& command -v dbus-run-session >/dev/null 2>\&1; then\n    exec dbus-run-session -- ${XFCE4_SESSION_COMPOSITOR:-xfce4-session}\n  fi\n  exec ${XFCE4_SESSION_COMPOSITOR:-xfce4-session}|' "${ROOTFS_DIR}/etc/xdg/xfce4/xinitrc"
     fi
 
     rm -f "${ROOTFS_DIR}/usr/local/bin/icewm-dynamic-menu"
@@ -724,7 +790,7 @@ ID=avoryos
 ID_LIKE=arch
 VERSION="1.0 (Minimal)"
 VERSION_ID=1.0-minimal
-PRETTY_NAME="AvoryOS Minimal (bash + Xorg + XFCE4)"
+PRETTY_NAME="AvoryOS Minimal (bash + Xorg + Cinnamon)"
 HOME_URL="https://github.com/Hidotu-Labs/AvoryOS"
 EOF
     rm -f "${ROOTFS_DIR}/etc/os-release"
@@ -732,7 +798,7 @@ EOF
 
     # Non-root/unprivileged bubblewrap cannot yet set up user-namespace UID maps
     # on AvoryOS; without this fallback, Glycin image loaders hang inside bwrap
-    # and block GTK3 apps (including Thunar).
+    # and block GTK3 apps (including Nemo).
     touch "${ROOTFS_DIR}/etc/environment"
     if ! grep -q '^GLYCIN_DISABLE_SANDBOX=' "${ROOTFS_DIR}/etc/environment"; then
         printf '\nGLYCIN_DISABLE_SANDBOX=i-know-the-risks\n' >> "${ROOTFS_DIR}/etc/environment"
@@ -742,6 +808,45 @@ EOF
 export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
 EOF
     chmod 0644 "${ROOTFS_DIR}/etc/profile.d/avory-glycin.sh"
+
+    configure_systemd
+}
+
+# Installed Minimal boots systemd (init=/usr/lib/systemd/systemd); the BusyBox
+# inittab stays for the live image and the "Rcs" fallback entry. Mirrors the
+# full image's systemd setup in setup-rootfs.sh, minus the Plasma/uname parts.
+configure_systemd() {
+    local etc="${ROOTFS_DIR}/etc/systemd/system"
+    [ -x "${ROOTFS_DIR}/usr/lib/systemd/systemd" ] || return 0
+    mkdir -p "${etc}/multi-user.target.wants"
+
+    install -D -m 0644 "${ROOT_DIR}/config/systemd/avory-minimal-init.service" \
+        "${etc}/avory-minimal-init.service"
+    ln -sfn ../avory-minimal-init.service \
+        "${etc}/multi-user.target.wants/avory-minimal-init.service"
+
+    # SDDM on tty1 as the display manager; boot to the graphical target.
+    if [ -f "${ROOTFS_DIR}/usr/lib/systemd/system/sddm.service" ]; then
+        ln -sfn /usr/lib/systemd/system/sddm.service "${etc}/display-manager.service"
+        ln -sfn /usr/lib/systemd/system/graphical.target "${etc}/default.target"
+    fi
+    # SDDM owns VT1 (MinimumVT=1) and the kernel maps every tty onto one
+    # console, so no getty may race it there.
+    ln -sfn /dev/null "${etc}/getty@tty1.service"
+    rm -f "${etc}/getty.target.wants/getty@tty1.service"
+
+    # No loadable modules and no fusectl/configfs: these units can only fail,
+    # and a hung modprobe@ instance blocks sysinit.target (see setup-rootfs.sh).
+    for unit in modprobe@.service systemd-modules-load.service \
+        sys-fs-fuse-connections.mount sys-kernel-config.mount; do
+        ln -sfn /dev/null "${etc}/${unit}"
+    done
+    for unit in systemd-hostnamed.service systemd-vconsole-setup.service; do
+        install -D -m 0644 "${ROOT_DIR}/config/systemd/${unit}.d/avoryos.conf" \
+            "${etc}/${unit}.d/avoryos.conf"
+    done
+    install -D -m 0644 "${ROOT_DIR}/config/systemd/logind.conf.d/avoryos.conf" \
+        "${ROOTFS_DIR}/etc/systemd/logind.conf.d/avoryos.conf"
 }
 
 build_caches() {
@@ -784,7 +889,12 @@ for dirpath, _, _ in os.walk(root, topdown=False):
 }
 
 build_rootfs() {
-    if [ ! -f "$STAMP" ] || [ -f "${ROOTFS_DIR}/etc/alpine-release" ]; then
+    # Wipe only a legacy Alpine rootfs. A rootfs without the stamp but with a
+    # package DB is a build that failed part-way (e.g. on a hook): resume it
+    # instead of downloading and installing every package again; axon's
+    # --needed skips what is already installed.
+    if [ -f "${ROOTFS_DIR}/etc/alpine-release" ]; then
+        chmod -R u+w "$ROOTFS_DIR" 2>/dev/null || true
         rm -rf "$ROOTFS_DIR"
         mkdir -p "$ROOTFS_DIR"
     else
@@ -915,6 +1025,8 @@ case "${1:-rootfs}" in
         ;;
     clean)
         log "Removing ${BUILD_DIR}..."
+        # Packages such as ca-certificates ship read-only dirs (cadir is 0555).
+        chmod -R u+w "$BUILD_DIR" 2>/dev/null || true
         rm -rf "$BUILD_DIR"
         ;;
     *)

@@ -14,12 +14,12 @@
 static int p5a_failures;
 
 static void p5a_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: acpi %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: acpi %s\n", what);
 }
 
 static void p5a_fail(const char *what, long v) {
   p5a_failures++;
-  klogf("[FAIL] LinuxKPI: acpi %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: acpi %s (%ld)\n", what, v);
 }
 
 void linuxkpi_test_phase5_acpi(void) {
@@ -27,7 +27,7 @@ void linuxkpi_test_phase5_acpi(void) {
   acpi_status status;
 
   p5a_failures = 0;
-  klog_puts("[LINUXKPI] Phase 5 ACPI self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 ACPI self-test\n"));
 
   status = acpi_get_table(ACPI_SIG_FADT, 1, &fadt);
   if (ACPI_SUCCESS(status) && fadt && fadt->length >= sizeof(*fadt) &&
@@ -36,7 +36,7 @@ void linuxkpi_test_phase5_acpi(void) {
   else
     p5a_fail("FADT", (long)status);
   if (fadt)
-    klogf("[INFO] LinuxKPI: acpi FADT len=%u rev=%u\n", fadt->length,
+    kprintf("[INFO] LinuxKPI: acpi FADT len=%u rev=%u\n", fadt->length,
           fadt->revision);
 
   status = acpi_get_table(ACPI_SIG_APIC, 0, &madt);
@@ -57,7 +57,7 @@ void linuxkpi_test_phase5_acpi(void) {
   p5a_ok("acpi_put_table is safe");
 
   if (p5a_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: acpi suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: acpi suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: acpi suite had %d failure(s)\n", p5a_failures);
+    kprintf("[FAIL] LinuxKPI: acpi suite had %d failure(s)\n", p5a_failures);
 }

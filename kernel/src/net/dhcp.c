@@ -437,19 +437,19 @@ static void apply_lease(const struct dhcp_lease *l) {
     cfg.gateway = tmp.gateway;
     ipv4_apply_config(&cfg);
 
-    klog_puts("[DHCP] Lease applied: ");
-    klog_hex32(tmp.address);
-    klog_puts("/");
-    klog_hex32(tmp.netmask);
-    klog_puts(" gw=");
-    klog_hex32(tmp.gateway);
-    klog_puts(" lease=");
-    klog_uint64(tmp.lease_time);
-    klog_puts("s T1=");
-    klog_uint64(tmp.renew_time);
-    klog_puts("s T2=");
-    klog_uint64(tmp.rebind_time);
-    klog_puts("s\n");
+    kprintf("%s", ("[DHCP] Lease applied: "));
+    kprintf("0x%08X", (unsigned)(tmp.address));
+    kprintf("%s", ("/"));
+    kprintf("0x%08X", (unsigned)(tmp.netmask));
+    kprintf("%s", (" gw="));
+    kprintf("0x%08X", (unsigned)(tmp.gateway));
+    kprintf("%s", (" lease="));
+    kprintf("%llu", (unsigned long long)(tmp.lease_time));
+    kprintf("%s", ("s T1="));
+    kprintf("%llu", (unsigned long long)(tmp.renew_time));
+    kprintf("%s", ("s T2="));
+    kprintf("%llu", (unsigned long long)(tmp.rebind_time));
+    kprintf("%s", ("s\n"));
 }
 
 static uint32_t next_xid(const uint8_t mac[6]) {
@@ -543,26 +543,26 @@ static bool dhcp_link_up(void) {
 
 static void dhcp_wait_for_link(void) {
     if (dhcp_link_up()) return;
-    klog_puts("[DHCP] waiting for link\n");
+    kprintf("%s", ("[DHCP] waiting for link\n"));
     uint64_t start    = lapic_timer_get_ticks();
     uint64_t deadline = start + DHCP_LINK_WAIT_MS;
     while (!dhcp_link_up() && lapic_timer_get_ticks() < deadline)
         sched_yield();
     if (!dhcp_link_up()) {
-        klog_puts("[DHCP] no link after ");
-        klog_uint64(DHCP_LINK_WAIT_MS);
-        klog_puts("ms; sending anyway\n");
+        kprintf("%s", ("[DHCP] no link after "));
+        kprintf("%llu", (unsigned long long)(DHCP_LINK_WAIT_MS));
+        kprintf("%s", ("ms; sending anyway\n"));
         return;
     }
-    klog_puts("[DHCP] link up after ");
-    klog_uint64(lapic_timer_get_ticks() - start);
-    klog_puts("ms\n");
+    kprintf("%s", ("[DHCP] link up after "));
+    kprintf("%llu", (unsigned long long)(lapic_timer_get_ticks() - start));
+    kprintf("%s", ("ms\n"));
 }
 
 bool dhcp_start(void) {
     struct net_device *dev = net_device_default_acquire();
     if (!dev) {
-        klog_puts("[DHCP] No network device — skipping\n");
+        kprintf("%s", ("[DHCP] No network device — skipping\n"));
         goto use_fallback;
     }
     uint8_t device_mac[6];
@@ -589,18 +589,18 @@ bool dhcp_start(void) {
 
     while (lapic_timer_get_ticks() < absolute) {
         attempt++;
-        klog_puts("[DHCP] DISCOVER attempt ");
-        klog_uint64(attempt);
-        klog_puts(" (timeout ");
-        klog_uint64(wait_ms);
-        klog_puts("ms)\n");
+        kprintf("%s", ("[DHCP] DISCOVER attempt "));
+        kprintf("%llu", (unsigned long long)(attempt));
+        kprintf("%s", (" (timeout "));
+        kprintf("%llu", (unsigned long long)(wait_ms));
+        kprintf("%s", ("ms)\n"));
 
         if (dhcp_exchange(device_mac, wait_ms, &lease)) {
             apply_lease(&lease);
-            klog_puts("[DHCP] exchange took ");
-            klog_uint64(lapic_timer_get_ticks() - started);
-            klog_puts("ms\n");
-            klog_puts("[DHCP] Lease obtained\n");
+            kprintf("%s", ("[DHCP] exchange took "));
+            kprintf("%llu", (unsigned long long)(lapic_timer_get_ticks() - started));
+            kprintf("%s", ("ms\n"));
+            kprintf("%s", ("[DHCP] Lease obtained\n"));
             return true;
         }
         wait_ms = wait_ms < DHCP_MAX_TIMEOUT_MS / 2
@@ -608,7 +608,7 @@ bool dhcp_start(void) {
         rx_got_nak = false;
     }
 
-    klog_puts("[DHCP] All attempts exhausted\n");
+    kprintf("%s", ("[DHCP] All attempts exhausted\n"));
 
 use_fallback:
     spinlock_acquire(&dhcp_lock);
@@ -624,7 +624,7 @@ use_fallback:
         fl.gateway    = fg;
         fl.lease_time = 0; 
         apply_lease(&fl);
-        klog_puts("[DHCP] Using static fallback address\n");
+        kprintf("%s", ("[DHCP] Using static fallback address\n"));
     }
     return false;
 }
@@ -644,7 +644,7 @@ bool dhcp_renew(void) {
     struct net_device *dev = net_device_default_acquire();
     if (!dev) return false;
 
-    klog_puts("[DHCP] Renewing lease\n");
+    kprintf("%s", ("[DHCP] Renewing lease\n"));
 
     rx_got_offer = false;
     rx_got_ack   = false;
@@ -678,7 +678,7 @@ bool dhcp_renew(void) {
         sched_yield();
 
     if (!rx_got_ack) {
-        klog_puts("[DHCP] Renewal failed\n");
+        kprintf("%s", ("[DHCP] Renewal failed\n"));
         return false;
     }
     spinlock_acquire(&dhcp_lock);
@@ -687,16 +687,16 @@ bool dhcp_renew(void) {
 
     if (new_lease.address) {
         apply_lease(&new_lease);
-        klog_puts("[DHCP] Lease renewed\n");
+        kprintf("%s", ("[DHCP] Lease renewed\n"));
         return true;
     }
     return false;
 }
 
 bool net_phase5_init(void) {
-    klog_puts("[NET] starting DHCP client\n");
+    kprintf("%s", ("[NET] starting DHCP client\n"));
     bool got_lease = dhcp_start();
     if (!got_lease)
-        klog_puts("[DHCP] lease acquisition failed\n");
+        kprintf("%s", ("[DHCP] lease acquisition failed\n"));
     return got_lease;
 }

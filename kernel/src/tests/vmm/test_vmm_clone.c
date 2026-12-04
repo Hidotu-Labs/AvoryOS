@@ -14,16 +14,16 @@ static int g_vmm_fail = 0;
 #define VMM_ASSERT(expr)                                                       \
   do {                                                                         \
     if (!(expr)) {                                                             \
-      klog_puts(KLOG_CLR_RED "[VMM CLONE TEST] FAIL: " #expr KLOG_CLR_RESET   \
-                             "\n");                                            \
+      kprintf("%s", (KLOG_CLR_RED "[VMM CLONE TEST] FAIL: " #expr KLOG_CLR_RESET   \
+                             "\n"));                                            \
       g_vmm_fail = 1;                                                          \
       return;                                                                  \
     }                                                                          \
   } while (0)
 
 void test_vmm_clone(void) {
-  klog_puts(KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET
-                          " Running Batched TLB Shootdown Clone Test...\n");
+  kprintf("%s", (KLOG_CLR_BLUE "[TEST]" KLOG_CLR_RESET
+                          " Running Batched TLB Shootdown Clone Test...\n"));
   g_vmm_fail = 0;
 
   uint64_t *parent_pml4 = vmm_create_pml4();
@@ -107,13 +107,13 @@ void test_vmm_clone(void) {
   vmm_free_user_pages_vma((uint64_t)parent_pml4, &vmas);
   vma_list_destroy(&vmas);
 
-  klog_puts("  [VMM] 64-page CoW clone verified (1 batched TLB shootdown broadcast)\n");
-  klog_puts("  [VMM] Total clone time: ");
-  klog_uint64(clone_cycles);
-  klog_puts(" cycles (");
-  klog_uint64(clone_cycles / num_pages);
-  klog_puts(" cycles/page)\n");
+  kprintf("%s", ("  [VMM] 64-page CoW clone verified (1 batched TLB shootdown broadcast)\n"));
+  kprintf("%s", ("  [VMM] Total clone time: "));
+  kprintf("%llu", (unsigned long long)(clone_cycles));
+  kprintf("%s", (" cycles ("));
+  kprintf("%llu", (unsigned long long)(clone_cycles / num_pages));
+  kprintf("%s", (" cycles/page)\n"));
 
-  klog_puts(KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET
-                          " Batched TLB Shootdown Clone tests PASSED successfully!\n\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[PASS]" KLOG_CLR_RESET
+                          " Batched TLB Shootdown Clone tests PASSED successfully!\n\n"));
 }

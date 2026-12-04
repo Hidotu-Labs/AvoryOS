@@ -1,11 +1,12 @@
 #include "eevfd.h"
+#include <ascension/lib/kernel_address.h>
 #include "../apic/lapic_timer.h"
 
 /* Kernel allocations all live in the higher half.  A pointer below it means a
  * stale/corrupted runqueue link; dereferencing it would turn a scheduler
  * wobble into a fatal kernel-mode fault on a user address. */
 static inline bool eevfd_ptr_sane(const void *p) {
-    return (uint64_t)p >= 0xFFFF800000000000ULL;
+    return (uint64_t)p >= KERNEL_ADDRESS_MIN;
 }
 
 static void eevfd_update_min_deadline(struct rb_node *node) {

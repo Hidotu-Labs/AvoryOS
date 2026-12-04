@@ -102,6 +102,10 @@ uint64_t pmm_get_usable_memory(void);
 
 // Return total generic memory in bytes
 uint64_t pmm_get_total_memory(void);
+/* True while this CPU holds a buddy zone lock. Code reachable from inside
+ * that section (kprintf -> console) must not allocate: any page allocation
+ * would spin on the zone lock this CPU already owns. */
+bool pmm_zone_lock_held_here(void);
 // Exclusive physical bound of managed RAM, including holes in its address map.
 uint64_t pmm_get_managed_memory_end(void);
 

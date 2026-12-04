@@ -67,6 +67,9 @@ struct lkpi_net_bridge {
   const struct lkpi_net_bridge_ops *ops;
   void *context;
   struct net_deferred_work tx_work;
+  /* Carrier transitions are reported from driver context (phylib work, IRQ)
+   * and published to netlink from the net worker. */
+  struct net_deferred_work link_work;
   spinlock_t tx_lock;
   struct lkpi_skb *tx_head;
   struct lkpi_skb *tx_tail;
@@ -87,6 +90,8 @@ int lkpi_net_bridge_register(struct lkpi_net_bridge *, const char *name,
                              const struct lkpi_net_bridge_ops *, void *context);
 int lkpi_net_bridge_unregister(struct lkpi_net_bridge *);
 void lkpi_net_bridge_tx_wake(struct lkpi_net_bridge *);
+/* Driver carrier changed; callable from any context. */
+void lkpi_net_bridge_link_changed(struct lkpi_net_bridge *);
 bool lkpi_net_bridge_add_napi(struct lkpi_net_bridge *, struct lkpi_napi *);
 
 #endif

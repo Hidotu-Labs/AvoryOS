@@ -135,7 +135,7 @@ int unix_getsockopt_impl(socket_t *sock, int level, int optname,
 
   case SO_PEERCRED: {
     if (klen < (int)UCRED_SIZE) {
-      klog_puts("[WARN] unix_getsockopt: SO_PEERCRED buffer too small\n");
+      kprintf("%s", ("[WARN] unix_getsockopt: SO_PEERCRED buffer too small\n"));
       return -22;
     }
     struct ucred_local kcred;
@@ -150,7 +150,7 @@ int unix_getsockopt_impl(socket_t *sock, int level, int optname,
         spinlock_release(&sock->lock);
       } else {
         spinlock_release(&sock->lock);
-        klog_puts("[WARN] unix_getsockopt: SO_PEERCRED but no peer\n");
+        kprintf("%s", ("[WARN] unix_getsockopt: SO_PEERCRED but no peer\n"));
         return -107; // ENOTCONN
       }
     } else {
@@ -244,14 +244,28 @@ int unix_getsockopt_impl(socket_t *sock, int level, int optname,
     return 0;
   }
 
+  case 57: { // SO_COOKIE
+    if (klen < (int)sizeof(uint64_t))
+      return -22; // EINVAL
+    uint64_t cookie = (uint64_t)(uintptr_t)sock;
+    int out_len = (int)sizeof(uint64_t);
+    if (!is_user_range(optval, sizeof(uint64_t)) ||
+        copy_to_user(optval, &cookie, sizeof(uint64_t)) != 0 ||
+        copy_to_user(optlen, &out_len, sizeof(int)) != 0)
+      return -14;
+    return 0;
+  }
+
   case 31: // SO_PEERSEC
+  case 76: // SO_PASSPIDFD
   case 77: // SO_PEERPIDFD
-    return -92; // ENOPROTOOPT (unsupported security context / pidfd)
+  case 83: // SO_PASSRIGHTS
+    return -92; // ENOPROTOOPT (unsupported security context / pidfd / passrights)
 
   default:
-    klog_puts("[WARN] unix_getsockopt: unknown optname ");
-    klog_uint64(optname);
-    klog_puts("\n");
+    kprintf("%s", ("[WARN] unix_getsockopt: unknown optname "));
+    kprintf("%llu", (unsigned long long)(optname));
+    kprintf("%s", ("\n"));
     return -92; // ENOPROTOOPT
   }
 }
@@ -263,27 +277,22 @@ int unix_getsockopt_impl(socket_t *sock, int level, int optname,
  * start jobs hung on PID 1's private bus). */
 static int unix_resize_recv_buf(socket_t *sock, unix_sock_t *usk, size_t sz) {
   for (;;) {
-    uint8_t *new_buf = kmalloc(sz);
-    if (!new_buf) {
-      extern size_t mm_file_cache_reclaim(size_t target_pages);
-      extern size_t vfs_dentry_reclaim_pages(size_t target_pages);
-      mm_file_cache_reclaim(sz / 4096 + 16);
-      vfs_dentry_reclaim_pages(64);
-      new_buf = kmalloc(sz);
-    }
-    while (!new_buf && sz > UNIX_RECV_BUF_MIN && sz > usk->recv_buf_size) {
-      size_t smaller = sz >> 1;
-      if (smaller < UNIX_RECV_BUF_MIN || smaller <= usk->recv_buf_size)
-        break;
-      sz = smaller;
-      new_buf = kmalloc(sz);
-    }
-    if (!new_buf) {
-      klog_puts("[WARN] unix_setsockopt: failed to allocate new recv buffer\n");
-      return -12; // ENOMEM
-    }
     spinlock_acquire(&usk->recv_lock);
     size_t count = usk->recv_buf_count;
+    if (sz >= usk->recv_buf_size) {
+      /* sd-bus raises this limit on each connection. Commit memory only
+       * as messages arrive, including for sockets that already carry AUTH. */
+      sock->rcvbuf = (int)sz;
+      spinlock_release(&usk->recv_lock);
+      return 0;
+    }
+    spinlock_release(&usk->recv_lock);
+    uint8_t *new_buf = kmalloc_fallback(sz);
+    if (!new_buf)
+      return -12; // ENOMEM
+
+    spinlock_acquire(&usk->recv_lock);
+    count = usk->recv_buf_count;
     if (count > sz) {
       /* More is queued than the requested size: grow to fit and retry. */
       spinlock_release(&usk->recv_lock);
@@ -291,18 +300,19 @@ static int unix_resize_recv_buf(socket_t *sock, unix_sock_t *usk, size_t sz) {
       sz = unix_round_pow2(count);
       continue;
     }
-    if (usk->recv_buf && count > 0)
-      unix_ring_consume(usk->recv_buf, usk->recv_buf_size, usk->recv_buf_head,
+    uint8_t *old_buf = usk->recv_buf;
+    if (old_buf && count > 0)
+      unix_ring_consume(old_buf, usk->recv_buf_size, usk->recv_buf_head,
                         new_buf, count);
-    kfree(usk->recv_buf);
     usk->recv_buf      = new_buf;
     usk->recv_buf_size = sz;
     usk->recv_buf_mask = sz - 1;
     usk->recv_buf_head = 0;
-    usk->recv_buf_tail = count;
+    usk->recv_buf_tail = count & (sz - 1);
     usk->recv_buf_count = count;
     sock->rcvbuf       = (int)sz;
     spinlock_release(&usk->recv_lock);
+    kfree(old_buf);
     return 0;
   }
 }
@@ -492,9 +502,9 @@ int unix_setsockopt_impl(socket_t *sock, int level, int optname,
     return -92; // ENOPROTOOPT
 
   default:
-    klog_puts("[WARN] unix_setsockopt: unknown optname ");
-    klog_uint64(optname);
-    klog_puts("\n");
+    kprintf("%s", ("[WARN] unix_setsockopt: unknown optname "));
+    kprintf("%llu", (unsigned long long)(optname));
+    kprintf("%s", ("\n"));
     return -92; // ENOPROTOOPT
   }
 }

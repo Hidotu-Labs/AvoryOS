@@ -249,7 +249,7 @@ static bool test_page_leak_invariant(void) {
     after = asc_pmm_get_free_pages();
     local_irq_restore(flags);
     if (after != before + released) {
-      klogf("[INFO] LinuxKPI: page free-count order=%u before=%lu "
+      kprintf("[INFO] LinuxKPI: page free-count order=%u before=%lu "
             "after=%lu expected=%lu\n", order, before, after,
             before + released);
       return false;
@@ -348,12 +348,12 @@ void linuxkpi_test_phase2_page(void) {
       {"page free-count invariant", test_page_leak_invariant},
   };
 
-  klog_puts("[LINUXKPI] Phase 2 page self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 2 page self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s wrong result\n", tests[i].name);
   }
 }

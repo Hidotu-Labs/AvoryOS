@@ -6,7 +6,7 @@
 #include "cpu/isr.h"
 #include "cpu/irq.h"
 #include "mm/pmm.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -41,16 +41,16 @@ static inline void hpet_write_reg(uint32_t offset, uint64_t value) {
 static void print_hex64(uint64_t num) {
     const char *hex = "0123456789ABCDEF";
     for (int i = 60; i >= 0; i -= 4) {
-        klog_putchar(hex[(num >> i) & 0xF]);
+        kprintf("%c", (hex[(num >> i) & 0xF]));
     }
 }
 
 static void print_uint64(uint64_t num) {
-    if (num == 0) { klog_putchar('0'); return; }
+    if (num == 0) { kprintf("%c", ('0')); return; }
     char buf[21];
     int i = 0;
     while (num > 0) { buf[i++] = '0' + (num % 10); num /= 10; }
-    while (i > 0) { klog_putchar(buf[--i]); }
+    while (i > 0) { kprintf("%c", (buf[--i])); }
 }
 
 // Timer Interrupt Handler
@@ -70,14 +70,14 @@ static void hpet_timer_handler(struct registers *regs) {
     
     // If this is a watchdog timer firing, log a critical error
     if (watchdog_active && watchdog_timer_id == 0) {
-        klog_puts("\n[CRITICAL] HPET Watchdog triggered! Kernel may be hung.\n");
+        kprintf("%s", ("\n[CRITICAL] HPET Watchdog triggered! Kernel may be hung.\n"));
     }
 }
 
 // Watchdog Interrupt Handler
 static void hpet_watchdog_handler(struct registers *regs) {
     (void)regs;
-    klog_puts("\n[CRITICAL] HPET Watchdog expired! System hang detected.\n");
+    kprintf("%s", ("\n[CRITICAL] HPET Watchdog expired! System hang detected.\n"));
     // Could trigger a system reset here in a real implementation
 }
 
@@ -89,20 +89,20 @@ static struct acpi_hpet *hpet_find_table(void) {
 // Public API Implementation
 
 bool hpet_init(void) {
-    klog_puts("[INFO] Initializing HPET...\n");
+    kprintf("%s", ("[INFO] Initializing HPET...\n"));
     
     // Find the HPET ACPI table
     struct acpi_hpet *hpet_table = hpet_find_table();
     if (!hpet_table) {
-        klog_puts("[WARN] No HPET ACPI table found.\n");
+        kprintf("%s", ("[WARN] No HPET ACPI table found.\n"));
         return false;
     }
     
-    klog_puts("[OK] HPET ACPI table found.\n");
+    kprintf("%s", ("[OK] HPET ACPI table found.\n"));
     
     // Validate the table
     if (hpet_table->base_address.space_id != 0) {
-        klog_puts("[ERR] HPET is not in system memory space.\n");
+        kprintf("%s", ("[ERR] HPET is not in system memory space.\n"));
         return false;
     }
     
@@ -110,9 +110,9 @@ bool hpet_init(void) {
     uint64_t phys_addr = hpet_table->base_address.address;
     hpet_base = (volatile uint64_t *)(phys_addr + pmm_get_hhdm_offset());
     
-    klog_puts("     HPET Base Address: 0x");
+    kprintf("%s", ("     HPET Base Address: 0x"));
     print_hex64(phys_addr);
-    klog_puts("\n");
+    kprintf("%s", ("\n"));
     
     // Read capabilities
     uint64_t cap_id = hpet_read_reg(HPET_REG_CAP_ID);
@@ -135,26 +135,26 @@ bool hpet_init(void) {
         hpet_frequency = 1000000000000000ULL / hpet_clk_period;
     }
     
-    klog_puts("     Timer Count: ");
+    kprintf("%s", ("     Timer Count: "));
     print_uint64(hpet_timer_count);
-    klog_puts("\n");
+    kprintf("%s", ("\n"));
     
-    klog_puts("     Counter Size: ");
-    klog_puts(hpet_is_64bit ? "64-bit" : "32-bit");
-    klog_puts("\n");
+    kprintf("%s", ("     Counter Size: "));
+    kprintf("%s", (hpet_is_64bit ? "64-bit" : "32-bit"));
+    kprintf("%s", ("\n"));
     
-    klog_puts("     Legacy Route: ");
-    klog_puts(hpet_legacy_capable ? "Capable" : "Not Capable");
-    klog_puts("\n");
+    kprintf("%s", ("     Legacy Route: "));
+    kprintf("%s", (hpet_legacy_capable ? "Capable" : "Not Capable"));
+    kprintf("%s", ("\n"));
     
-    klog_puts("     Frequency: ");
+    kprintf("%s", ("     Frequency: "));
     print_uint64(hpet_frequency / 1000000);
-    klog_puts(" MHz (");
+    kprintf("%s", (" MHz ("));
     print_uint64(hpet_frequency);
-    klog_puts(" Hz)\n");
+    kprintf("%s", (" Hz)\n"));
     
     if (hpet_frequency == 0) {
-        klog_puts("[ERR] HPET frequency is zero, cannot use.\n");
+        kprintf("%s", ("[ERR] HPET frequency is zero, cannot use.\n"));
         return false;
     }
     
@@ -172,7 +172,7 @@ bool hpet_init(void) {
     // Enable HPET main counter so it starts running
     hpet_enable(true);
     
-    klog_puts("[OK] HPET initialized successfully.\n");
+    kprintf("%s", ("[OK] HPET initialized successfully.\n"));
     return true;
 }
 
@@ -210,9 +210,9 @@ bool hpet_configure_timer_periodic(uint8_t timer_id, uint32_t frequency) {
     // Check if timer supports periodic mode
     uint64_t timer_cap = hpet_read_reg(HPET_REG_TIMER_CONF(timer_id));
     if (!(timer_cap & HPET_TN_PER_INT_CAP)) {
-        klog_puts("[WARN] HPET Timer ");
-        klog_uint64(timer_id);
-        klog_puts(" does not support periodic mode.\n");
+        kprintf("%s", ("[WARN] HPET Timer "));
+        kprintf("%llu", (unsigned long long)(timer_id));
+        kprintf("%s", (" does not support periodic mode.\n"));
         return false;
     }
     
@@ -350,11 +350,11 @@ bool hpet_watchdog_configure(uint8_t timer_id, uint32_t timeout_ms) {
     watchdog_timer_id = timer_id;
     watchdog_active = true;
     
-    klog_puts("[OK] HPET Watchdog configured on Timer ");
-    klog_uint64(timer_id);
-    klog_puts(" with ");
-    klog_uint64(timeout_ms);
-    klog_puts(" ms timeout.\n");
+    kprintf("%s", ("[OK] HPET Watchdog configured on Timer "));
+    kprintf("%llu", (unsigned long long)(timer_id));
+    kprintf("%s", (" with "));
+    kprintf("%llu", (unsigned long long)(timeout_ms));
+    kprintf("%s", (" ms timeout.\n"));
     
     return true;
 }
@@ -374,7 +374,7 @@ void hpet_watchdog_disable(void) {
     hpet_enable_timer(watchdog_timer_id, false);
     watchdog_active = false;
     
-    klog_puts("[OK] HPET Watchdog disabled.\n");
+    kprintf("%s", ("[OK] HPET Watchdog disabled.\n"));
 }
 
 bool hpet_watchdog_is_active(void) {
@@ -389,11 +389,11 @@ bool hpet_is_backup_available(void) {
 
 void hpet_fallback_activate(void) {
     if (!hpet_initialized) {
-        klog_puts("[ERR] Cannot activate HPET fallback: not initialized.\n");
+        kprintf("%s", ("[ERR] Cannot activate HPET fallback: not initialized.\n"));
         return;
     }
     
-    klog_puts("[INFO] Activating HPET as fallback system timer.\n");
+    kprintf("%s", ("[INFO] Activating HPET as fallback system timer.\n"));
     
     // Disable LAPIC timer would happen in the caller
     
@@ -403,12 +403,12 @@ void hpet_fallback_activate(void) {
     // Configure timer 0 for periodic interrupts at 1 KHz
     if (hpet_configure_timer_periodic(0, HPET_DEFAULT_FREQUENCY)) {
         hpet_ticks_per_interrupt = 1;  // 1 ms per tick at 1 KHz
-        klog_puts("[OK] HPET Timer 0 configured for 1 KHz periodic interrupts.\n");
+        kprintf("%s", ("[OK] HPET Timer 0 configured for 1 KHz periodic interrupts.\n"));
     } else {
         // Fallback to one-shot mode if periodic not supported
-        klog_puts("[WARN] Periodic mode not available, using one-shot.\n");
+        kprintf("%s", ("[WARN] Periodic mode not available, using one-shot.\n"));
         // Would need to re-arm after each interrupt
     }
     
-    klog_puts("[OK] HPET fallback timer active.\n");
+    kprintf("%s", ("[OK] HPET fallback timer active.\n"));
 }

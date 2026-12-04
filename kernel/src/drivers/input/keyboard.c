@@ -5,7 +5,7 @@
 #include "../../console/klog.h"
 #include "../../cpu/irq.h"
 #include "../../cpu/isr.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../sched/sched.h"
 #include "drivers/input/evdev.h"
 #include "drivers/input/scancode.h"
@@ -531,13 +531,13 @@ void keyboard_init(void) {
     uint8_t dummy = inb(0x60);
     if (dummy == 0xFF && timeout < 9990) {
       // Floating bus - likely no PS/2 controller present
-      klog_puts("[KBD] PS/2 controller not found or floating bus.\n");
+      kprintf("%s", ("[KBD] PS/2 controller not found or floating bus.\n"));
       return;
     }
   }
 
   if (timeout == 0) {
-    klog_puts("[KBD] Warning: keyboard_init drain timeout.\n");
+    kprintf("%s", ("[KBD] Warning: keyboard_init drain timeout.\n"));
   }
 
   wait_queue_init(&keyboard_wait_queue);

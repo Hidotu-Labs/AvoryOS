@@ -13,7 +13,7 @@
 #include "../../console/console.h"
 #include "../../console/klog.h"
 #include "../../cpu/irq.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../mm/dma_alloc.h"
 #include "../pci/pci.h"
 #include "usb.h"
@@ -109,9 +109,9 @@ static void uhci_irq_handler(struct registers *regs) {
     handled = true;
 
     if (sts & (UHCI_STS_HSE | UHCI_STS_HCPE)) {
-      klog_puts("[UHCI] Fatal Status: ");
-      klog_hex32(sts);
-      klog_puts("\n");
+      kprintf("%s", ("[UHCI] Fatal Status: "));
+      kprintf("0x%08X", (unsigned)(sts));
+      kprintf("%s", ("\n"));
     }
 
     if (sts & UHCI_STS_USBINT) {
@@ -169,7 +169,7 @@ static void uhci_silence(struct uhci_controller *hc) {
     io_wait();
   }
 
-  klog_puts("[UHCI] Warning: controller did not halt cleanly\n");
+  kprintf("%s", ("[UHCI] Warning: controller did not halt cleanly\n"));
 }
 
 void uhci_run(struct uhci_controller *hc) {
@@ -324,17 +324,17 @@ int uhci_control_transfer(struct uhci_controller *hc, uint8_t addr,
   // 9. Check result
   if (timed_out || (setup_td->status & TD_STATUS_HALTED) ||
       (data_td && (data_td->status & TD_STATUS_HALTED))) {
-    klog_puts("[UHCI] Xfer fail. SETUP=");
-    klog_hex32(setup_td->status);
+    kprintf("%s", ("[UHCI] Xfer fail. SETUP="));
+    kprintf("0x%08X", (unsigned)(setup_td->status));
     if (data_td) {
-      klog_puts(" DATA=");
-      klog_hex32(data_td->status);
+      kprintf("%s", (" DATA="));
+      kprintf("0x%08X", (unsigned)(data_td->status));
     }
-    klog_puts(" STS=");
-    klog_hex32(status_td->status);
-    klog_puts(" USBSTS=");
-    klog_hex32(uhci_read16(hc, UHCI_REG_USBSTS));
-    klog_puts("\n");
+    kprintf("%s", (" STS="));
+    kprintf("0x%08X", (unsigned)(status_td->status));
+    kprintf("%s", (" USBSTS="));
+    kprintf("0x%08X", (unsigned)(uhci_read16(hc, UHCI_REG_USBSTS)));
+    kprintf("%s", ("\n"));
     // Return TDs to pool
     setup_td->link = TD_LINK_TERMINATE;
     setup_td->status = 0;
@@ -441,9 +441,9 @@ void uhci_probe_ports(struct uhci_controller *hc) {
     // Also check for Connect Status Change (CSC).
     if ((portsc & UHCI_PORT_CSC) ||
         ((portsc & UHCI_PORT_CCS) && !(portsc & UHCI_PORT_PE))) {
-      klog_puts("[UHCI] Connection activity on port ");
-      klog_uint64(i + 1);
-      klog_puts("\n");
+      kprintf("%s", ("[UHCI] Connection activity on port "));
+      kprintf("%llu", (unsigned long long)(i + 1));
+      kprintf("%s", ("\n"));
 
       // Clear the CSC bit (it's write-1-to-clear)
       uhci_write16(hc, reg, portsc | UHCI_PORT_CSC);
@@ -478,11 +478,11 @@ static bool uhci_probe_pci_device(struct pci_device *pci) {
   }
 
   if (io_base == 0) {
-    klog_puts("[UHCI] No I/O BAR found for controller at ");
-    klog_hex32(pci->bus);
-    klog_puts(":");
-    klog_hex32(pci->slot);
-    klog_puts("\n");
+    kprintf("%s", ("[UHCI] No I/O BAR found for controller at "));
+    kprintf("0x%08X", (unsigned)(pci->bus));
+    kprintf("%s", (":"));
+    kprintf("0x%08X", (unsigned)(pci->slot));
+    kprintf("%s", ("\n"));
     return false;
   }
 
@@ -570,13 +570,13 @@ void uhci_init(void) {
           continue;
 
         cmd &= ~(0x07); // Clear Master, Memory, I/O
-        klog_puts("[USB] Electrically disabled non-UHCI controller at PCI ");
-        klog_hex32(dev->bus);
-        klog_puts(":");
-        klog_hex32(dev->slot);
-        klog_puts(".");
-        klog_hex32(dev->func);
-        klog_puts("\n");
+        kprintf("%s", ("[USB] Electrically disabled non-UHCI controller at PCI "));
+        kprintf("0x%08X", (unsigned)(dev->bus));
+        kprintf("%s", (":"));
+        kprintf("0x%08X", (unsigned)(dev->slot));
+        kprintf("%s", ("."));
+        kprintf("0x%08X", (unsigned)(dev->func));
+        kprintf("%s", ("\n"));
       }
 
       pci_config_write32(dev->bus, dev->slot, dev->func, 0x04, cmd);

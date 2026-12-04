@@ -53,14 +53,14 @@ static int unix_shutdown(socket_t *sock, int how) {
   // completed a connect gets ENOTCONN; a socket whose peer already called
   // close() succeeds as a no-op (matching Linux behaviour).
   if (!usk->was_connected) {
-    klog_puts("[WARN] unix_shutdown: socket not connected\n");
+    kprintf("%s", ("[WARN] unix_shutdown: socket not connected\n"));
     return -107; // ENOTCONN
   }
 
   if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) {
-    klog_puts("[WARN] unix_shutdown: invalid how=");
-    klog_uint64(how);
-    klog_puts("\n");
+    kprintf("%s", ("[WARN] unix_shutdown: invalid how="));
+    kprintf("%llu", (unsigned long long)(how));
+    kprintf("%s", ("\n"));
     return -22; // EINVAL
   }
 
@@ -245,6 +245,38 @@ static int unix_ioctl(socket_t *sock, uint32_t request, uint64_t arg) {
       return -14;
     return 0;
   }
+  case 0x5411: { // SIOCOUTQ / TIOCOUTQ
+    /* Linux reports bytes this socket sent that the peer has not read yet.
+     * A connected peer's receive queue holds only our data, so its fill level
+     * is that count. dbus-broker treats ENOTTY here as fatal (-ENOTRECOVERABLE)
+     * and takes the system bus down with it. Unconnected sockets report 0. */
+    if (!arg || !vmm_is_user_addr_range_valid(arg, sizeof(int)))
+      return -14; // EFAULT
+    int queued = 0;
+    socket_t *peer_sock = NULL;
+    unix_sock_t *peer_usk = NULL;
+    spinlock_acquire(&sock->lock);
+    {
+      unix_sock_t *p = usk->peer;
+      if (p && p->parent && socket_try_get(p->parent)) {
+        peer_sock = p->parent;
+        peer_usk = p;
+      }
+    }
+    spinlock_release(&sock->lock);
+    if (peer_sock && peer_usk) {
+      spinlock_acquire(&peer_usk->recv_lock);
+      if (sock->type == SOCK_SEQPACKET || sock->type == SOCK_DGRAM)
+        queued = (int)peer_usk->packet_queue_bytes;
+      else
+        queued = (int)peer_usk->recv_buf_count;
+      spinlock_release(&peer_usk->recv_lock);
+      socket_put(peer_sock);
+    }
+    if (copy_to_user((void *)arg, &queued, sizeof(int)) != 0)
+      return -14;
+    return 0;
+  }
   case 0x5421: { // FIONBIO
     int *val = (int *)arg;
     if (!val)
@@ -298,23 +330,23 @@ int unix_create(socket_t *sock, int protocol) {
     return -22; // EINVAL
 
   if (protocol != 0) {
-    klog_puts("[WARN] unix_create: protocol must be 0 for AF_UNIX (got ");
-    klog_uint64(protocol);
-    klog_puts(")\n");
+    kprintf("%s", ("[WARN] unix_create: protocol must be 0 for AF_UNIX (got "));
+    kprintf("%llu", (unsigned long long)(protocol));
+    kprintf("%s", (")\n"));
     return -EPROTONOSUPPORT;
   }
 
   if (sock->type != SOCK_STREAM && sock->type != SOCK_DGRAM &&
       sock->type != SOCK_SEQPACKET) {
-    klog_puts("[WARN] unix_create: unsupported socket type ");
-    klog_uint64(sock->type);
-    klog_puts(" for AF_UNIX\n");
+    kprintf("%s", ("[WARN] unix_create: unsupported socket type "));
+    kprintf("%llu", (unsigned long long)(sock->type));
+    kprintf("%s", (" for AF_UNIX\n"));
     return -EPROTONOSUPPORT;
   }
 
   unix_sock_t *usk = kmalloc(sizeof(unix_sock_t));
   if (!usk) {
-    klog_puts("[ERR] unix_create: failed to allocate unix_sock_t\n");
+    kprintf("%s", ("[ERR] unix_create: failed to allocate unix_sock_t\n"));
     return -12; // ENOMEM
   }
 
@@ -617,5 +649,5 @@ void af_unix_init(void) {
   af_unix_create_sink("/run/systemd/journal/socket");
   af_unix_create_sink("/run/systemd/journal/stdout");
 
-  klog_puts("[OK] AF_UNIX socket family registered (with /dev/log sink)\n");
+  kprintf("%s", ("[OK] AF_UNIX socket family registered (with /dev/log sink)\n"));
 }

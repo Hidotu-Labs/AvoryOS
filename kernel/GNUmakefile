@@ -3,6 +3,19 @@
 override OUTPUT := kernel
 
 ARCH := x86_64
+
+# Release identity is supplied by the repository's top-level make invocation.
+BUILD_NAME ?= Ascension
+BUILD_VERSION ?= 3.0.1
+BUILD_TAG ?= dev
+override CPPFLAGS += -DAVORY_BUILD_NAME='"$(BUILD_NAME)"' \
+	-DAVORY_BUILD_VERSION='"$(BUILD_VERSION)"' \
+	-DAVORY_BUILD_TAG='"$(BUILD_TAG)"'
+
+
+ifeq ($(ARCH),aarch64)
+include src/arch/aarch64/GNUmakefile
+else
 PREFIX := /usr/local
 
 ifeq ($(filter $(ARCH),aarch64 loongarch64 riscv64 x86_64),)
@@ -31,15 +44,6 @@ ifeq ($(TOOLCHAIN),llvm)
 endif
 
 CFLAGS := -g -O2 -pipe
-CPPFLAGS :=
-
-# Release identity is supplied by the repository's top-level make invocation.
-BUILD_NAME ?= Ascension
-BUILD_VERSION ?= 3.0.1
-BUILD_TAG ?= dev
-override CPPFLAGS += -DAVORY_BUILD_NAME='"$(BUILD_NAME)"' \
-	-DAVORY_BUILD_VERSION='"$(BUILD_VERSION)"' \
-	-DAVORY_BUILD_TAG='"$(BUILD_TAG)"'
 
 # Syscall tracing.
 #
@@ -218,6 +222,7 @@ override CFLAGS += \
     -fdata-sections
 
 override CPPFLAGS := \
+    -I include \
     -I src \
     -I src/include \
     -I linuxkpi/include \
@@ -508,7 +513,8 @@ $(BUILD_ID_STAMP): build-id-force
 	@mkdir -p "$(dir $@)"
 	@printf '%s\n' 'BUILD_NAME=$(BUILD_NAME) BUILD_VERSION=$(BUILD_VERSION) BUILD_TAG=$(BUILD_TAG)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
-obj-$(ARCH)/src/kernel.c.o obj-$(ARCH)/src/syscalls/sys_process.c.o: $(BUILD_ID_STAMP)
+obj-$(ARCH)/src/kernel.c.o obj-$(ARCH)/src/syscalls/sys_process.c.o \
+	obj-$(ARCH)/src/fs/procfs.c.o: $(BUILD_ID_STAMP)
 
 # NVME_BATCH_IO changes only the NVMe driver's registered block operations.
 # Track it separately so enabling or disabling the path rebuilds that object
@@ -540,9 +546,25 @@ endif
 rust-test:
 	cargo test --manifest-path rust/Cargo.toml --target x86_64-unknown-linux-gnu
 
+# Per-link build ID ("<git hash>[-dirty] <UTC time>", see src/build_info.h).
+# Generated inside the link recipe rather than as a prerequisite, so it never
+# causes a relink on its own but every relink gets a fresh one. Override with
+# BUILD_ID=... for reproducible builds.
+BUILD_ID_SRC := obj-$(ARCH)/build_id.c
+BUILD_ID_OBJ := obj-$(ARCH)/build_id.c.o
+
 bin-$(ARCH)/$(OUTPUT): GNUmakefile linker-scripts/$(ARCH).lds $(OBJ) $(LINUX_OBJ) $(RUST_LIB)
 	mkdir -p "$(dir $@)"
-	$(LD) $(LDFLAGS) $(OBJ) $(LINUX_OBJ) $(RUST_LIB) -o $@
+	@id='$(BUILD_ID)'; \
+	if [ -z "$$id" ]; then \
+	  rev=$$(git rev-parse --short=10 HEAD 2>/dev/null || echo nogit); \
+	  if [ "$$rev" != nogit ] && ! git diff --quiet HEAD -- . 2>/dev/null; then rev="$$rev-dirty"; fi; \
+	  id="$$rev $$(date -u '+%Y-%m-%d %H:%M UTC')"; \
+	fi; \
+	printf 'const char avory_build_id[] = "%s";\n' "$$id" > $(BUILD_ID_SRC); \
+	echo "  BUILD ID $$id"
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $(BUILD_ID_SRC) -o $(BUILD_ID_OBJ)
+	$(LD) $(LDFLAGS) $(OBJ) $(BUILD_ID_OBJ) $(LINUX_OBJ) $(RUST_LIB) -o $@
 
 obj-$(ARCH)/%.c.o: %.c GNUmakefile
 	mkdir -p "$(dir $@)"
@@ -585,3 +607,5 @@ clean:
 .PHONY: distclean
 distclean:
 	rm -rf bin-* obj-* .cache compile_commands.json
+
+endif # ARCH=aarch64

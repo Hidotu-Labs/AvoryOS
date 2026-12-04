@@ -28,8 +28,8 @@ static bool is_whole_disk_name(const char *name) {
         return true;
     }
 
-    /* AvoryOS AHCI/ATA whole disks: sata0..sata9, ata0..ata9
-     * (partitions are sata01, sata02, ... or sata0p1, ...). */
+    /* Pre-sdX AvoryOS AHCI/ATA names (sata0, ata0; partitions sata01...).
+     * Current kernels name AHCI/ATA/USB disks sdX, handled below. */
     if (strncmp(name, "sata", 4) == 0) {
         return isdigit((unsigned char)name[4]) && name[5] == '\0';
     }
@@ -123,7 +123,9 @@ int disks_scan(disk_t *out, int max_disks) {
         if (!read_sysfs_line(path, d->model, sizeof(d->model))) {
             snprintf(d->model, sizeof(d->model), "%s",
                      d->is_nvme ? "NVMe Disk"
-                                : (strncmp(ent->d_name, "sata", 4) == 0 ? "SATA Disk" : "Block Disk"));
+                                : (strncmp(ent->d_name, "sd", 2) == 0
+                                       ? (d->is_removable ? "USB Disk" : "SATA Disk")
+                                       : "Block Disk"));
         }
     }
     closedir(dir);

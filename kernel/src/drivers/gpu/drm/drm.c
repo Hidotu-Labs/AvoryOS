@@ -128,6 +128,7 @@ static void drm_fill_vblank_event(struct drm_event_vblank *ev,
 /* drm_prop.c */
 extern int ascentdrm_ioctl_obj_getprops(struct drm_device *dev, uint64_t arg);
 extern int ascentdrm_ioctl_getproperty(struct drm_device *dev, uint64_t arg);
+extern int ascentdrm_ioctl_obj_setproperty(struct drm_device *dev, uint64_t arg);
 extern int ascentdrm_ioctl_atomic(struct vfs_node *node, struct drm_file *file,
                             struct drm_device *dev, uint64_t arg);
 extern struct drm_prop_blob *ascentdrm_blob_create(struct drm_device *dev,
@@ -472,8 +473,8 @@ void ascentdrm_damage_selftest(void) {
   bool ok = true;
 
   if (!src || !dst) {
-    klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
-              " DRM damage selftest: allocation failed\n");
+    kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
+              " DRM damage selftest: allocation failed\n"));
     if (src) kfree(src);
     if (dst) kfree(dst);
     return;
@@ -586,10 +587,10 @@ void ascentdrm_damage_selftest(void) {
   if (bx1 > union_x1 || by1 > union_y1 || bx2 < union_x2 || by2 < union_y2)
     ok = false;
 
-  klog_puts(ok ? KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
+  kprintf("%s", (ok ? KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
                  " DRM damage planner selftest: rects, overlap, fast path, merge\n"
                : KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
-                 " DRM damage planner selftest FAILED\n");
+                 " DRM damage planner selftest FAILED\n"));
   kfree(src);
   kfree(dst);
 }
@@ -622,25 +623,25 @@ static void drm_bench_print(const char *name, const char *tag, uint64_t bytes,
                             uint64_t cycles) {
   uint64_t khz = tsc_get_freq_khz();
 
-  klog_puts("[DRM-BENCH] ");
-  klog_puts(name);
-  klog_puts(" ");
-  klog_puts(tag);
-  klog_puts(": ");
-  klog_uint64(bytes);
-  klog_puts(" B");
+  kprintf("%s", ("[DRM-BENCH] "));
+  kprintf("%s", (name));
+  kprintf("%s", (" "));
+  kprintf("%s", (tag));
+  kprintf("%s", (": "));
+  kprintf("%llu", (unsigned long long)(bytes));
+  kprintf("%s", (" B"));
   if (khz && cycles) {
-    klog_puts(", ");
-    klog_uint64(cycles * 1000ULL / khz);
-    klog_puts(" us, ");
-    klog_uint64((bytes * khz) / (cycles * 1000ULL));
-    klog_puts(" MB/s");
+    kprintf("%s", (", "));
+    kprintf("%llu", (unsigned long long)(cycles * 1000ULL / khz));
+    kprintf("%s", (" us, "));
+    kprintf("%llu", (unsigned long long)((bytes * khz) / (cycles * 1000ULL)));
+    kprintf("%s", (" MB/s"));
   } else {
-    klog_puts(", ");
-    klog_uint64(cycles);
-    klog_puts(" cycles");
+    kprintf("%s", (", "));
+    kprintf("%llu", (unsigned long long)(cycles));
+    kprintf("%s", (" cycles"));
   }
-  klog_puts("\n");
+  kprintf("%s", ("\n"));
 }
 
 /* Measure a damage pattern twice: once with the clip list (new planner) and
@@ -695,21 +696,21 @@ static void drm_bench_pair(const char *name, const struct drm_clip_rect *clips,
   uint64_t saved_bytes = box_bytes > clips_bytes ? box_bytes - clips_bytes : 0;
   uint64_t saved_us = box_us > clips_us ? box_us - clips_us : 0;
 
-  klog_puts("[DRM-BENCH] ");
-  klog_puts(name);
-  klog_puts("saved: ");
-  klog_uint64(saved_bytes);
-  klog_puts(" B (");
-  klog_uint64(box_bytes ? saved_bytes * 100ULL / box_bytes : 0);
-  klog_puts("%), ");
-  klog_uint64(saved_us);
+  kprintf("%s", ("[DRM-BENCH] "));
+  kprintf("%s", (name));
+  kprintf("%s", ("saved: "));
+  kprintf("%llu", (unsigned long long)(saved_bytes));
+  kprintf("%s", (" B ("));
+  kprintf("%llu", (unsigned long long)(box_bytes ? saved_bytes * 100ULL / box_bytes : 0));
+  kprintf("%s", ("%), "));
+  kprintf("%llu", (unsigned long long)(saved_us));
   if (khz)
-    klog_puts(" us");
+    kprintf("%s", (" us"));
   else
-    klog_puts(" cycles");
-  klog_puts(" (");
-  klog_uint64(box_us ? saved_us * 100ULL / box_us : 0);
-  klog_puts("%)\n");
+    kprintf("%s", (" cycles"));
+  kprintf("%s", (" ("));
+  kprintf("%llu", (unsigned long long)(box_us ? saved_us * 100ULL / box_us : 0));
+  kprintf("%s", ("%)\n"));
 }
 
 void ascentdrm_damage_bench(void) {
@@ -727,7 +728,7 @@ void ascentdrm_damage_bench(void) {
 
   uint8_t *src = kmalloc((size_t)pitch * h);
   if (!src) {
-    klog_puts("[DRM-BENCH] skipped: no source buffer\n");
+    kprintf("%s", ("[DRM-BENCH] skipped: no source buffer\n"));
     return;
   }
   for (uint32_t y = 0; y < h; y++) {
@@ -736,11 +737,11 @@ void ascentdrm_damage_bench(void) {
       row[x] = 0x11223344u ^ (x * 2654435761u) ^ (y * 40503u);
   }
 
-  klog_puts("[DRM-BENCH] scanout damage blit: ");
-  klog_uint64(w);
-  klog_puts("x");
-  klog_uint64(h);
-  klog_puts("\n");
+  kprintf("%s", ("[DRM-BENCH] scanout damage blit: "));
+  kprintf("%llu", (unsigned long long)(w));
+  kprintf("%s", ("x"));
+  kprintf("%llu", (unsigned long long)(h));
+  kprintf("%s", ("\n"));
 
   struct drm_clip_rect full = { .x1 = 0, .y1 = 0,
                                 .x2 = (uint16_t)w, .y2 = (uint16_t)h };
@@ -881,9 +882,9 @@ static void drm_commit_damage(struct drm_device *dev,
             }
           } else if (!direct_scanout && hw_pitch == sw_pitch) {
 #if DRM_DEBUG_LOGGING
-            klog_puts("[DRM] Blit: fast copy, size=");
-            klog_uint64((size_t)height * hw_pitch);
-            klog_puts("\n");
+            kprintf("%s", ("[DRM] Blit: fast copy, size="));
+            kprintf("%llu", (unsigned long long)((size_t)height * hw_pitch));
+            kprintf("%s", ("\n"));
 
             /* Check if the first few pixels are non-zero to see if anything is
              * being rendered */
@@ -896,11 +897,11 @@ static void drm_commit_damage(struct drm_device *dev,
               }
             }
             if (all_zero) {
-              klog_puts("[DRM] Warning: first 16 pixels are zero\n");
+              kprintf("%s", ("[DRM] Warning: first 16 pixels are zero\n"));
             } else {
-              klog_puts("[DRM] Info: first pixels are non-zero: ");
-              klog_hex32(pixels[0]);
-              klog_puts("\n");
+              kprintf("%s", ("[DRM] Info: first pixels are non-zero: "));
+              kprintf("0x%08X", (unsigned)(pixels[0]));
+              kprintf("%s", ("\n"));
             }
 #endif
 
@@ -916,9 +917,9 @@ static void drm_commit_damage(struct drm_device *dev,
               copy_len = sw_pitch;
 
 #if DRM_DEBUG_LOGGING
-            klog_puts("[DRM] Blit: line copy (pitch mismatch), lines=");
-            klog_uint64(height);
-            klog_puts("\n");
+            kprintf("%s", ("[DRM] Blit: line copy (pitch mismatch), lines="));
+            kprintf("%llu", (unsigned long long)(height));
+            kprintf("%s", ("\n"));
 
             /* Check if the first few pixels are non-zero to see if anything is
              * being rendered */
@@ -931,11 +932,11 @@ static void drm_commit_damage(struct drm_device *dev,
               }
             }
             if (all_zero) {
-              klog_puts("[DRM] Warning: first 16 pixels are zero\n");
+              kprintf("%s", ("[DRM] Warning: first 16 pixels are zero\n"));
             } else {
-              klog_puts("[DRM] Info: first pixels are non-zero: ");
-              klog_hex32(pixels[0]);
-              klog_puts("\n");
+              kprintf("%s", ("[DRM] Info: first pixels are non-zero: "));
+              kprintf("0x%08X", (unsigned)(pixels[0]));
+              kprintf("%s", ("\n"));
             }
 #endif
 
@@ -1342,7 +1343,7 @@ static int drm_dirtyfb(struct drm_device *dev,
   spinlock_release(&dev->lock);
 
   if (announce_damage)
-    klog_puts("[DRM] DIRTYFB damage tracking active\n");
+    kprintf("%s", ("[DRM] DIRTYFB damage tracking active\n"));
 
   if (active)
     drm_commit_damage(dev, commit_count ? commit_clips : NULL, commit_count,
@@ -2327,6 +2328,13 @@ static int drm_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
     return ascentdrm_ioctl_obj_getprops(dev, arg);
   case DRM_IOCTL_MODE_GETPROPERTY:
     return ascentdrm_ioctl_getproperty(dev, arg);
+  case DRM_IOCTL_MODE_OBJ_SETPROPERTY:
+    /* Legacy (non-atomic) KMS clients such as Muffin set connector DPMS
+     * through drmModeObjectSetProperty. The handler existed but was never
+     * dispatched, so every call failed with ENOTTY. */
+    if (!arg || !vmm_is_user_addr_range_valid(arg, 24))
+      return -14;
+    return ascentdrm_ioctl_obj_setproperty(dev, arg);
   case DRM_IOCTL_MODE_SETPROPERTY:
     return 0; /* stub */
   case DRM_IOCTL_MODE_DIRTYFB:
@@ -2867,7 +2875,7 @@ void ascentdrm_init(void) {
       spinlock_acquire(&global_ascentdrm_dev.lock);
       list_add_tail(&fb_obj->list, &global_ascentdrm_dev.gem_objects);
       spinlock_release(&global_ascentdrm_dev.lock);
-      klog_puts("[DRM] Bridged HW framebuffer to GEM handle 0xF0B0\n");
+      kprintf("%s", ("[DRM] Bridged HW framebuffer to GEM handle 0xF0B0\n"));
     }
   }
 }
@@ -2910,7 +2918,7 @@ void ascentdrm_register_vfs(void) {
   dri_dir->readdir = drm_dri_readdir;
   dri_dir->finddir = drm_dri_finddir;
 
-  klogf("[DRM] Registered /dev/dri/%s (per-client mode)\n", ascentdrm_card_name);
+  kprintf("[DRM] Registered /dev/dri/%s (per-client mode)\n", ascentdrm_card_name);
 }
 static vfs_node_t *drm_open_instance(vfs_node_t *metadata) {
   (void)metadata;

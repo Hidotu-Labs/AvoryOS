@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 struct vgpu_scanout_damage;
+struct vgpu_scanout_image;
 
 /* All calls are made under the native task-context presentation gate.
  * The transport must retain request/response ownership after a timeout;
@@ -12,7 +13,7 @@ struct vgpu_scanout_ops {
     bool (*ready)(void);
     uint32_t (*resource_id)(void);
     bool (*create)(uint32_t id, uint32_t width, uint32_t height);
-    bool (*attach)(uint32_t id, uint64_t physical, uint32_t bytes);
+    bool (*attach)(uint32_t id, const struct vgpu_scanout_image *image, uint32_t bytes);
     bool (*destroy)(uint32_t id, bool counted);
     bool (*transfer)(uint32_t id, uint32_t width, uint32_t height);
     bool (*select)(uint32_t head, uint32_t id, uint32_t width, uint32_t height);
@@ -32,7 +33,8 @@ struct vgpu_scanout_source {
     uint32_t width, height, pitch, x, y, view_width, view_height;
 };
 struct vgpu_scanout_image {
-    dma_buffer_t *storage;
+    void *pixels;
+    dma_buffer_t *contiguous;
     uint32_t resource_id;
     uint32_t width, height;
     bool counted, copied;

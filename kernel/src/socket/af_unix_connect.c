@@ -79,25 +79,25 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
     }
     bool log_missing = !is_benign && (seen <= 5);
     if (!is_benign && seen == 6)
-      klog_puts("[WARN] repeated missing AF_UNIX destinations suppressed\n");
+      kprintf("%s", ("[WARN] repeated missing AF_UNIX destinations suppressed\n"));
     if (log_missing)
-      klog_puts("[WARN] unix_connect: destination not found: \"");
+      kprintf("%s", ("[WARN] unix_connect: destination not found: \""));
     if (sun->sun_path[0] == '\0') {
       if (log_missing) {
-        klog_puts("@");
-        klog_puts(sun->sun_path + 1);
-        klog_puts("\" count=");
-        klog_uint64(seen);
-        klog_puts("\n");
+        kprintf("%s", ("@"));
+        kprintf("%s", (sun->sun_path + 1));
+        kprintf("%s", ("\" count="));
+        kprintf("%llu", (unsigned long long)(seen));
+        kprintf("%s", ("\n"));
       }
       KTRACK_ERR(KSUBSYS_AF_UNIX, -111);
       return -111; // ECONNREFUSED
     } else {
       if (log_missing) {
-        klog_puts(sun->sun_path);
-        klog_puts("\" count=");
-        klog_uint64(seen);
-        klog_puts("\n");
+        kprintf("%s", (sun->sun_path));
+        kprintf("%s", ("\" count="));
+        kprintf("%llu", (unsigned long long)(seen));
+        kprintf("%s", ("\n"));
       }
       KTRACK_ERR(KSUBSYS_AF_UNIX, -2);
       return -2; // ENOENT
@@ -107,7 +107,7 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
   socket_t *listener_sock = dusk->parent;
   if (!af_unix_sock_live(dusk, &listener_sock) || listener_sock->closing) {
     socket_put(listener_sock);
-    klog_puts("[WARN] unix_connect: destination is closing or stale\n");
+    kprintf("%s", ("[WARN] unix_connect: destination is closing or stale\n"));
     KTRACK_ERR(KSUBSYS_AF_UNIX, -111);
     return -111; // ECONNREFUSED
   }
@@ -141,7 +141,7 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
   }
 
   if (listener_sock->state != SS_LISTENING) {
-    klog_puts("[WARN] unix_connect: destination is not listening\n");
+    kprintf("%s", ("[WARN] unix_connect: destination is not listening\n"));
     socket_put(listener_sock);
     KTRACK_ERR(KSUBSYS_AF_UNIX, -111);
     return -111; // ECONNREFUSED
@@ -200,7 +200,7 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
                                                : dusk->addr.sun_path + 1;
       strncpy(name, src, sizeof(name) - 1);
       name[sizeof(name) - 1] = '\0';
-      klogf("[UNIX] connect blocked >15s: listener %s'%s' owner_pid=%u "
+      kprintf("[UNIX] connect blocked >15s: listener %s'%s' owner_pid=%u "
             "queue=%d/%d connector tgid=%u\n",
             dusk->addr.sun_path[0] ? "" : "@", name, dusk->owner_pid,
             dusk->accept_queue_len, dusk->backlog,
@@ -219,13 +219,13 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
           struct thread *wt = w->thread;
           if (!wt)
             continue;
-          klogf("[UNIX]   waiter tid=%u tgid=%u comm=%s\n", wt->tid, wt->tgid,
+          kprintf("[UNIX]   waiter tid=%u tgid=%u comm=%s\n", wt->tid, wt->tgid,
                 wt->comm);
           seen_waiters++;
         }
         spinlock_release(&wq->lock);
       }
-      klogf("[UNIX]   waiters listed=%u head-of-queue orphaned=%d\n",
+      kprintf("[UNIX]   waiters listed=%u head-of-queue orphaned=%d\n",
             seen_waiters, dusk->accept_next ? (int)dusk->accept_next->orphaned : -1);
 
       /* epoll watchers on the listener's node are what a server like Xwayland
@@ -244,7 +244,7 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
         }
         spinlock_release(&lnode->ep_lock);
       }
-      klogf("[UNIX]   listener node=%s epoll watchers=%u\n",
+      kprintf("[UNIX]   listener node=%s epoll watchers=%u\n",
             lnode ? "yes" : "NONE", ep_watchers);
 
       /* Once per boot: the full thread/lock report, which shows what

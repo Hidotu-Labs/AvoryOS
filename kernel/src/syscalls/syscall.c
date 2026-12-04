@@ -423,11 +423,11 @@ static void log_syscall_entry(struct syscall_regs *regs, struct thread *t) {
   if (!syscall_log_allowed(t))
     return;
 
-  /* Single klogf so the line is one serial/ring dispatch.  The old version
-   * emitted ~15 separate klog_puts() calls, so two traced tasks on different
+  /* Single kprintf so the line is one serial/ring dispatch. The old version
+   * emitted ~15 separate calls, so two traced tasks on different
    * CPUs interleaved mid-line and the log was unparseable. */
   const char *name = syscall_get_name(regs->rax);
-  klogf("[SYSCALL] %s(0x%llx) pid=%u tid=%u comm=%s rip=0x%llx args=(0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx)\n",
+  kprintf("[SYSCALL] %s(0x%llx) pid=%u tid=%u comm=%s rip=0x%llx args=(0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx)\n",
         name ? name : "unknown",
         (unsigned long long)regs->rax,
         t ? t->tgid : 0,
@@ -452,7 +452,7 @@ static void log_syscall_error(uint64_t syscall_num, struct thread *t,
   if (ret >= 0 || ret < -4095 || !syscall_log_allowed(t))
     return;
   const char *name = syscall_get_name(syscall_num);
-  klogf("[SYSCALL] FAIL %s errno=%lld pid=%u comm=%s\n",
+  kprintf("[SYSCALL] FAIL %s errno=%lld pid=%u comm=%s\n",
         name ? name : "unknown", (long long)-ret,
         t ? t->tgid : 0, (t && t->comm[0]) ? t->comm : "?");
 }
@@ -487,7 +487,7 @@ static inline void record_syscall_error(struct thread *t, uint64_t syscall_num, 
      * crash handler replaces last_syscall_args. Bound retries globally. */
     static uint32_t mmap_failure_reports;
     if (__atomic_fetch_add(&mmap_failure_reports, 1, __ATOMIC_RELAXED) < 16)
-      klogf("[MMAP-FAIL] tid=%u comm=%s addr=0x%llx len=0x%llx prot=0x%llx flags=0x%llx fd=0x%llx off=0x%llx cursor=0x%llx\n",
+      kprintf("[MMAP-FAIL] tid=%u comm=%s addr=0x%llx len=0x%llx prot=0x%llx flags=0x%llx fd=0x%llx off=0x%llx cursor=0x%llx\n",
             t->tid, t->comm,
             (unsigned long long)t->last_syscall_args[0],
             (unsigned long long)t->last_syscall_args[1],
@@ -861,14 +861,14 @@ void syscall_init(void) {
   syscall_init_cpu();
 
 #if SYSCALL_LOG == 2
-  klog_puts("[SYSCALL] browser-only trace active (badwolf/WebKit/bwrap)\n");
+  kprintf("%s", ("[SYSCALL] browser-only trace active (badwolf/WebKit/bwrap)\n"));
 #elif SYSCALL_LOG == 3
-  klog_puts("[SYSCALL] sddm-only trace active (sddm/Xorg/greeter)\n");
+  kprintf("%s", ("[SYSCALL] sddm-only trace active (sddm/Xorg/greeter)\n"));
 #elif SYSCALL_LOG == 1
-  klog_puts("[SYSCALL] tracing every syscall (SYSCALL_LOG=1)\n");
+  kprintf("%s", ("[SYSCALL] tracing every syscall (SYSCALL_LOG=1)\n"));
 #endif
 
-  klog_puts("[OK] Syscall Infrastructure (MSRs) initialized.\n");
+  kprintf("%s", ("[OK] Syscall Infrastructure (MSRs) initialized.\n"));
 }
 
 /* Per-CPU SYSCALL/SYSRET configuration.  EFER is a per-core register and the

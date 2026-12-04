@@ -46,8 +46,8 @@ void linuxkpi_run_initcalls(void) {
 
   task = kthread_run(linuxkpi_initcalls_thread, NULL, "kpi/initcalls");
   if (IS_ERR(task)) {
-    klog_puts("[WARN] LinuxKPI: could not create the initcall thread; "
-              "running initcalls inline (blocking may misbehave)\n");
+    kprintf("%s", "[WARN] LinuxKPI: could not create the initcall thread; "
+            "running initcalls inline (blocking may misbehave)\n");
     linuxkpi_initcalls_thread(NULL);
     return;
   }
@@ -61,20 +61,20 @@ void linuxkpi_run_initcalls(void) {
     if (__atomic_load_n(&initcalls_finished, __ATOMIC_ACQUIRE))
       break;
     if (!READ_ONCE(task->kpi_thread) && !reported_exit) {
-      klog_puts("[ERROR] LinuxKPI: initcall thread exited before finishing; "
-                "boot remains blocked\n");
+      kprintf("%s", "[ERROR] LinuxKPI: initcall thread exited before finishing; "
+            "boot remains blocked\n");
       reported_exit = true;
     }
     if (completed)
       msleep(2000); /* avoid spinning on unexpected completion credits */
     waited_ms += 2000;
     if ((waited_ms % 30000) == 0)
-      klogf("[INFO] LinuxKPI: initcalls still running (%u s); boot waiting\n",
+      kprintf("[INFO] LinuxKPI: initcalls still running (%u s); boot waiting\n",
             waited_ms / 1000);
   }
 
   elapsed = linuxkpi_monotonic_ms() - start;
-  klogf("[INFO] LinuxKPI: initcalls completed in %lu.%03lu s\n",
+  kprintf("[INFO] LinuxKPI: initcalls completed in %lu.%03lu s\n",
         (unsigned long)(elapsed / 1000),
         (unsigned long)(elapsed % 1000));
   kthread_stop(task);

@@ -100,7 +100,7 @@ void ext3_journal_release_owner(uint32_t tid) {
     rawspinlock_release(&trans->sched_lock);
     hal_irq_restore(irq_flags);
     if (pending_grant) {
-      klogf("[JBD2] granted owner tid=%u died before starting, handing off\n",
+      kprintf("[JBD2] granted owner tid=%u died before starting, handing off\n",
             tid);
       ext3_grant_next(trans);
       continue;
@@ -112,7 +112,7 @@ void ext3_journal_release_owner(uint32_t tid) {
       rawspinlock_release(&trans->lock);
       continue;
     }
-    klogf("[JBD2] owner tid=%u died holding the transaction, aborting "
+    kprintf("[JBD2] owner tid=%u died holding the transaction, aborting "
           "(depth=%u blocks=%u phase=%s)\n",
           tid, trans->depth, trans->blocks_in_trans,
           trans->phase ? trans->phase : "unknown");
@@ -392,30 +392,30 @@ int ext3_init_journal(ext2_mount_t *mnt) {
 
   uint32_t journal_ino = mnt->sb.s_journal_inum;
   if (journal_ino == 0) {
-    klog_puts("[EXT3] Journal feature enabled but journal inode is 0\n");
+    kprintf("%s", ("[EXT3] Journal feature enabled but journal inode is 0\n"));
     return -1;
   }
 
   if (ext2_read_inode(mnt, journal_ino, &trans->journal_inode) != 0) {
-    klog_puts("[EXT3] Failed to read journal inode\n");
+    kprintf("%s", ("[EXT3] Failed to read journal inode\n"));
     return -1;
   }
 
   uint64_t disk_block =
       ext2_get_block_num(mnt, &trans->journal_inode, 0);
   if (!disk_block) {
-    klog_puts("[EXT3] Journal inode has no blocks\n");
+    kprintf("%s", ("[EXT3] Journal inode has no blocks\n"));
     return -1;
   }
 
   uint8_t *buf = kmalloc(mnt->block_size);
   if (!buf) {
-    klog_puts("[EXT3] Out of memory for journal read\n");
+    kprintf("%s", ("[EXT3] Out of memory for journal read\n"));
     return -1;
   }
 
   if (ext2_read_block(mnt, disk_block, buf) != 0) {
-    klog_puts("[EXT3] Failed to read journal block\n");
+    kprintf("%s", ("[EXT3] Failed to read journal block\n"));
     kfree(buf);
     return -1;
   }
@@ -439,7 +439,7 @@ int ext3_init_journal(ext2_mount_t *mnt) {
       (incompat & ~supported_journal_incompat) != 0 ||
       (mnt->blocks_count > UINT32_MAX &&
        !(incompat & JBD_FEATURE_INCOMPAT_64BIT))) {
-    klog_puts("[JBD2] Unsupported journal format.\n");
+    kprintf("%s", ("[JBD2] Unsupported journal format.\n"));
     kfree(buf);
     return -1;
   }
@@ -449,23 +449,23 @@ int ext3_init_journal(ext2_mount_t *mnt) {
   trans->sequence = __builtin_bswap32(jsb->s_sequence);
   trans->journal_blocks = __builtin_bswap32(jsb->s_maxlen);
 
-  klog_puts("[JBD2] Found valid journal.\n");
-  klog_puts("       Sequence:  ");
-  klog_uint64(trans->sequence);
-  klog_puts("\n");
-  klog_puts("       Start:     ");
-  klog_uint64(start);
-  klog_puts("\n");
+  kprintf("%s", ("[JBD2] Found valid journal.\n"));
+  kprintf("%s", ("       Sequence:  "));
+  kprintf("%llu", (unsigned long long)(trans->sequence));
+  kprintf("%s", ("\n"));
+  kprintf("%s", ("       Start:     "));
+  kprintf("%llu", (unsigned long long)(start));
+  kprintf("%s", ("\n"));
 
   if (start != 0) {
-    klog_puts("[EXT3] Journal requires recovery!\n");
+    kprintf("%s", ("[EXT3] Journal requires recovery!\n"));
     if (mnt->read_only) {
-      klog_puts("[EXT3] Read-only mount cannot replay a dirty journal.\n");
+      kprintf("%s", ("[EXT3] Read-only mount cannot replay a dirty journal.\n"));
       kfree(buf);
       return -1;
     }
     if (ext3_recover_journal(mnt, jsb, &trans->journal_inode) != 0) {
-      klog_puts("[EXT3] Journal recovery failed; refusing mount.\n");
+      kprintf("%s", ("[EXT3] Journal recovery failed; refusing mount.\n"));
       kfree(buf);
       return -1;
     }
@@ -473,12 +473,12 @@ int ext3_init_journal(ext2_mount_t *mnt) {
     jsb->s_sequence = __builtin_bswap32(trans->sequence);
     jsb->s_start = 0;
     if (ext2_write_block(mnt, disk_block, buf) != 0) {
-      klog_puts("[EXT3] Failed to retire recovered journal.\n");
+      kprintf("%s", ("[EXT3] Failed to retire recovered journal.\n"));
       kfree(buf);
       return -1;
     }
   } else {
-    klog_puts("[EXT3] Journal is clean.\n");
+    kprintf("%s", ("[EXT3] Journal is clean.\n"));
   }
 
   kfree(buf);
@@ -527,7 +527,7 @@ int ext3_journal_start(ext2_mount_t *mnt) {
       break;
 
     if (!warned && lapic_timer_get_ms() - wait_start >= 5000) {
-      klogf("[JBD2] transaction wait tid=%u owner=%u comm='%s' active=%u "
+      kprintf("[JBD2] transaction wait tid=%u owner=%u comm='%s' active=%u "
             "depth=%u blocks=%u hold_ms=%llu phase=%s owner_ip=%llx "
             "submitted=%llu unchanged=%llu granted=%u\n",
             tid, trans->owner_tid, trans->owner_comm, trans->active,
@@ -1314,7 +1314,7 @@ static int ext3_commit_closed(ext2_mount_t *mnt, ext3_journal_state_t *trans) {
   }
   trans->sequence++;
   if (home_failed) {
-    klogf("[JBD2] home checkpoint failed after commit, journal retired "
+    kprintf("[JBD2] home checkpoint failed after commit, journal retired "
           "block=%llu sequence=%u\n",
           (unsigned long long)failed_block, trans->sequence - 1);
     trans->io_failed = true;
@@ -1444,7 +1444,7 @@ static void ext3_flusher_ensure(void) {
       __atomic_exchange_n(&ext3_flusher_starting, 1, __ATOMIC_ACQ_REL))
     return;
   if (!sched_create_kernel_thread(ext3_flusher_worker, NULL, true))
-    klog_puts("[JBD2] idle group commit off: no flusher thread\n");
+    kprintf("%s", ("[JBD2] idle group commit off: no flusher thread\n"));
 }
 
 static int ext3_recover_journal(ext2_mount_t *mnt, jbd_superblock_t *jsb,
@@ -1467,7 +1467,7 @@ static int ext3_recover_journal(ext2_mount_t *mnt, jbd_superblock_t *jsb,
   uint32_t recovered = 0;
   uint32_t committed_end = start_block;
 
-  klog_puts("[EXT3] Starting journal recovery...\n");
+  kprintf("%s", ("[EXT3] Starting journal recovery...\n"));
 
   if (!start_block || !tagcap || journal_blocks < 4 ||
       start_block >= journal_blocks)
@@ -1590,7 +1590,7 @@ static int ext3_recover_journal(ext2_mount_t *mnt, jbd_superblock_t *jsb,
   if (!recovered) {
     kfree(desc_buf);
     kfree(data_buf);
-    klog_puts("[EXT3] Ignoring incomplete journal transaction.\n");
+    kprintf("%s", ("[EXT3] Ignoring incomplete journal transaction.\n"));
     return -1;
   }
 
@@ -1657,9 +1657,9 @@ static int ext3_recover_journal(ext2_mount_t *mnt, jbd_superblock_t *jsb,
         if (target_block >= mnt->blocks_count)
           goto replay_failed;
         if (!(flags & JBD_FLAG_DELETED) && !is_revoked) {
-          klog_puts("       Recovering block: ");
-          klog_uint64(target_block);
-          klog_puts("\n");
+          kprintf("%s", ("       Recovering block: "));
+          kprintf("%llu", (unsigned long long)(target_block));
+          kprintf("%s", ("\n"));
           if (ext2_write_block(mnt, target_block, data_buf) != 0)
             goto replay_failed;
         }
@@ -1673,7 +1673,7 @@ static int ext3_recover_journal(ext2_mount_t *mnt, jbd_superblock_t *jsb,
       goto replay_failed;
   }
 
-  klog_puts("[EXT3] Journal recovery complete.\n");
+  kprintf("%s", ("[EXT3] Journal recovery complete.\n"));
   kfree(desc_buf);
   kfree(data_buf);
   while (revoked) {
@@ -1691,6 +1691,6 @@ replay_failed:
     kfree(revoked);
     revoked = next;
   }
-  klog_puts("[EXT3] Journal recovery failed during replay.\n");
+  kprintf("%s", ("[EXT3] Journal recovery failed during replay.\n"));
   return -1;
 }

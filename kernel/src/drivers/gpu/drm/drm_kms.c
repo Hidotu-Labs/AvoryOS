@@ -100,7 +100,7 @@ void ascentdrm_ensure_outputs(struct drm_device *dev,uint32_t count){if(!dev)ret
 void ascentdrm_update_output_state(struct drm_device *dev,uint32_t scanout,bool connected){if(!dev)return;spinlock_acquire(&dev->lock);struct drm_mode_object *o;list_for_each_entry(o,&dev->kms_objects,list)if(o->type==DRM_MODE_OBJECT_CONNECTOR&&((struct drm_connector*)o)->scanout_id==scanout)((struct drm_connector*)o)->connection_status=connected?1:2;spinlock_release(&dev->lock);}
 
 void ascentdrm_kms_init(struct drm_device *dev) {
-    klog_puts("[DRM] Initializing KMS components...\n");
+    kprintf("%s", ("[DRM] Initializing KMS components...\n"));
     // 1. Create a primary plane
     struct drm_plane *primary = ascentdrm_plane_create(dev, 0x1);
     ascentdrm_obj_set_prop(&primary->base, DRM_PROP_ID_TYPE, DRM_PLANE_TYPE_PRIMARY);
@@ -122,15 +122,15 @@ void ascentdrm_kms_init(struct drm_device *dev) {
     connector->encoder = encoder;
     connector->scanout_id = 0;
 
-    klog_puts("[DRM] KMS Pipeline: Plane(");
-    klog_uint64(primary->base.id);
-    klog_puts(") -> CRTC(");
-    klog_uint64(crtc->base.id);
-    klog_puts(") -> Encoder(");
-    klog_uint64(encoder->base.id);
-    klog_puts(") -> Connector(");
-    klog_uint64(connector->base.id);
-    klog_puts(")\n");
+    kprintf("%s", ("[DRM] KMS Pipeline: Plane("));
+    kprintf("%llu", (unsigned long long)(primary->base.id));
+    kprintf("%s", (") -> CRTC("));
+    kprintf("%llu", (unsigned long long)(crtc->base.id));
+    kprintf("%s", (") -> Encoder("));
+    kprintf("%llu", (unsigned long long)(encoder->base.id));
+    kprintf("%s", (") -> Connector("));
+    kprintf("%llu", (unsigned long long)(connector->base.id));
+    kprintf("%s", (")\n"));
 }
 
 struct drm_framebuffer *ascentdrm_framebuffer_create_for_file(

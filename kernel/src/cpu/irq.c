@@ -2,8 +2,8 @@
 #include "../console/klog.h"
 #include "../mm/heap.h"
 #include "acpi/acpi.h"
-#include "apic/ioapic.h"
-#include "apic/lapic.h"
+#include <ascension/apic/ioapic.h>
+#include <ascension/apic/lapic.h>
 #include "lib/string.h"
 #include <stddef.h>
 

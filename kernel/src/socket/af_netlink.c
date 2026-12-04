@@ -48,7 +48,10 @@ struct nlmsghdr_min {
 #define RTM_NEWROUTE 24
 #define RTM_DELROUTE 25
 #define RTM_GETROUTE 26
+#define RTMGRP_IPV4_IFADDR 0x10
+#define RTMGRP_IPV4_ROUTE 0x40
 #define IFLA_ADDRESS 1
+#define IFLA_BROADCAST 2
 #define IFLA_IFNAME 3
 #define IFLA_MTU 4
 #define IFLA_OPERSTATE 16
@@ -174,6 +177,8 @@ static size_t route_build_link(uint8_t msg[512], uint32_t seq, uint32_t pid,
   uint32_t mtu = dev->mtu; /* IFLA_MTU is u32 even though the NIC stores u16. */
   pos = route_attr(msg, pos, 512, IFLA_MTU, &mtu, sizeof(mtu));
   pos = route_attr(msg, pos, 512, IFLA_ADDRESS, dev->mac, 6);
+  const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  pos = route_attr(msg, pos, 512, IFLA_BROADCAST, broadcast, sizeof(broadcast));
   pos = route_attr(msg, pos, 512, IFLA_CARRIER, &carrier, sizeof(carrier));
   uint8_t operstate = carrier ? 6 /* IF_OPER_UP */ : 2 /* IF_OPER_DOWN */;
   pos = route_attr(msg, pos, 512, IFLA_OPERSTATE, &operstate, sizeof(operstate));
@@ -203,22 +208,25 @@ void netlink_notify_link(struct net_device *dev) {
   netlink_broadcast(NETLINK_ROUTE, 1 /* RTMGRP_LINK */, msg, len);
 }
 
-static int route_address(netlink_sock_t *nsk, uint32_t seq, uint32_t pid, const char *name,
-                         uint32_t address, uint32_t mask) {
-  uint8_t msg[128], ip[4], broadcast[4]; memset(msg, 0, sizeof(msg));
+static size_t route_build_address(uint8_t msg[128], uint16_t type, uint16_t flags,
+                                  uint32_t seq, uint32_t pid, const char *name,
+                                  uint32_t address, uint32_t mask) {
+  uint8_t ip[4], broadcast[4];
+  memset(msg, 0, 128);
   ipv4_bytes(ip, address); ipv4_bytes(broadcast, address | ~mask);
   struct nlmsghdr_min *h = (struct nlmsghdr_min *)msg;
   struct ifaddrmsg_min *i = (struct ifaddrmsg_min *)(h + 1);
-  h->nlmsg_type = RTM_NEWADDR; h->nlmsg_flags = NLM_F_MULTI; h->nlmsg_seq = seq; h->nlmsg_pid = pid;
+  h->nlmsg_type = type; h->nlmsg_flags = flags; h->nlmsg_seq = seq; h->nlmsg_pid = pid;
   i->family = 2; i->prefixlen = ipv4_prefix(mask); i->index = 2;
   size_t pos = sizeof(*h) + sizeof(*i);
-  pos = route_attr(msg, pos, sizeof(msg), IFA_ADDRESS, ip, 4);
-  pos = route_attr(msg, pos, sizeof(msg), IFA_LOCAL, ip, 4);
-  pos = route_attr(msg, pos, sizeof(msg), IFA_LABEL, name, strlen(name) + 1);
-  pos = route_attr(msg, pos, sizeof(msg), IFA_BROADCAST, broadcast, 4);
+  pos = route_attr(msg, pos, 128, IFA_ADDRESS, ip, 4);
+  pos = route_attr(msg, pos, 128, IFA_LOCAL, ip, 4);
+  pos = route_attr(msg, pos, 128, IFA_LABEL, name, strlen(name) + 1);
+  pos = route_attr(msg, pos, 128, IFA_BROADCAST, broadcast, 4);
   uint32_t address_flags = i->flags;
-  pos = route_attr(msg, pos, sizeof(msg), IFA_FLAGS, &address_flags, sizeof(address_flags));
-  h->nlmsg_len = pos; return route_queue(nsk, msg, pos);
+  pos = route_attr(msg, pos, 128, IFA_FLAGS, &address_flags, sizeof(address_flags));
+  h->nlmsg_len = pos;
+  return pos;
 }
 
 static int route_loopback_link(netlink_sock_t *nsk, uint32_t seq, uint32_t pid) {
@@ -266,12 +274,15 @@ static int route_address6(netlink_sock_t *nsk, uint32_t seq, uint32_t pid, const
   h->nlmsg_len = pos; return route_queue(nsk, msg, pos);
 }
 
-static int route_default(netlink_sock_t *nsk, uint32_t seq, uint32_t pid, uint32_t gateway, uint32_t prefsrc) {
-  uint8_t msg[128], gw[4], src[4]; memset(msg, 0, sizeof(msg));
+static size_t route_build_default(uint8_t msg[128], uint16_t type, uint16_t flags,
+                                  uint32_t seq, uint32_t pid,
+                                  uint32_t gateway, uint32_t prefsrc) {
+  uint8_t gw[4], src[4];
+  memset(msg, 0, 128);
   ipv4_bytes(gw, gateway); ipv4_bytes(src, prefsrc);
   struct nlmsghdr_min *h = (struct nlmsghdr_min *)msg;
   struct rtmsg_min *r = (struct rtmsg_min *)(h + 1);
-  h->nlmsg_type = RTM_NEWROUTE; h->nlmsg_flags = NLM_F_MULTI; h->nlmsg_seq = seq; h->nlmsg_pid = pid;
+  h->nlmsg_type = type; h->nlmsg_flags = flags; h->nlmsg_seq = seq; h->nlmsg_pid = pid;
   r->rtm_family = 2; // AF_INET
   r->rtm_dst_len = 0; // Default route 0.0.0.0/0
   r->rtm_table = 254; // RT_TABLE_MAIN
@@ -281,11 +292,51 @@ static int route_default(netlink_sock_t *nsk, uint32_t seq, uint32_t pid, uint32
   uint32_t oif = 2;
   uint32_t table = 254;
   size_t pos = sizeof(*h) + sizeof(*r);
-  pos = route_attr(msg, pos, sizeof(msg), RTA_GATEWAY, gw, 4);
-  pos = route_attr(msg, pos, sizeof(msg), RTA_OIF, &oif, sizeof(oif));
-  pos = route_attr(msg, pos, sizeof(msg), RTA_PREFSRC, src, 4);
-  pos = route_attr(msg, pos, sizeof(msg), RTA_TABLE, &table, sizeof(table));
-  h->nlmsg_len = pos; return route_queue(nsk, msg, pos);
+  pos = route_attr(msg, pos, 128, RTA_GATEWAY, gw, 4);
+  pos = route_attr(msg, pos, 128, RTA_OIF, &oif, sizeof(oif));
+  if (prefsrc)
+    pos = route_attr(msg, pos, 128, RTA_PREFSRC, src, 4);
+  pos = route_attr(msg, pos, 128, RTA_TABLE, &table, sizeof(table));
+  h->nlmsg_len = pos;
+  return pos;
+}
+
+void netlink_notify_ipv4_config(const struct ipv4_config *before,
+                                const struct ipv4_config *after) {
+  bool address_changed = before->address != after->address ||
+                         before->netmask != after->netmask;
+  bool route_changed = before->gateway != after->gateway ||
+                       before->address != after->address;
+  if (!address_changed && !route_changed)
+    return;
+  struct net_device *dev = net_device_default_acquire();
+  if (!dev)
+    return;
+  char name[sizeof(dev->name)];
+  memcpy(name, dev->name, sizeof(name));
+  net_device_put(dev);
+
+  uint8_t msg[128];
+  if (route_changed && before->gateway) {
+    size_t len = route_build_default(msg, RTM_DELROUTE, 0, 0, 0,
+                                     before->gateway, before->address);
+    netlink_broadcast(NETLINK_ROUTE, RTMGRP_IPV4_ROUTE, msg, len);
+  }
+  if (address_changed && before->address) {
+    size_t len = route_build_address(msg, RTM_DELADDR, 0, 0, 0, name,
+                                     before->address, before->netmask);
+    netlink_broadcast(NETLINK_ROUTE, RTMGRP_IPV4_IFADDR, msg, len);
+  }
+  if (address_changed && after->address) {
+    size_t len = route_build_address(msg, RTM_NEWADDR, 0, 0, 0, name,
+                                     after->address, after->netmask);
+    netlink_broadcast(NETLINK_ROUTE, RTMGRP_IPV4_IFADDR, msg, len);
+  }
+  if (route_changed && after->gateway) {
+    size_t len = route_build_default(msg, RTM_NEWROUTE, 0, 0, 0,
+                                     after->gateway, after->address);
+    netlink_broadcast(NETLINK_ROUTE, RTMGRP_IPV4_ROUTE, msg, len);
+  }
 }
 
 // Append a null-terminated field to uevent buffer, return new position
@@ -896,14 +947,23 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
     } else if (request.nlmsg_type == RTM_GETADDR) {
       if (!sock->net_ns || sock->net_ns->loopback_address)
         route_ret = route_loopback_addr(nsk, request.nlmsg_seq, reply_pid);
-      if (route_ret == 0 && have_dev && cfg && cfg->address)
-        route_ret = route_address(nsk, request.nlmsg_seq, reply_pid, dev_name,
-                                  cfg->address, cfg->netmask);
+      if (route_ret == 0 && have_dev && cfg && cfg->address) {
+        uint8_t msg[128];
+        size_t msg_len = route_build_address(msg, RTM_NEWADDR, NLM_F_MULTI,
+                                             request.nlmsg_seq, reply_pid, dev_name,
+                                             cfg->address, cfg->netmask);
+        route_ret = route_queue(nsk, msg, msg_len);
+      }
       if (route_ret == 0 && cfg6 && cfg6->link_local[0] != 0)
         route_ret = route_address6(nsk, request.nlmsg_seq, reply_pid, cfg6->link_local);
     } else if (request.nlmsg_type == RTM_GETROUTE) {
-      if (cfg && cfg->gateway)
-        route_ret = route_default(nsk, request.nlmsg_seq, reply_pid, cfg->gateway, cfg->address);
+      if (have_dev && cfg && cfg->gateway) {
+        uint8_t msg[128];
+        size_t msg_len = route_build_default(msg, RTM_NEWROUTE, NLM_F_MULTI,
+                                             request.nlmsg_seq, reply_pid,
+                                             cfg->gateway, cfg->address);
+        route_ret = route_queue(nsk, msg, msg_len);
+      }
     }
     if (route_ret != 0) {
       return route_ret;
@@ -1139,5 +1199,5 @@ void af_netlink_init(void) {
   INIT_LIST_HEAD(&netlink_sockets);
   spinlock_init(&netlink_lock);
   sock_register_family(&netlink_family);
-  klog_puts("[OK] AF_NETLINK protocol initialized\n");
+  kprintf("%s", ("[OK] AF_NETLINK protocol initialized\n"));
 }

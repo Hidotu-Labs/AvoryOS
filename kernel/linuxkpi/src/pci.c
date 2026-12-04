@@ -507,13 +507,13 @@ void linuxkpi_pci_scan(void) {
 
   native_count = linuxkpi_pci_native_count();
   if (native_count <= 0) {
-    klog_puts("[KERNEL] LinuxKPI: PCI scan found no devices\n");
+    kprintf("%s", ("[KERNEL] LinuxKPI: PCI scan found no devices\n"));
     return;
   }
 
   kpi_devs = kzalloc(sizeof(*kpi_devs) * (size_t)native_count, GFP_KERNEL);
   if (!kpi_devs) {
-    klog_puts("[WARN] LinuxKPI: PCI wrapper array allocation failed\n");
+    kprintf("%s", ("[WARN] LinuxKPI: PCI wrapper array allocation failed\n"));
     return;
   }
 
@@ -529,7 +529,7 @@ void linuxkpi_pci_scan(void) {
   }
   kpi_pci_link_buses();
 
-  klogf("[KERNEL] LinuxKPI: PCI %d wrapper(s) over %d native device(s)\n",
+  kprintf("[KERNEL] LinuxKPI: PCI %d wrapper(s) over %d native device(s)\n",
         kpi_dev_count, native_count);
 }
 
@@ -607,7 +607,7 @@ static void kpi_probe_cleanup_check(struct pci_dev *pdev,
   if (!strcmp(name, "nouveau"))
     clean = clean && linuxkpi_nouveau_device_registered &&
             !linuxkpi_nouveau_device_registered(pdev);
-  klogf("[%s] LinuxKPI: %s failed-probe cleanup headers=%lu/%lu "
+  kprintf("[%s] LinuxKPI: %s failed-probe cleanup headers=%lu/%lu "
         "buffers=%lu/%lu bytes=%lu/%lu maps=%lu/%lu IRQ=%lu/%lu "
         "queues=%lu/%lu netdevs=%lu/%lu enables=%d/%d vectors=%d "
         "unbound=%d\n",
@@ -644,7 +644,7 @@ static void kpi_pci_probe_device(struct pci_driver *drv,
   bool claim_native = kpi_realtek_driver(drv);
   if (claim_native &&
       !linuxkpi_pci_native_claim(pdev->sysdata, drv->name)) {
-    klogf("[KERNEL] LinuxKPI: pci %s skipped %s; native device already owned\n",
+    kprintf("[KERNEL] LinuxKPI: pci %s skipped %s; native device already owned\n",
           drv->name, pci_name(pdev));
     return;
   }
@@ -658,10 +658,10 @@ static void kpi_pci_probe_device(struct pci_driver *drv,
 
   if (!strcmp(drv->name, "nouveau")) {
     kpi_nouveau_probed = true;
-    klogf("[NOUVEAU] probe begin %s vendor=%04x device=%04x irq=%u\n",
+    kprintf("[NOUVEAU] probe begin %s vendor=%04x device=%04x irq=%u\n",
           pci_name(pdev), pdev->vendor, pdev->device, pdev->irq);
     for (int bar = 0; bar < 6; bar++)
-      klogf("[NOUVEAU] BAR%d start=%llx size=%llx flags=%lx\n", bar,
+      kprintf("[NOUVEAU] BAR%d start=%llx size=%llx flags=%lx\n", bar,
             (unsigned long long)pci_resource_start(pdev, bar),
             (unsigned long long)pci_resource_len(pdev, bar),
             (unsigned long)pci_resource_flags(pdev, bar));
@@ -678,14 +678,14 @@ static void kpi_pci_probe_device(struct pci_driver *drv,
   pm_runtime_get_sync(&pdev->dev);
   ret = drv->probe(pdev, id);
   if (!strcmp(drv->name, "nouveau"))
-    klogf("[NOUVEAU] probe end %s result=%d\n", pci_name(pdev), ret);
+    kprintf("[NOUVEAU] probe end %s result=%d\n", pci_name(pdev), ret);
   if (!strcmp(drv->name, "amdgpu")) {
     kpi_amdgpu_probed = true;
     kpi_amdgpu_probe_result = ret;
   }
   if (ret) {
     pm_runtime_put_noidle(&pdev->dev);
-    klogf("[KERNEL] LinuxKPI: pci %s probe %s failed: %d\n", drv->name,
+    kprintf("[KERNEL] LinuxKPI: pci %s probe %s failed: %d\n", drv->name,
           pci_name(pdev), ret);
     /* Permanent PCI wrappers never reach device_unregister(). Match the
      * driver core's failed-probe unwind here, including managed DRM/IRQs. */
@@ -698,7 +698,7 @@ static void kpi_pci_probe_device(struct pci_driver *drv,
     if (check_cleanup)
       kpi_probe_cleanup_check(pdev, drv->name, &before);
     if (r8169_fail_test) {
-      klogf("[KERNEL] LinuxKPI: pci r8169 retrying %s after failed probe\n",
+      kprintf("[KERNEL] LinuxKPI: pci r8169 retrying %s after failed probe\n",
             pci_name(pdev));
       kpi_pci_probe_device(drv, pdev);
     }
@@ -762,18 +762,18 @@ void linuxkpi_pci_shutdown(void) {
         continue;
     expected_id = ((uint32_t)pdev->device << 16) | pdev->vendor;
     config_before = linuxkpi_pci_config_read32(pdev->sysdata, 0x00);
-      klogf("[KERNEL] LinuxKPI: Nouveau shutdown remove begin %s\n",
+      kprintf("[KERNEL] LinuxKPI: Nouveau shutdown remove begin %s\n",
             pci_name(pdev));
       pci_unregister_driver(drv);
     config_after = linuxkpi_pci_config_read32(pdev->sysdata, 0x00);
     irq_pin = linuxkpi_pci_config_read8(pdev->sysdata, 0x3d);
     config_ok = config_before == expected_id &&
         config_after == expected_id && irq_pin >= 1 && irq_pin <= 4;
-    klogf("[%s] LinuxKPI: Nouveau shutdown PCI pre-handoff %s "
+    kprintf("[%s] LinuxKPI: Nouveau shutdown PCI pre-handoff %s "
       "id=%08x->%08x irq_pin=%u\n",
       config_ok ? "  OK  " : "WARN ", pci_name(pdev), config_before,
       config_after, irq_pin);
-      klogf("[KERNEL] LinuxKPI: Nouveau shutdown remove complete %s\n",
+      kprintf("[KERNEL] LinuxKPI: Nouveau shutdown remove complete %s\n",
             pci_name(pdev));
       break;
     }
@@ -784,10 +784,10 @@ void linuxkpi_pci_shutdown(void) {
 
     if (!drv || !drv->shutdown)
       continue;
-    klogf("[KERNEL] LinuxKPI: shutting down pci %s %s\n",
+    kprintf("[KERNEL] LinuxKPI: shutting down pci %s %s\n",
           drv->name, pci_name(pdev));
     drv->shutdown(pdev);
-    klogf("[KERNEL] LinuxKPI: pci %s %s shutdown complete\n",
+    kprintf("[KERNEL] LinuxKPI: pci %s %s shutdown complete\n",
           drv->name, pci_name(pdev));
   }
 }
@@ -1842,7 +1842,7 @@ void pci_restore_state(struct pci_dev *dev) {
     return;
   state = &caps->state;
   if (pci_read_config_word(dev, PCI_COMMAND, &command)) {
-    klog_puts("[WARN] LinuxKPI: PCI restore command read failed\n");
+    kprintf("%s", ("[WARN] LinuxKPI: PCI restore command read failed\n"));
     return;
   }
   /* Disable DMA and decoding until BARs and interrupt routing are valid. */

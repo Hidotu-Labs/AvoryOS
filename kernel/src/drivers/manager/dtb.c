@@ -15,11 +15,11 @@ void dm_parse_dtb(void *fdt_blob) {
 
     struct fdt_header *header = (struct fdt_header *)fdt_blob;
     if (fdt_swap32(header->magic) != 0xd00dfeed) {
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " DTB: Invalid magic - not a valid DTB blob.\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " DTB: Invalid magic - not a valid DTB blob.\n"));
         return;
     }
 
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " DTB: Found valid blob. Parsing...\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " DTB: Found valid blob. Parsing...\n"));
 
     uint32_t *p = (uint32_t *)((uint8_t *)fdt_blob + fdt_swap32(header->off_dt_struct));
     const char *str_tab = (const char *)((uint8_t *)fdt_blob + fdt_swap32(header->off_dt_strings));
@@ -63,5 +63,5 @@ void dm_parse_dtb(void *fdt_blob) {
         }
     }
 
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " DTB: Parsing complete.\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " DTB: Parsing complete.\n"));
 }

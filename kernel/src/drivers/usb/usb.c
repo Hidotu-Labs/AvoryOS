@@ -1,6 +1,6 @@
 #include "usb.h"
 #include "../../console/klog.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../lock/spinlock.h"
 #include "../../mm/heap.h"
@@ -67,8 +67,8 @@ void usb_init(void) {
 #ifdef USB_AUDIO_SELFTEST
   usb_audio_selftest();
 #endif
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Subsystem initialized.\n");
-  klogf("[USB] core build %s %s\n", __DATE__, __TIME__);
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Subsystem initialized.\n"));
+  kprintf("[USB] core build %s %s\n", __DATE__, __TIME__);
   for (int i = 0; i < MAX_USB_DEVICES; i++)
     devices[i] = NULL;
   if (usb_topology_selftest_requested())
@@ -127,7 +127,7 @@ int usb_hid_get_report_descriptor(struct usb_device *dev, uint8_t iface_num,
    * prefix, so zero padding is inert. */
   memset(buf, 0, len);
   int result = usb_control_transfer(dev, &req, buf, len);
-  klogf("[USB-HID] report descriptor iface=%u req_len=%u -> %s\n", iface_num,
+  kprintf("[USB-HID] report descriptor iface=%u req_len=%u -> %s\n", iface_num,
         len, result < 0 ? "FAIL" : "ok");
   return result < 0 ? -1 : 0;
 }
@@ -495,18 +495,18 @@ static int usb_device_attach(struct usb_hcd *hcd, struct usb_device *parent,
   spinlock_release(&topo_lock);
 
   if (parent) {
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: New device detected on ");
-    klog_puts(path);
-    klog_puts(" (");
-    klog_puts(usb_speed_name(speed));
-    klog_puts(")\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: New device detected on "));
+    kprintf("%s", (path));
+    kprintf("%s", (" ("));
+    kprintf("%s", (usb_speed_name(speed)));
+    kprintf("%s", (")\n"));
   }
 
   if (hcd->device_prepare && hcd->device_prepare(hcd, dev) < 0) {
     spinlock_acquire(&topo_lock);
     dev->connected = false;
     spinlock_release(&topo_lock);
-    klog_puts("[USB] Host controller failed to prepare device\n");
+    kprintf("%s", ("[USB] Host controller failed to prepare device\n"));
     return -1;
   }
 
@@ -516,11 +516,11 @@ static int usb_device_attach(struct usb_hcd *hcd, struct usb_device *parent,
 
 void usb_device_discovered(struct usb_hcd *hcd, uint8_t port,
                            enum usb_speed speed) {
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: New device detected on port ");
-  klog_uint64(port + 1);
-  klog_puts(" (");
-  klog_puts(usb_speed_name(speed));
-  klog_puts(")\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: New device detected on port "));
+  kprintf("%llu", (unsigned long long)(port + 1));
+  kprintf("%s", (" ("));
+  kprintf("%s", (usb_speed_name(speed)));
+  kprintf("%s", (")\n"));
   (void)usb_device_attach(hcd, NULL, 0, port, speed);
 }
 
@@ -532,7 +532,7 @@ int usb_hub_child_discovered(struct usb_device *hub, uint8_t port,
 }
 
 void usb_enumerate_device(struct usb_device *dev) {
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Enumerating device...\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Enumerating device...\n"));
   dev->enumerate_attempts++;
   dev->enumerate_failed = false;
 
@@ -547,14 +547,14 @@ void usb_enumerate_device(struct usb_device *dev) {
 
   int res = usb_control_transfer(dev, &req, &dev->desc, 8);
   if (res < 0) {
-    klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " USB: Failed to get device descriptor (8 bytes)\n");
+    kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " USB: Failed to get device descriptor (8 bytes)\n"));
     dev->enumerate_failed = true;
     return;
   }
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Max Packet Size: ");
-  klog_uint64(dev->desc.max_packet_size);
-  klog_puts("\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Max Packet Size: "));
+  kprintf("%llu", (unsigned long long)(dev->desc.max_packet_size));
+  kprintf("%s", ("\n"));
 
   // 2. Set Address
   uint8_t new_addr = device_count; // Simple addressing for now
@@ -576,7 +576,7 @@ void usb_enumerate_device(struct usb_device *dev) {
       dev->address = new_addr;
   }
   if (res < 0) {
-    klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " USB: Failed to set address\n");
+    kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " USB: Failed to set address\n"));
     dev->enumerate_failed = true;
     return;
   }
@@ -593,16 +593,16 @@ void usb_enumerate_device(struct usb_device *dev) {
 
   res = usb_control_transfer(dev, &req, &dev->desc, 18);
   if (res < 0) {
-    klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " USB: Failed to get full device descriptor\n");
+    kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " USB: Failed to get full device descriptor\n"));
     dev->enumerate_failed = true;
     return;
   }
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Device Vendor: ");
-  klog_hex32(dev->desc.vendor_id);
-  klog_puts(" Product: ");
-  klog_hex32(dev->desc.product_id);
-  klog_puts("\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Device Vendor: "));
+  kprintf("0x%08X", (unsigned)(dev->desc.vendor_id));
+  kprintf("%s", (" Product: "));
+  kprintf("0x%08X", (unsigned)(dev->desc.product_id));
+  kprintf("%s", ("\n"));
 #ifdef USE_RUST_USB
   rust_usb_device_probe(dev, dev->desc.vendor_id, dev->desc.product_id);
 #endif
@@ -619,8 +619,8 @@ void usb_enumerate_device(struct usb_device *dev) {
      * reports children back through usb_hub_child_discovered. */
     rust_usb_hub_probe(dev);
 #else
-    klog_puts(KLOG_CLR_YELLOW "[ WARN ]" KLOG_CLR_RESET
-              " USB: Hub detected; downstream devices are NOT enumerated\n");
+    kprintf("%s", (KLOG_CLR_YELLOW "[ WARN ]" KLOG_CLR_RESET
+              " USB: Hub detected; downstream devices are NOT enumerated\n"));
 #endif
     return;
   }
@@ -633,14 +633,14 @@ void usb_enumerate_device(struct usb_device *dev) {
     usb_audio_device_discovered(dev, &audio_playback);
   if (keyboard) {
     dev->claimed_by |= USB_CLAIM_KBD;
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Keyboard driver attached\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Keyboard driver attached\n"));
   }
   if (mouse) {
     dev->claimed_by |= USB_CLAIM_MOUSE;
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Mouse driver attached\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Mouse driver attached\n"));
   }
   if (audio_supported)
-    klogf("[USB-AUDIO] UAC1 playback descriptor matched: iface=%u alt=%u "
+    kprintf("[USB-AUDIO] UAC1 playback descriptor matched: iface=%u alt=%u "
           "ep=0x%02X maxpkt=%u interval=%u sync=%s; configuration unchanged\n",
           audio_playback.interface_number, audio_playback.alternate_setting,
           audio_playback.endpoint_address, audio_playback.max_packet_size,
@@ -656,7 +656,7 @@ void usb_enumerate_device(struct usb_device *dev) {
 #endif
   if (!keyboard && !mouse && !audio_supported &&
       !(dev->claimed_by & USB_CLAIM_STORAGE))
-    klogf("[USB] no driver claimed vid=0x%04X pid=0x%04X class=0x%02X "
+    kprintf("[USB] no driver claimed vid=0x%04X pid=0x%04X class=0x%02X "
           "(kbd=%u mouse=%u)\n",
           dev->desc.vendor_id, dev->desc.product_id, dev->desc.device_class,
           keyboard ? 1 : 0, mouse ? 1 : 0);
@@ -730,15 +730,15 @@ static void usb_topo_device_gone(struct usb_device *dev) {
    * later in the audio worker, outside this IRQ/watchdog context. */
   usb_audio_device_removed(dev);
   if (dev->depth == 0) {
-    klog_puts("[USB] Device removed from port ");
-    klog_uint64(dev->port + 1);
-    klog_puts("\n");
+    kprintf("%s", ("[USB] Device removed from port "));
+    kprintf("%llu", (unsigned long long)(dev->port + 1));
+    kprintf("%s", ("\n"));
   } else {
     char path[32];
     usb_topo_format_path(path, usb_bus_number(hcd), dev);
-    klog_puts("[USB] Device removed from ");
-    klog_puts(path);
-    klog_puts("\n");
+    kprintf("%s", ("[USB] Device removed from "));
+    kprintf("%s", (path));
+    kprintf("%s", ("\n"));
   }
 }
 
@@ -934,9 +934,9 @@ void usb_topology_selftest(void) {
   st_check_removal();
   st_reset();
   if (st_fail)
-    klogf("USB topology selftest: FAIL %s\n", st_fail);
+    kprintf("USB topology selftest: FAIL %s\n", st_fail);
   else
-    klogf("USB topology selftest: PASS\n");
+    kprintf("USB topology selftest: PASS\n");
 }
 
 static bool usb_topology_selftest_requested(void) {
@@ -965,12 +965,12 @@ void usb_retry_failed_enumerations(void) {
        * shows a device that never got claimed. */
       if (dev->enumerate_attempts == 4) {
         dev->enumerate_attempts = 5;
-        klogf("[USB] giving up on port=%u after %u enumeration attempts\n",
+        kprintf("[USB] giving up on port=%u after %u enumeration attempts\n",
               dev->port + 1, dev->enumerate_attempts - 1);
       }
       continue;
     }
-    klogf("[USB] retrying enumeration port=%u hcd=%s attempt=%u\n",
+    kprintf("[USB] retrying enumeration port=%u hcd=%s attempt=%u\n",
           dev->port + 1, dev->hcd && dev->hcd->name ? dev->hcd->name : "?",
           dev->enumerate_attempts + 1);
     usb_enumerate_device(dev);

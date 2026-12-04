@@ -186,10 +186,10 @@ static uint32_t sysfs_power_state_write(vfs_node_t *node, uint32_t offset,
 
   int result = sysfs_power_request_on_bsp(is_disk);
   if (result) {
-    klog_puts(is_disk ? "[S4] Hibernate request failed: "
-                      : "[S3] Suspend request failed: ");
-    klog_uint64((uint64_t)(-(int64_t)result));
-    klog_puts("\n");
+    kprintf("%s", (is_disk ? "[S4] Hibernate request failed: "
+                      : "[S3] Suspend request failed: "));
+    kprintf("%llu", (unsigned long long)((uint64_t)(-(int64_t)result)));
+    kprintf("%s", ("\n"));
     return (uint32_t)result;
   }
   return size;
@@ -1120,7 +1120,7 @@ void sysfs_init(void) {
     sys_dir = vfs_finddir(fs_root, "sys");
   }
   if (!sys_dir) {
-    klog_puts("[SYSFS] Could not find/create /sys\n");
+    kprintf("%s", ("[SYSFS] Could not find/create /sys\n"));
     return;
   }
 
@@ -1416,7 +1416,7 @@ void sysfs_init(void) {
   if (!sysfs_init_is_systemd())
     tmpfs_mount_at("/sys/fs/cgroup");
 
-  klog_puts("[OK] SysFS initialized at /sys\n");
+  kprintf("%s", ("[OK] SysFS initialized at /sys\n"));
 }
 
 /* ── dynamic class/device/attribute nodes (LinuxKPI device core) ─────────── */

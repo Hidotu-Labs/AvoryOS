@@ -359,11 +359,11 @@ static int qrtr_create(socket_t *sock, int protocol) {
   sock->ops = &qrtr_ops;
   sock->state = SS_UNCONNECTED;
 
-  klog_puts("[OK] AF_QIPCRTR socket created (node=");
-  klog_uint64((uint64_t)qsk->node);
-  klog_puts(" port=");
-  klog_uint64((uint64_t)qsk->port);
-  klog_puts(")\n");
+  kprintf("%s", ("[OK] AF_QIPCRTR socket created (node="));
+  kprintf("%llu", (unsigned long long)((uint64_t)qsk->node));
+  kprintf("%s", (" port="));
+  kprintf("%llu", (unsigned long long)((uint64_t)qsk->port));
+  kprintf("%s", (")\n"));
 
   return 0;
 }
@@ -376,5 +376,5 @@ static net_family_t qrtr_family = {
 
 void af_qrtr_init(void) {
   sock_register_family(&qrtr_family);
-  klog_puts("[OK] AF_QIPCRTR protocol initialized\n");
+  kprintf("%s", ("[OK] AF_QIPCRTR protocol initialized\n"));
 }

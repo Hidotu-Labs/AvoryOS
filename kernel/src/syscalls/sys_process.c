@@ -3,8 +3,9 @@
 // Process identity, credentials, scheduling, and namespace syscalls.
 #include "../acpi/acpi.h"
 #include "../apic/lapic_timer.h"
+#include "../build_info.h"
 #include "../console/klog.h"
-#include "../cpu/gdt.h"
+#include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/fpu.h"
 #include "../cpu/msr.h"
 #include "../drivers/storage/nvme.h"
@@ -19,6 +20,7 @@
 #include "../mm/vma.h"
 #include "../mm/vmm.h"
 
+#include "../sched/jobctl.h"
 #include "../sched/sched.h"
 #include "../sched/namespace.h"
 #include "../sched/pid_namespace.h"
@@ -488,6 +490,8 @@ void uname_policy_on_fork(struct thread *child, const struct thread *parent) {
   child->uname_force_children = parent->uname_force_children;
   child->uname_trial = (child->tgid == parent->tgid) ? parent->uname_trial : false;
   child->uname_seen_ms = 0;
+  child->uname_diag_ms = 0;
+  child->uname_group_exit = false;
   child->uname_diag_match = false;
   child->uname_ascension_calls = 0;
   child->uname_post_writes = 0;
@@ -503,6 +507,8 @@ void uname_policy_on_exec(struct thread *t) {
   t->uname_force_children = inherited || (own && t->uname_key_script);
   t->uname_trial = !inherited && (st == UNAME_STATE_TRIAL);
   t->uname_seen_ms = 0;
+  t->uname_diag_ms = 0;
+  t->uname_group_exit = false;
   t->uname_diag_match = false;
   t->uname_ascension_calls = 0;
   t->uname_post_writes = 0;
@@ -545,7 +551,7 @@ static bool uname_contains_ci(const char *hay, size_t hay_len, const char *needl
 static bool uname_diag_is_match(const char *buf, size_t len, int fd, const char *comm) {
   if (!buf || !len) return false;
   if (comm && strcmp(comm, "uname") == 0) return false;
-  size_t n = len < 512 ? len : 512;
+  size_t n = len < 4096 ? len : 4096;
 
   static const char *const strong_phrases[] = {
       "unsupported os",
@@ -590,20 +596,60 @@ static bool uname_diag_is_match(const char *buf, size_t len, int fd, const char 
 }
 
 void uname_policy_on_write(struct thread *t, int fd, const char *buf, size_t len) {
-  if (!t || !t->uname_seen_ms || t->uname_force || t->uname_diag_match)
+  if (!uname_policy_watch_write(t))
     return;
   if (fd != 1 && fd != 2)
     return;
+  if (t->uname_trial) {
+    /* A trial process already sees "Linux"; a diagnostic now means Linux
+     * did not help.  Keep it on this process (exit_group gathers it). */
+    if (uname_diag_is_match(buf, len, fd, t->comm)) {
+      t->uname_diag_match = true;
+      t->uname_diag_ms = lapic_timer_get_ms();
+    }
+    return;
+  }
   if (uname_diag_is_match(buf, len, fd, t->comm)) {
     extern spinlock_t tid_lock;
     spinlock_acquire(&tid_lock);
+    uint64_t now = lapic_timer_get_ms();
     struct thread *p = t;
-    for (int depth = 0; p && depth < 8; depth++, p = p->parent)
+    for (int depth = 0; p && depth < 8; depth++, p = p->parent) {
       p->uname_diag_match = true;
+      p->uname_diag_ms = now;
+    }
     spinlock_release(&tid_lock);
   } else if (fd == 2 && len > 0) {
     t->uname_post_writes++;
   }
+}
+
+/* exit_group() runs process_do_exit() only on the calling thread; siblings
+ * are marked dead and reaped without it.  The thread that saw "Ascension" and
+ * printed the diagnostic is often not the one that exits: HotSpot's
+ * System.exit() ends the process from the VM Thread, while uname() and the
+ * crash report ran on the main thread.  Fold the whole group's evidence into
+ * the exiting thread before the siblings disappear. */
+void uname_policy_gather_group(struct thread *t) {
+  if (!t) return;
+  extern spinlock_t tid_lock;
+  extern struct thread *global_thread_list;
+  spinlock_acquire(&tid_lock);
+  for (struct thread *s = global_thread_list; s; s = s->global_next) {
+    if (s == t || s->tgid != t->tgid || s->is_idle)
+      continue;
+    if (s->uname_seen_ms > t->uname_seen_ms)
+      t->uname_seen_ms = s->uname_seen_ms;
+    if (s->uname_diag_ms > t->uname_diag_ms)
+      t->uname_diag_ms = s->uname_diag_ms;
+    t->uname_diag_match |= s->uname_diag_match;
+    t->uname_trial |= s->uname_trial;
+    uint32_t calls = (uint32_t)t->uname_ascension_calls + s->uname_ascension_calls;
+    t->uname_ascension_calls = calls > 0xFFFF ? 0xFFFF : (uint16_t)calls;
+    t->uname_post_writes += s->uname_post_writes;
+  }
+  t->uname_group_exit = true;
+  spinlock_release(&tid_lock);
 }
 
 static bool uname_is_external_signal(uint8_t sig) {
@@ -626,22 +672,28 @@ void uname_policy_on_exit(struct thread *t, uint64_t status) {
   /* Verify provisional "Linux" trial verdicts. */
   if (t->uname_trial) {
     /* A worker thread exiting cleanly should not confirm the whole process. */
-    if (!failed && t->tid != t->tgid)
+    if (!failed && t->tid != t->tgid && !t->uname_group_exit)
       return;
     if (!failed) {
       if (uname_policy_set_state(t->uname_key, UNAME_STATE_TRIAL,
                                  UNAME_STATE_CONFIRMED)) {
-        klog_puts("[UNAME] ");
-        klog_puts(t->uname_key);
-        klog_puts(" succeeded with Linux; confirmed\n");
+        kprintf("%s", ("[UNAME] "));
+        kprintf("%s", (t->uname_key));
+        kprintf("%s", (" succeeded with Linux; confirmed\n"));
       }
-    } else {
+    } else if (t->uname_diag_match) {
       if (uname_policy_set_state(t->uname_key, UNAME_STATE_TRIAL,
                                  UNAME_STATE_REJECTED)) {
-        klog_puts("[UNAME] ");
-        klog_puts(t->uname_key);
-        klog_puts(" still failed with Linux; reverting to Ascension\n");
+        kprintf("%s", ("[UNAME] "));
+        kprintf("%s", (t->uname_key));
+        kprintf("%s", (" still reported an OS problem with Linux; reverting to Ascension\n"));
       }
+    } else {
+      /* Failing for an unrelated reason (a game hitting GL_OUT_OF_MEMORY
+       * minutes in) says nothing about the OS name: keep trialling Linux. */
+      kprintf("%s", ("[UNAME] "));
+      kprintf("%s", (t->uname_key));
+      kprintf("%s", (" failed with Linux but without an OS diagnostic; trial kept\n"));
     }
     return;
   }
@@ -650,8 +702,13 @@ void uname_policy_on_exit(struct thread *t, uint64_t status) {
   if (t->uname_force || !t->uname_seen_ms || !failed)
     return;
 
-  uint64_t elapsed = lapic_timer_get_ms() - t->uname_seen_ms;
-  bool causal_diag = t->uname_diag_match && (elapsed <= UNAME_DIAG_WINDOW_MS);
+  uint64_t now = lapic_timer_get_ms();
+  uint64_t elapsed = now - t->uname_seen_ms;
+  /* A JVM asks uname() once at startup and may only reach the code that
+   * rejects os.name much later, so time a diagnostic from when it was
+   * printed, not from the uname() call. */
+  bool causal_diag = t->uname_diag_match && t->uname_diag_ms &&
+                     (now - t->uname_diag_ms <= UNAME_DIAG_WINDOW_MS);
   bool causal_silent = !t->uname_diag_match &&
                        t->uname_post_writes == 0 &&
                        (elapsed <= UNAME_SILENT_WINDOW_MS) &&
@@ -661,11 +718,11 @@ void uname_policy_on_exit(struct thread *t, uint64_t status) {
     return;
 
   if (uname_policy_set_state(t->uname_key, UNAME_STATE_FREE, UNAME_STATE_TRIAL)) {
-    klog_puts("[UNAME] ");
-    klog_puts(t->uname_key);
-    klog_puts(causal_diag ? " failed with OS/uname diagnostic after Ascension; "
-                          : " aborted/exited immediately after Ascension; ");
-    klog_puts("will trial Linux on next launch\n");
+    kprintf("%s", ("[UNAME] "));
+    kprintf("%s", (t->uname_key));
+    kprintf("%s", (causal_diag ? " failed with OS/uname diagnostic after Ascension; "
+                          : " aborted/exited immediately after Ascension; "));
+    kprintf("%s", ("will trial Linux on next launch\n"));
   }
 }
 
@@ -685,18 +742,10 @@ static uint64_t sys_uname(uint64_t buf_ptr, uint64_t a1, uint64_t a2,
   uts_namespace_read(sched_get_current(), buf->nodename, buf->domainname);
   strcpy(buf->release, AVORY_BUILD_VERSION);
 
-  static char cached_version[65] = "";
-  static uint64_t cached_ms = 0;
-  uint64_t now_ms = lapic_timer_get_ms();
-  if (!cached_version[0] || now_ms - cached_ms >= 1000) {
-    char datetime[32];
-    rtc_format_datetime(rtc_get_timestamp(), datetime, sizeof(datetime));
-    snprintf(cached_version, sizeof(cached_version),
-             "%s %s %s kernel update works %s",
-             AVORY_BUILD_NAME, AVORY_BUILD_VERSION, AVORY_BUILD_TAG, datetime);
-    cached_ms = now_ms;
-  }
-  strcpy(buf->version, cached_version);
+  // uname -v: "#1 SMP <tag> <git hash>[-dirty] <UTC build time>". The build
+  // ID is fixed per link, so this identifies exactly which kernel is running.
+  snprintf(buf->version, sizeof(buf->version), "#1 SMP %s %s",
+           AVORY_BUILD_TAG, avory_build_id);
 
   strcpy(buf->machine, "x86_64");
   return copy_to_user((void *)buf_ptr, &result, sizeof(result)) ? (uint64_t)-14 : 0;
@@ -1227,40 +1276,61 @@ static uint64_t sys_getppid(struct syscall_regs *regs) {
 
 // sys_setpgid
 static uint64_t sys_setpgid(struct syscall_regs *regs) {
-  uint32_t pid = (uint32_t)regs->rdi;
-  uint32_t pgid = (uint32_t)regs->rsi;
+  int32_t pid_arg = (int32_t)regs->rdi;
+  int32_t pgid_arg = (int32_t)regs->rsi;
   struct thread *current = sched_get_current();
-  struct thread *target = NULL;
+  if (!current)
+    return (uint64_t)-3;
+  if (pid_arg < 0 || pgid_arg < 0)
+    return (uint64_t)-22; // EINVAL
+  uint32_t pid = (uint32_t)pid_arg;
+  uint32_t pgid = (uint32_t)pgid_arg;
   if (pid) { pid = pid_namespace_global(current, pid); if (!pid) return (uint64_t)-3; }
   if (pgid) { pgid = pid_namespace_global(current, pgid); if (!pgid) return (uint64_t)-1; }
 
-  if (pid == 0) {
+  spinlock_acquire(&tid_lock);
+  /* The target is the calling process or one of its children. Children of
+   * any thread in the caller's group count, as for wait4(). */
+  struct thread *target = NULL;
+  if (pid == 0 || pid == current->tgid) {
     target = current;
   } else {
-    // Only allow setting PGID for self or children
-    if (current->tid == pid) {
-      target = current;
-    } else {
-      spinlock_acquire(&tid_lock);
-      struct thread *c = current->children;
-      while (c) {
-        if (c->tid == pid) {
+    for (struct thread *owner = global_thread_list; owner && !target;
+         owner = owner->global_next) {
+      if (owner->tgid != current->tgid)
+        continue;
+      for (struct thread *c = owner->children; c; c = c->sibling_next) {
+        if (c->tgid == pid && c->state != THREAD_ZOMBIE && c->state != THREAD_DEAD) {
           target = c;
           break;
         }
-        c = c->sibling_next;
       }
-      spinlock_release(&tid_lock);
     }
   }
-
-  if (!target)
-    return (uint64_t)-3; // ESRCH
-
-  if (pgid == 0)
-    pgid = target->tid;
-  target->pgid = pgid;
-  return 0;
+  uint64_t ret = 0;
+  if (!target) {
+    ret = (uint64_t)-3; // ESRCH
+  } else if (target->tgid != current->tgid && target->sid != current->sid) {
+    ret = (uint64_t)-1; // EPERM: child in another session
+  } else if (target->sid == target->tgid) {
+    ret = (uint64_t)-1; // EPERM: session leaders keep their group
+  } else {
+    if (pgid == 0)
+      pgid = target->tgid;
+    /* Joining an existing group requires one in the caller's session. */
+    if (pgid != target->tgid &&
+        !jobctl_pgrp_in_session_locked(pgid, current->sid)) {
+      ret = (uint64_t)-1; // EPERM
+    } else {
+      uint32_t tgid = target->tgid;
+      for (struct thread *t = global_thread_list; t; t = t->global_next) {
+        if (t->tgid == tgid)
+          t->pgid = pgid;
+      }
+    }
+  }
+  spinlock_release(&tid_lock);
+  return ret;
 }
 
 static uint64_t sys_getpgid(uint64_t pid, uint64_t a1, uint64_t a2, uint64_t a3,
@@ -1464,13 +1534,23 @@ static uint64_t sys_setsid(struct syscall_regs *regs) {
   // POSIX: A process group leader cannot create a new session.
   // PID 1 (init) is pgid 1 by design (see kernel.c), so setsid() from init
   // correctly returns -EPERM; callers are expected to fork first.
-  if (pid == current->pgid) {
-    return (uint64_t)-1; // -EPERM
+  spinlock_acquire(&tid_lock);
+  for (struct thread *t = global_thread_list; t; t = t->global_next) {
+    /* EPERM if any process (including the caller) already uses pid as its
+     * process group: the new session's group must be fresh. */
+    if (t->pgid == pid && t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD) {
+      spinlock_release(&tid_lock);
+      return (uint64_t)-1; // -EPERM
+    }
   }
-
-  current->sid = pid;
-  current->pgid = pid;
-  current->ctty = NULL; // Clear controlling terminal
+  for (struct thread *t = global_thread_list; t; t = t->global_next) {
+    if (t->tgid != pid)
+      continue;
+    t->sid = pid;
+    t->pgid = pid;
+    t->ctty = NULL; // Clear controlling terminal
+  }
+  spinlock_release(&tid_lock);
 
   klog_debugf("[SETSID] New session created: %llu\n", (unsigned long long)current->sid);
 
@@ -2248,7 +2328,7 @@ static uint64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd,
   switch ((uint32_t)cmd) {
   case LINUX_REBOOT_CMD_RESTART:
   case LINUX_REBOOT_CMD_RESTART2:
-    klog_puts("[REBOOT] System reboot requested via syscall.\n");
+    kprintf("%s", ("[REBOOT] System reboot requested via syscall.\n"));
     sys_sync_all_open_files();
     vmm_defer_sync();
 #ifdef LINUXKPI_LINUX_IMPORTED
@@ -2261,7 +2341,7 @@ static uint64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd,
     break;
 
   case LINUX_REBOOT_CMD_POWER_OFF:
-    klog_puts("[REBOOT] System power-off requested via syscall.\n");
+    kprintf("%s", ("[REBOOT] System power-off requested via syscall.\n"));
     sys_sync_all_open_files();
     vmm_defer_sync();
 #ifdef LINUXKPI_LINUX_IMPORTED
@@ -2274,7 +2354,7 @@ static uint64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd,
     break;
 
   case LINUX_REBOOT_CMD_HALT:
-    klog_puts("[REBOOT] System halt requested via syscall.\n");
+    kprintf("%s", ("[REBOOT] System halt requested via syscall.\n"));
     sys_sync_all_open_files();
     vmm_defer_sync();
 #ifdef LINUXKPI_LINUX_IMPORTED

@@ -21,6 +21,12 @@ struct buddy_trace_event {
   const char *operation;
 };
 
+/* Zone lock wrappers: track per-CPU ownership so pmm_zone_lock_held_here()
+ * can stop re-entrant allocations (e.g. a corruption report's kprintf growing
+ * the console scrollback) from self-deadlocking on the held zone lock. */
+void pmm_zone_lock(spinlock_t *lock);
+void pmm_zone_unlock(spinlock_t *lock);
+
 struct buddy_zone {
   struct list_head free_list[MAX_ORDER];
   spinlock_t lock;
@@ -52,7 +58,6 @@ struct buddy_block {
 struct pcp_cache {
   void *pages[PCP_CAPACITY];
   uint32_t count;
-  volatile uint32_t active;
   spinlock_t lock;
 } __attribute__((aligned(64)));
 

@@ -1,21 +1,3 @@
-/* Real cgroup2 resource control, process membership, and PSI tracking.
- *
- * cgroup2 is mounted as a tmpfs whose directories carry a cgroupfs_group
- * (via tmpfs_dir_t.cgroup). Control files are bound to cgroupfs.c handlers
- * for live accounting and enforcement:
- *   - Core:    cgroup.procs, cgroup.threads, cgroup.events, cgroup.kill,
- *              cgroup.freeze, cgroup.controllers, cgroup.subtree_control
- *   - CPU:     cpu.weight (EEVDF), cpu.max (bandwidth throttle), cpu.stat,
- *              cpu.pressure
- *   - Memory:  memory.current, memory.min, memory.low, memory.high (reclaim +
- *              throttle), memory.max (reclaim + cgroup OOM killer),
- *              memory.oom.group, memory.events, memory.stat, memory.pressure
- *   - PIDs:    pids.current, pids.max (enforced on fork/clone), pids.events
- *   - PSI:     global (/proc/pressure/{cpu,memory,io}) and per-cgroup
- *
- * Lock order: members_lock, then tid_lock. Never take members_lock while
- * holding tid_lock or any runqueue lock. */
-
 #include "cgroupfs.h"
 #include "inotify.h"
 #include "tmpfs.h"
@@ -62,6 +44,9 @@ struct psi_state {
 struct cgroupfs_group {
   struct cgroupfs_group *parent;
   struct cgroupfs_group *next_all;
+  /* Directory name below the parent; empty for a hierarchy root. Written
+   * once before the group is reachable from the filesystem. */
+  char name[128];
   vfs_node_t *events; /* cgroup.events, for IN_MODIFY when empty/frozen */
   bool removed;
 
@@ -234,6 +219,15 @@ static void notify_emptied(struct cgroupfs_group *left,
   }
 }
 
+/* Called after the leader's terminal state is visible, with no scheduler
+ * locks held. Membership scans then see the process as gone. */
+void cgroupfs_process_exit(struct thread *task) {
+  struct cgroupfs_group *group =
+      __atomic_load_n(&task->cgroup, __ATOMIC_ACQUIRE);
+  if (group)
+    notify_emptied(group, NULL);
+}
+
 static void move_process(uint32_t tgid, struct cgroupfs_group *group) {
   struct cgroupfs_member *spare =
       group ? kmalloc(sizeof(struct cgroupfs_member)) : NULL;
@@ -264,6 +258,51 @@ struct cgroupfs_group *cgroupfs_group_create(struct cgroupfs_group *parent) {
   all_groups = g;
   spinlock_release(&members_lock);
   return g;
+}
+
+void cgroupfs_group_set_name(struct cgroupfs_group *group, const char *name) {
+  if (!group || !name)
+    return;
+  strncpy(group->name, name, sizeof(group->name) - 1);
+  group->name[sizeof(group->name) - 1] = 0;
+}
+
+/* "/a/b/c" for tgid's cgroup ("/" for a root or untracked process), as the
+ * "0::" line of /proc/<pid>/cgroup. Groups are never freed and their names
+ * never change, so walking the parent chain under members_lock is safe. */
+uint32_t cgroupfs_format_path(uint32_t tgid, char *buf, uint32_t cap) {
+  if (!buf || cap < 2)
+    return 0;
+  const struct cgroupfs_group *chain[64];
+  uint32_t depth = 0;
+  bool removed = false;
+  spinlock_acquire(&members_lock);
+  const struct cgroupfs_group *g = NULL;
+  for (struct cgroupfs_member *m = *bucket_of(tgid); m; m = m->next)
+    if (m->tgid == tgid) { g = m->group; break; }
+  if (g)
+    removed = g->removed;
+  for (; g && g->parent && depth < 64; g = g->parent)
+    chain[depth++] = g;
+  uint32_t len = 0;
+  while (depth--) {
+    uint32_t n = (uint32_t)strlen(chain[depth]->name);
+    if (len + 1 + n >= cap)
+      break;
+    buf[len++] = '/';
+    memcpy(buf + len, chain[depth]->name, n);
+    len += n;
+  }
+  spinlock_release(&members_lock);
+  if (!len)
+    buf[len++] = '/';
+  static const char deleted[] = " (deleted)";
+  if (removed && len + sizeof(deleted) <= cap) {
+    memcpy(buf + len, deleted, sizeof(deleted) - 1);
+    len += sizeof(deleted) - 1;
+  }
+  buf[len] = 0;
+  return len;
 }
 
 /* Groups are never freed: control-file nodes may outlive the directory

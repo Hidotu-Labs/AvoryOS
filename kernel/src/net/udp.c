@@ -549,6 +549,6 @@ int udp_get_snapshot(struct udp_entry_snapshot *out, int max) {
 
 bool net_phase6_init(void) {
     udp_init();
-    klog_puts("[NET] UDP initialized (dynamic sockets)\n");
+    kprintf("%s", ("[NET] UDP initialized (dynamic sockets)\n"));
     return true;
 }

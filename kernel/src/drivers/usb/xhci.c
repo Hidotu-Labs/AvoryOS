@@ -4,11 +4,12 @@
 #include "../../console/klog.h"
 #include "../../cpu/isr.h"
 #include "../../drivers/manager/device.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/dma_alloc.h"
 #include "../../mm/pmm.h"
 #include "../../mm/vmm.h"
+#include "../../smp/cpu.h"
 #include "../pci/pci.h"
 #include "usb.h"
 #include "usb_kbd.h"
@@ -206,7 +207,7 @@ static bool xhci_wait32(volatile void *base, uint32_t offset, uint32_t mask,
 static void xhci_delay_ms(uint32_t ms) {
   uint64_t deadline = lapic_timer_get_ms() + ms;
   while (lapic_timer_get_ms() < deadline)
-    io_wait();
+    hal_cpu_relax();
 }
 
 static void xhci_legacy_handoff(struct xhci_controller *hc,
@@ -427,7 +428,7 @@ static int xhci_pm_suspend(struct device *dev) {
   }
   hc->running = false;
   hc->suspended = true;
-  klog_puts("[XHCI] Controller halted for S3\n");
+  kprintf("%s", ("[XHCI] Controller halted for S3\n"));
   return 0;
 }
 
@@ -440,7 +441,7 @@ static int xhci_pm_resume(struct device *dev) {
     pci_msix_mask(&hc->msix, 0, true);
   if (!xhci_pci_prepare(hc->pci)) {
     hc->running = false;
-    klog_puts("[XHCI] S3 recovery: PCI/MMIO restore failed\n");
+    kprintf("%s", ("[XHCI] S3 recovery: PCI/MMIO restore failed\n"));
     return -5;
   }
 
@@ -449,21 +450,21 @@ static int xhci_pm_resume(struct device *dev) {
    * devices without issuing commands to the controller, reset the HC, and
    * enumerate its still-connected root ports again. */
   __atomic_store_n(&hc->recovering, true, __ATOMIC_RELEASE);
-  klog_puts("[XHCI] S3 recovery: resetting controller and rebuilding USB state\n");
+  kprintf("%s", ("[XHCI] S3 recovery: resetting controller and rebuilding USB state\n"));
   for (uint8_t port = 0; port < hc->max_ports && port < 32; port++)
     if (hc->connected_ports & (1U << port))
       usb_device_removed(&hc->hcd, port);
   if (!xhci_halt_reset(hc)) {
     hc->running = false;
     __atomic_store_n(&hc->recovering, false, __ATOMIC_RELEASE);
-    klog_puts("[XHCI] S3 recovery: controller reset timed out\n");
+    kprintf("%s", ("[XHCI] S3 recovery: controller reset timed out\n"));
     return -5;
   }
   xhci_reset_runtime_state(hc);
   if (!xhci_start(hc)) {
     hc->running = false;
     __atomic_store_n(&hc->recovering, false, __ATOMIC_RELEASE);
-    klog_puts("[XHCI] S3 recovery: controller restart timed out\n");
+    kprintf("%s", ("[XHCI] S3 recovery: controller restart timed out\n"));
     return -5;
   }
 
@@ -480,13 +481,13 @@ static int xhci_pm_resume(struct device *dev) {
     }
     if (!unmask_msix) {
       hc->msix_enabled = false;
-      klog_puts("[XHCI] MSI-X route restore failed; using timer polling\n");
+      kprintf("%s", ("[XHCI] MSI-X route restore failed; using timer polling\n"));
     }
   } else if (hc->msi_enabled &&
              !pci_msi_enable(hc->pci, &hc->msi, hc->irq_vector,
                              (uint8_t)lapic_get_id())) {
     hc->msi_enabled = false;
-    klog_puts("[XHCI] MSI route restore failed; using timer polling\n");
+    kprintf("%s", ("[XHCI] MSI route restore failed; using timer polling\n"));
   }
 
   hc->connected_ports = 0;
@@ -502,7 +503,7 @@ static int xhci_pm_resume(struct device *dev) {
   if (unmask_msix)
     pci_msix_mask(&hc->msix, 0, false);
   mmio_write32(hc->runtime + 0x20, 0x00, XHCI_IMAN_IE | XHCI_IMAN_IP);
-  klog_puts("[XHCI] Controller resumed after S3\n");
+  kprintf("%s", ("[XHCI] Controller resumed after S3\n"));
   return 0;
 }
 
@@ -737,11 +738,11 @@ static bool xhci_submit_command(struct xhci_controller *hc, uint64_t parameter,
       hc->debug_stage = cc == XHCI_COMPLETION_SUCCESS ? "command completed"
                                                      : "command failed";
       if (cc != XHCI_COMPLETION_SUCCESS) {
-        klog_puts("[XHCI] Command failed: type=");
-        klog_uint64(XHCI_TRB_TYPE_GET(control));
-        klog_puts(" completion=");
-        klog_uint64(cc);
-        klog_puts("\n");
+        kprintf("%s", ("[XHCI] Command failed: type="));
+        kprintf("%llu", (unsigned long long)(XHCI_TRB_TYPE_GET(control)));
+        kprintf("%s", (" completion="));
+        kprintf("%llu", (unsigned long long)(cc));
+        kprintf("%s", ("\n"));
       }
       bool ok = cc == XHCI_COMPLETION_SUCCESS;
       xhci_wait_unlock(&hc->command_busy);
@@ -753,13 +754,13 @@ static bool xhci_submit_command(struct xhci_controller *hc, uint64_t parameter,
   hc->debug_stage = "command timeout";
   hc->debug_usbcmd = mmio_read32(hc->op, XHCI_USBCMD);
   hc->debug_usbsts = mmio_read32(hc->op, XHCI_USBSTS);
-  klog_puts("[XHCI] Command timeout: USBSTS=");
-  klog_hex32(mmio_read32(hc->op, XHCI_USBSTS));
-  klog_puts(" enqueue=");
-  klog_uint64(index);
-  klog_puts(" event_dequeue=");
-  klog_uint64(hc->event_dequeue);
-  klog_puts("\n");
+  kprintf("%s", ("[XHCI] Command timeout: USBSTS="));
+  kprintf("0x%08X", (unsigned)(mmio_read32(hc->op, XHCI_USBSTS)));
+  kprintf("%s", (" enqueue="));
+  kprintf("%llu", (unsigned long long)(index));
+  kprintf("%s", (" event_dequeue="));
+  kprintf("%llu", (unsigned long long)(hc->event_dequeue));
+  kprintf("%s", ("\n"));
   xhci_wait_unlock(&hc->command_busy);
   return false;
 }
@@ -966,7 +967,7 @@ static int xhci_prepare_device(struct usb_hcd *hcd, struct usb_device *dev) {
   if (!xhci_submit_command(hc, 0, 0,
                            XHCI_TRB_TYPE(XHCI_TRB_ENABLE_SLOT), &slot_id) ||
       !slot_id || slot_id > hc->max_slots) {
-    klog_puts("[XHCI] Enable Slot failed\n");
+    kprintf("%s", ("[XHCI] Enable Slot failed\n"));
     return -1;
   }
   struct xhci_slot *slot = &hc->slots[slot_id];
@@ -977,7 +978,7 @@ static int xhci_prepare_device(struct usb_hcd *hcd, struct usb_device *dev) {
   slot->speed = dev->speed;
   slot->ep0_max_packet = xhci_initial_mps(dev->speed);
   if (!xhci_slot_alloc(hc, slot)) {
-    klog_puts("[XHCI] Slot DMA allocation failed\n");
+    kprintf("%s", ("[XHCI] Slot DMA allocation failed\n"));
     return -1;
   }
   ((uint64_t *)hc->dcbaa)[slot_id] = slot->output_context_phys;
@@ -988,7 +989,7 @@ static int xhci_prepare_device(struct usb_hcd *hcd, struct usb_device *dev) {
           XHCI_TRB_TYPE(XHCI_TRB_ADDRESS_DEVICE) |
               ((uint32_t)slot_id << 24),
           NULL)) {
-    klog_puts("[XHCI] Address Device failed\n");
+    kprintf("%s", ("[XHCI] Address Device failed\n"));
     return -1;
   }
   slot->enabled = true;
@@ -1039,7 +1040,7 @@ static int xhci_address_device(struct usb_hcd *hcd, struct usb_device *dev,
           XHCI_TRB_TYPE(XHCI_TRB_EVALUATE_CONTEXT) |
               ((uint32_t)slot->id << 24),
           NULL)) {
-    klog_puts("[XHCI] Evaluate EP0 Context failed\n");
+    kprintf("%s", ("[XHCI] Evaluate EP0 Context failed\n"));
     return -1;
   }
   hc->debug_stage = "EP0 context updated";
@@ -1168,11 +1169,11 @@ retry:
         hc->last_ep0_event_code != 13) {
       uint8_t cc = hc->last_ep0_event_code;
       hc->debug_stage = "EP0 transaction error";
-      klog_puts("[XHCI] EP0 TD failed before status: completion=");
-      klog_uint64(cc);
-      klog_puts(" attempt=");
-      klog_uint64(attempt);
-      klog_puts("\n");
+      kprintf("%s", ("[XHCI] EP0 TD failed before status: completion="));
+      kprintf("%llu", (unsigned long long)(cc));
+      kprintf("%s", (" attempt="));
+      kprintf("%llu", (unsigned long long)(attempt));
+      kprintf("%s", ("\n"));
       /* A STALL (or any transaction error) halts EP0.  Always reset it and
        * move the dequeue past the failed TD, including on the last attempt:
        * returning with EP0 halted makes every later control transfer time out
@@ -1181,16 +1182,16 @@ retry:
       if (attempt < 3 && recovered)
         goto retry;
       if (!recovered)
-        klog_puts("[XHCI] EP0 recovery failed; endpoint left halted\n");
+        kprintf("%s", ("[XHCI] EP0 recovery failed; endpoint left halted\n"));
       return -1;
     }
     if (hc->last_ep0_event_trb == status_trb) {
       uint8_t cc = hc->last_ep0_event_code;
       if (cc != XHCI_COMPLETION_SUCCESS && cc != 13) {
         hc->debug_stage = "EP0 completion error";
-        klog_puts("[XHCI] EP0 transfer failed: completion=");
-        klog_uint64(cc);
-        klog_puts("\n");
+        kprintf("%s", ("[XHCI] EP0 transfer failed: completion="));
+        kprintf("%llu", (unsigned long long)(cc));
+        kprintf("%s", ("\n"));
         xhci_recover_ep0(hc, slot);
         return -1;
       }
@@ -1218,7 +1219,7 @@ retry:
             (((uint8_t *)slot->control_buffer)[0] < 2 ||
              ((uint8_t *)slot->control_buffer)[1] != desc_type)) {
           hc->debug_stage = "invalid descriptor payload";
-          klog_puts("[XHCI] Invalid descriptor payload, retrying\n");
+          kprintf("%s", ("[XHCI] Invalid descriptor payload, retrying\n"));
           if (attempt < 3) {
             xhci_delay_ms(10);
             goto retry;
@@ -1236,7 +1237,7 @@ retry:
   hc->debug_stage = "EP0 timeout";
   hc->debug_usbcmd = mmio_read32(hc->op, XHCI_USBCMD);
   hc->debug_usbsts = mmio_read32(hc->op, XHCI_USBSTS);
-  klog_puts("[XHCI] EP0 transfer timed out\n");
+  kprintf("%s", ("[XHCI] EP0 transfer timed out\n"));
   /* The TD may still be owned by the xHC; Reset Endpoint stops it and Set TR
    * Dequeue makes EP0 usable for the next request instead of leaving it
    * wedged forever. */
@@ -1285,7 +1286,7 @@ static void xhci_parse_protocols(struct xhci_controller *hc, uint32_t hcc1) {
         else
           hc->usb3_ports[(p - 1) >> 3] &= (uint8_t)~bit;
       }
-      klogf("[XHCI] protocol caps: rev=%u ports %u..%u (%s)\n", major, offset,
+      kprintf("[XHCI] protocol caps: rev=%u ports %u..%u (%s)\n", major, offset,
             (unsigned)(offset + count - 1), major >= 3 ? "USB3" : "USB2");
     }
     if (!next)
@@ -1345,7 +1346,7 @@ static bool xhci_reset_port(struct xhci_controller *hc, uint8_t port) {
     return true;
   /* The protocol bitmap can be incomplete on some controllers; try the other
    * reset type once before giving up on the port. */
-  klogf("[XHCI] port %u: %s reset did not enable, trying %s\n", port + 1,
+  kprintf("[XHCI] port %u: %s reset did not enable, trying %s\n", port + 1,
         usb3 ? "warm" : "bus", usb3 ? "bus" : "warm");
   if (xhci_port_reset_with(hc, port, usb3 ? XHCI_PORT_PR : XHCI_PORT_WPR))
     return true;
@@ -1355,32 +1356,120 @@ static bool xhci_reset_port(struct xhci_controller *hc, uint8_t port) {
 }
 
 static void xhci_enumerate_ports(struct xhci_controller *hc) {
-  for (uint8_t port = 0; port < hc->max_ports; port++) {
+  uint8_t max_ports = hc->max_ports;
+  bool reset_pending[256] = {0};
+  uint32_t reset_flag[256] = {0};
+  bool any_power_up = false;
+  uint8_t pending_count = 0;
+
+  for (uint8_t port = 0; port < max_ports; port++) {
     if (port < 32 && (hc->connected_ports & (1U << port)))
       continue;
-    uint32_t ps = mmio_read32(hc->op, XHCI_PORTSC + port * 0x10U);
+    uint32_t offset = XHCI_PORTSC + port * 0x10U;
+    uint32_t ps = mmio_read32(hc->op, offset);
     hc->debug_portsc[port] = ps;
     hc->debug_port_result[port] = (ps & XHCI_PORT_CCS) ? 1 : 0;
     if (!(ps & XHCI_PORT_CCS))
       continue;
-    /* Claim before the reset: xhci_reset_port() takes up to 500 ms, and the
-     * timer watchdog would otherwise service a port-status event for this same
-     * port, reset it again and start a second enumeration mid-probe. */
     if (port < 32) {
       hc->connected_ports |= 1U << port;
       hc->pending_ports &= ~(1U << port);
     }
-    if (!xhci_reset_port(hc, port)) {
-      klog_puts("[XHCI] Port reset failed\n");
+    if (!(ps & XHCI_PORT_PP)) {
+      mmio_write32(hc->op, offset, xhci_port_neutral(ps) | XHCI_PORT_PP);
+      any_power_up = true;
+    }
+    reset_pending[port] = true;
+    pending_count++;
+  }
+
+  if (!pending_count)
+    return;
+
+  if (any_power_up)
+    xhci_delay_ms(100);
+
+  /* Assert port reset across all connected ports together. */
+  for (uint8_t port = 0; port < max_ports; port++) {
+    if (!reset_pending[port])
+      continue;
+    uint32_t offset = XHCI_PORTSC + port * 0x10U;
+    uint32_t ps = mmio_read32(hc->op, offset);
+    hc->debug_stage = "port reset begin";
+    hc->debug_last_port = port;
+    hc->debug_portsc[port] = ps;
+    if (!(ps & XHCI_PORT_CCS)) {
+      reset_pending[port] = false;
       if (port < 32)
         hc->connected_ports &= ~(1U << port);
       continue;
     }
-    /* Speed is only valid once the port is enabled; read it after the reset. */
-    ps = mmio_read32(hc->op, XHCI_PORTSC + port * 0x10U);
+    bool usb3 = (hc->usb3_ports[port >> 3] & (1U << (port & 7))) != 0;
+    uint32_t first = usb3 ? XHCI_PORT_WPR : XHCI_PORT_PR;
+    reset_flag[port] = first;
+    mmio_write32(hc->op, offset, xhci_port_neutral(ps) | first);
+  }
+
+  /* Wait for all asserted port resets to complete in parallel. */
+  bool reset_ok[256] = {0};
+  uint8_t remaining = 0;
+  for (uint8_t port = 0; port < max_ports; port++) {
+    if (reset_pending[port])
+      remaining++;
+  }
+
+  uint64_t reset_deadline = lapic_timer_get_ms() + XHCI_WAIT_MS;
+  while (remaining > 0 && lapic_timer_get_ms() < reset_deadline) {
+    for (uint8_t port = 0; port < max_ports; port++) {
+      if (!reset_pending[port] || reset_ok[port])
+        continue;
+      uint32_t offset = XHCI_PORTSC + port * 0x10U;
+      uint32_t ps = mmio_read32(hc->op, offset);
+      if (!(ps & reset_flag[port]) && (ps & XHCI_PORT_PED)) {
+        mmio_write32(hc->op, offset,
+                     xhci_port_neutral(ps) | XHCI_PORT_CHANGE_MASK);
+        reset_ok[port] = true;
+        remaining--;
+      }
+    }
+    if (remaining > 0)
+      hal_cpu_relax();
+  }
+
+  /* Single shared USB 2.0 TRSTRCY recovery delay for all reset ports. */
+  bool any_ok = false;
+  for (uint8_t port = 0; port < max_ports; port++) {
+    if (reset_ok[port]) {
+      any_ok = true;
+      hc->debug_portsc[port] = mmio_read32(hc->op, XHCI_PORTSC + port * 0x10U);
+      hc->debug_port_result[port] = 2;
+      hc->debug_stage = "port reset complete";
+    }
+  }
+  if (any_ok)
+    xhci_delay_ms(15);
+
+  /* Retry any port whose primary reset timed out, then enumerate ready ports. */
+  for (uint8_t port = 0; port < max_ports; port++) {
+    if (!reset_pending[port])
+      continue;
+    if (!reset_ok[port]) {
+      bool usb3 = (hc->usb3_ports[port >> 3] & (1U << (port & 7))) != 0;
+      kprintf("[XHCI] port %u: %s reset did not enable, trying %s\n", port + 1,
+              usb3 ? "warm" : "bus", usb3 ? "bus" : "warm");
+      if (!xhci_port_reset_with(hc, port, usb3 ? XHCI_PORT_PR : XHCI_PORT_WPR)) {
+        kprintf("%s", ("[XHCI] Port reset failed\n"));
+        hc->debug_port_result[port] = 3;
+        hc->debug_stage = "port reset timeout";
+        if (port < 32)
+          hc->connected_ports &= ~(1U << port);
+        continue;
+      }
+    }
+    uint32_t ps = mmio_read32(hc->op, XHCI_PORTSC + port * 0x10U);
     enum usb_speed speed = xhci_usb_speed(XHCI_PORT_SPEED(ps));
     if (speed == USB_SPEED_UNKNOWN) {
-      klogf("[XHCI] port %u connected but speed unknown after reset "
+      kprintf("[XHCI] port %u connected but speed unknown after reset "
             "(PORTSC=0x%08X)\n", port + 1, ps);
       if (port < 32)
         hc->connected_ports &= ~(1U << port);
@@ -1406,9 +1495,9 @@ static void xhci_power_ports(struct xhci_controller *hc) {
     powered++;
   }
   if (powered) {
-    klog_puts("[XHCI] Powered ");
-    klog_uint64(powered);
-    klog_puts(" port(s); waiting for VBUS\n");
+    kprintf("%s", ("[XHCI] Powered "));
+    kprintf("%llu", (unsigned long long)(powered));
+    kprintf("%s", (" port(s); waiting for VBUS\n"));
     xhci_delay_ms(100);
   }
 }
@@ -1469,7 +1558,7 @@ static int xhci_hub_configure(struct usb_hcd *hcd, struct usb_device *hub,
                            XHCI_TRB_TYPE(XHCI_TRB_CONFIGURE_ENDPOINT) |
                                ((uint32_t)slot->id << 24),
                            NULL)) {
-    klog_puts("[XHCI] Hub slot configure failed\n");
+    kprintf("%s", ("[XHCI] Hub slot configure failed\n"));
     return -1;
   }
   return 0;
@@ -1561,12 +1650,12 @@ static struct usb_bulk_pipe *xhci_bulk_open(struct usb_hcd *hcd,
                            XHCI_TRB_TYPE(XHCI_TRB_CONFIGURE_ENDPOINT) |
                                ((uint32_t)slot->id << 24),
                            NULL)) {
-    klog_puts("[XHCI] Bulk Configure Endpoint failed\n");
+    kprintf("%s", ("[XHCI] Bulk Configure Endpoint failed\n"));
     return NULL;
   }
   uint32_t *out_ep = xhci_context(slot->output_context, dci, hc->context_64);
   if ((out_ep[0] & 7U) != 1U) {
-    klog_puts("[XHCI] Configured bulk endpoint is not running\n");
+    kprintf("%s", ("[XHCI] Configured bulk endpoint is not running\n"));
     return NULL;
   }
   state->pipe.dev = dev;
@@ -1713,9 +1802,9 @@ static int xhci_bulk_transfer(struct usb_hcd *hcd, struct usb_bulk_pipe *pipe,
       st->stalls++;
       return USB_BULK_STALL; /* Endpoint halted; usb_clear_halt() recovers. */
     }
-    klog_puts("[XHCI] bulk transfer failed: completion=");
-    klog_uint64(cc);
-    klog_puts("\n");
+    kprintf("%s", ("[XHCI] bulk transfer failed: completion="));
+    kprintf("%llu", (unsigned long long)(cc));
+    kprintf("%s", ("\n"));
     return USB_BULK_ERR; /* Error completions also halt the endpoint. */
   }
 
@@ -1846,7 +1935,7 @@ static void xhci_bulk_close(struct usb_hcd *hcd, struct usb_bulk_pipe *pipe) {
                            XHCI_TRB_TYPE(XHCI_TRB_CONFIGURE_ENDPOINT) |
                                ((uint32_t)slot->id << 24),
                            NULL))
-    klog_puts("[XHCI] Bulk endpoint drop failed\n");
+    kprintf("%s", ("[XHCI] Bulk endpoint drop failed\n"));
   xhci_wait_unlock(&hc->bulk_busy);
 }
 
@@ -1970,7 +2059,7 @@ static void xhci_remove_device(struct usb_hcd *hcd, struct usb_device *dev) {
   } else {
     /* Keep the slot and isoch packet owners quarantined if DMA revocation
      * failed; /proc/usb will show the unplugged device rather than reusing it. */
-    klog_puts("[XHCI] Disable Slot failed during removal; retaining DMA owners\n");
+    kprintf("%s", ("[XHCI] Disable Slot failed during removal; retaining DMA owners\n"));
     /* Keep every matching stream stopped from accepting new packets while
      * the watchdog retries slot teardown. */
     __atomic_store_n(&slot->removal_pending, true, __ATOMIC_RELEASE);
@@ -1996,7 +2085,7 @@ static void xhci_service_ports(struct xhci_controller *hc) {
     if (!connected && known) {
       usb_device_removed(&hc->hcd, port);
       hc->connected_ports &= ~(1U << port);
-      klog_puts("[XHCI] Port disconnected\n");
+      kprintf("%s", ("[XHCI] Port disconnected\n"));
       continue;
     }
     if (!connected || known)
@@ -2005,7 +2094,7 @@ static void xhci_service_ports(struct xhci_controller *hc) {
     if (port < 32)
       hc->connected_ports |= 1U << port;
     if (!xhci_reset_port(hc, port)) {
-      klog_puts("[XHCI] Port reconnect reset failed\n");
+      kprintf("%s", ("[XHCI] Port reconnect reset failed\n"));
       if (port < 32)
         hc->connected_ports &= ~(1U << port);
       continue;
@@ -2013,14 +2102,14 @@ static void xhci_service_ports(struct xhci_controller *hc) {
     ps = mmio_read32(hc->op, offset);
     enum usb_speed speed = xhci_usb_speed(XHCI_PORT_SPEED(ps));
     if (speed == USB_SPEED_UNKNOWN) {
-      klogf("[XHCI] port %u reconnected but speed unknown after reset "
+      kprintf("[XHCI] port %u reconnected but speed unknown after reset "
             "(PORTSC=0x%08X)\n", port + 1, ps);
       if (port < 32)
         hc->connected_ports &= ~(1U << port);
       continue;
     }
     usb_device_discovered(&hc->hcd, port, speed);
-    klog_puts("[XHCI] Port reconnected\n");
+    kprintf("%s", ("[XHCI] Port reconnected\n"));
   }
 }
 
@@ -2164,7 +2253,7 @@ static struct usb_interrupt_pipe *xhci_interrupt_open(
           ((uint32_t)slot->id << 24),
       NULL);
   if (!configured) {
-    klog_puts("[XHCI] Configure Endpoint failed\n");
+    kprintf("%s", ("[XHCI] Configure Endpoint failed\n"));
     return NULL;
   }
 
@@ -2173,9 +2262,9 @@ static struct usb_interrupt_pipe *xhci_interrupt_open(
   uint32_t ep_state = out_ep[0] & 7U;
   uint32_t *out_sc_after = xhci_context(slot->output_context, 0,
                                         hc->context_64);
-  klogf("[XHCI] Interrupt endpoint state=");
-  klog_uint64(ep_state);
-  klog_puts("\n");
+  kprintf("[XHCI] Interrupt endpoint state=");
+  kprintf("%llu", (unsigned long long)(ep_state));
+  kprintf("%s", ("\n"));
   if (ep_state != 1U) {
     /* Retry once: a context that lost a race with an earlier command can come
      * back Running on the second try, and the retry costs one command. */
@@ -2186,7 +2275,7 @@ static struct usb_interrupt_pipe *xhci_interrupt_open(
         NULL);
     ep_state = out_ep[0] & 7U;
     if (!configured || ep_state != 1U) {
-      klog_puts("[XHCI] Configured interrupt endpoint is not running\n");
+      kprintf("%s", ("[XHCI] Configured interrupt endpoint is not running\n"));
       return NULL;
     }
   }
@@ -2201,7 +2290,7 @@ static struct usb_interrupt_pipe *xhci_interrupt_open(
   state->pipe.active = true;
   if (xhci_interrupt_submit(hc, state) < 0)
     return NULL;
-  klog_puts("[XHCI] Interrupt endpoint configured\n");
+  kprintf("%s", ("[XHCI] Interrupt endpoint configured\n"));
   return &state->pipe;
 }
 
@@ -2232,11 +2321,11 @@ static bool xhci_interrupt_completed(struct usb_hcd *hcd,
   state->errors++;
   if (state->pipe_errors < 16) {
     state->pipe_errors++;
-    klog_puts("[XHCI] Interrupt transfer error completion=");
-    klog_uint64(code);
-    klog_puts(" endpoint=");
-    klog_hex32(pipe->endpoint);
-    klog_puts(" - resubmitting\n");
+    kprintf("%s", ("[XHCI] Interrupt transfer error completion="));
+    kprintf("%llu", (unsigned long long)(code));
+    kprintf("%s", (" endpoint="));
+    kprintf("0x%08X", (unsigned)(pipe->endpoint));
+    kprintf("%s", (" - resubmitting\n"));
   }
   xhci_interrupt_resubmit(hcd, pipe);
   return false;
@@ -2598,10 +2687,13 @@ static bool xhci_isoch_cancel(struct usb_hcd *hcd,
   } else {
     __atomic_store_n(&state->stopping, false, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->isoch_transition, 0, __ATOMIC_RELEASE);
-    klog_puts("[XHCI] Isochronous cancel failed; packet buffers remain owned\n");
+    kprintf("%s", ("[XHCI] Isochronous cancel failed; packet buffers remain owned\n"));
     return false;
   }
 }
+
+/* For the frame-stall watcher: did the controller signal at all during a gap? */
+uint64_t xhci_irq_total;
 
 static void xhci_irq(struct registers *regs) {
   for (int i = 0; i < controller_count; i++) {
@@ -2615,12 +2707,19 @@ static void xhci_irq(struct registers *regs) {
       __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
       return;
     }
+    if (!__atomic_load_n(&hc->probed, __ATOMIC_ACQUIRE)) {
+      /* Probe still owns the event ring and polls it; just acknowledge. */
+      mmio_write32(hc->runtime + 0x20, 0, (iman & XHCI_IMAN_IE) | XHCI_IMAN_IP);
+      __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
+      return;
+    }
     hc->interrupts++;
     hc->irq_count++;
+    __atomic_add_fetch(&xhci_irq_total, 1, __ATOMIC_RELAXED);
     if (!hc->irq_reported) {
       hc->irq_reported = true;
-      klog_puts(hc->msix_enabled ? "[XHCI] MSI-X interrupt received\n"
-                                 : "[XHCI] MSI interrupt received\n");
+      kprintf("%s", (hc->msix_enabled ? "[XHCI] MSI-X interrupt received\n"
+                                 : "[XHCI] MSI interrupt received\n"));
     }
     /* IMAN.IP is RW1C. Acknowledge this interrupter before consuming its
        event ring; ERDP.EHB is cleared as the dequeue pointer advances. */
@@ -2661,15 +2760,15 @@ static void xhci_rescan_idle_ports(struct xhci_controller *hc) {
     ps = mmio_read32(hc->op, offset);
     enum usb_speed speed = xhci_usb_speed(XHCI_PORT_SPEED(ps));
     if (speed == USB_SPEED_UNKNOWN) {
-      klogf("[XHCI] late port %u connected but speed unknown after reset "
+      kprintf("[XHCI] late port %u connected but speed unknown after reset "
             "(PORTSC=0x%08X)\n", port + 1, ps);
       hc->connected_ports &= ~(1U << port);
       continue;
     }
     usb_device_discovered(&hc->hcd, port, speed);
-    klog_puts("[XHCI] Late device detected on port ");
-    klog_uint64(port);
-    klog_puts("\n");
+    kprintf("%s", ("[XHCI] Late device detected on port "));
+    kprintf("%llu", (unsigned long long)(port));
+    kprintf("%s", ("\n"));
     return;
   }
 }
@@ -2737,7 +2836,8 @@ void xhci_msix_watchdog(void) {
           __atomic_load_n(&state->needs_resubmit, __ATOMIC_ACQUIRE))
         xhci_interrupt_submit(hc, state);
     }
-    bool enumerating = __atomic_load_n(&hc->enumerating, __ATOMIC_ACQUIRE);
+    bool enumerating = __atomic_load_n(&hc->enumerating, __ATOMIC_ACQUIRE) ||
+                       !__atomic_load_n(&hc->probed, __ATOMIC_ACQUIRE);
     if (!enumerating && hc->events_seen != before)
       xhci_service_ports(hc);
     /* Port removal is initiated in IRQ context. If a stream transition was
@@ -2761,6 +2861,26 @@ void xhci_msix_watchdog(void) {
     __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
   }
   __atomic_clear(&checking, __ATOMIC_RELEASE);
+}
+
+/* Re-write IMAN once message interrupts are enabled. QEMU's xHCI marks an
+ * MSI-X vector "used" only from an IMAN write made while MSI-X is enabled
+ * (xhci_intr_update -> msix_vector_use); msix_notify() silently drops
+ * notifications on an unused vector yet still clears IMAN.IP. xhci_start()
+ * wrote IMAN before MSI-X existed, so every interrupt was discarded: zero
+ * deliveries ever, and all USB input waited for the BSP-tick watchdog (the
+ * 150-400 ms desktop input hitches). Linux enables MSI-X before the
+ * interrupter for the same reason. Writing IP clears any stale pending bit;
+ * events already queued re-raise on the next ERDP update.
+ *
+ * Called only at the very end of probe: once armed, a queued port-change
+ * event interrupts at once and the IRQ handler enumerates ports. Arming it
+ * inside xhci_setup_msix() did that before the hcd operations
+ * (control_device, address_device, ...) were installed, so every device
+ * failed "get device descriptor" and its port stayed claimed -- no keyboard
+ * or mouse at all. */
+static void xhci_arm_interrupter(struct xhci_controller *hc) {
+  mmio_write32(hc->runtime + 0x20, 0x00, XHCI_IMAN_IE | XHCI_IMAN_IP);
 }
 
 static bool xhci_setup_msix(struct xhci_controller *hc) {
@@ -2808,7 +2928,7 @@ static bool xhci_probe(struct pci_device *pci) {
   memset(hc, 0, sizeof(*hc));
   hc->debug_stage = "probe begin";
   hc->pci = pci;
-  klogf("[XHCI] probing %02x:%02x.%u vendor=0x%04X device=0x%04X\n",
+  kprintf("[XHCI] probing %02x:%02x.%u vendor=0x%04X device=0x%04X\n",
         pci->bus, pci->slot, pci->func, pci->vendor_id, pci->device_id);
   if (!xhci_pci_prepare(pci)) {
     last_probe_failure = "PCI BAR restore";
@@ -2817,7 +2937,7 @@ static bool xhci_probe(struct pci_device *pci) {
   hc->mmio_phys = xhci_bar0(pci);
   if (!hc->mmio_phys) {
     last_probe_failure = "invalid BAR0";
-    klogf("[XHCI] %02x:%02x.%u invalid BAR0=0x%08X\n", pci->bus, pci->slot,
+    kprintf("[XHCI] %02x:%02x.%u invalid BAR0=0x%08X\n", pci->bus, pci->slot,
           pci->func, pci->bar[0]);
     return false;
   }
@@ -2826,7 +2946,7 @@ static bool xhci_probe(struct pci_device *pci) {
   // of the aperture is required.
   if (!xhci_map_mmio(hc->mmio_phys, 4096)) {
     last_probe_failure = "capability MMIO map";
-    klog_puts("[XHCI] Failed to map capability MMIO page\n");
+    kprintf("%s", ("[XHCI] Failed to map capability MMIO page\n"));
     return false;
   }
   hc->cap = (volatile uint8_t *)(hc->mmio_phys + pmm_get_hhdm_offset());
@@ -2845,21 +2965,21 @@ static bool xhci_probe(struct pci_device *pci) {
   hc->ac64 = hcc1 & 1U;
   last_ac64 = hc->ac64;
   hc->context_64 = hcc1 & (1U << 2);
-  klog_puts("[XHCI] Found controller: version=");
-  klog_hex32(hc->version);
-  klog_puts(" slots=");
-  klog_uint64(hc->max_slots);
-  klog_puts(" ports=");
-  klog_uint64(hc->max_ports);
-  klog_puts(" scratchpads=");
-  klog_uint64(hc->scratchpad_count);
-  klog_puts("\n");
+  kprintf("%s", ("[XHCI] Found controller: version="));
+  kprintf("0x%08X", (unsigned)(hc->version));
+  kprintf("%s", (" slots="));
+  kprintf("%llu", (unsigned long long)(hc->max_slots));
+  kprintf("%s", (" ports="));
+  kprintf("%llu", (unsigned long long)(hc->max_ports));
+  kprintf("%s", (" scratchpads="));
+  kprintf("%llu", (unsigned long long)(hc->scratchpad_count));
+  kprintf("%s", ("\n"));
   xhci_parse_protocols(hc, hcc1);
   if (hc->cap_length < 0x20 || !hc->max_slots || !hc->max_ports ||
       !hc->max_interrupters || !(mmio_read32(hc->cap + hc->cap_length,
                                              XHCI_PAGESIZE) & 1U)) {
     last_probe_failure = "capability validation";
-    klog_puts("[XHCI] Capability validation failed\n");
+    kprintf("%s", ("[XHCI] Capability validation failed\n"));
     return false;
   }
   uint32_t dboff = mmio_read32(hc->cap, 0x14) & ~3U;
@@ -2876,7 +2996,7 @@ static bool xhci_probe(struct pci_device *pci) {
   if (!dboff || !rtsoff || required > 0x100000U ||
       !xhci_map_mmio(hc->mmio_phys, required)) {
     last_probe_failure = "register MMIO extent";
-    klog_puts("[XHCI] Invalid or unmappable MMIO register extent\n");
+    kprintf("%s", ("[XHCI] Invalid or unmappable MMIO register extent\n"));
     return false;
   }
   hc->op = hc->cap + hc->cap_length;
@@ -2888,7 +3008,7 @@ static bool xhci_probe(struct pci_device *pci) {
   hc->debug_stage = "legacy handoff complete";
   if (!xhci_halt_reset(hc)) {
     last_probe_failure = "halt/reset timeout";
-    klog_puts("[XHCI] Controller halt/reset failed\n");
+    kprintf("%s", ("[XHCI] Controller halt/reset failed\n"));
     return false;
   }
   if (!xhci_alloc_runtime(hc)) {
@@ -2896,12 +3016,12 @@ static bool xhci_probe(struct pci_device *pci) {
     last_dma_flags = dma_get_last_flags();
     last_dma_phys = dma_get_last_phys();
     last_probe_failure = "runtime DMA allocation";
-    klog_puts("[XHCI] Runtime DMA allocation failed\n");
+    kprintf("%s", ("[XHCI] Runtime DMA allocation failed\n"));
     return false;
   }
   if (!xhci_start(hc)) {
     last_probe_failure = "controller start timeout";
-    klog_puts("[XHCI] Controller start failed\n");
+    kprintf("%s", ("[XHCI] Controller start failed\n"));
     return false;
   }
   hc->debug_stage = "controller running";
@@ -2915,7 +3035,7 @@ static bool xhci_probe(struct pci_device *pci) {
      * event drain may recover it.  Later commands fail with their own
      * diagnostics if the rings are genuinely dead. */
     last_probe_failure = "command ring timeout";
-    klog_puts("[XHCI] Warning: noop command timed out; keeping controller\n");
+    kprintf("%s", ("[XHCI] Warning: noop command timed out; keeping controller\n"));
   }
   hc->hcd.priv = hc;
   hc->hcd.name = "xhci";
@@ -2936,19 +3056,26 @@ static bool xhci_probe(struct pci_device *pci) {
   hc->hcd.bulk_transfer = xhci_bulk_transfer;
   hc->hcd.bulk_clear_halt = xhci_bulk_clear_halt;
   hc->hcd.bulk_close = xhci_bulk_close;
-  klog_puts("[XHCI] Command/event rings operational (v");
-  klog_hex32(hc->version);
+  kprintf("%s", ("[XHCI] Command/event rings operational (v"));
+  kprintf("0x%08X", (unsigned)(hc->version));
   if (hc->msix_enabled)
-    klog_puts(", MSI-X)\n");
+    kprintf("%s", (", MSI-X)\n"));
   else if (hc->msi_enabled)
-    klog_puts(", MSI)\n");
+    kprintf("%s", (", MSI)\n"));
   else
-    klog_puts(", timer fallback)\n");
+    kprintf("%s", (", timer fallback)\n"));
   __atomic_store_n(&hc->enumerating, true, __ATOMIC_RELEASE);
   xhci_power_ports(hc);
   xhci_enumerate_ports(hc);
   hc->pending_ports = 0;
   __atomic_store_n(&hc->enumerating, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&hc->probed, true, __ATOMIC_RELEASE);
+  if (hc->msix_enabled || hc->msi_enabled) {
+    xhci_arm_interrupter(hc);
+    /* Consume anything queued while polling, clearing EHB so the next event
+     * raises an interrupt. */
+    xhci_drain_events(hc, 0);
+  }
   hc->debug_usbcmd = mmio_read32(hc->op, XHCI_USBCMD);
   hc->debug_usbsts = mmio_read32(hc->op, XHCI_USBSTS);  last_probe_failure = "none";
   return true;
@@ -2974,7 +3101,7 @@ void xhci_init(void) {
   }
   dm_register_driver(&xhci_device_driver);
   if (!controller_count)
-    klog_puts("[XHCI] No operational xHCI controller found\n");
+    kprintf("%s", ("[XHCI] No operational xHCI controller found\n"));
 }
 
 int xhci_get_matched_count(void) { return matched_count; }
@@ -3064,6 +3191,60 @@ void xhci_diag(struct usb_diag *d) {
                     hc->last_transfer_event_status,
                     hc->last_transfer_event_control,
                     (unsigned long long)hc->last_transfer_event_parameter);
+    /* Live interrupt path, read from the device: where an MSI-X that never
+     * arrives stops. EINT/IP set with no irqs = raised but not delivered
+     * (check the table entry and pending bit); EHB stuck at 1 = the device
+     * believes the previous interrupt is still being handled. */
+    {
+      uint32_t usbcmd = mmio_read32(hc->op, XHCI_USBCMD);
+      uint32_t usbsts = mmio_read32(hc->op, XHCI_USBSTS);
+      uint32_t iman = mmio_read32(hc->runtime + 0x20, 0x00);
+      uint32_t imod = mmio_read32(hc->runtime + 0x20, 0x04);
+      uint32_t erdp = mmio_read32(hc->runtime + 0x20, 0x18);
+      usb_diag_printf(d,
+                      "    irq: vector=%u usbcmd=0x%08X(INTE=%u) usbsts=0x%08X(EINT=%u) "
+                      "iman=0x%08X(IP=%u IE=%u) imod=0x%08X erdp_lo=0x%08X(EHB=%u)\n",
+                      hc->irq_vector, usbcmd, (usbcmd >> 2) & 1U, usbsts,
+                      (usbsts >> 3) & 1U, iman, iman & 1U, (iman >> 1) & 1U, imod, erdp,
+                      (erdp >> 3) & 1U);
+      if (hc->msix.initialized && hc->pci) {
+        struct pci_device *p = hc->pci;
+        uint16_t cap = hc->msix.capability;
+        uint16_t ctrl = pci_config_read16(p->bus, p->slot, p->func, cap + 2);
+        uint32_t pba_info = pci_config_read32(p->bus, p->slot, p->func, cap + 8);
+        uint16_t pcicmd = pci_config_read16(p->bus, p->slot, p->func, 0x04);
+        volatile uint32_t *e = hc->msix.table;
+        uint64_t pba_phys = pci_bar_phys(p, (uint8_t)(pba_info & 7U)) + (pba_info & ~7U);
+        uint64_t table_virt = (uint64_t)(uintptr_t)e;
+        uint64_t table_phys = vmm_virt_to_phys(vmm_get_active_pml4(), table_virt);
+        uint32_t pba = 0;
+        if (vmm_virt_to_phys(vmm_get_active_pml4(), pba_phys + pmm_get_hhdm_offset()))
+          pba = *(volatile uint32_t *)(uintptr_t)(pba_phys + pmm_get_hhdm_offset());
+        usb_diag_printf(d,
+                        "    msix: ctrl=0x%04X(EN=%u FMASK=%u size=%u) pcicmd=0x%04X(BME=%u "
+                        "INTxDIS=%u) entry0 addr=0x%08X:%08X data=0x%08X vctl=0x%08X(mask=%u) "
+                        "pba0=0x%08X table_virt=0x%llX->phys=0x%llX\n",
+                        ctrl, (ctrl >> 15) & 1U, (ctrl >> 14) & 1U, (ctrl & 0x7FFU) + 1U,
+                        pcicmd, (pcicmd >> 2) & 1U, (pcicmd >> 10) & 1U, e[1], e[0], e[2],
+                        e[3], e[3] & 1U, pba, (unsigned long long)table_virt,
+                        (unsigned long long)table_phys);
+        /* Does vector delivery reach a CPU, is our handler still installed,
+         * and could the table writes be sitting in a cacheable mapping?
+         * (PAT-normalized cache bits; the register page is the UC baseline.) */
+        uint64_t deliveries = 0;
+        for (uint32_t c = 0; c < MAX_CPUS; c++)
+          deliveries += isr_get_vector_count(c, hc->irq_vector);
+        usb_diag_printf(d,
+                        "    vector%u: deliveries=%llu handler_is_xhci=%u "
+                        "table_cache=0x%llX regs_cache=0x%llX\n",
+                        hc->irq_vector, (unsigned long long)deliveries,
+                        interrupt_vector_handler(hc->irq_vector) == xhci_irq ? 1U : 0U,
+                        (unsigned long long)vmm_debug_cache_flags(vmm_get_active_pml4(),
+                                                                  table_virt),
+                        (unsigned long long)vmm_debug_cache_flags(
+                            vmm_get_active_pml4(), (uint64_t)(uintptr_t)hc->cap));
+      }
+    }
     uint8_t limit = hc->max_ports < 16 ? hc->max_ports : 16;
     for (uint8_t port = 0; port < limit; port++) {
       uint32_t ps = mmio_read32(hc->op, XHCI_PORTSC + port * 0x10U);

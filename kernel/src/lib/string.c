@@ -11,6 +11,7 @@ static inline uint64_t has_zero_byte(uint64_t v) {
   return (v - ONES64) & ~v & HIGHS64;
 }
 
+#if !defined(__aarch64__)
 int strcmp(const char *s1, const char *s2) {
   // Check bytes until s1 is 8-byte aligned or difference/null is reached
   while (((uintptr_t)s1 & 7) && *s1 && (*s1 == *s2)) {
@@ -53,7 +54,9 @@ int strcmp(const char *s1, const char *s2) {
     s2 += 8;
   }
 }
+#endif
 
+#if !defined(__aarch64__)
 int strncmp(const char *s1, const char *s2, size_t n) {
   while (n && ((uintptr_t)s1 & 7) && *s1 && (*s1 == *s2)) {
     s1++;
@@ -108,6 +111,7 @@ int strncmp(const char *s1, const char *s2, size_t n) {
     return 0;
   return *(const unsigned char *)s1 - *(const unsigned char *)s2;
 }
+#endif
 
 size_t strlen(const char *s) {
   const char *orig = s;
@@ -295,6 +299,7 @@ char *strstr(const char *haystack, const char *needle) {
 }
 
 
+#if !defined(__aarch64__)
 void *memset(void *s, int c, size_t n) {
   void *d = s;
   uint8_t *p = (uint8_t *)s;
@@ -342,6 +347,7 @@ void *memset(void *s, int c, size_t n) {
   }
 
   /* For large blocks, ERMS rep stosb provides hardware-accelerated fills */
+#if defined(__x86_64__)
   if (n >= 2048) {
     size_t cnt = n;
     __asm__ volatile("rep stosb"
@@ -350,6 +356,7 @@ void *memset(void *s, int c, size_t n) {
                      : "memory");
     return d;
   }
+#endif
 
   /* 64 to 2048 bytes: unrolled 64-byte quadword pipeline */
   while (n >= 64) {
@@ -386,7 +393,9 @@ void *memset(void *s, int c, size_t n) {
 
   return d;
 }
+#endif
 
+#if !defined(__aarch64__)
 void *memcpy(void *dest, const void *src, size_t n) {
   void *d = dest;
   uint8_t *dst = (uint8_t *)dest;
@@ -434,6 +443,7 @@ void *memcpy(void *dest, const void *src, size_t n) {
   }
 
   /* Multi-kilobyte transfers: ERMS rep movsb provides hardware-accelerated moves */
+#if defined(__x86_64__)
   if (n >= 2048) {
     size_t cnt = n;
     __asm__ volatile("rep movsb"
@@ -442,6 +452,7 @@ void *memcpy(void *dest, const void *src, size_t n) {
                      : "memory");
     return d;
   }
+#endif
 
   /* 64 to 2048 bytes: Unrolled 64-byte quadword pipeline (ideal for IPC messages, audio, and Wayland) */
   while (n >= 64) {
@@ -492,6 +503,7 @@ void *memcpy(void *dest, const void *src, size_t n) {
 
   return d;
 }
+#endif
 
 void *memmove(void *dest, const void *src, size_t n) {
   void *d = dest;
@@ -546,6 +558,7 @@ void *memmove(void *dest, const void *src, size_t n) {
   return d;
 }
 
+#if defined(__x86_64__)
 static int memcpy_wc_use_rep(void) {
   /* Give QEMU (both KVM and TCG) and hardware with ERMS fast string operations
    * instead of a guest loop with MOVNTI per machine word. In KVM and TCG,
@@ -577,8 +590,10 @@ static int memcpy_wc_use_rep(void) {
   __atomic_store_n(&mode, use_rep ? 2 : 1, __ATOMIC_RELAXED);
   return use_rep;
 }
+#endif
 
 void *memcpy_to_wc(void *dest, const void *src, size_t n) {
+#if defined(__x86_64__)
   uint8_t *d = dest;
   const uint8_t *s = src;
 
@@ -643,6 +658,9 @@ void *memcpy_to_wc(void *dest, const void *src, size_t n) {
     *d++ = *s++;
 
   return dest;
+#else
+  return memcpy(dest, src, n);
+#endif
 }
 
 int memcmp(const void *s1, const void *s2, size_t n) {

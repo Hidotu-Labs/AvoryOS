@@ -139,12 +139,12 @@ void linuxkpi_test_phase1_mem(void) {
       {"siphash", test_siphash},
   };
 
-  klog_puts("[LINUXKPI] Phase 1 memory/sync self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 1 memory/sync self-test\n"));
 
   for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
     if (tests[i].fn())
-      klogf("[  OK  ] LinuxKPI: %s (upstream) correct\n", tests[i].name);
+      kprintf("[  OK  ] LinuxKPI: %s (upstream) correct\n", tests[i].name);
     else
-      klogf("[ FAIL ] LinuxKPI: %s (upstream) wrong result\n", tests[i].name);
+      kprintf("[ FAIL ] LinuxKPI: %s (upstream) wrong result\n", tests[i].name);
   }
 }

@@ -31,7 +31,7 @@ bool linuxkpi_amdgpu_need_reset_on_init(struct amdgpu_device *adev)
      * MP1 13.0.5. Use its existing pre-post reset boundary, not a PSP retry.
      * Do not infer cold/dirty state from an undocumented PSP status value.
      */
-    klogf("[INFO] LinuxKPI: Raphael MODE2 init reset requested\n");
+    kprintf("[INFO] LinuxKPI: Raphael MODE2 init reset requested\n");
     return true;
   }
   return adev->asic_funcs->need_reset_on_init(adev);
@@ -43,7 +43,7 @@ int linuxkpi_amdgpu_asic_reset(struct amdgpu_device *adev)
                amdgpu_reset_method == AMD_RESET_METHOD_NONE;
   int ret;
   if (trace)
-    klogf("[INFO] LinuxKPI: Raphael MODE2 init reset enter\n");
+    kprintf("[INFO] LinuxKPI: Raphael MODE2 init reset enter\n");
   /* nv's reset callback owns bus-master handling, PCI save/restore and SMU
    * reset. Preserve its result, with no fallback, retry or bridge reset.
    */
@@ -56,7 +56,7 @@ int linuxkpi_amdgpu_asic_reset(struct amdgpu_device *adev)
   if (trace && !ret && adev->nbio.funcs->get_memsize(adev) == 0xffffffff)
     ret = -ETIME;
   if (trace)
-    klogf("[INFO] LinuxKPI: Raphael MODE2 init reset exit ret=%d\n", ret);
+    kprintf("[INFO] LinuxKPI: Raphael MODE2 init reset exit ret=%d\n", ret);
   return ret;
 }
 #endif

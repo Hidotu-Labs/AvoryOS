@@ -4,10 +4,15 @@
 #include "../../../lib/string.h"
 #include "../../../console/klog.h"
 #include "../../../fs/vfs.h"
+#include "../../../mm/zram.h"
+#include "../../../sched/sched.h"
 
 /* Same recovery heap_big_alloc() uses: shrink slab, buffer and file caches so
  * a large contiguous request has a chance after fragmentation. */
 extern void heap_oom_reclaim(void);
+
+/* QEMU virtio-gpu limit on RESOURCE_ATTACH_BACKING entries. */
+#define GEM_SG_MAX_RUNS 16384u
 
 uint64_t ascentdrm_live_gem_objects;
 uint64_t ascentdrm_live_gem_bytes;
@@ -63,24 +68,57 @@ static struct drm_gem_object *gem_object_create_impl(struct drm_device *dev,
             return NULL;
         }
         uint64_t hhdm = pmm_get_hhdm_offset();
+        /* QEMU's virtio-gpu refuses RESOURCE_ATTACH_BACKING with more than
+         * 16384 entries (ERR_UNSPEC), so a 128 MiB buffer made of scattered
+         * single pages cannot be attached.  Take memory in power-of-two
+         * chunks, largest first, never smaller than what keeps the run count
+         * under that limit (only the tail may be shorter). */
+        uint32_t min_chunk = 1;
+        while ((pages + min_chunk - 1) / min_chunk > GEM_SG_MAX_RUNS)
+            min_chunk <<= 1;
+        uint32_t chunk = 512;
+        if (chunk < min_chunk) chunk = min_chunk;
         uint32_t allocated = 0;
-        for (; allocated < pages; allocated++) {
-            void *p = pmm_alloc_page();
+        while (allocated < pages) {
+            uint32_t remaining = pages - allocated;
+            uint32_t want = chunk;
+            while (want > remaining) want >>= 1;
+            void *p = pmm_alloc_pages(want);
+            if (!p && want > min_chunk) {
+                chunk = want >> 1;
+                continue;
+            }
             if (!p) {
-                mm_file_cache_reclaim(pages - allocated);
+                mm_file_cache_reclaim(remaining);
                 heap_oom_reclaim();
-                p = pmm_alloc_page();
+                p = pmm_alloc_pages(want);
+            }
+            /* Caches alone cannot cover a large GL buffer once anonymous
+             * memory fills RAM (a JVM heap, say): Minecraft's 128 MiB vertex
+             * heap then failed with GL_OUT_OF_MEMORY while swap sat mostly
+             * empty.  Push cold anonymous pages to zram/disk swap, as Linux
+             * direct reclaim would, before failing the allocation. */
+            for (int round = 0; !p && round < 16 && zram_is_enabled(); round++) {
+                uint32_t target = remaining > 1024 ? 1024 : remaining;
+                if (target < 64) target = 64;
+                if (!zram_reclaim(target))
+                    sched_yield(); /* another reclaimer may be running */
+                p = pmm_alloc_pages(want);
             }
             if (!p)
                 break;
-            sg[allocated] = (uint64_t)p;
-            memset((void *)((uint64_t)p + hhdm), 0, 4096);
+            for (uint32_t i = 0; i < want; i++) {
+                uint64_t page = (uint64_t)p + (uint64_t)i * 4096;
+                sg[allocated + i] = page;
+                memset((void *)(page + hhdm), 0, 4096);
+            }
+            allocated += want;
         }
         if (allocated < pages) {
             for (uint32_t i = 0; i < allocated; i++)
                 pmm_free_page((void *)sg[i]);
             kfree(sg);
-            klogf("[DRM] GEM alloc failed: %llu KiB (sg)\n",
+            kprintf("[DRM] GEM alloc failed: %llu KiB (sg)\n",
                   (unsigned long long)(size >> 10));
             kfree(obj);
             return NULL;
@@ -91,7 +129,7 @@ static struct drm_gem_object *gem_object_create_impl(struct drm_device *dev,
         obj->virt_addr = NULL;
         obj->get_page_phys = gem_sg_page_phys;
     } else {
-        klogf("[DRM] GEM alloc failed: %llu KiB contiguous\n",
+        kprintf("[DRM] GEM alloc failed: %llu KiB contiguous\n",
               (unsigned long long)(size >> 10));
         kfree(obj);
         return NULL;

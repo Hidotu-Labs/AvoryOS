@@ -1972,9 +1972,9 @@ int fat32_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   if (!dev || !mountpoint)
     return -1;
 
-  klog_puts("[FAT] Probing block device '");
-  klog_puts(dev->name);
-  klog_puts("' for FAT12/16/32 filesystem...\n");
+  kprintf("%s", ("[FAT] Probing block device '"));
+  kprintf("%s", (dev->name));
+  kprintf("%s", ("' for FAT12/16/32 filesystem...\n"));
 
   uint32_t dev_ss = dev->sector_size ? dev->sector_size : 512;
   uint32_t boot_alloc = dev_ss < 512 ? 512 : dev_ss;
@@ -1985,7 +1985,7 @@ int fat32_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   int err = dev->read_sectors(dev, 0, 1, boot_buf);
   if (err) {
     kfree(boot_buf);
-    klog_puts("[FAT] Failed to read boot sector.\n");
+    kprintf("%s", ("[FAT] Failed to read boot sector.\n"));
     return -1;
   }
 
@@ -1993,7 +1993,7 @@ int fat32_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   uint16_t sig = (uint16_t)boot_buf[510] | ((uint16_t)boot_buf[511] << 8);
   if (sig != 0xAA55) {
     kfree(boot_buf);
-    klog_puts("[FAT] Invalid boot signature.\n");
+    kprintf("%s", ("[FAT] Invalid boot signature.\n"));
     return -1;
   }
 
@@ -2004,7 +2004,7 @@ int fat32_mount(struct block_device *dev, vfs_node_t *mountpoint) {
       boot->bpb.bytes_per_sector != 2048 &&
       boot->bpb.bytes_per_sector != 4096) {
     kfree(boot_buf);
-    klog_puts("[FAT] Invalid bytes per sector.\n");
+    kprintf("%s", ("[FAT] Invalid bytes per sector.\n"));
     return -1;
   }
 
@@ -2013,13 +2013,13 @@ int fat32_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   if (spc != 1 && spc != 2 && spc != 4 && spc != 8 && spc != 16 && spc != 32 &&
       spc != 64 && spc != 128) {
     kfree(boot_buf);
-    klog_puts("[FAT] Invalid sectors per cluster.\n");
+    kprintf("%s", ("[FAT] Invalid sectors per cluster.\n"));
     return -1;
   }
 
   if (boot->bpb.reserved_sectors == 0 || boot->bpb.num_fats == 0) {
     kfree(boot_buf);
-    klog_puts("[FAT] Invalid reserved sectors or FAT count.\n");
+    kprintf("%s", ("[FAT] Invalid reserved sectors or FAT count.\n"));
     return -1;
   }
 
@@ -2038,7 +2038,7 @@ int fat32_mount(struct block_device *dev, vfs_node_t *mountpoint) {
 
   if (fat_size == 0 || total_sectors <= data_start_sector) {
     kfree(boot_buf);
-    klog_puts("[FAT] Invalid FAT geometry.\n");
+    kprintf("%s", ("[FAT] Invalid FAT geometry.\n"));
     return -1;
   }
 
@@ -2097,27 +2097,27 @@ int fat32_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   mnt->fsinfo_invalidated = false;
   kfree(boot_buf);
 
-  klog_puts("[FAT] Superblock validated (FAT");
-  klog_uint64(mnt->fat_type);
-  klog_puts("):\n");
-  klog_puts("       Sector size:   ");
-  klog_uint64(mnt->bytes_per_sector);
-  klog_puts(" bytes\n");
-  klog_puts("       Cluster size:  ");
-  klog_uint64(mnt->bytes_per_cluster);
-  klog_puts(" bytes\n");
-  klog_puts("       Total clusters: ");
-  klog_uint64(mnt->total_clusters);
-  klog_puts("\n");
-  klog_puts("       Root cluster:   ");
-  klog_uint64(mnt->root_cluster);
-  klog_puts("\n");
-  klog_puts("       FAT start:      sector ");
-  klog_uint64(mnt->fat_start_sector);
-  klog_puts("\n");
-  klog_puts("       Data start:     sector ");
-  klog_uint64(mnt->data_start_sector);
-  klog_puts("\n");
+  kprintf("%s", ("[FAT] Superblock validated (FAT"));
+  kprintf("%llu", (unsigned long long)(mnt->fat_type));
+  kprintf("%s", ("):\n"));
+  kprintf("%s", ("       Sector size:   "));
+  kprintf("%llu", (unsigned long long)(mnt->bytes_per_sector));
+  kprintf("%s", (" bytes\n"));
+  kprintf("%s", ("       Cluster size:  "));
+  kprintf("%llu", (unsigned long long)(mnt->bytes_per_cluster));
+  kprintf("%s", (" bytes\n"));
+  kprintf("%s", ("       Total clusters: "));
+  kprintf("%llu", (unsigned long long)(mnt->total_clusters));
+  kprintf("%s", ("\n"));
+  kprintf("%s", ("       Root cluster:   "));
+  kprintf("%llu", (unsigned long long)(mnt->root_cluster));
+  kprintf("%s", ("\n"));
+  kprintf("%s", ("       FAT start:      sector "));
+  kprintf("%llu", (unsigned long long)(mnt->fat_start_sector));
+  kprintf("%s", ("\n"));
+  kprintf("%s", ("       Data start:     sector "));
+  kprintf("%llu", (unsigned long long)(mnt->data_start_sector));
+  kprintf("%s", ("\n"));
 
   bool readonly = (mnt->fat_type != 32);
 
@@ -2180,7 +2180,7 @@ int fat32_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   mountpoint->rmdir = readonly ? NULL : fat32_rmdir_impl;
   mountpoint->statfs = fat32_statfs_impl;
 
-  klog_puts("[OK] FAT filesystem mounted.\n");
+  kprintf("%s", ("[OK] FAT filesystem mounted.\n"));
   return 0;
 }
 
@@ -2225,7 +2225,7 @@ int fat32_mount_root(struct block_device *dev) {
 // Self-Test for Phases 1-6
 
 void fat32_self_test(void) {
-  klog_puts("\n[FAT32] ═══ FAT32 Driver Self-Test (Phases 1-6) ═══\n");
+  kprintf("%s", ("\n[FAT32] ═══ FAT32 Driver Self-Test (Phases 1-6) ═══\n"));
 
   int passed = 0;
   int failed = 0;
@@ -2233,19 +2233,19 @@ void fat32_self_test(void) {
   // Get the boot device (assumes AHCI already registered it)
   struct block_device *dev = block_get(0);
   if (!dev) {
-    klog_puts("[FAT32] TEST SKIP: No block device available.\n");
+    kprintf("%s", ("[FAT32] TEST SKIP: No block device available.\n"));
     return;
   }
 
-  klog_puts("[FAT32] Using block device: ");
-  klog_puts(dev->name);
-  klog_puts("\n");
+  kprintf("%s", ("[FAT32] Using block device: "));
+  kprintf("%s", (dev->name));
+  kprintf("%s", ("\n"));
 
   // Test 1: Mount the filesystem
-  klog_puts("\n[FAT32] Test 1: Mount filesystem\n");
+  kprintf("%s", ("\n[FAT32] Test 1: Mount filesystem\n"));
   vfs_node_t *mountpoint = kmalloc(sizeof(vfs_node_t));
   if (!mountpoint) {
-    klog_puts("[FAT32] TEST FAIL: Out of memory\n");
+    kprintf("%s", ("[FAT32] TEST FAIL: Out of memory\n"));
     block_put(dev);
     return;
   }
@@ -2254,46 +2254,46 @@ void fat32_self_test(void) {
 
   int mount_result = fat32_mount(dev, mountpoint);
   if (mount_result == 0) {
-    klog_puts("[FAT32] TEST PASS: Mount succeeded\n");
+    kprintf("%s", ("[FAT32] TEST PASS: Mount succeeded\n"));
     passed++;
   } else {
-    klog_puts("[FAT32] TEST FAIL: Mount failed (not a FAT32 volume?)\n");
+    kprintf("%s", ("[FAT32] TEST FAIL: Mount failed (not a FAT32 volume?)\n"));
     failed++;
     kfree(mountpoint);
     goto summary;
   }
 
   // Test 2: Read root directory
-  klog_puts("\n[FAT32] Test 2: Read root directory\n");
+  kprintf("%s", ("\n[FAT32] Test 2: Read root directory\n"));
   uint32_t entry_count = 0;
   struct dirent *dent;
   while ((dent = fat32_readdir_impl(mountpoint, entry_count)) != NULL) {
-    klog_puts("  - ");
-    klog_puts(dent->name);
-    klog_puts("\n");
+    kprintf("%s", ("  - "));
+    kprintf("%s", (dent->name));
+    kprintf("%s", ("\n"));
     kfree(dent);
     entry_count++;
   }
 
   if (entry_count > 0) {
-    klog_puts("[FAT32] TEST PASS: Found ");
-    klog_uint64(entry_count);
-    klog_puts(" entries in root directory\n");
+    kprintf("%s", ("[FAT32] TEST PASS: Found "));
+    kprintf("%llu", (unsigned long long)(entry_count));
+    kprintf("%s", (" entries in root directory\n"));
     passed++;
   } else {
-    klog_puts("[FAT32] TEST FAIL: Root directory is empty\n");
+    kprintf("%s", ("[FAT32] TEST FAIL: Root directory is empty\n"));
     failed++;
   }
 
   // Test 3: Find and read a file
-  klog_puts("\n[FAT32] Test 3: Find and read file 'hello.txt'\n");
+  kprintf("%s", ("\n[FAT32] Test 3: Find and read file 'hello.txt'\n"));
   vfs_node_t *hello = fat32_finddir_impl(mountpoint, "hello.txt");
   if (hello) {
-    klog_puts("[FAT32] Found file: ");
-    klog_puts(hello->name);
-    klog_puts(" (size: ");
-    klog_uint64(hello->length);
-    klog_puts(" bytes)\n");
+    kprintf("%s", ("[FAT32] Found file: "));
+    kprintf("%s", (hello->name));
+    kprintf("%s", (" (size: "));
+    kprintf("%llu", (unsigned long long)(hello->length));
+    kprintf("%s", (" bytes)\n"));
 
     if (hello->flags == FS_FILE && hello->read) {
       uint8_t *buf = kmalloc(hello->length + 1);
@@ -2301,191 +2301,191 @@ void fat32_self_test(void) {
         memset(buf, 0, hello->length + 1);
         uint32_t read = hello->read(hello, 0, hello->length, buf);
         if (read > 0) {
-          klog_puts("[FAT32] File content: \"");
-          klog_puts((char *)buf);
-          klog_puts("\"\n");
-          klog_puts("[FAT32] TEST PASS: Read ");
-          klog_uint64(read);
-          klog_puts(" bytes from file\n");
+          kprintf("%s", ("[FAT32] File content: \""));
+          kprintf("%s", ((char *)buf));
+          kprintf("%s", ("\"\n"));
+          kprintf("%s", ("[FAT32] TEST PASS: Read "));
+          kprintf("%llu", (unsigned long long)(read));
+          kprintf("%s", (" bytes from file\n"));
           passed++;
         } else {
-          klog_puts("[FAT32] TEST FAIL: Could not read file content\n");
+          kprintf("%s", ("[FAT32] TEST FAIL: Could not read file content\n"));
           failed++;
         }
         kfree(buf);
       } else {
-        klog_puts("[FAT32] TEST FAIL: Out of memory\n");
+        kprintf("%s", ("[FAT32] TEST FAIL: Out of memory\n"));
         failed++;
       }
     } else {
-      klog_puts("[FAT32] TEST FAIL: File has no read callback\n");
+      kprintf("%s", ("[FAT32] TEST FAIL: File has no read callback\n"));
       failed++;
     }
     kfree(hello);
   } else {
-    klog_puts("[FAT32] TEST SKIP: 'hello.txt' not found (need test image)\n");
+    kprintf("%s", ("[FAT32] TEST SKIP: 'hello.txt' not found (need test image)\n"));
     // Don't count as failure if file doesn't exist
   }
 
   // Test 4: LFN support - find a long filename
-  klog_puts("\n[FAT32] Test 4: Long Filename (LFN) support\n");
+  kprintf("%s", ("\n[FAT32] Test 4: Long Filename (LFN) support\n"));
   vfs_node_t *lfn_file =
       fat32_finddir_impl(mountpoint, "This Is A Very Long Filename.txt");
   if (lfn_file) {
-    klog_puts("[FAT32] Found LFN file: ");
-    klog_puts(lfn_file->name);
-    klog_puts("\n");
-    klog_puts("[FAT32] TEST PASS: LFN support working\n");
+    kprintf("%s", ("[FAT32] Found LFN file: "));
+    kprintf("%s", (lfn_file->name));
+    kprintf("%s", ("\n"));
+    kprintf("%s", ("[FAT32] TEST PASS: LFN support working\n"));
     passed++;
     kfree(lfn_file);
   } else {
-    klog_puts("[FAT32] TEST SKIP: LFN test file not found\n");
+    kprintf("%s", ("[FAT32] TEST SKIP: LFN test file not found\n"));
   }
 
   // Test 5: Subdirectory traversal
-  klog_puts("\n[FAT32] Test 5: Subdirectory traversal\n");
+  kprintf("%s", ("\n[FAT32] Test 5: Subdirectory traversal\n"));
   vfs_node_t *subdir = fat32_finddir_impl(mountpoint, "subdir");
   if (subdir) {
-    klog_puts("[FAT32] Found subdirectory: ");
-    klog_puts(subdir->name);
-    klog_puts("\n");
+    kprintf("%s", ("[FAT32] Found subdirectory: "));
+    kprintf("%s", (subdir->name));
+    kprintf("%s", ("\n"));
 
     uint32_t sub_count = 0;
     struct dirent *sub_dent;
     while ((sub_dent = fat32_readdir_impl(subdir, sub_count)) != NULL) {
-      klog_puts("  - ");
-      klog_puts(sub_dent->name);
-      klog_puts("\n");
+      kprintf("%s", ("  - "));
+      kprintf("%s", (sub_dent->name));
+      kprintf("%s", ("\n"));
       kfree(sub_dent);
       sub_count++;
     }
 
     if (sub_count > 0) {
-      klog_puts("[FAT32] TEST PASS: Subdirectory contains ");
-      klog_uint64(sub_count);
-      klog_puts(" entries\n");
+      kprintf("%s", ("[FAT32] TEST PASS: Subdirectory contains "));
+      kprintf("%llu", (unsigned long long)(sub_count));
+      kprintf("%s", (" entries\n"));
       passed++;
     } else {
-      klog_puts("[FAT32] TEST FAIL: Subdirectory is empty\n");
+      kprintf("%s", ("[FAT32] TEST FAIL: Subdirectory is empty\n"));
       failed++;
     }
     kfree(subdir);
   } else {
-    klog_puts("[FAT32] TEST SKIP: 'subdir' not found\n");
+    kprintf("%s", ("[FAT32] TEST SKIP: 'subdir' not found\n"));
   }
 
   // Test 6: Create a new file (delete first if exists from previous run)
-  klog_puts("\n[FAT32] Test 6: Create new file 'testfile.txt'\n");
+  kprintf("%s", ("\n[FAT32] Test 6: Create new file 'testfile.txt'\n"));
   // Delete if it exists from previous test run
   fat32_unlink_impl(mountpoint, "testfile.txt");
   int create_result = fat32_create_impl(mountpoint, "testfile.txt", 0644);
   if (create_result == 0) {
-    klog_puts("[FAT32] TEST PASS: File creation succeeded\n");
+    kprintf("%s", ("[FAT32] TEST PASS: File creation succeeded\n"));
     passed++;
 
     // Test 7: Find the created file
-    klog_puts("\n[FAT32] Test 7: Find created file\n");
+    kprintf("%s", ("\n[FAT32] Test 7: Find created file\n"));
     vfs_node_t *new_file = fat32_finddir_impl(mountpoint, "testfile.txt");
     if (new_file) {
-      klog_puts("[FAT32] Found file: ");
-      klog_puts(new_file->name);
-      klog_puts("\n");
+      kprintf("%s", ("[FAT32] Found file: "));
+      kprintf("%s", (new_file->name));
+      kprintf("%s", ("\n"));
       passed++;
 
       // Test 8: Write to the new file
-      klog_puts("\n[FAT32] Test 8: Write data to new file\n");
+      kprintf("%s", ("\n[FAT32] Test 8: Write data to new file\n"));
       const char *test_data = "This is test data written by FAT32 driver!";
       uint32_t written = fat32_write_impl(new_file, 0, strlen(test_data),
                                           (uint8_t *)test_data);
       if (written == strlen(test_data)) {
-        klog_puts("[FAT32] Wrote ");
-        klog_uint64(written);
-        klog_puts(" bytes\n");
-        klog_puts("[FAT32] TEST PASS: Write succeeded\n");
+        kprintf("%s", ("[FAT32] Wrote "));
+        kprintf("%llu", (unsigned long long)(written));
+        kprintf("%s", (" bytes\n"));
+        kprintf("%s", ("[FAT32] TEST PASS: Write succeeded\n"));
         passed++;
 
         // Test 9: Read back the data
-        klog_puts("\n[FAT32] Test 9: Read back written data\n");
+        kprintf("%s", ("\n[FAT32] Test 9: Read back written data\n"));
         uint8_t *read_buf = kmalloc(written + 1);
         if (read_buf) {
           memset(read_buf, 0, written + 1);
           uint32_t read_back = fat32_read_impl(new_file, 0, written, read_buf);
           if (read_back == written &&
               memcmp(read_buf, test_data, written) == 0) {
-            klog_puts("[FAT32] Read back: \"");
-            klog_puts((char *)read_buf);
-            klog_puts("\"\n");
-            klog_puts("[FAT32] TEST PASS: Data verified correctly\n");
+            kprintf("%s", ("[FAT32] Read back: \""));
+            kprintf("%s", ((char *)read_buf));
+            kprintf("%s", ("\"\n"));
+            kprintf("%s", ("[FAT32] TEST PASS: Data verified correctly\n"));
             passed++;
           } else {
-            klog_puts("[FAT32] TEST FAIL: Data mismatch (read ");
-            klog_uint64(read_back);
-            klog_puts(" bytes)\n");
+            kprintf("%s", ("[FAT32] TEST FAIL: Data mismatch (read "));
+            kprintf("%llu", (unsigned long long)(read_back));
+            kprintf("%s", (" bytes)\n"));
             failed++;
           }
           kfree(read_buf);
         } else {
-          klog_puts("[FAT32] TEST FAIL: Out of memory\n");
+          kprintf("%s", ("[FAT32] TEST FAIL: Out of memory\n"));
           failed++;
         }
       } else {
-        klog_puts("[FAT32] TEST FAIL: Write failed (wrote ");
-        klog_uint64(written);
-        klog_puts(" bytes)\n");
+        kprintf("%s", ("[FAT32] TEST FAIL: Write failed (wrote "));
+        kprintf("%llu", (unsigned long long)(written));
+        kprintf("%s", (" bytes)\n"));
         failed++;
       }
       kfree(new_file);
     } else {
-      klog_puts("[FAT32] TEST FAIL: Could not find created file\n");
+      kprintf("%s", ("[FAT32] TEST FAIL: Could not find created file\n"));
       failed++;
     }
   } else {
-    klog_puts("[FAT32] TEST FAIL: Could not create file\n");
+    kprintf("%s", ("[FAT32] TEST FAIL: Could not create file\n"));
     failed++;
   }
 
   // Test 10: Truncate the file
-  klog_puts("\n[FAT32] Test 10: Truncate file to 10 bytes\n");
+  kprintf("%s", ("\n[FAT32] Test 10: Truncate file to 10 bytes\n"));
   vfs_node_t *trunc_file = fat32_finddir_impl(mountpoint, "testfile.txt");
   if (trunc_file) {
     uint32_t orig_size = trunc_file->length;
     int trunc_result = fat32_truncate_impl(trunc_file, 10);
     if (trunc_result == 0 && trunc_file->length == 10) {
-      klog_puts("[FAT32] Truncated from ");
-      klog_uint64(orig_size);
-      klog_puts(" to ");
-      klog_uint64(trunc_file->length);
-      klog_puts(" bytes\n");
-      klog_puts("[FAT32] TEST PASS: Truncate succeeded\n");
+      kprintf("%s", ("[FAT32] Truncated from "));
+      kprintf("%llu", (unsigned long long)(orig_size));
+      kprintf("%s", (" to "));
+      kprintf("%llu", (unsigned long long)(trunc_file->length));
+      kprintf("%s", (" bytes\n"));
+      kprintf("%s", ("[FAT32] TEST PASS: Truncate succeeded\n"));
       passed++;
     } else {
-      klog_puts("[FAT32] TEST FAIL: Truncate failed\n");
+      kprintf("%s", ("[FAT32] TEST FAIL: Truncate failed\n"));
       failed++;
     }
     kfree(trunc_file);
   } else {
-    klog_puts("[FAT32] TEST SKIP: testfile.txt not found\n");
+    kprintf("%s", ("[FAT32] TEST SKIP: testfile.txt not found\n"));
   }
 
   // Test 11: Delete the file
-  klog_puts("\n[FAT32] Test 11: Delete file 'testfile.txt'\n");
+  kprintf("%s", ("\n[FAT32] Test 11: Delete file 'testfile.txt'\n"));
   int unlink_result = fat32_unlink_impl(mountpoint, "testfile.txt");
   if (unlink_result == 0) {
-    klog_puts("[FAT32] TEST PASS: File deleted\n");
+    kprintf("%s", ("[FAT32] TEST PASS: File deleted\n"));
     passed++;
 
     // Verify it's gone
     vfs_node_t *gone = fat32_finddir_impl(mountpoint, "testfile.txt");
     if (!gone) {
-      klog_puts("[FAT32] TEST PASS: File no longer in directory\n");
+      kprintf("%s", ("[FAT32] TEST PASS: File no longer in directory\n"));
       passed++;
     } else {
-      klog_puts("[FAT32] TEST FAIL: File still exists after unlink\n");
+      kprintf("%s", ("[FAT32] TEST FAIL: File still exists after unlink\n"));
       failed++;
       kfree(gone);
     }
   } else {
-    klog_puts("[FAT32] TEST FAIL: Unlink failed\n");
+    kprintf("%s", ("[FAT32] TEST FAIL: Unlink failed\n"));
     failed++;
   }
 
@@ -2498,16 +2498,16 @@ void fat32_self_test(void) {
 
 summary:
   block_put(dev);
-  klog_puts("\n[FAT32] ═══ Test Summary ═══\n");
-  klog_puts("Passed: ");
-  klog_uint64(passed);
-  klog_puts("\nFailed: ");
-  klog_uint64(failed);
-  klog_puts("\n");
+  kprintf("%s", ("\n[FAT32] ═══ Test Summary ═══\n"));
+  kprintf("%s", ("Passed: "));
+  kprintf("%llu", (unsigned long long)(passed));
+  kprintf("%s", ("\nFailed: "));
+  kprintf("%llu", (unsigned long long)(failed));
+  kprintf("%s", ("\n"));
 
   if (failed == 0) {
-    klog_puts("[FAT32] All tests PASSED!\n");
+    kprintf("%s", ("[FAT32] All tests PASSED!\n"));
   } else {
-    klog_puts("[FAT32] Some tests FAILED.\n");
+    kprintf("%s", ("[FAT32] Some tests FAILED.\n"));
   }
 }

@@ -1,14 +1,14 @@
 #include "ac97.h"
 #include "hal/hal.h"
-#include "../../apic/ioapic.h"
-#include "../../apic/lapic.h"
+#include <ascension/apic/ioapic.h>
+#include <ascension/apic/lapic.h>
 #include "../../console/console.h"
 #include "../../console/klog.h"
 #include "../../cpu/irq.h"
 #include "../../cpu/isr.h"
 #include "../../fb/framebuffer.h"
 #include "../../fs/vfs.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/heap.h"
 #include "../../mm/pmm.h"
@@ -165,17 +165,17 @@ static void ac97_set_format(uint32_t rate) {
     ac97_nam_write(AC97_NAM_PCM_FRONT_DAC_RATE, (uint16_t)rate);
     ac97_sample_rate = ac97_nam_read(AC97_NAM_PCM_FRONT_DAC_RATE);
 
-    klog_puts("[AC97] VRA enabled, rate set to ");
-    klog_uint64(ac97_sample_rate);
-    klog_puts(" Hz\n");
+    kprintf("%s", ("[AC97] VRA enabled, rate set to "));
+    kprintf("%llu", (unsigned long long)(ac97_sample_rate));
+    kprintf("%s", (" Hz\n"));
   } else {
-    klog_puts("[AC97] VRA NOT supported, fixed at 48000 Hz\n");
+    kprintf("%s", ("[AC97] VRA NOT supported, fixed at 48000 Hz\n"));
     ac97_sample_rate = 48000;
   }
 }
 
 void ac97_init(void) {
-  klog_puts("[AC97] Searching for controller...\n");
+  kprintf("%s", ("[AC97] Searching for controller...\n"));
 
   // Look for Intel 82801 (ICH) AC97 Audio
   ac97_dev = pci_find_device_by_id(0x8086, 0x2415);
@@ -190,28 +190,28 @@ void ac97_init(void) {
   }
 
   if (!ac97_dev) {
-    klog_puts("[AC97] No AC97 controller found.\n");
+    kprintf("%s", ("[AC97] No AC97 controller found.\n"));
     return;
   }
 
-  klog_puts("[AC97] Found controller at ");
-  klog_uint64(ac97_dev->bus);
-  klog_putchar(':');
-  klog_uint64(ac97_dev->slot);
-  klog_putchar('.');
-  klog_uint64(ac97_dev->func);
-  klog_puts("\n");
+  kprintf("%s", ("[AC97] Found controller at "));
+  kprintf("%llu", (unsigned long long)(ac97_dev->bus));
+  kprintf("%c", (':'));
+  kprintf("%llu", (unsigned long long)(ac97_dev->slot));
+  kprintf("%c", ('.'));
+  kprintf("%llu", (unsigned long long)(ac97_dev->func));
+  kprintf("%s", ("\n"));
 
   pci_enable_bus_mastering(ac97_dev);
 
   nam_base = ac97_dev->bar[0] & ~1;
   nabm_base = ac97_dev->bar[1] & ~1;
 
-  klog_puts("[AC97] NAM base: 0x");
-  klog_uint64(nam_base);
-  klog_puts(", NABM base: 0x");
-  klog_uint64(nabm_base);
-  klog_puts("\n");
+  kprintf("%s", ("[AC97] NAM base: 0x"));
+  kprintf("%llu", (unsigned long long)(nam_base));
+  kprintf("%s", (", NABM base: 0x"));
+  kprintf("%llu", (unsigned long long)(nabm_base));
+  kprintf("%s", ("\n"));
 
   // Reset NAM
   ac97_nam_write(AC97_NAM_RESET, 0x1);
@@ -257,7 +257,7 @@ void ac97_init(void) {
   memset(ac97_ring, 0, AC97_RING_SIZE);
 
   ac97_present = true;
-  klog_puts("[OK] AC97 Initialized.\n");
+  kprintf("%s", ("[OK] AC97 Initialized.\n"));
 }
 
 static uint32_t ac97_vfs_write(struct vfs_node *node, uint32_t offset,

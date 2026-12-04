@@ -11,6 +11,8 @@
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
 #include "../sched/sched.h"
+#include "../sched/jobctl.h"
+#include "../sched/pid_namespace.h"
 #include "sys_io_shared.h"
 #include "syscall.h"
 #include "sysdiag.h"
@@ -21,6 +23,7 @@
 #endif
 
 struct termios console_termios;
+uint32_t console_foreground_pgid;
 
 /* Keep one record per (device node, ioctl request), so GUI libraries that
  * repeatedly probe an unsupported ioctl produce a useful first report and
@@ -178,7 +181,7 @@ static void ioctl_log_unhandled(struct thread *thread, uint64_t fd,
                              thread->fd_paths[fd]
                          ? thread->fd_paths[fd]->value
                          : NULL;
-  klogf("[IOCTL-MISS] comm=%s tid=%u tgid=%u fd=%llu node=%s node_type=%u path=%s request=0x%08X name=%s type=0x%02X nr=0x%02X dir=%u size=%u arg=0x%016llX result=-ENOTTY handler=%s occurrences=%llu\n",
+  kprintf("[IOCTL-MISS] comm=%s tid=%u tgid=%u fd=%llu node=%s node_type=%u path=%s request=0x%08X name=%s type=0x%02X nr=0x%02X dir=%u size=%u arg=0x%016llX result=-ENOTTY handler=%s occurrences=%llu\n",
         comm, thread ? thread->tid : 0, thread ? thread->tgid : 0,
         (unsigned long long)fd, node_name,
         node ? node->flags & FS_TYPE_MASK : 0, path ? path : "-", request,
@@ -213,24 +216,24 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
 
 #if IOCTL_DEBUG_LOGGING
   if (t) {
-    klog_puts("[IOCTL] tid=");
-    klog_uint64(t->tid);
-    klog_puts(" fd=");
-    klog_uint64(fd);
-    klog_puts(" request=");
-    klog_hex32(request);
-    klog_puts(" arg=0x");
-    klog_uint64(arg);
-    klog_puts("\n");
+    kprintf("%s", ("[IOCTL] tid="));
+    kprintf("%llu", (unsigned long long)(t->tid));
+    kprintf("%s", (" fd="));
+    kprintf("%llu", (unsigned long long)(fd));
+    kprintf("%s", (" request="));
+    kprintf("0x%08X", (unsigned)(request));
+    kprintf("%s", (" arg=0x"));
+    kprintf("%llu", (unsigned long long)(arg));
+    kprintf("%s", ("\n"));
   }
 
-  klog_puts("[SYSCALL] sys_ioctl ENTER fd=");
-  klog_uint64(fd);
-  klog_puts(" request=");
-  klog_hex32((uint32_t)request);
-  klog_puts(" arg=");
-  klog_hex64(arg);
-  klog_puts("\n");
+  kprintf("%s", ("[SYSCALL] sys_ioctl ENTER fd="));
+  kprintf("%llu", (unsigned long long)(fd));
+  kprintf("%s", (" request="));
+  kprintf("0x%08X", (unsigned)((uint32_t)request));
+  kprintf("%s", (" arg="));
+  kprintf("0x%016llX", (unsigned long long)(arg));
+  kprintf("%s", ("\n"));
 #endif
 
   if (arg > USER_ADDR_MAX)
@@ -241,11 +244,11 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
     return (uint64_t)-9;
   ioctl_node = node;
 #if IOCTL_DEBUG_LOGGING
-    klog_puts("[SYSCALL] ioctl: node name=");
-    klog_puts(node->name);
-    klog_puts(" has_ioctl=");
-    klog_uint64(node->ioctl ? 1 : 0);
-    klog_puts("\n");
+    kprintf("%s", ("[SYSCALL] ioctl: node name="));
+    kprintf("%s", (node->name));
+    kprintf("%s", (" has_ioctl="));
+    kprintf("%llu", (unsigned long long)(node->ioctl ? 1 : 0));
+    kprintf("%s", ("\n"));
 #endif
 
     /* Linux TIOCGPTPEER opens the slave associated with a PTY master.
@@ -421,16 +424,24 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
       break;
     }
     struct thread *curr = sched_get_current();
-    int pgrp = curr ? (int)curr->pgid : 1;
+    uint32_t fg = __atomic_load_n(&console_foreground_pgid, __ATOMIC_ACQUIRE);
+    if (!fg)
+      fg = curr ? curr->pgid : 1;
+    int pgrp = (int)pid_namespace_visible(curr, fg);
     ret = copy_to_user((void *)arg, &pgrp, sizeof(pgrp)) ? (uint64_t)-14 : 0;
     break;
   }
   case TIOCSPGRP: {
-    if (!arg || !is_user_range((const void *)arg, sizeof(int))) {
+    int group;
+    if (copy_from_user(&group, (const void *)arg, sizeof(group)) != 0) {
       ret = (uint64_t)-14;
       break;
     }
-    ret = 0;
+    uint32_t pgid;
+    int valid = jobctl_tty_validate_pgrp(group, &pgid);
+    if (!valid)
+      __atomic_store_n(&console_foreground_pgid, pgid, __ATOMIC_RELEASE);
+    ret = (uint64_t)(int64_t)valid;
     break;
   }
   case 0x5470: { // KBDSCANMODE_GET
@@ -589,6 +600,9 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
       t->fd_flags[fd] |= O_NONBLOCK;
     else
       t->fd_flags[fd] &= ~O_NONBLOCK;
+    /* Drivers test FS_NONBLOCK on the node, as fcntl(F_SETFL) sets it. */
+    if (t->fds[fd] && (t->fds[fd]->flags & FS_TYPE_MASK) != FS_SOCKET)
+      vfs_node_set_nonblock(t->fds[fd], nonblocking != 0);
     ret = 0;
     break;
   }
@@ -752,7 +766,11 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
     break;
   }
   case 0x40086602: { // FS_IOC_SETFLAGS: _IOW('f', 2, long)
-    // Paired with GETFLAGS above: validated and accepted, nothing to store.
+    // Paired with GETFLAGS above: no per-file flags are stored, so only
+    // "no flags" can be honoured. Reject anything else with EOPNOTSUPP like
+    // ext4 does for unsupported bits; silently accepting made systemd-tmpfiles
+    // read back 0 and warn about NOCOW on /var/log/journal. Int-sized, as
+    // with GETFLAGS.
     if (!arg || !vmm_is_user_addr_range_valid(arg, sizeof(int))) {
       ret = (uint64_t)-14; // EFAULT
       break;
@@ -764,7 +782,12 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
         break;
       }
     }
-    ret = 0;
+    int req_flags = 0;
+    if (copy_from_user(&req_flags, (const void *)arg, sizeof(req_flags)) != 0) {
+      ret = (uint64_t)-14; // EFAULT
+      break;
+    }
+    ret = req_flags ? (uint64_t)-95 /* EOPNOTSUPP */ : 0;
     break;
   }
   case 0x81009431: { // BTRFS_IOC_GET_FSLABEL: _IOR(0x94, 49, char[256])
@@ -797,9 +820,9 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
                         ioctl_handler_called);
 
 #if IOCTL_DEBUG_LOGGING
-  klog_puts("[SYSCALL] sys_ioctl RETURN ");
-  klog_hex64(ret);
-  klog_puts("\n");
+  kprintf("%s", ("[SYSCALL] sys_ioctl RETURN "));
+  kprintf("0x%016llX", (unsigned long long)(ret));
+  kprintf("%s", ("\n"));
 #endif
   return ret;
 }

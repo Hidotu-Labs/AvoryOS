@@ -177,11 +177,11 @@ static int watchdog_vfs_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg) 
     spinlock_release(&g_watchdog.lock);
 
     if (disabled)
-      klog_puts(KLOG_CLR_YELLOW "[WATCHDOG]" KLOG_CLR_RESET
-                " Watchdog disabled via ioctl.\n");
+      kprintf("%s", (KLOG_CLR_YELLOW "[WATCHDOG]" KLOG_CLR_RESET
+                " Watchdog disabled via ioctl.\n"));
     if (enabled)
-      klog_puts(KLOG_CLR_GREEN "[WATCHDOG]" KLOG_CLR_RESET
-                " Watchdog enabled via ioctl.\n");
+      kprintf("%s", (KLOG_CLR_GREEN "[WATCHDOG]" KLOG_CLR_RESET
+                " Watchdog enabled via ioctl.\n"));
     return 0;
   }
 
@@ -284,14 +284,14 @@ void watchdog_tick(void) {
   if (!expired)
     return;
 
-  klog_puts("\n" KLOG_CLR_RED
+  kprintf("%s", ("\n" KLOG_CLR_RED
             "################################################################################"
-            KLOG_CLR_RESET "\n");
-  klog_puts(KLOG_CLR_RED "[ WATCHDOG TIMEOUT ]" KLOG_CLR_RESET
-            " Watchdog timer expired! Initiating hardware reset...\n");
-  klog_puts(KLOG_CLR_RED
+            KLOG_CLR_RESET "\n"));
+  kprintf("%s", (KLOG_CLR_RED "[ WATCHDOG TIMEOUT ]" KLOG_CLR_RESET
+            " Watchdog timer expired! Initiating hardware reset...\n"));
+  kprintf("%s", (KLOG_CLR_RED
             "################################################################################"
-            KLOG_CLR_RESET "\n\n");
+            KLOG_CLR_RESET "\n\n"));
   acpi_reboot();
 }
 
@@ -375,11 +375,11 @@ static void watchdog_vfs_close(vfs_node_t *node) {
   kfree(client);
 
   if (disarm) {
-    klog_puts(KLOG_CLR_YELLOW "[WATCHDOG]" KLOG_CLR_RESET
-              " Watchdog safely disarmed via magic close.\n");
+    kprintf("%s", (KLOG_CLR_YELLOW "[WATCHDOG]" KLOG_CLR_RESET
+              " Watchdog safely disarmed via magic close.\n"));
   } else if (remaining == 0 && still_armed) {
-    klog_puts(KLOG_CLR_YELLOW "[WATCHDOG]" KLOG_CLR_RESET
-              " Watchdog closed without magic character; timer remains active!\n");
+    kprintf("%s", (KLOG_CLR_YELLOW "[WATCHDOG]" KLOG_CLR_RESET
+              " Watchdog closed without magic character; timer remains active!\n"));
   }
 }
 
@@ -415,6 +415,6 @@ void watchdog_init(void) {
   if (dev_dir)
     vfs_close(dev_dir);
 
-  klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
-            " Watchdog driver initialized (/dev/watchdog, /dev/watchdog0, default=60s)\n");
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
+            " Watchdog driver initialized (/dev/watchdog, /dev/watchdog0, default=60s)\n"));
 }

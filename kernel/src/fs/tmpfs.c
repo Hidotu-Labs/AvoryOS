@@ -8,6 +8,7 @@
 #include "../mm/pmm.h"
 #include "../mm/vma.h"
 #include "../mm/vmm.h"
+#include "../sched/sched.h"
 #include "arch/uaccess.h"
 
 #define PHYS_TO_VIRT(p) ((void *)((uint64_t)(p) + pmm_get_hhdm_offset()))
@@ -182,7 +183,7 @@ static tmpfs_page_t *tmpfs_get_or_alloc_page(tmpfs_file_t *file,
         return p;
 
     if (!tmpfs_charge_bytes(sb, PAGE_SIZE)) {
-        klogf("[TMPFS] charge_bytes failed idx=%u used=%llu max=%llu\n",
+        kprintf("[TMPFS] charge_bytes failed idx=%u used=%llu max=%llu\n",
               page_index, (unsigned long long)(sb ? sb->used_bytes : 0),
               (unsigned long long)(sb ? sb->max_bytes : 0));
         return NULL;
@@ -190,7 +191,7 @@ static tmpfs_page_t *tmpfs_get_or_alloc_page(tmpfs_file_t *file,
 
     void *frame = pmm_alloc_page();
     if (!frame) {
-        klogf("[TMPFS] pmm_alloc_page failed idx=%u\n", page_index);
+        kprintf("[TMPFS] pmm_alloc_page failed idx=%u\n", page_index);
         tmpfs_uncharge_bytes(sb, PAGE_SIZE);
         return NULL;
     }
@@ -198,7 +199,7 @@ static tmpfs_page_t *tmpfs_get_or_alloc_page(tmpfs_file_t *file,
 
     tmpfs_page_t *np = kmalloc(sizeof(tmpfs_page_t));
     if (!np) {
-        klogf("[TMPFS] kmalloc failed idx=%u\n", page_index);
+        kprintf("[TMPFS] kmalloc failed idx=%u\n", page_index);
         pmm_free_page(frame);
         tmpfs_uncharge_bytes(sb, PAGE_SIZE);
         return NULL;
@@ -214,7 +215,7 @@ static tmpfs_page_t *tmpfs_get_or_alloc_page(tmpfs_file_t *file,
         tmpfs_page_t *existing = tmpfs_get_page(file, page_index);
         spinlock_release(&file->lock);
         if (!existing)
-            klogf("[TMPFS] radix_insert failed idx=%u rc=%d\n", page_index, ins_rc);
+            kprintf("[TMPFS] radix_insert failed idx=%u rc=%d\n", page_index, ins_rc);
         pmm_free_page(frame);
         tmpfs_uncharge_bytes(sb, PAGE_SIZE);
         kfree(np);
@@ -409,24 +410,14 @@ static uint64_t tmpfs_mmap(vfs_node_t *node, uint64_t addr, uint64_t length,
     if (addr == 0 || !(flags & MAP_FIXED))
         return (uint64_t)-1;
 
-    tmpfs_file_t *file  = (tmpfs_file_t *)node->device;
-    uint64_t      pml4v = (uint64_t)vmm_get_active_pml4();
-    if (!pml4v)
-        return (uint64_t)-1;
-    uint64_t *pml4 = (uint64_t *)pml4v;
+    (void)prot;
 
-    uint64_t aligned_len = (length + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-
-    /* Like Linux's shmem mmap, a shared mapping past EOF extends the file so
-     * the tail is real storage rather than a later fault. The truncate
-     * updates the logical size; the loop below allocates mapped frames. */
-    uint64_t map_end = offset + aligned_len;
-    if (map_end > node->length) {
-        if (map_end > UINT32_MAX)
-            return (uint64_t)-1;
-        if (tmpfs_truncate(node, (uint32_t)map_end) != 0)
-            return (uint64_t)-1;
-    }
+    /* mmap never changes the file size, matching Linux shmem: pages wholly
+     * past EOF fault with SIGBUS (tmpfs_fault_page), and a later ftruncate
+     * growth becomes visible through the existing mapping. Growing i_size to
+     * the page-rounded mapping end here made fstat() report a size the
+     * creator never set; glycin then sized its frame from the inflated
+     * st_size and panicked on a partial final row. */
 
     /* Reserve only the VMA. The fault path acquires individual storage pages,
      * so mmap itself does not require RAM for the entire requested interval. */
@@ -867,6 +858,29 @@ void tmpfs_cgroup_populate_group(vfs_node_t *dir, struct cgroupfs_group *group) 
     }
 }
 
+/* Linux gives every interface file of a new cgroup the creator's fsuid and
+ * fsgid. A delegated manager (systemd --user, uid 1000) mkdirs
+ * session.slice/dbus-broker.service and must then write that cgroup's
+ * cgroup.procs; root-owned 0644 files made every child exit 219/CGROUP. */
+static void tmpfs_cgroup_own_file(vfs_node_t *dir, const char *name,
+                                  uint32_t uid, uint32_t gid) {
+    vfs_node_t *f = vfs_finddir(dir, (char *)name);
+    if (f) {
+        if ((f->flags & FS_TYPE_MASK) == FS_FILE) {
+            f->uid = uid;
+            f->gid = gid;
+        }
+        vfs_close(f);
+    }
+}
+
+static void tmpfs_cgroup_own_files(vfs_node_t *dir, uint32_t uid, uint32_t gid) {
+    for (int i = 0; tmpfs_cgroup_bound_files[i].name; i++)
+        tmpfs_cgroup_own_file(dir, tmpfs_cgroup_bound_files[i].name, uid, gid);
+    for (int i = 0; tmpfs_cgroup_static_files[i].name; i++)
+        tmpfs_cgroup_own_file(dir, tmpfs_cgroup_static_files[i].name, uid, gid);
+}
+
 static void tmpfs_cgroup_populate(vfs_node_t *parent, vfs_node_t *dir) {
     tmpfs_dir_t *pdir = (tmpfs_dir_t *)parent->device;
     if (!pdir->cgroup)
@@ -874,7 +888,11 @@ static void tmpfs_cgroup_populate(vfs_node_t *parent, vfs_node_t *dir) {
     struct cgroupfs_group *group = cgroupfs_group_create(pdir->cgroup);
     if (!group)
         return;
+    cgroupfs_group_set_name(group, dir->name);
     tmpfs_cgroup_populate_group(dir, group);
+    struct thread *t = sched_get_current();
+    if (t && (t->fsuid || t->fsgid))
+        tmpfs_cgroup_own_files(dir, t->fsuid, t->fsgid);
 }
 
 struct cgroupfs_group *tmpfs_cgroup_of(vfs_node_t *dir) {
@@ -1314,10 +1332,10 @@ void tmpfs_mount_at_sized(const char *path, uint64_t max_bytes,
 
     if (!mountpoint) {
         kfree(sb);
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
-                               " tmpfs: mountpoint not found: ");
-        klog_puts(path);
-        klog_puts("\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
+                               " tmpfs: mountpoint not found: "));
+        kprintf("%s", (path));
+        kprintf("%s", ("\n"));
         return;
     }
 
@@ -1325,8 +1343,8 @@ void tmpfs_mount_at_sized(const char *path, uint64_t max_bytes,
     if (!root) {
         vfs_close(mountpoint);
         kfree(sb);
-        klog_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
-                               " tmpfs: failed to create root node\n");
+        kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
+                               " tmpfs: failed to create root node\n"));
         return;
     }
 
@@ -1339,13 +1357,13 @@ void tmpfs_mount_at_sized(const char *path, uint64_t max_bytes,
 
     vfs_mount_ex(mountpoint, root, "tmpfs", "tmpfs", path);
 
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " tmpfs mounted at ");
-    klog_puts(path);
-    klog_puts(" (max=");
-    klog_uint64(sb->max_bytes / (1024 * 1024));
-    klog_puts("MB inodes=");
-    klog_uint64(sb->max_inodes);
-    klog_puts(")\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " tmpfs mounted at "));
+    kprintf("%s", (path));
+    kprintf("%s", (" (max="));
+    kprintf("%llu", (unsigned long long)(sb->max_bytes / (1024 * 1024)));
+    kprintf("%s", ("MB inodes="));
+    kprintf("%llu", (unsigned long long)(sb->max_inodes));
+    kprintf("%s", (")\n"));
     vfs_close(mountpoint);
 }
 

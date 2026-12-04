@@ -173,7 +173,7 @@ void linuxkpi_rcu_init(void) {
   init_waitqueue_head(&rcu_wait);
   init_waitqueue_head(&rcu_barrier_wait);
   kpi_service_init(&rcu_svc, "rcu_kpi", rcu_kthread, NULL);
-  klogf("[KPI-RCU] isolated callback batches, drain generations and release publication active\n");
+  kprintf("[KPI-RCU] isolated callback batches, drain generations and release publication active\n");
 }
 
 /* kfree_rcu support: remember the object behind an embedded rcu_head. */
@@ -294,7 +294,7 @@ static void rcu_bench_sync_case(struct rcu_bench_worker *busy) {
       max = d;
   }
 
-  klogf("[RCU-BENCH] sync-after: avg %llu us, max %llu us"
+  kprintf("[RCU-BENCH] sync-after: avg %llu us, max %llu us"
         " after last reader (%u calls)\n",
         (unsigned long long)(linuxkpi_cycles_to_ns(sum / RCU_BENCH_SYNCS) /
                              1000),
@@ -332,7 +332,7 @@ static void rcu_bench_call_case(struct rcu_bench_worker *busy) {
   }
 
   unsigned int ok = RCU_BENCH_CALLS - timeouts;
-  klogf("[RCU-BENCH] cb-call  : avg %llu us, max %llu us from call_rcu"
+  kprintf("[RCU-BENCH] cb-call  : avg %llu us, max %llu us from call_rcu"
         " (%u calls, %u timeouts >5.5s)\n",
         (unsigned long long)(linuxkpi_cycles_to_ns(sum / (ok ? ok : 1)) / 1000),
         (unsigned long long)(linuxkpi_cycles_to_ns(max) / 1000),
@@ -344,11 +344,11 @@ static int rcu_bench_thread(void *arg) {
   struct rcu_bench_worker busy;
 
   (void)arg;
-  klog_puts("\n[RCU-BENCH] read-side and grace-period benchmark\n");
+  kprintf("%s", ("\n[RCU-BENCH] read-side and grace-period benchmark\n"));
 
   /* 1. Read side, single CPU. */
   uint64_t solo = rcu_bench_read_loop(RCU_BENCH_ITERS);
-  klogf("[RCU-BENCH] read-solo : %llu cycles/op\n",
+  kprintf("[RCU-BENCH] read-solo : %llu cycles/op\n",
         (unsigned long long)(solo / RCU_BENCH_ITERS));
 
   /* 2. Read side with three more CPUs on the same path. */
@@ -366,7 +366,7 @@ static int rcu_bench_thread(void *arg) {
   uint64_t total = linuxkpi_rdtsc_fence() - t0;
   uint64_t ops = (uint64_t)RCU_BENCH_ITERS * (RCU_BENCH_THREADS + 1);
   uint64_t ns = linuxkpi_cycles_to_ns(total);
-  klogf("[RCU-BENCH] read-4way: %llu cycles/op, %llu Mops/s (%u CPUs)\n",
+  kprintf("[RCU-BENCH] read-4way: %llu cycles/op, %llu Mops/s (%u CPUs)\n",
         (unsigned long long)(total / ops),
         (unsigned long long)(ns ? ops * 1000ULL / ns : 0),
         (unsigned int)(RCU_BENCH_THREADS + 1));
@@ -391,7 +391,7 @@ static int rcu_bench_thread(void *arg) {
   while (!__atomic_load_n(&busy.done, __ATOMIC_ACQUIRE))
     msleep(1);
 
-  klog_puts("[RCU-BENCH] done\n");
+  kprintf("%s", ("[RCU-BENCH] done\n"));
   return 0;
 }
 

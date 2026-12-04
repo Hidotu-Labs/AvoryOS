@@ -72,6 +72,12 @@ extern _Bool asc_vmm_map_range(__UINT64_TYPE__ *pml4,
 extern void asc_vmm_unmap_page(__UINT64_TYPE__ *pml4,
                                __UINT64_TYPE__ virtual_addr)
     __asm__("vmm_unmap_page");
+extern _Bool asc_vmm_prepopulate_pml4(__UINT64_TYPE__ *pml4,
+                                      __UINT64_TYPE__ start_va,
+                                      __SIZE_TYPE__ count,
+                                      __UINT64_TYPE__ stride,
+                                      __UINT64_TYPE__ flags)
+    __asm__("vmm_prepopulate_pml4");
 extern void asc_vmm_free_empty_tables(__UINT64_TYPE__ *pml4,
                                       __UINT64_TYPE__ virtual_addr)
     __asm__("vmm_free_empty_tables");

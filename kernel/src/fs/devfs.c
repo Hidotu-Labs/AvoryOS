@@ -21,6 +21,12 @@ typedef struct {
 static device_entry_t device_registry[MAX_DEVICES];
 static int device_count = 0;
 static spinlock_t device_registry_lock = SPINLOCK_INIT;
+/* The ramfs directory mounted on /dev at boot (pinned, never freed). */
+static vfs_node_t *devfs_root_dir;
+
+bool devfs_is_root(vfs_node_t *dir) {
+  return dir && devfs_root_dir && vfs_backing_node(dir) == devfs_root_dir;
+}
 
 static vfs_node_t *devfs_parent_for_name(const char *name, char *leaf,
                                          size_t leaf_size) {
@@ -83,15 +89,15 @@ mount_vfs:
     char leaf[64];
     vfs_node_t *dev_dir = devfs_parent_for_name(name, leaf, sizeof(leaf));
     if (dev_dir) {
-      klog_puts("[VFS] Registering '");
-      klog_puts((char *)name);
-      klog_puts("' in /dev\n");
+      kprintf("%s", ("[VFS] Registering '"));
+      kprintf("%s", ((char *)name));
+      kprintf("%s", ("' in /dev\n"));
       ramfs_mount_node(dev_dir, node);
       vfs_close(dev_dir);
     } else {
-      klog_puts("[VFS] Warning: /dev not found during registration of '");
-      klog_puts((char *)name);
-      klog_puts("'\n");
+      kprintf("%s", ("[VFS] Warning: /dev not found during registration of '"));
+      kprintf("%s", ((char *)name));
+      kprintf("%s", ("'\n"));
     }
   }
 }
@@ -204,7 +210,7 @@ static uint32_t kmsg_write(struct vfs_node *node, uint32_t offset,
   if (!buffer || !size)
     return 0;
   for (uint32_t i = 0; i < size; i++)
-    klog_putchar((char)buffer[i]);
+    kprintf("%c", ((char)buffer[i]));
   return size;
 }
 
@@ -220,6 +226,10 @@ void devfs_init(void) {
   if (!fs_root)
     return;
   vfs_node_t *dev_dir = vfs_resolve_path("/dev");
+  if (dev_dir && !devfs_root_dir) {
+    devfs_root_dir = vfs_backing_node(dev_dir);
+    vfs_node_ref(devfs_root_dir);
+  }
   if (!dev_dir)
     return;
 

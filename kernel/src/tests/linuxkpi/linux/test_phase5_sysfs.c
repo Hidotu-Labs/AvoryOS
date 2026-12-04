@@ -37,12 +37,12 @@ static int p5s_failures;
 static int p5s_rw_value;
 
 static void p5s_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: sysfs %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: sysfs %s\n", what);
 }
 
 static void p5s_fail(const char *what, long v) {
   p5s_failures++;
-  klogf("[FAIL] LinuxKPI: sysfs %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: sysfs %s (%ld)\n", what, v);
 }
 
 /* ── attributes ─────────────────────────────────────────────────────────── */
@@ -217,7 +217,7 @@ void linuxkpi_test_phase5_sysfs(void) {
   p5s_rw_value = 0;
   for (i = 0; i < P5S_BIN_SIZE; i++)
     p5s_bin_data[i] = (u8)(i ^ 0x5a);
-  klog_puts("[LINUXKPI] Phase 5 sysfs/devres self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 sysfs/devres self-test\n"));
 
   cls = class_create(P5S_CLASS_NAME);
   if (!cls) {
@@ -359,7 +359,7 @@ void linuxkpi_test_phase5_sysfs(void) {
   }
 
   /* 5: whole-device lifecycle loop with a PMM baseline. */
-  klog_puts("[INFO] LinuxKPI: sysfs lifecycle start\n");
+  kprintf("%s", ("[INFO] LinuxKPI: sysfs lifecycle start\n"));
   device_unregister(dev);
   kfree(dev);
   /* Page-level alloc/free attribution across the loop, mirroring the
@@ -380,7 +380,7 @@ void linuxkpi_test_phase5_sysfs(void) {
     device_unregister(dev);
     kfree(dev);
     if ((i & 7) == 7)
-      klogf("[INFO] LinuxKPI: sysfs lifecycle %d\n", i + 1);
+      kprintf("[INFO] LinuxKPI: sysfs lifecycle %d\n", i + 1);
   }
   if (i == P5S_LOOP)
     p5s_ok("64 create/group-remove/destroy cycles");
@@ -395,7 +395,7 @@ void linuxkpi_test_phase5_sysfs(void) {
   vfs_rcu_synchronize();
   {
     unsigned long pmm_after = asc_pmm_get_free_pages();
-    klogf("[INFO] LinuxKPI: sysfs lifecycle PMM before=%lu after=%lu\n",
+    kprintf("[INFO] LinuxKPI: sysfs lifecycle PMM before=%lu after=%lu\n",
           pmm_before, pmm_after);
     pmm_sites_dump("sysfs lifecycle");
   }
@@ -410,7 +410,7 @@ void linuxkpi_test_phase5_sysfs(void) {
   class_destroy(cls);
 
   if (p5s_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: sysfs suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: sysfs suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: sysfs suite had %d failure(s)\n", p5s_failures);
+    kprintf("[FAIL] LinuxKPI: sysfs suite had %d failure(s)\n", p5s_failures);
 }

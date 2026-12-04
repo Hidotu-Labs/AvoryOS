@@ -7,12 +7,18 @@
 #define VBLANK_DEFAULT_HZ 60
 #define VBLANK_MIN_HZ 24
 #define VBLANK_MAX_HZ 240
+/* Highest rate frames are paced at. A faster mode is paced at an exact
+ * integer fraction of it (165 Hz -> 82.5 Hz, 144 -> 72, 120 -> 60): every
+ * guest frame then stays up for the same number of host refreshes. At the
+ * full rate virgl compositing misses frames and the cadence turns uneven. */
+#define VBLANK_PACE_MAX_HZ 100
 
 static spinlock_t vblank_lock = SPINLOCK_INIT;
 static wait_queue_t vblank_wq;
 static bool vblank_ready = false;
 static uint64_t vblank_period = 1000000000ULL / VBLANK_DEFAULT_HZ;
 static uint64_t vblank_epoch_ns = 0;
+static uint32_t vblank_epoch_sequence;
 
 static void vblank_ensure_locked(void) {
   if (vblank_ready)
@@ -28,13 +34,17 @@ void vblank_set_refresh_hz(uint32_t hz) {
   spinlock_acquire(&vblank_lock);
   vblank_ensure_locked();
   uint64_t now = lapic_timer_get_ns();
-  uint64_t new_period = 1000000000ULL / hz;
-  /* Rebase the epoch so the sequence number stays continuous across the
-   * rate change instead of jumping. */
-  uint32_t cur =
-      (uint32_t)((now - vblank_epoch_ns) / vblank_period);
-  vblank_period = new_period;
-  vblank_epoch_ns = now - (uint64_t)cur * new_period;
+  uint32_t divisor = 1;
+  while (hz / divisor > VBLANK_PACE_MAX_HZ)
+    divisor++;
+  uint64_t new_period = 1000000000ULL * divisor / hz;
+  /* Store the sequence separately from the clock epoch. Reconstructing
+   * an epoch for sequence zero would underflow when the mode slows down. */
+  if (new_period != vblank_period) {
+    vblank_epoch_sequence += (uint32_t)((now - vblank_epoch_ns) / vblank_period);
+    vblank_epoch_ns = now;
+    vblank_period = new_period;
+  }
   spinlock_release(&vblank_lock);
 }
 
@@ -51,35 +61,37 @@ uint32_t vblank_sequence(void) {
   vblank_ensure_locked();
   uint64_t period = vblank_period;
   uint64_t epoch = vblank_epoch_ns;
+  uint32_t base = vblank_epoch_sequence;
   spinlock_release(&vblank_lock);
   uint64_t now = lapic_timer_get_ns();
-  if (now < epoch)
-    return 0;
-  return (uint32_t)((now - epoch) / period);
+  return now < epoch ? base : base + (uint32_t)((now - epoch) / period);
+}
+
+/* Sequence number of the vblank interval containing ns (lapic clock). */
+uint32_t vblank_sequence_at(uint64_t ns) {
+  spinlock_acquire(&vblank_lock);
+  vblank_ensure_locked();
+  uint64_t period = vblank_period;
+  uint64_t epoch = vblank_epoch_ns;
+  uint32_t base = vblank_epoch_sequence;
+  spinlock_release(&vblank_lock);
+  return ns < epoch ? base : base + (uint32_t)((ns - epoch) / period);
 }
 
 void vblank_timestamp(uint32_t seq, uint32_t *sec, uint32_t *usec) {
   spinlock_acquire(&vblank_lock);
   vblank_ensure_locked();
-  uint64_t t = vblank_epoch_ns + (uint64_t)seq * vblank_period;
+  int64_t delta = (int32_t)(seq - vblank_epoch_sequence);
+  int64_t timestamp = (int64_t)vblank_epoch_ns + delta * (int64_t)vblank_period;
   spinlock_release(&vblank_lock);
+  uint64_t t = timestamp > 0 ? (uint64_t)timestamp : 0;
   if (sec)
     *sec = (uint32_t)(t / 1000000000ULL);
   if (usec)
     *usec = (uint32_t)((t % 1000000000ULL) / 1000ULL);
 }
 
-int64_t vblank_wait_next(void) {
-  spinlock_acquire(&vblank_lock);
-  vblank_ensure_locked();
-  uint64_t period = vblank_period;
-  uint64_t epoch = vblank_epoch_ns;
-  spinlock_release(&vblank_lock);
-
-  uint64_t now = lapic_timer_get_ns();
-  uint64_t elapsed = (now >= epoch) ? now - epoch : 0;
-  uint64_t deadline = epoch + (elapsed / period + 1) * period;
-
+static int64_t vblank_wait_deadline(uint64_t deadline) {
   struct thread *t = sched_get_current();
   if (!t) {
     /* No thread context (early boot): spin-sleep; bounded by one period. */
@@ -136,12 +148,36 @@ int64_t vblank_wait_next(void) {
   return rc;
 }
 
+int64_t vblank_wait_next(void) {
+  spinlock_acquire(&vblank_lock);
+  vblank_ensure_locked();
+  uint64_t period = vblank_period;
+  uint64_t epoch = vblank_epoch_ns;
+  spinlock_release(&vblank_lock);
+
+  uint64_t now = lapic_timer_get_ns();
+  uint64_t elapsed = now >= epoch ? now - epoch : 0;
+  return vblank_wait_deadline(epoch + (elapsed / period + 1) * period);
+}
+
 int64_t vblank_wait_for(uint32_t target) {
   for (;;) {
-    uint32_t cur = vblank_sequence();
-    if ((int32_t)(target - cur) <= 0)
+    spinlock_acquire(&vblank_lock);
+    vblank_ensure_locked();
+    uint64_t period = vblank_period;
+    uint64_t epoch = vblank_epoch_ns;
+    uint32_t base = vblank_epoch_sequence;
+    spinlock_release(&vblank_lock);
+
+    uint64_t now = lapic_timer_get_ns();
+    uint64_t elapsed = now >= epoch ? now - epoch : 0;
+    uint64_t sequence = elapsed / period;
+    if ((int32_t)(target - (base + (uint32_t)sequence)) <= 0)
       return 0;
-    int64_t rc = vblank_wait_next();
+
+    /* Use the same sample for both the comparison and the deadline. A
+     * boundary that passes between them must not add another period. */
+    int64_t rc = vblank_wait_deadline(epoch + (sequence + 1) * period);
     if (rc != 0)
       return rc;
   }

@@ -76,7 +76,7 @@ int amdgpu_device_ip_set_powergating_state(
   unsigned before = trace ? KPI_VCN_STATE(adev).cur_state : 0;
   int ret = linuxkpi_original_amdgpu_device_ip_set_powergating_state(dev, type, state);
   if (trace)
-    klogf("[INFO] LinuxKPI: VCN power t=%llums request=%u before=%u after=%u "
+    kprintf("[INFO] LinuxKPI: VCN power t=%llums request=%u before=%u after=%u "
           "jobs=%u decfence=%u decsub=%u dpm=%u indirect=%u pg_flags=%llx ret=%d\n",
           linuxkpi_monotonic_ms(), (unsigned)state, before,
           (unsigned)KPI_VCN_STATE(adev).cur_state,
@@ -91,7 +91,7 @@ int amdgpu_vcn_dec_ring_test_ring(struct amdgpu_ring *ring) {
   struct amdgpu_device *adev = ring->adev;
   bool trace = vcn_startup_trace_device(adev);
   if (trace)
-    klogf("[INFO] LinuxKPI: VCN decode test enter me=%u gpu=%llx bytes=%u "
+    kprintf("[INFO] LinuxKPI: VCN decode test enter me=%u gpu=%llx bytes=%u "
           "doorbell=%u index=%u wptr=%llu power=%u timeout_us=%u\n",
           ring->me, (unsigned long long)ring->gpu_addr, ring->ring_size,
           ring->use_doorbell, ring->doorbell_index,
@@ -99,7 +99,7 @@ int amdgpu_vcn_dec_ring_test_ring(struct amdgpu_ring *ring) {
           adev->usec_timeout);
   int ret = linuxkpi_original_amdgpu_vcn_dec_ring_test_ring(ring);
   if (trace)
-    klogf("[INFO] LinuxKPI: VCN decode test exit me=%u wptr=%llu "
+    kprintf("[INFO] LinuxKPI: VCN decode test exit me=%u wptr=%llu "
           "power=%u ret=%d\n", ring->me, (unsigned long long)ring->wptr,
           (unsigned)KPI_VCN_STATE(adev).cur_state, ret);
   return ret;
@@ -136,7 +136,7 @@ int psp_wait_for(struct psp_context *psp, uint32_t reg_index,
   if (ret) {
     struct amdgpu_device *adev = psp->adev;
     uint32_t observed = RREG32(reg_index);
-    klogf("[ERROR] LinuxKPI: PSP wait failed reg=%x expected=%x mask=%x "
+    kprintf("[ERROR] LinuxKPI: PSP wait failed reg=%x expected=%x mask=%x "
           "observed-after-failure=%x changed=%u ret=%d\n",
           reg_index, reg_val, mask, observed, check_changed, ret);
   }
@@ -148,12 +148,12 @@ int linuxkpi_psp_ring_create(struct psp_context *psp,
   int ret;
   /* Read software-owned setup only. No additional register access, commands,
    * buffer changes, retries, or alteration of the family's return value. */
-  klogf("[INFO] LinuxKPI: PSP ring-create enter type=%u gpu=%llx size=%u "
+  kprintf("[INFO] LinuxKPI: PSP ring-create enter type=%u gpu=%llx size=%u "
         "timeout_us=%u\n", (unsigned)ring_type,
         (unsigned long long)psp->km_ring.ring_mem_mc_addr,
         psp->km_ring.ring_size, psp->adev->usec_timeout);
   ret = psp->funcs->ring_create(psp, ring_type);
-  klogf("[INFO] LinuxKPI: PSP ring-create exit ret=%d\n", ret);
+  kprintf("[INFO] LinuxKPI: PSP ring-create exit ret=%d\n", ret);
   return ret;
 }
 
@@ -216,7 +216,7 @@ int amdgpu_fence_emit(struct amdgpu_ring *ring, struct dma_fence **f,
     vcn_dec_emit_ctx = ring->adev->fence_context + ring->idx;
     vcn_dec_emit_t = linuxkpi_monotonic_ms();
     if (n <= 32)
-      klogf("[INFO] LinuxKPI: VCN dec submit t=%llums n=%u gpu=%llx wptr=%llu\n",
+      kprintf("[INFO] LinuxKPI: VCN dec submit t=%llums n=%u gpu=%llx wptr=%llu\n",
             (unsigned long long)vcn_dec_emit_t, n,
             (unsigned long long)ring->gpu_addr,
             (unsigned long long)ring->wptr);
@@ -240,10 +240,10 @@ int dma_fence_signal(struct dma_fence *fence) {
     /* Ring latency beyond ~3 frames means a decode hang; those are the
      * only reportable kernel signature of a genuine decoder fault. */
     if (lat < 120 && __atomic_load_n(&vcn_dec_done_logged, __ATOMIC_RELAXED) < 32)
-      klogf("[INFO] LinuxKPI: VCN dec done t=%llums lat=%llums seq=%llu\n",
+      kprintf("[INFO] LinuxKPI: VCN dec done t=%llums lat=%llums seq=%llu\n",
             now, lat, (unsigned long long)fence->seqno);
     else if (lat >= 120)
-      klogf("[INFO] LinuxKPI: VCN dec done (SLOW) t=%llums lat=%llums seq=%llu\n",
+      kprintf("[INFO] LinuxKPI: VCN dec done (SLOW) t=%llums lat=%llums seq=%llu\n",
             now, lat, (unsigned long long)fence->seqno);
     __atomic_fetch_add(&vcn_dec_done_logged, 1, __ATOMIC_RELAXED);
   }

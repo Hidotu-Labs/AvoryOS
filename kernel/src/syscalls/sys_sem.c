@@ -136,7 +136,7 @@ void sem_init(void) {
     memset(sem_undo_table, 0, sizeof(sem_undo_table));
     wait_queue_init(&sem_wq);
     sem_next_id = 1;
-    klog_puts("[SEM] System V Semaphore subsystem initialized.\n");
+    kprintf("%s", ("[SEM] System V Semaphore subsystem initialized.\n"));
 }
 
 int64_t sys_semget(uint64_t key, uint64_t nsems, uint64_t semflg, uint64_t a3, uint64_t a4, uint64_t a5) {
@@ -530,7 +530,7 @@ void syscall_register_sem(void) {
     syscall_register(65, (syscall_handler_t)sys_semop);
     syscall_register(66, (syscall_handler_t)sys_semctl);
     syscall_register(220, (syscall_handler_t)sys_semtimedop);
-    klog_puts("[SEM] Syscalls registered (semget=64, semop=65, semctl=66, semtimedop=220).\n");
+    kprintf("%s", ("[SEM] Syscalls registered (semget=64, semop=65, semctl=66, semtimedop=220).\n"));
 }
 
 /* Process exit: apply this process's SEM_UNDO adjustments (clamped to the

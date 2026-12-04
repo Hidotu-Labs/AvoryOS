@@ -46,12 +46,12 @@
 static int p4t_failures;
 
 static void p4t_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: TTM %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: TTM %s\n", what);
 }
 
 static void p4t_fail(const char *what, long v) {
   p4t_failures++;
-  klogf("[FAIL] LinuxKPI: TTM %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: TTM %s (%ld)\n", what, v);
 }
 
 /* ── fake device funcs (drm_gem_vram_helper shape) ───────────────────────── */
@@ -394,7 +394,7 @@ static void p4t_test_loop(void) {
 
   final = (long)asc_pmm_get_free_pages_total();
   if (errs == 0)
-    klogf("[  OK  ] LinuxKPI: TTM loop %d iterations, PMM delta=%ld\n",
+    kprintf("[  OK  ] LinuxKPI: TTM loop %d iterations, PMM delta=%ld\n",
           P4T_LOOP_ITERS, final - baseline);
   else
     p4t_fail("TTM loop errors", errs);
@@ -498,7 +498,7 @@ out_dev:
 
 void linuxkpi_test_phase4_ttm(void) {
   p4t_failures = 0;
-  klog_puts("[LINUXKPI] Phase 4 TTM self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 4 TTM self-test\n"));
 
   p4t_test_device();
   p4t_test_system_bo();
@@ -507,7 +507,7 @@ void linuxkpi_test_phase4_ttm(void) {
   p4t_test_loop();
 
   if (p4t_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: TTM suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: TTM suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: TTM suite had %d failure(s)\n", p4t_failures);
+    kprintf("[FAIL] LinuxKPI: TTM suite had %d failure(s)\n", p4t_failures);
 }

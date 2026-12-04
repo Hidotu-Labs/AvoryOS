@@ -155,9 +155,9 @@ static void vfs_rcu_wait_acks(uint64_t pending) {
       for (uint32_t i = 0; i < count; i++) {
         struct cpu_info *c = cpu_get_info(i);
         if (c && (pending & (1ULL << c->cpu_id))) {
-          klog_puts("[VFS-RCU] waiting>5s for deferred-free ack from cpu ");
-          klog_hex32(c->cpu_id);
-          klog_putchar('\n');
+          kprintf("%s", ("[VFS-RCU] waiting>5s for deferred-free ack from cpu "));
+          kprintf("0x%08X", (unsigned)(c->cpu_id));
+          kprintf("%c", ('\n'));
         }
       }
     }
@@ -340,7 +340,7 @@ void vfs_rcu_init(void) {
 
   int vector = interrupt_vector_alloc(vfs_rcu_isr);
   if (vector < 0) {
-    klog_puts("[VFS] deferred node reclamation off: no free IPI vector\n");
+    kprintf("%s", ("[VFS] deferred node reclamation off: no free IPI vector\n"));
     return;
   }
   vfs_rcu_vector = (uint8_t)vector;
@@ -349,12 +349,12 @@ void vfs_rcu_init(void) {
   if (!sched_create_kernel_thread(vfs_rcu_worker, NULL, true)) {
     interrupt_vector_free(vfs_rcu_vector);
     vfs_rcu_vector = 0;
-    klog_puts("[VFS] deferred node reclamation off: no drainer thread\n");
+    kprintf("%s", ("[VFS] deferred node reclamation off: no drainer thread\n"));
     return;
   }
 
   __atomic_store_n(&vfs_rcu_up, 1, __ATOMIC_RELEASE);
-  klog_puts("[VFS] deferred node reclamation active, IPI ");
-  klog_hex32(vfs_rcu_vector);
-  klog_putchar('\n');
+  kprintf("%s", ("[VFS] deferred node reclamation active, IPI "));
+  kprintf("0x%08X", (unsigned)(vfs_rcu_vector));
+  kprintf("%c", ('\n'));
 }

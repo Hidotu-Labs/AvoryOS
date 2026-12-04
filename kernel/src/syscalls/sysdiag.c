@@ -385,7 +385,7 @@ void sysdiag_record_missing_syscall(uint64_t syscall_num, struct thread *t,
   spinlock_release(&g_sysdiag_lock);
 
   if (first_time) {
-    klogf(KLOG_CLR_YELLOW "[SYSDIAG] MISSING SYSCALL: #" KLOG_CLR_RESET
+    kprintf(KLOG_CLR_YELLOW "[SYSDIAG] MISSING SYSCALL: #" KLOG_CLR_RESET
           "%llu (%s) called by comm='%s' pid=%u rip=0x%016llX\n",
           (unsigned long long)syscall_num, name ? name : "unknown",
           (t && t->comm[0]) ? t->comm : "?", t ? t->tgid : 0,
@@ -475,7 +475,7 @@ void sysdiag_record_missing_ioctl(uint64_t fd, uint32_t request, uint64_t arg,
   if (first_time) {
     char name_buf[48];
     sysdiag_decode_ioctl_name(request, name_buf, sizeof(name_buf));
-    klogf(KLOG_CLR_YELLOW "[SYSDIAG] UNHANDLED IOCTL: " KLOG_CLR_RESET
+    kprintf(KLOG_CLR_YELLOW "[SYSDIAG] UNHANDLED IOCTL: " KLOG_CLR_RESET
           "0x%08X (%s) node='%s' comm='%s' pid=%u arg=0x%016llX %s\n",
           request, name_buf, node_name,
           (t && t->comm[0]) ? t->comm : "?", t ? t->tgid : 0,
@@ -529,7 +529,7 @@ void sysdiag_record_unimplemented_feature(const char *subsystem,
   spinlock_release(&g_sysdiag_lock);
 
   if (first_time) {
-    klogf(KLOG_CLR_YELLOW "[SYSDIAG] UNIMPLEMENTED FEATURE: " KLOG_CLR_RESET
+    kprintf(KLOG_CLR_YELLOW "[SYSDIAG] UNIMPLEMENTED FEATURE: " KLOG_CLR_RESET
           "%s::%s called by comm='%s' pid=%u ret=%lld\n",
           subsystem ? subsystem : "?", feature ? feature : "?",
           (t && t->comm[0]) ? t->comm : "?", t ? t->tgid : 0,
@@ -589,7 +589,7 @@ void sysdiag_record_missing_fs_node(const char *path, struct thread *t,
 
   if (first_time) {
     const char *ename = sysdiag_lookup_errno_name(error_code);
-    klogf(KLOG_CLR_YELLOW "[SYSDIAG] MISSING PSEUDO-FS: " KLOG_CLR_RESET
+    kprintf(KLOG_CLR_YELLOW "[SYSDIAG] MISSING PSEUDO-FS: " KLOG_CLR_RESET
           "op='%s' path='%s' comm='%s' pid=%u ret=%lld%s%s%s\n",
           op ? op : "?", path, comm, t ? t->tgid : 0,
           (long long)error_code, ename ? " (" : "", ename ? ename : "",
@@ -1319,7 +1319,7 @@ void sysdiag_record_syscall_error(uint64_t syscall_num, int64_t error_code,
       sysdiag_appendf(line, line_cap, &line_len,
                       " reason='zero-length mapping requested'");
     sysdiag_appendf(line, line_cap, &line_len, "\n");
-    klogf("%s", line);
+    kprintf("%s", line);
     hal_irq_restore(line_irq);
   }
 }

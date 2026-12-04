@@ -23,32 +23,32 @@ extern uint32_t iter_div_u64_rem(uint64_t dividend, uint32_t divisor,
 #endif
 
 static int phase0_initcall_demo(void) {
-  klog_puts("[LINUXKPI] initcall demo (Phase 0) running\n");
+  kprintf("%s", ("[LINUXKPI] initcall demo (Phase 0) running\n"));
   return 0;
 }
 LINUXKPI_INITCALL(phase0_initcall_demo);
 
 void linuxkpi_test_phase0(void) {
-  klog_puts("[LINUXKPI] Phase 0 self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 0 self-test\n"));
 
 #ifdef LINUXKPI_LINUX_IMPORTED
   uint64_t rem = 0;
   uint32_t q = iter_div_u64_rem(100, 7, &rem);
   if (q == 14 && rem == 2) {
-    klog_puts("[  OK  ] LinuxKPI: upstream lib/math/div64.c linked, result "
-              "correct\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: upstream lib/math/div64.c linked, result "
+              "correct\n"));
   } else {
-    klogf("[ FAIL ] LinuxKPI: iter_div_u64_rem(100, 7) = %u rem %llu\n",
+    kprintf("[ FAIL ] LinuxKPI: iter_div_u64_rem(100, 7) = %u rem %llu\n",
           q, (unsigned long long)rem);
   }
 #else
-  klog_puts("[ WARN ] LinuxKPI: Linux tree not imported; div64 test skipped "
-            "(run scripts/linux-import.sh)\n");
+  kprintf("%s", ("[ WARN ] LinuxKPI: Linux tree not imported; div64 test skipped "
+            "(run scripts/linux-import.sh)\n"));
 #endif
 
   if (linuxkpi_fpu_selftest()) {
-    klog_puts("[  OK  ] LinuxKPI: kernel_fpu_begin/end restores XSAVE state\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: kernel_fpu_begin/end restores XSAVE state\n"));
   } else {
-    klog_puts("[ FAIL ] LinuxKPI: FPU state was not restored\n");
+    kprintf("%s", ("[ FAIL ] LinuxKPI: FPU state was not restored\n"));
   }
 }

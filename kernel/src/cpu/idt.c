@@ -1,5 +1,21 @@
-#include "idt.h"
+#include <ascension/arch/x86_64/idt.h>
 #include <stddef.h>
+#include <stdint.h>
+
+struct idt_entry {
+  uint16_t base_low;
+  uint16_t sel;
+  uint8_t ist;
+  uint8_t flags;
+  uint16_t base_mid;
+  uint32_t base_high;
+  uint32_t always0;
+} __attribute__((packed));
+
+struct idt_ptr {
+  uint16_t limit;
+  uint64_t base;
+} __attribute__((packed));
 
 static struct idt_entry idt[256];
 static struct idt_ptr idtp;
@@ -57,7 +73,7 @@ extern void isr49(void);
 extern void isr50(void);
 extern void isr255(void);
 
-void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
+static void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
   idt[num].base_low = (base & 0xFFFF);
   idt[num].base_mid = (base >> 16) & 0xFFFF;
   idt[num].base_high = (base >> 32) & 0xFFFFFFFF;
@@ -78,15 +94,7 @@ void idt_init(void) {
   uint8_t flags = 0x8E; // Present, Ring 0, Interrupt Gate
   uint16_t sel = 0x08;  // Kernel Code Segment
 
-  /*
-   * #BP and #OF are the only exceptions raised directly by user-mode
-   * instructions (int3 and into).  Their gates must have DPL 3: with a
-   * DPL 0 gate the CPU turns a user "int3" into a #GP whose error code is
-   * the gate selector ((3 << 3) | 2 = 0x1A), which then looks nothing like
-   * a breakpoint.  GLib's G_BREAKPOINT() is a plain int3, so this is what
-   * a g_error()/g_assert() in a user program used to crash with.  Linux
-   * gives these two gates DPL 3 for the same reason.
-   */
+
   uint8_t user_flags = flags | 0x60; // Present, Ring 3, Interrupt Gate
 
   idt_set_gate(0, (uint64_t)isr0, sel, flags);

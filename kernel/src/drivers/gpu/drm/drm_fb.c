@@ -73,32 +73,32 @@ static int drm_fb_validate(struct drm_file *file,
                            struct drm_mode_fb_cmd2 *cmd,
                            const struct drm_format_info *info) {
     if (cmd->width == 0 || cmd->height == 0) {
-        klog_puts("[DRM] ADDFB2: zero dimensions\n");
+        kprintf("%s", ("[DRM] ADDFB2: zero dimensions\n"));
         return -1;
     }
     if (cmd->width > 4096 || cmd->height > 4096) {
-        klog_puts("[DRM] ADDFB2: dimensions exceed 4096\n");
+        kprintf("%s", ("[DRM] ADDFB2: dimensions exceed 4096\n"));
         return -1;
     }
 
     for (int p = 0; p < info->num_planes; p++) {
         if (cmd->handles[p] == 0) {
-            klog_puts("[DRM] ADDFB2: missing handle for plane ");
-            klog_uint64(p);
-            klog_puts("\n");
+            kprintf("%s", ("[DRM] ADDFB2: missing handle for plane "));
+            kprintf("%llu", (unsigned long long)(p));
+            kprintf("%s", ("\n"));
             return -1;
         }
         if (cmd->pitches[p] == 0) {
-            klog_puts("[DRM] ADDFB2: zero pitch for plane ");
-            klog_uint64(p);
-            klog_puts("\n");
+            kprintf("%s", ("[DRM] ADDFB2: zero pitch for plane "));
+            kprintf("%llu", (unsigned long long)(p));
+            kprintf("%s", ("\n"));
             return -1;
         }
         /* Verify the gem handle exists */
         if (!ascentdrm_file_gem_lookup(file, cmd->handles[p])) {
-            klog_puts("[DRM] ADDFB2: invalid gem handle for plane ");
-            klog_uint64(p);
-            klog_puts("\n");
+            kprintf("%s", ("[DRM] ADDFB2: invalid gem handle for plane "));
+            kprintf("%llu", (unsigned long long)(p));
+            kprintf("%s", ("\n"));
             return -1;
         }
     }
@@ -112,10 +112,10 @@ static int drm_fb_validate(struct drm_file *file,
     for (int p = 0; p < info->num_planes; p++) {
         uint64_t mod = cmd->modifier[p];
         if (mod != DRM_FORMAT_MOD_LINEAR && mod != DRM_FORMAT_MOD_INVALID) {
-            klog_puts("[DRM] ADDFB2: unsupported modifier ");
-            klog_hex32((uint32_t)(mod >> 32));
-            klog_hex32((uint32_t)mod);
-            klog_puts(" (treating as LINEAR)\n");
+            kprintf("%s", ("[DRM] ADDFB2: unsupported modifier "));
+            kprintf("0x%08X", (unsigned)((uint32_t)(mod >> 32)));
+            kprintf("0x%08X", (unsigned)((uint32_t)mod));
+            kprintf("%s", (" (treating as LINEAR)\n"));
             /* Non-fatal: fall back to linear */
         }
     }
@@ -137,9 +137,9 @@ struct drm_framebuffer *ascentdrm_framebuffer_create_full(struct drm_file *file,
                                                     struct drm_mode_fb_cmd2 *cmd) {
     const struct drm_format_info *info = drm_format_lookup(cmd->pixel_format);
     if (!info) {
-        klog_puts("[DRM] ADDFB2: unknown pixel format ");
-        klog_hex32(cmd->pixel_format);
-        klog_puts("\n");
+        kprintf("%s", ("[DRM] ADDFB2: unknown pixel format "));
+        kprintf("0x%08X", (unsigned)(cmd->pixel_format));
+        kprintf("%s", ("\n"));
         return NULL;
     }
 
@@ -204,19 +204,19 @@ struct drm_framebuffer *ascentdrm_framebuffer_create_full(struct drm_file *file,
     ascentdrm_mode_object_init(dev, &fb->base_fb.base, DRM_MODE_OBJECT_FB);
 
     if (KLOG_RATELIMITED("DRM ADDFB2")) {
-        klog_puts("[DRM] ADDFB2: created fb id=");
-        klog_uint64(fb->base_fb.base.id);
-        klog_puts(" fmt=");
-        klog_puts(info->name);
-        klog_puts(" ");
-        klog_uint64(cmd->width);
-        klog_puts("x");
-        klog_uint64(cmd->height);
-        klog_puts(" planes=");
-        klog_uint64(info->num_planes);
-        klog_puts(" mod=");
-        klog_hex32((uint32_t)cmd->modifier[0]);
-        klog_puts("\n");
+        kprintf("%s", ("[DRM] ADDFB2: created fb id="));
+        kprintf("%llu", (unsigned long long)(fb->base_fb.base.id));
+        kprintf("%s", (" fmt="));
+        kprintf("%s", (info->name));
+        kprintf("%s", (" "));
+        kprintf("%llu", (unsigned long long)(cmd->width));
+        kprintf("%s", ("x"));
+        kprintf("%llu", (unsigned long long)(cmd->height));
+        kprintf("%s", (" planes="));
+        kprintf("%llu", (unsigned long long)(info->num_planes));
+        kprintf("%s", (" mod="));
+        kprintf("0x%08X", (unsigned)((uint32_t)cmd->modifier[0]));
+        kprintf("%s", ("\n"));
     }
 
     /* Return as drm_framebuffer* — the base is the first member */
@@ -255,36 +255,36 @@ int ascentdrm_ioctl_addfb2(struct drm_file *file, struct drm_device *dev, uint64
     struct drm_mode_fb_cmd2 *cmd = (struct drm_mode_fb_cmd2 *)arg;
 
 #if KLOG_VERBOSE
-    klog_puts("[DRM] ADDFB2 in width=");
-    klog_uint64(cmd->width);
-    klog_puts(" height=");
-    klog_uint64(cmd->height);
-    klog_puts(" fmt=");
-    klog_hex32(cmd->pixel_format);
-    klog_puts(" flags=");
-    klog_hex32(cmd->flags);
-    klog_puts(" h0=");
-    klog_uint64(cmd->handles[0]);
-    klog_puts(" pitch0=");
-    klog_uint64(cmd->pitches[0]);
-    klog_puts(" off0=");
-    klog_uint64(cmd->offsets[0]);
-    klog_puts(" mod0=");
-    klog_hex64(cmd->modifier[0]);
-    klog_puts("\n");
+    kprintf("%s", ("[DRM] ADDFB2 in width="));
+    kprintf("%llu", (unsigned long long)(cmd->width));
+    kprintf("%s", (" height="));
+    kprintf("%llu", (unsigned long long)(cmd->height));
+    kprintf("%s", (" fmt="));
+    kprintf("0x%08X", (unsigned)(cmd->pixel_format));
+    kprintf("%s", (" flags="));
+    kprintf("0x%08X", (unsigned)(cmd->flags));
+    kprintf("%s", (" h0="));
+    kprintf("%llu", (unsigned long long)(cmd->handles[0]));
+    kprintf("%s", (" pitch0="));
+    kprintf("%llu", (unsigned long long)(cmd->pitches[0]));
+    kprintf("%s", (" off0="));
+    kprintf("%llu", (unsigned long long)(cmd->offsets[0]));
+    kprintf("%s", (" mod0="));
+    kprintf("0x%016llX", (unsigned long long)(cmd->modifier[0]));
+    kprintf("%s", ("\n"));
 #endif
 
     struct drm_framebuffer *fb = ascentdrm_framebuffer_create_full(file, dev, cmd);
     if (!fb) {
-        klog_puts("[DRM] ADDFB2 failed\n");
+        kprintf("%s", ("[DRM] ADDFB2 failed\n"));
         return -22; /* EINVAL */
     }
 
     cmd->fb_id = fb->base.id;
 #if KLOG_VERBOSE
-    klog_puts("[DRM] ADDFB2 out fb_id=");
-    klog_uint64(cmd->fb_id);
-    klog_puts("\n");
+    kprintf("%s", ("[DRM] ADDFB2 out fb_id="));
+    kprintf("%llu", (unsigned long long)(cmd->fb_id));
+    kprintf("%s", ("\n"));
 #endif
     return 0;
 }

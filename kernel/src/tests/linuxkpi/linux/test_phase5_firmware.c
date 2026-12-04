@@ -44,12 +44,12 @@ module_param(kpi_nouveau_fw_test, bool, 0);
 static int p5f_failures;
 
 static void p5f_ok(const char *what) {
-  klogf("[  OK  ] LinuxKPI: fw %s\n", what);
+  kprintf("[  OK  ] LinuxKPI: fw %s\n", what);
 }
 
 static void p5f_fail(const char *what, long v) {
   p5f_failures++;
-  klogf("[FAIL] LinuxKPI: fw %s (%ld)\n", what, v);
+  kprintf("[FAIL] LinuxKPI: fw %s (%ld)\n", what, v);
 }
 
 static unsigned char p5f_expected(unsigned int i) {
@@ -109,7 +109,7 @@ done:
   if (ret)
     p5f_fail("DMA firmware page contents/address walk", ret);
   else
-    klogf("[  OK  ] LinuxKPI: fw DMA image %zu bytes / %u pages match physical aliases\n",
+    kprintf("[  OK  ] LinuxKPI: fw DMA image %zu bytes / %u pages match physical aliases\n",
           fw->size, pages);
 }
 
@@ -146,7 +146,7 @@ static void p5f_dma_coherent(void) {
     if (ret)
       p5f_fail("coherent GSP buffer zero/alignment/physical contents", ret);
     else
-      klogf("[  OK  ] LinuxKPI: fw coherent DMA %zu bytes zero/alignment/physical contents\n", size);
+      kprintf("[  OK  ] LinuxKPI: fw coherent DMA %zu bytes zero/alignment/physical contents\n", size);
   }
 }
 #endif
@@ -157,7 +157,7 @@ void linuxkpi_test_phase5_firmware(void) {
   unsigned int i;
 
   p5f_failures = 0;
-  klog_puts("[LINUXKPI] Phase 5 firmware self-test\n");
+  kprintf("%s", ("[LINUXKPI] Phase 5 firmware self-test\n"));
 
   ret = request_firmware(&fw, "test_fw.bin", NULL);
   if (ret == 0 && fw && fw->size == P5F_SIZE) {
@@ -211,11 +211,11 @@ void linuxkpi_test_phase5_firmware(void) {
       }
     }
     if (manifest_bad == 0)
-      klogf("[  OK  ] LinuxKPI: fw %u staged amdgpu blobs match host CRC\n",
+      kprintf("[  OK  ] LinuxKPI: fw %u staged amdgpu blobs match host CRC\n",
             (unsigned int)KPI_FW_MANIFEST_COUNT);
   }
 #else
-  klog_puts("[SKIP] LinuxKPI: fw amdgpu manifest not staged\n");
+  kprintf("%s", ("[SKIP] LinuxKPI: fw amdgpu manifest not staged\n"));
 #endif
 
 #ifdef P5F_HAVE_NOUVEAU_MANIFEST
@@ -240,7 +240,7 @@ void linuxkpi_test_phase5_firmware(void) {
 #endif
 
   if (p5f_failures == 0)
-    klog_puts("[  OK  ] LinuxKPI: fw suite complete\n");
+    kprintf("%s", ("[  OK  ] LinuxKPI: fw suite complete\n"));
   else
-    klogf("[FAIL] LinuxKPI: fw suite had %d failure(s)\n", p5f_failures);
+    kprintf("[FAIL] LinuxKPI: fw suite had %d failure(s)\n", p5f_failures);
 }

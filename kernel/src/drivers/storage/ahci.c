@@ -245,7 +245,7 @@ static bool port_rebase(ahci_port_t *port) {
   uint64_t deadline = lapic_timer_get_ms() + 500;
   while (!(port->cmd & AHCI_CMD_FR)) {
     if (lapic_timer_get_ms() >= deadline) {
-      klogf("[AHCI] port FRE failed to activate FR (cmd=%08x)\n", port->cmd);
+      kprintf("[AHCI] port FRE failed to activate FR (cmd=%08x)\n", port->cmd);
       port->cmd &= ~AHCI_CMD_FRE;
       if (!(port->cmd & AHCI_CMD_FR)) {
         pmm_free(phys_clb);
@@ -595,7 +595,7 @@ static bool ahci_port_recover(struct ahci_drive *drive) {
     deadline = lapic_timer_get_ms() + 2000;
     while ((port->ssts & 0x0Fu) != AHCI_PORT_DET_PRESENT) {
       if (lapic_timer_get_ms() >= deadline) {
-        klogf("[AHCI] port %d COMRESET link timeout (ssts=%08x)\n",
+        kprintf("[AHCI] port %d COMRESET link timeout (ssts=%08x)\n",
               drive->port_index, port->ssts);
         goto fail;
       }
@@ -607,7 +607,7 @@ static bool ahci_port_recover(struct ahci_drive *drive) {
     deadline = lapic_timer_get_ms() + 10000;
     while (port->tfd & (AHCI_TFD_BSY | AHCI_TFD_DRQ)) {
       if (lapic_timer_get_ms() >= deadline) {
-        klogf("[AHCI] port %d stuck busy after COMRESET (tfd=%08x)\n",
+        kprintf("[AHCI] port %d stuck busy after COMRESET (tfd=%08x)\n",
               drive->port_index, port->tfd);
         goto fail;
       }
@@ -618,7 +618,7 @@ static bool ahci_port_recover(struct ahci_drive *drive) {
       deadline = lapic_timer_get_ms() + 1000;
       while (port->cmd & AHCI_CMD_CR) {
         if (lapic_timer_get_ms() >= deadline) {
-          klogf("[AHCI] port %d CR stuck after COMRESET (cmd=%08x)\n",
+          kprintf("[AHCI] port %d CR stuck after COMRESET (cmd=%08x)\n",
                 drive->port_index, port->cmd);
           goto fail;
         }
@@ -661,7 +661,7 @@ static bool ahci_wait_tfd_ready(struct ahci_drive *drive, uint32_t timeout_ms) {
     if (__atomic_load_n(&drive->failed, __ATOMIC_ACQUIRE))
       return false;
     if (lapic_timer_get_ms() >= deadline) {
-      klogf("[AHCI] port %d TFD/CI stuck busy before issue (ci=%08x sact=%08x tfd=%08x)\n",
+      kprintf("[AHCI] port %d TFD/CI stuck busy before issue (ci=%08x sact=%08x tfd=%08x)\n",
             drive->port_index, port->ci, port->sact, port->tfd);
       if (!ahci_port_recover(drive))
         return false;
@@ -727,7 +727,7 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
           __atomic_load_n(&ahci_irq_count, __ATOMIC_RELAXED) == 0 &&
           __atomic_add_fetch(&ahci_missed_irq_warned, 1, __ATOMIC_RELAXED) ==
               16) {
-        klogf("[WARN] AHCI: completion IRQ not arriving (mode=%u); using 1ms "
+        kprintf("[WARN] AHCI: completion IRQ not arriving (mode=%u); using 1ms "
               "polled fallback\n",
               (unsigned)ahci_pci_irq.mode);
       }
@@ -758,7 +758,7 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
       uint32_t is = port->is;
       uint32_t tfd = port->tfd;
       uint32_t serr = port->serr;
-      klogf("[AHCI] command timeout slot=%d ci=%08x is=%08x tfd=%08x serr=%08x\n",
+      kprintf("[AHCI] command timeout slot=%d ci=%08x is=%08x tfd=%08x serr=%08x\n",
             slot, ci, is, tfd, serr);
       spinlock_acquire(&drive->lock);
       __atomic_store_n(&drive->slot_result[slot], 0, __ATOMIC_RELEASE);
@@ -812,7 +812,7 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
     uint32_t cur_is = port->is | err_is;
     uint32_t tfd = port->tfd;
     uint32_t serr = port->serr;
-    klogf("[AHCI] command error slot=%d ci=%08x is=%08x tfd=%08x serr=%08x\n",
+    kprintf("[AHCI] command error slot=%d ci=%08x is=%08x tfd=%08x serr=%08x\n",
           slot, port->ci, cur_is, tfd, serr);
     if ((tfd & (AHCI_TFD_BSY | AHCI_TFD_DRQ | 0x01u)) ||
         (cur_is & AHCI_PXIS_FATAL_ERRORS)) {
@@ -890,7 +890,7 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
         spinlock_release(&drive->lock);
         static uint32_t prdt_fail;
         if (__atomic_add_fetch(&prdt_fail, 1, __ATOMIC_RELAXED) <= 8)
-          klogf("[AHCI] PRDT build failed: va=%llx bytes=%u covered=%u entries=%u\n",
+          kprintf("[AHCI] PRDT build failed: va=%llx bytes=%u covered=%u entries=%u\n",
                 (unsigned long long)(uintptr_t)buf, chunk * 512u, covered,
                 entries);
         ahci_port_release(drive);
@@ -1057,7 +1057,7 @@ static int ahci_io(ahci_port_t *port, uint64_t lba, uint32_t count, void *buf,
   if (drive->failed) {
     static uint32_t refused;
     if (__atomic_add_fetch(&refused, 1, __ATOMIC_RELAXED) <= 8)
-      klogf("[AHCI] I/O refused: drive failed lba=%llu count=%u wr=%d\n",
+      kprintf("[AHCI] I/O refused: drive failed lba=%llu count=%u wr=%d\n",
             (unsigned long long)lba, count, is_write);
     return -1;
   }
@@ -1182,7 +1182,7 @@ static bool ahci_identify(ahci_port_t *port, struct ahci_drive *drive) {
   while (port->tfd & (AHCI_TFD_BSY | AHCI_TFD_DRQ)) {
     if (lapic_timer_get_ms() >= deadline) {
       pmm_free(phys_buf);
-      klogf("[AHCI] port %d not ready for IDENTIFY\n", drive->port_index);
+      kprintf("[AHCI] port %d not ready for IDENTIFY\n", drive->port_index);
       return false;
     }
     hal_cpu_relax();
@@ -1199,7 +1199,7 @@ static bool ahci_identify(ahci_port_t *port, struct ahci_drive *drive) {
       /* The DMA target cannot be freed until the controller releases it. */
       if (quiesce_port(port))
         pmm_free(phys_buf);
-      klogf("[AHCI] port %d IDENTIFY failed/timed out\n", drive->port_index);
+      kprintf("[AHCI] port %d IDENTIFY failed/timed out\n", drive->port_index);
       return false;
     }
     hal_cpu_relax();
@@ -1272,7 +1272,7 @@ static void probe_port(ahci_port_t *port, int portno) {
     console_putchar('0' + portno);
     console_puts(": SATA drive found.\n");
     if (!port_rebase(port)) {
-      klogf("[AHCI] port %d could not stop/setup DMA engines; skipped\n", portno);
+      kprintf("[AHCI] port %d could not stop/setup DMA engines; skipped\n", portno);
       return;
     }
 
@@ -1293,13 +1293,18 @@ static void probe_port(ahci_port_t *port, int portno) {
     }
 
     if (ahci_identify(port, drive)) {
-      klogf("[AHCI] port %d ready in %llu ms\n", portno,
+      kprintf("[AHCI] port %d ready in %llu ms\n", portno,
             (unsigned long long)(lapic_timer_get_ms() - started_ms));
+      struct block_device *blk = &drive->blkdev;
+      if (!block_pick_sd_name(blk->name)) {
+        kprintf("[AHCI] port %d: no free sdX name, skipping\n", portno);
+        return;
+      }
       drive->present = true;
       uint64_t size_mb = (drive->total_sectors * 512) / (1024 * 1024);
 
-      console_puts("     sata");
-      console_putchar('0' + ahci_drive_count);
+      console_puts("     ");
+      console_puts(blk->name);
       console_puts(": ");
       console_puts(drive->model);
       console_puts(" (");
@@ -1308,13 +1313,6 @@ static void probe_port(ahci_port_t *port, int portno) {
       print_uint64(drive->total_sectors);
       console_puts(" sectors)\n");
 
-      struct block_device *blk = &drive->blkdev;
-      blk->name[0] = 's';
-      blk->name[1] = 'a';
-      blk->name[2] = 't';
-      blk->name[3] = 'a';
-      blk->name[4] = '0' + ahci_drive_count;
-      blk->name[5] = '\0';
       blk->sector_size = 512;
       blk->total_sectors = drive->total_sectors;
       blk->read_sectors = ahci_read;
@@ -1404,7 +1402,7 @@ static int ahci_probe(struct device *dev) {
       hba->is = hba->is;     /* clear stale port interrupt bits */
       hba->ghc |= (1u << 1); /* GHC.IE: enable HBA interrupts */
       ahci_irq_active = true;
-      klogf("[OK] AHCI: interrupts enabled (%s, vector=%u, line=%u)\n",
+      kprintf("[OK] AHCI: interrupts enabled (%s, vector=%u, line=%u)\n",
             ahci_pci_irq.mode == PCI_IRQ_MSI ? "MSI" : "INTx",
             (unsigned)ahci_pci_irq.vectors[0], (unsigned)pci_dev->irq_line);
     } else {
@@ -1472,7 +1470,7 @@ int ahci_init(void) {
     print_uint64(ahci_drive_count);
     console_puts(" drive(s) registered.\n");
   }
-  klogf("[AHCI] initialization completed in %llu ms\n",
+  kprintf("[AHCI] initialization completed in %llu ms\n",
         (unsigned long long)(lapic_timer_get_ms() - started_ms));
   return ahci_drive_count;
 }

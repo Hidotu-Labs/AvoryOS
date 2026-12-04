@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import sys
 from pathlib import Path
 
 
@@ -14,10 +15,10 @@ INPUT_DIRS = (ROOT / "kernel" / "src", ROOT / "kernel" / "linuxkpi", ROOT / "ker
 INPUT_FILES = (ROOT / "kernel" / "GNUmakefile", *sorted((ROOT / "kernel" / "linker-scripts").glob("*")))
 
 
-def source_fingerprint() -> str:
+def source_fingerprint(input_dirs: tuple[Path, ...]) -> str:
     digest = hashlib.sha256()
     files = set(INPUT_FILES)
-    for directory in INPUT_DIRS:
+    for directory in input_dirs:
         if directory.exists():
             files.update(path for path in directory.rglob("*") if path.is_file())
     for path in sorted(files):
@@ -33,16 +34,18 @@ def source_fingerprint() -> str:
 
 
 def main() -> None:
-    fingerprint = source_fingerprint()
-    previous = STATE.read_text().split() if STATE.exists() else []
+    aarch64 = sys.argv[1:] == ["--aarch64"]
+    state = STATE.with_name("kernel-build-tag-aarch64") if aarch64 else STATE
+    fingerprint = source_fingerprint(INPUT_DIRS[:1] if aarch64 else INPUT_DIRS)
+    previous = state.read_text().split() if state.exists() else []
     if len(previous) == 2 and previous[0] == fingerprint:
         tag = previous[1]
     else:
         tag = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(5))
-        STATE.parent.mkdir(parents=True, exist_ok=True)
-        temporary = STATE.with_suffix(".tmp")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        temporary = state.with_suffix(".tmp")
         temporary.write_text(f"{fingerprint} {tag}\n")
-        temporary.replace(STATE)
+        temporary.replace(state)
     print(tag)
 
 

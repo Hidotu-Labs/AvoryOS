@@ -2,7 +2,7 @@
 #include "console/console.h"
 #include "console/klog.h"
 #include "drivers/storage/block.h"
-#include "io/io.h"
+#include <ascension/io/io.h>
 #include "lib/string.h"
 #include "lock/spinlock.h"
 #include <stddef.h>
@@ -267,10 +267,15 @@ static void ata_probe_channel(uint16_t io_base, uint16_t ctrl_base,
     drive->present = false;
 
     if (ata_identify(drive)) {
+      struct block_device *blk = &drive->blkdev;
+      if (!block_pick_sd_name(blk->name)) {
+        drive->present = false;
+        continue;
+      }
       uint64_t size_mb = (drive->total_sectors * 512) / (1024 * 1024);
 
-      console_puts("     ata");
-      console_putchar('0' + ata_drive_count);
+      console_puts("     ");
+      console_puts(blk->name);
       console_puts(": ");
       console_puts(drive->model);
       console_puts(" (");
@@ -280,12 +285,6 @@ static void ata_probe_channel(uint16_t io_base, uint16_t ctrl_base,
       console_puts(" sectors)\n");
 
       // Set up block device
-      struct block_device *blk = &drive->blkdev;
-      blk->name[0] = 'a';
-      blk->name[1] = 't';
-      blk->name[2] = 'a';
-      blk->name[3] = '0' + ata_drive_count;
-      blk->name[4] = '\0';
       blk->sector_size = 512;
       blk->total_sectors = drive->total_sectors;
       blk->read_sectors = ata_pio_read;

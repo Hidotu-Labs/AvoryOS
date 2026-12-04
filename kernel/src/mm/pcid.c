@@ -23,14 +23,14 @@ void pcid_init(void) {
   spinlock_release(&pcid_lock);
 
   if (cpu_has_pcid()) {
-    klog_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
-                             " PCID Hardware Tagging Subsystem initialized (4096 PCIDs).\n");
+    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
+                             " PCID Hardware Tagging Subsystem initialized (4096 PCIDs).\n"));
     if (cpu_has_invpcid()) {
-      klog_puts("     INVPCID instruction supported.\n");
+      kprintf("%s", ("     INVPCID instruction supported.\n"));
     }
   } else {
-    klog_puts(KLOG_CLR_YELLOW "[ WARN ]" KLOG_CLR_RESET
-                              " CPU does not support PCID; running with legacy CR3 flushes.\n");
+    kprintf("%s", (KLOG_CLR_YELLOW "[ WARN ]" KLOG_CLR_RESET
+                              " CPU does not support PCID; running with legacy CR3 flushes.\n"));
   }
 }
 

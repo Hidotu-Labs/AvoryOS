@@ -101,7 +101,7 @@ static void wait_for_device_references(struct net_device *dev) {
     if (self)
       sched_yield();
     else
-      __asm__ volatile("pause" ::: "memory");
+      spinlock_relax();
   }
 }
 
@@ -157,6 +157,43 @@ static bool packet_current(const struct net_packet *packet) {
          packet->generation == __atomic_load_n(&dev->generation, __ATOMIC_ACQUIRE));
 }
 
+static void dispatch_packet(struct net_packet *packet) {
+  if (!packet_current(packet))
+    return;
+  spinlock_acquire(&lock);
+  net_rx_tap_t tap = packet->device ? rx_tap : NULL;
+  void *tap_context = rx_tap_context;
+  if (tap)
+    __atomic_add_fetch(&rx_tap_active, 1, __ATOMIC_RELAXED);
+  spinlock_release(&lock);
+  if (tap) {
+    tap(packet, tap_context);
+    __atomic_sub_fetch(&rx_tap_active, 1, __ATOMIC_RELEASE);
+  }
+  if (rx_handler)
+    rx_handler(packet);
+}
+
+bool net_rx_dispatch_polled(struct net_device *dev, const void *data, size_t len) {
+  if (!dev || !data || !len || len > NET_FRAME_MAX)
+    return false;
+  struct net_packet packet;
+  spinlock_acquire(&lock);
+  if (!dev->registered || dev->unregistering) {
+    spinlock_release(&lock);
+    return false;
+  }
+  __atomic_add_fetch(&dev->references, 1, __ATOMIC_RELAXED);
+  packet.device = dev;
+  packet.generation = __atomic_load_n(&dev->generation, __ATOMIC_ACQUIRE);
+  spinlock_release(&lock);
+  packet.length = len;
+  memcpy(packet.data, data, len);
+  dispatch_packet(&packet);
+  net_device_put(dev);
+  return true;
+}
+
 static void net_worker(void) {
   struct thread *self = sched_get_current();
   /* Heap, not stack: a waker on another CPU walks worker_wait until it takes
@@ -165,7 +202,7 @@ static void net_worker(void) {
    * so the entry has the same lifetime as the thread. */
   wait_queue_entry_t *entry = kmalloc(sizeof(*entry));
   if (!entry) {
-    klog_puts("[NET] worker wait-entry allocation failed\n");
+    kprintf("%s", ("[NET] worker wait-entry allocation failed\n"));
     return;
   }
   memset(entry, 0, sizeof(*entry));
@@ -192,22 +229,8 @@ static void net_worker(void) {
       if (count == 0 && !work)
         break;
 
-      for (size_t i = 0; i < count; i++) {
-        if (!packet_current(&batch[i]->packet))
-          continue;
-        spinlock_acquire(&lock);
-        net_rx_tap_t tap = batch[i]->packet.device ? rx_tap : NULL;
-        void *tap_context = rx_tap_context;
-        if (tap)
-          __atomic_add_fetch(&rx_tap_active, 1, __ATOMIC_RELAXED);
-        spinlock_release(&lock);
-        if (tap) {
-          tap(&batch[i]->packet, tap_context);
-          __atomic_sub_fetch(&rx_tap_active, 1, __ATOMIC_RELEASE);
-        }
-        if (rx_handler)
-          rx_handler(&batch[i]->packet);
-      }
+      for (size_t i = 0; i < count; i++)
+        dispatch_packet(&batch[i]->packet);
       if (count) {
         spinlock_acquire(&lock);
         work = pop_work_locked();
@@ -356,7 +379,7 @@ size_t net_rx_submit_batch_irq(struct net_device *dev,
 
   if (!accepted_count) {
     if (dropped && report_pressure)
-      klog_puts("[NET] rx dropped: memory pressure\n");
+      kprintf("%s", ("[NET] rx dropped: memory pressure\n"));
     return 0;
   }
 
@@ -392,7 +415,7 @@ size_t net_rx_submit_batch_irq(struct net_device *dev,
   spinlock_release(&lock);
 
   if (dropped && report_pressure)
-    klog_puts("[NET] rx dropped: memory pressure\n");
+    kprintf("%s", ("[NET] rx dropped: memory pressure\n"));
   if (accepted_count && was_empty && accepted_count > 32)
     wait_queue_wake_all(&worker_wait);
   else if (accepted_count)
@@ -423,11 +446,12 @@ bool net_rx_submit_loopback(const void *data, size_t len) {
   return true;
 }
 
-int net_device_register(struct net_device *dev) {
+static int register_device_slot(struct net_device *dev, bool *start_now) {
   if (!dev)
     return -1;
   spinlock_acquire(&lock);
-  if (!ready || !dev->ops || !dev->ops->link_up || !dev->ops->stop ||
+  if (!ready || (!start_now && devices_started) ||
+      !dev->ops || !dev->ops->link_up || !dev->ops->stop ||
       __atomic_load_n(&dev->registered, __ATOMIC_RELAXED) ||
       dev->unregistering || dev->references != 0) {
     spinlock_release(&lock);
@@ -437,10 +461,11 @@ int net_device_register(struct net_device *dev) {
    * their existing duplicate-name checks. */
   if (!dev->name[0]) {
     for (unsigned i = 0; i < NET_DEVICE_MAX; i++) {
-      char name[sizeof(dev->name)];
-      snprintf(name, sizeof(name), "eth%u", i);
+      // The registry has at most eight devices, so ethN fits one digit.
+      char name[] = "eth0";
+      name[3] += i;
       if (!net_device_find_locked(name)) {
-        strcpy(dev->name, name);
+        memcpy(dev->name, name, sizeof(name));
         break;
       }
     }
@@ -464,13 +489,29 @@ int net_device_register(struct net_device *dev) {
     dev->mtu = NET_MTU_ETHERNET;
   __atomic_store_n(&dev->registered, true, __ATOMIC_RELEASE);
   devices[free_slot] = dev;
-  bool start_now = devices_started;
-  if (!default_device && !start_now)
+  if (start_now)
+    *start_now = devices_started;
+  if (!default_device && !devices_started)
     default_device = dev;
   spinlock_release(&lock);
+  return 0;
+
+register_fail:
+  spinlock_release(&lock);
+  return -1;
+}
+
+int net_device_register_early(struct net_device *dev) {
+  return register_device_slot(dev, NULL);
+}
+
+int net_device_register(struct net_device *dev) {
+  bool start_now;
+  if (register_device_slot(dev, &start_now))
+    return -1;
   if (start_now) {
     if (dev->ops->start && !dev->ops->start(dev)) {
-      klogf("[NET] %s hotplug activation failed\n", dev->name);
+      kprintf("[NET] %s hotplug activation failed\n", dev->name);
       dev->ops->stop(dev);
       net_device_unregister(dev);
       return -1;
@@ -485,10 +526,6 @@ int net_device_register(struct net_device *dev) {
     spinlock_release(&lock);
   }
   return 0;
-
-register_fail:
-  spinlock_release(&lock);
-  return -1;
 }
 
 bool net_devices_start(void) {
@@ -503,7 +540,7 @@ bool net_devices_start(void) {
     if (!dev)
       continue;
     if (!dev->started && dev->ops->start && !dev->ops->start(dev)) {
-      klogf("[NET] %s activation failed\n", dev->name);
+      kprintf("[NET] %s activation failed\n", dev->name);
       dev->ops->stop(dev);
       net_device_unregister(dev);
       continue;
@@ -642,7 +679,7 @@ void net_core_init(void) {
   rx_tap = NULL;
   rx_tap_context = NULL;
   rx_tap_active = 0;
-  klog_puts("[NET] core prepared\n");
+  kprintf("%s", ("[NET] core prepared\n"));
 }
 
 void net_core_start_worker(void) {
@@ -657,7 +694,7 @@ void net_core_start_worker(void) {
 
   uint32_t workers = online_count > 1 ? 2 : 1;
   if (!online_count) {
-    klog_puts("[NET] no online CPU for RX workers\n");
+    kprintf("%s", ("[NET] no online CPU for RX workers\n"));
     ready = false;
     return;
   }
@@ -669,61 +706,61 @@ void net_core_start_worker(void) {
         sched_create_kernel_thread(net_worker, target, false);
     if (!worker) {
       ready = false;
-      klog_puts("[NET] worker creation failed\n");
+      kprintf("%s", ("[NET] worker creation failed\n"));
       return;
     }
     strcpy(worker->comm, "net-worker");
     sched_set_priority(worker, 0, -2);
     sched_enqueue_thread(worker, target);
-    klog_puts("[NET] rx worker assigned cpu=");
-    klog_uint64(target->cpu_id);
-    klog_puts("\n");
+    kprintf("%s", ("[NET] rx worker assigned cpu="));
+    kprintf("%llu", (unsigned long long)(target->cpu_id));
+    kprintf("%s", ("\n"));
   }
-  klog_puts("[NET] rx workers started\n");
+  kprintf("%s", ("[NET] rx workers started\n"));
 }
 
 void net_core_start_timer(void) {
   struct thread *timer =
       sched_create_kernel_thread(net_timer_worker, cpu_get_current(), true);
   if (!timer) {
-    klog_puts("[NET] tcp timer creation failed\n");
+    kprintf("%s", ("[NET] tcp timer creation failed\n"));
     return;
   }
   strcpy(timer->comm, "tcp-timer");
   sched_set_priority(timer, 0, -10);
-  klog_puts("[NET] tcp timer started\n");
+  kprintf("%s", ("[NET] tcp timer started\n"));
 }
 
 void net_print_stats(const struct net_device *dev) {
   if (!dev)
     return;
-  klog_puts("[NET] rx=");
-  klog_uint64(dev->stats.rx_packets);
-  klog_puts(" tx=");
-  klog_uint64(dev->stats.tx_packets);
-  klog_puts(" drop=");
-  klog_uint64(dev->stats.rx_dropped + dev->stats.tx_dropped);
-  klog_puts(" err=");
-  klog_uint64(dev->stats.rx_errors + dev->stats.tx_errors);
-  klog_puts(" irq=");
-  klog_uint64(dev->stats.interrupts);
-  klog_puts(" reset=");
-  klog_uint64(dev->stats.resets);
-  klog_puts(" qfull=");
-  klog_uint64(dev->stats.queue_full);
-  klog_puts(" linkchg=");
-  klog_uint64(dev->stats.link_changes);
-  klog_puts(" rxovf=");
-  klog_uint64(dev->stats.rx_overflows);
-  klog_puts(" txunderrun=");
-  klog_uint64(dev->stats.tx_underruns);
-  klog_puts(" txtimeout=");
-  klog_uint64(dev->stats.tx_timeouts);
-  klog_puts(" recovered=");
-  klog_uint64(dev->stats.recoveries);
-  klog_puts(" recoveryfail=");
-  klog_uint64(dev->stats.recovery_failures);
-  klog_puts("\n");
+  kprintf("%s", ("[NET] rx="));
+  kprintf("%llu", (unsigned long long)(dev->stats.rx_packets));
+  kprintf("%s", (" tx="));
+  kprintf("%llu", (unsigned long long)(dev->stats.tx_packets));
+  kprintf("%s", (" drop="));
+  kprintf("%llu", (unsigned long long)(dev->stats.rx_dropped + dev->stats.tx_dropped));
+  kprintf("%s", (" err="));
+  kprintf("%llu", (unsigned long long)(dev->stats.rx_errors + dev->stats.tx_errors));
+  kprintf("%s", (" irq="));
+  kprintf("%llu", (unsigned long long)(dev->stats.interrupts));
+  kprintf("%s", (" reset="));
+  kprintf("%llu", (unsigned long long)(dev->stats.resets));
+  kprintf("%s", (" qfull="));
+  kprintf("%llu", (unsigned long long)(dev->stats.queue_full));
+  kprintf("%s", (" linkchg="));
+  kprintf("%llu", (unsigned long long)(dev->stats.link_changes));
+  kprintf("%s", (" rxovf="));
+  kprintf("%llu", (unsigned long long)(dev->stats.rx_overflows));
+  kprintf("%s", (" txunderrun="));
+  kprintf("%llu", (unsigned long long)(dev->stats.tx_underruns));
+  kprintf("%s", (" txtimeout="));
+  kprintf("%llu", (unsigned long long)(dev->stats.tx_timeouts));
+  kprintf("%s", (" recovered="));
+  kprintf("%llu", (unsigned long long)(dev->stats.recoveries));
+  kprintf("%s", (" recoveryfail="));
+  kprintf("%llu", (unsigned long long)(dev->stats.recovery_failures));
+  kprintf("%s", ("\n"));
 }
 
 void net_queue_snapshot(uint32_t *queued, uint32_t *in_use) {

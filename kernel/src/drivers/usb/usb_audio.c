@@ -3,7 +3,7 @@
 #include "../audio/alsa_emu.h"
 #include "../../console/klog.h"
 #include "../../apic/lapic_timer.h"
-#include "../../io/io.h"
+#include <ascension/io/io.h>
 #include "../../lock/spinlock.h"
 #include "../../lib/string.h"
 #include "../../mm/dma_alloc.h"
@@ -382,8 +382,8 @@ void usb_audio_selftest(void) {
   malformed[sizeof(valid) - 14] = 0x81; /* IN endpoint is not playback OUT. */
   ok = ok && !usb_audio_parse_configuration(malformed, sizeof(malformed),
                                              &selection);
-  klog_puts(ok ? "[USB-AUDIO-TEST] descriptor parser PASS\n"
-               : "[USB-AUDIO-TEST] descriptor parser FAIL\n");
+  kprintf("%s", (ok ? "[USB-AUDIO-TEST] descriptor parser PASS\n"
+               : "[USB-AUDIO-TEST] descriptor parser FAIL\n"));
 }
 
 static bool usb_audio_probe_requested(void) {
@@ -437,16 +437,16 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
 
   struct usb_audio_playback_desc desc;
   if (!usb_audio_discover(dev, &desc)) {
-    klog_puts("[USB-AUDIO-PROBE] pinned QEMU device did not match descriptor contract\n");
+    kprintf("%s", ("[USB-AUDIO-PROBE] pinned QEMU device did not match descriptor contract\n"));
     return;
   }
   if (!dev->hcd || !dev->hcd->isoch_open || !dev->hcd->isoch_submit ||
       !dev->hcd->isoch_cancel) {
-    klog_puts("[USB-AUDIO-PROBE] HCD lacks isochronous transport\n");
+    kprintf("%s", ("[USB-AUDIO-PROBE] HCD lacks isochronous transport\n"));
     return;
   }
 
-  klog_puts("[USB-AUDIO-PROBE] starting boot-context transport smoke\n");
+  kprintf("%s", ("[USB-AUDIO-PROBE] starting boot-context transport smoke\n"));
   struct usb_control_request req = {
       .request_type = 0x00,
       .request = USB_REQ_SET_CONFIGURATION,
@@ -455,14 +455,14 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
       .length = 0,
   };
   if (usb_control_transfer(dev, &req, NULL, 0) < 0) {
-    klog_puts("[USB-AUDIO-PROBE] SET_CONFIGURATION failed\n");
+    kprintf("%s", ("[USB-AUDIO-PROBE] SET_CONFIGURATION failed\n"));
     return;
   }
   dev->configured = true;
   dev->configuration_value = desc.configuration_value;
   if (usb_audio_set_interface(dev, desc.interface_number,
                               desc.alternate_setting) < 0) {
-    klog_puts("[USB-AUDIO-PROBE] SET_INTERFACE failed\n");
+    kprintf("%s", ("[USB-AUDIO-PROBE] SET_INTERFACE failed\n"));
     usb_audio_smoke_restore(dev, &desc);
     return;
   }
@@ -470,7 +470,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
   uint64_t buffer_phys = 0;
   uint8_t *buffer = dma_alloc_page_flags(DMA_FLAG_32BIT, &buffer_phys);
   if (!buffer || !buffer_phys) {
-    klog_puts("[USB-AUDIO-PROBE] DMA buffer allocation failed\n");
+    kprintf("%s", ("[USB-AUDIO-PROBE] DMA buffer allocation failed\n"));
     if (buffer)
       dma_free_page(buffer);
     usb_audio_smoke_restore(dev, &desc);
@@ -480,7 +480,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
   struct usb_isoch_packet *packets =
       kmalloc(sizeof(*packets) * USB_AUDIO_PROBE_QUEUED);
   if (!packets) {
-    klog_puts("[USB-AUDIO-PROBE] packet metadata allocation failed\n");
+    kprintf("%s", ("[USB-AUDIO-PROBE] packet metadata allocation failed\n"));
     dma_free_page(buffer);
     usb_audio_smoke_restore(dev, &desc);
     return;
@@ -497,7 +497,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
     packets[0].buffer_phys = buffer_phys;
     packets[0].length = desc.max_packet_size;
     if (usb_isoch_submit(stream, &packets[0]) < 0) {
-      klog_puts("[USB-AUDIO-PROBE] initial submit failed\n");
+      kprintf("%s", ("[USB-AUDIO-PROBE] initial submit failed\n"));
       ok = false;
     } else {
       uint64_t deadline = lapic_timer_get_ms() + 100;
@@ -508,7 +508,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
            packets[0].completion_code == 1 &&
            packets[0].actual_length == desc.max_packet_size;
       if (!ok)
-        klogf("[USB-AUDIO-PROBE] initial packet timeout=%u cc=%u actual=%u\n",
+        kprintf("[USB-AUDIO-PROBE] initial packet timeout=%u cc=%u actual=%u\n",
               usb_isoch_completed(&packets[0]) ? 0 : 1,
               packets[0].completion_code, packets[0].actual_length);
     }
@@ -524,7 +524,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
           packets[i].buffer_phys = buffer_phys + i * desc.max_packet_size;
           packets[i].length = desc.max_packet_size;
           if (usb_isoch_submit(stream, &packets[i]) < 0) {
-            klogf("[USB-AUDIO-PROBE] batch=%u submit-index=%u failed\n",
+            kprintf("[USB-AUDIO-PROBE] batch=%u submit-index=%u failed\n",
                   batch, i);
             ok = false;
             break;
@@ -546,20 +546,20 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
         }
         if (!all_completed) {
           ok = false;
-          klogf("[USB-AUDIO-PROBE] batch=%u timeout submitted=%u completed=",
+          kprintf("[USB-AUDIO-PROBE] batch=%u timeout submitted=%u completed=",
                 batch, submitted);
           uint32_t completed = 0;
           for (uint32_t i = 0; i < submitted; i++)
             if (usb_isoch_completed(&packets[i]))
               completed++;
-          klogf("%u\n", completed);
+          kprintf("%u\n", completed);
         }
         for (uint32_t i = 0; i < submitted; i++)
           if (!usb_isoch_completed(&packets[i]) ||
               packets[i].completion_code != 1 ||
               packets[i].actual_length != desc.max_packet_size) {
             ok = false;
-            klogf("[USB-AUDIO-PROBE] batch=%u index=%u completed=%u cc=%u actual=%u\n",
+            kprintf("[USB-AUDIO-PROBE] batch=%u index=%u completed=%u cc=%u actual=%u\n",
                   batch, i, usb_isoch_completed(&packets[i]) ? 1 : 0,
                   packets[i].completion_code, packets[i].actual_length);
           }
@@ -571,7 +571,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
       memset(packets, 0, sizeof(*packets) * USB_AUDIO_PROBE_QUEUED);
       uint32_t queued = 0;
       if (!ok)
-        klog_puts("[USB-AUDIO-PROBE] skip queued tail after batch failure\n");
+        kprintf("%s", ("[USB-AUDIO-PROBE] skip queued tail after batch failure\n"));
       if (ok) {
         for (uint32_t i = 0; i < USB_AUDIO_PROBE_QUEUED; i++) {
           /* The zeroed silence payload is immutable, so pending OUT TDs can
@@ -580,7 +580,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
           packets[i].buffer_phys = buffer_phys;
           packets[i].length = desc.max_packet_size;
           if (usb_isoch_submit(stream, &packets[i]) < 0) {
-            klogf("[USB-AUDIO-PROBE] queued submit-index=%u failed\n", i);
+            kprintf("[USB-AUDIO-PROBE] queued submit-index=%u failed\n", i);
             ok = false;
             break;
           }
@@ -593,7 +593,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
           pending_before_cancel++;
       if (pending_before_cancel == 0)
         ok = false;
-      klogf("[USB-AUDIO-PROBE] queued-cancel owners=%u pending-before-stop=%u\n",
+      kprintf("[USB-AUDIO-PROBE] queued-cancel owners=%u pending-before-stop=%u\n",
             queued, pending_before_cancel);
   }
 
@@ -603,7 +603,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
     if (!usb_isoch_cancel(stream)) {
       safe_to_free = false;
       ok = false;
-      klog_puts("[USB-AUDIO-PROBE] first stream cancel failed; retaining DMA owners\n");
+      kprintf("%s", ("[USB-AUDIO-PROBE] first stream cancel failed; retaining DMA owners\n"));
     } else {
       stream = NULL;
       stream_open = false;
@@ -619,7 +619,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
                             desc.interval);
     stream_open = stream != NULL;
     if (!stream_open) {
-      klog_puts("[USB-AUDIO-PROBE] reopen failed\n");
+      kprintf("%s", ("[USB-AUDIO-PROBE] reopen failed\n"));
       ok = false;
     } else {
       memset(packets, 0, sizeof(*packets));
@@ -627,7 +627,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
       packets[0].buffer_phys = buffer_phys;
       packets[0].length = desc.max_packet_size;
       if (usb_isoch_submit(stream, &packets[0]) < 0) {
-        klog_puts("[USB-AUDIO-PROBE] post-reopen submit failed\n");
+        kprintf("%s", ("[USB-AUDIO-PROBE] post-reopen submit failed\n"));
         ok = false;
       } else {
         uint64_t deadline = lapic_timer_get_ms() + 100;
@@ -637,7 +637,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
         if (!usb_isoch_completed(&packets[0]) ||
             packets[0].completion_code != 1 ||
             packets[0].actual_length != desc.max_packet_size) {
-          klogf("[USB-AUDIO-PROBE] post-reopen timeout=%u cc=%u actual=%u\n",
+          kprintf("[USB-AUDIO-PROBE] post-reopen timeout=%u cc=%u actual=%u\n",
                 usb_isoch_completed(&packets[0]) ? 0 : 1,
                 packets[0].completion_code, packets[0].actual_length);
           ok = false;
@@ -646,7 +646,7 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
       if (!usb_isoch_cancel(stream)) {
         safe_to_free = false;
         ok = false;
-        klog_puts("[USB-AUDIO-PROBE] post-reopen cancel failed; retaining DMA owners\n");
+        kprintf("%s", ("[USB-AUDIO-PROBE] post-reopen cancel failed; retaining DMA owners\n"));
       } else {
         stream = NULL;
         stream_open = false;
@@ -659,10 +659,10 @@ void usb_audio_probe_smoke(struct usb_device *dev) {
     kfree(packets);
     usb_audio_smoke_restore(dev, &desc);
   } else {
-    klog_puts("[USB-AUDIO-PROBE] device state left active because DMA may still be owned\n");
+    kprintf("%s", ("[USB-AUDIO-PROBE] device state left active because DMA may still be owned\n"));
   }
-  klog_puts(ok ? "[USB-AUDIO-PROBE] PASS submit/reap/320-packet-ring-wrap/reopen/queued-cancel\n"
-               : "[USB-AUDIO-PROBE] FAIL submit/reap/320-packet-ring-wrap/reopen/queued-cancel\n");
+  kprintf("%s", (ok ? "[USB-AUDIO-PROBE] PASS submit/reap/320-packet-ring-wrap/reopen/queued-cancel\n"
+               : "[USB-AUDIO-PROBE] FAIL submit/reap/320-packet-ring-wrap/reopen/queued-cancel\n"));
 }
 
 static struct usb_audio_state *usb_audio_state_for(struct usb_device *dev) {
@@ -743,7 +743,7 @@ void usb_audio_device_discovered(
       state->attach_pending = true;
     spinlock_release(&state->lock);
   } else {
-    klog_puts("[USB-AUDIO] device limit reached; playback card not registered\n");
+    kprintf("%s", ("[USB-AUDIO] device limit reached; playback card not registered\n"));
   }
   spinlock_release(&usb_audio_states_lock);
   if (state)
@@ -892,7 +892,7 @@ static int usb_audio_backend_open(void *ctx, uint32_t rate, uint8_t channels,
   state->last_error_actual_length = 0;
   state->transitioning = false;
   spinlock_release(&state->lock);
-  klogf("[USB-AUDIO] opened UAC1 card=%d 48000Hz stereo S16_LE ep=0x%02X\n",
+  kprintf("[USB-AUDIO] opened UAC1 card=%d 48000Hz stereo S16_LE ep=0x%02X\n",
         state->card_index, desc.endpoint_address);
   return 0;
 }
@@ -959,7 +959,7 @@ static bool usb_audio_backend_start(void *ctx) {
   state->transitioning = false;
   spinlock_release(&state->lock);
   if (can_start)
-    klogf("[USB-AUDIO] stream started card=%d\n", state->card_index);
+    kprintf("[USB-AUDIO] stream started card=%d\n", state->card_index);
   if (can_start)
     usb_audio_wake_worker();
   return can_start;
@@ -989,10 +989,10 @@ static bool usb_audio_backend_stop(void *ctx) {
   state->transitioning = false;
   spinlock_release(&state->lock);
   if (!safe)
-    klogf("[USB-AUDIO] stop could not revoke DMA card=%d; buffers retained\n",
+    kprintf("[USB-AUDIO] stop could not revoke DMA card=%d; buffers retained\n",
           state->card_index);
   else
-    klogf("[USB-AUDIO] stream stopped card=%d completed=%llu submitted=%llu "
+    kprintf("[USB-AUDIO] stream stopped card=%d completed=%llu submitted=%llu "
           "errors=%llu underruns=%llu queued=%u hw=%llu "
           "last_cc=%u actual=%u/%u last_error=%u actual=%u short=%llu\n",
           state->card_index, (unsigned long long)state->completed_packets,
@@ -1033,7 +1033,7 @@ static void usb_audio_backend_close(void *ctx) {
   spinlock_release(&state->lock);
   if (stream && !usb_isoch_cancel(stream)) {
     usb_audio_transition_end(state);
-    klogf("[USB-AUDIO] close retained DMA after cancel failure card=%d\n",
+    kprintf("[USB-AUDIO] close retained DMA after cancel failure card=%d\n",
           state->card_index);
     return;
   }
@@ -1114,9 +1114,9 @@ static void usb_audio_worker_reconcile(void) {
       }
       spinlock_release(&state->lock);
       if (removed)
-        klogf("[USB-AUDIO] playback card=%d removed\n", card_index);
+        kprintf("[USB-AUDIO] playback card=%d removed\n", card_index);
       else
-        klogf("[USB-AUDIO] card removal deferred; backend stop still owns DMA card=%d\n",
+        kprintf("[USB-AUDIO] card removal deferred; backend stop still owns DMA card=%d\n",
               card_index);
       continue;
     }
@@ -1141,7 +1141,7 @@ static void usb_audio_worker_reconcile(void) {
         state->registered = true;
         state->card_index = index;
         state->attach_pending = false;
-        klogf("[USB-AUDIO] playback card registered card=%d %s\n", index,
+        kprintf("[USB-AUDIO] playback card registered card=%d %s\n", index,
               name);
       } else if (index >= 0) {
         /* A removal raced registration. Keep the card visible only long
@@ -1306,7 +1306,7 @@ void usb_audio_start_worker(void) {
   struct thread *worker =
       sched_create_kernel_thread(usb_audio_worker, cpu_get_current(), false);
   if (!worker) {
-    klog_puts("[USB-AUDIO] failed to start process-context worker\n");
+    kprintf("%s", ("[USB-AUDIO] failed to start process-context worker\n"));
     return;
   }
   strcpy(worker->comm, "usb-audio");
@@ -1314,7 +1314,7 @@ void usb_audio_start_worker(void) {
   usb_audio_worker_thread = worker;
   usb_audio_worker_started = true;
   sched_enqueue_thread(worker, cpu_get_current());
-  klog_puts("[USB-AUDIO] process-context worker started\n");
+  kprintf("%s", ("[USB-AUDIO] process-context worker started\n"));
 }
 
 void usb_audio_diag(struct usb_diag *d) {

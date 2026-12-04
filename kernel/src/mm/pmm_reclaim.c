@@ -56,13 +56,13 @@ void pmm_reclaim_bootloader(uint64_t kernel_phys_base) {
     static_entries[i] = *pmm_internal_memmap->entries[i];
   }
 
-  klog_puts("[PMM] Analyzing buffered memory map for reclamation...\n");
+  kprintf("%s", ("[PMM] Analyzing buffered memory map for reclamation...\n"));
 
   // Allocate a temporary bitmap to track which pages are reclaimable.
   size_t temp_count = (pmm_bitmap_size + PAGE_SIZE - 1) / PAGE_SIZE;
   uint8_t *temp_bitmap_phys = pmm_alloc_pages(temp_count);
   if (!temp_bitmap_phys) {
-    klog_puts("[PMM] ERROR: Failed to allocate temp bitmap for reclaim.\n");
+    kprintf("%s", ("[PMM] ERROR: Failed to allocate temp bitmap for reclaim.\n"));
     return;
   }
   uint8_t *temp_bitmap =
@@ -115,7 +115,7 @@ void pmm_reclaim_bootloader(uint64_t kernel_phys_base) {
   }
 
   // Step 4: Safely perform the reclamation
-  klog_puts("[PMM] Reclaiming unprotected bootloader pages...\n");
+  kprintf("%s", ("[PMM] Reclaiming unprotected bootloader pages...\n"));
 
   hal_irq_state_t flags = hal_irq_save();
 
@@ -158,10 +158,10 @@ void pmm_reclaim_bootloader(uint64_t kernel_phys_base) {
             memset(&pmm_refcounts[base_pfn - pmm_lowest_page], 0,
                    p_count * sizeof(uint16_t));
             struct numa_node *node = numa_get_node(numa_phys_to_node(phys));
-            spinlock_acquire(&node->zone.lock);
+            pmm_zone_lock(&node->zone.lock);
             buddy_free_internal(&node->zone, phys, order);
             node->usable_memory += p_count * PAGE_SIZE;
-            spinlock_release(&node->zone.lock);
+            pmm_zone_unlock(&node->zone.lock);
             pmm_usable_memory += p_count * PAGE_SIZE;
             p += p_count;
           }
@@ -173,9 +173,9 @@ void pmm_reclaim_bootloader(uint64_t kernel_phys_base) {
   pmm_internal_memmap = NULL;
   hal_irq_restore(flags);
 
-  klog_puts("[PMM] Bootloader memory reclaimed. Usable RAM now: ");
-  klog_uint64(pmm_usable_memory / 1024 / 1024);
-  klog_puts(" MB\n");
+  kprintf("%s", ("[PMM] Bootloader memory reclaimed. Usable RAM now: "));
+  kprintf("%llu", (unsigned long long)(pmm_usable_memory / 1024 / 1024));
+  kprintf("%s", (" MB\n"));
 
   pmm_free_pages(temp_bitmap_phys, temp_count);
 }
@@ -246,10 +246,10 @@ uint64_t pmm_reclaim_region(uint64_t phys_start, uint64_t len) {
       memset(&pmm_refcounts[base_pfn - pmm_lowest_page], 0,
              p_count * sizeof(uint16_t));
       struct numa_node *node = numa_get_node(numa_phys_to_node(phys));
-      spinlock_acquire(&node->zone.lock);
+      pmm_zone_lock(&node->zone.lock);
       buddy_free_internal(&node->zone, phys, order);
       node->usable_memory += p_count * PAGE_SIZE;
-      spinlock_release(&node->zone.lock);
+      pmm_zone_unlock(&node->zone.lock);
       pmm_usable_memory += p_count * PAGE_SIZE;
       reclaimed += p_count * PAGE_SIZE;
       p += p_count;

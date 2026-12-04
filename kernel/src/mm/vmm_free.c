@@ -38,7 +38,7 @@ void vmm_free_user_pages(uint64_t cr3) {
   uint64_t active_cr3;
   __asm__ volatile("mov %%cr3, %0" : "=r"(active_cr3));
   if (cr3 == (active_cr3 & PAGE_MASK)) {
-    klog_puts("[VMM] WARNING: refusing to free active CR3!\n");
+    kprintf("%s", ("[VMM] WARNING: refusing to free active CR3!\n"));
     return;
   }
 
@@ -112,7 +112,7 @@ void vmm_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas) {
   uint64_t active_cr3;
   __asm__ volatile("mov %%cr3, %0" : "=r"(active_cr3));
   if (cr3 == (active_cr3 & PAGE_MASK)) {
-    klog_puts("[VMM] WARNING: refusing to free active CR3!\n");
+    kprintf("%s", ("[VMM] WARNING: refusing to free active CR3!\n"));
     return;
   }
 

@@ -6,6 +6,9 @@
 // CREDENTIALS with ENOSYS.  Only in-memory filesystems are supported: other
 // types, open_tree and fspick keep answering ENOSYS so callers that do have a
 // legacy fallback (libmount, systemd's mount helpers) keep using mount(2).
+// open_tree(OPEN_TREE_CLONE) is supported as a deferred bind mount: systemd
+// sandboxes that mount a fresh sysfs (ProtectKernelTunables, PrivateDevices)
+// re-attach the host /sys/fs/cgroup that way and have no working fallback.
 #include "sys_io_shared.h"
 #include "../console/klog.h"
 #include "../fs/mount_namespace.h"
@@ -522,7 +525,96 @@ static uint64_t sys_move_mount(uint64_t from_dfd, uint64_t from_path_ptr,
   return 0;
 }
 
+#define OPEN_TREE_CLONE 0x1
+#define OPEN_TREE_CLOEXEC O_CLOEXEC
+#define AT_SYMLINK_NOFOLLOW_ 0x100
+#define AT_NO_AUTOMOUNT_ 0x800
+#define AT_EMPTY_PATH_ 0x1000
+#define AT_RECURSIVE_ 0x8000
+
+/* open_tree(dfd, path, OPEN_TREE_CLONE): a detached copy of the mount at
+ * path that move_mount() attaches elsewhere, i.e. a bind mount in two steps.
+ * Submounts are not copied (AT_RECURSIVE is accepted and ignored). Without
+ * OPEN_TREE_CLONE the call keeps answering ENOSYS so callers use O_PATH. */
+static uint64_t sys_open_tree(uint64_t dfd, uint64_t path_ptr, uint64_t flags,
+                              uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  const uint64_t known = OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC |
+                         AT_SYMLINK_NOFOLLOW_ | AT_NO_AUTOMOUNT_ |
+                         AT_EMPTY_PATH_ | AT_RECURSIVE_;
+  if (flags & ~known)
+    return (uint64_t)-22;
+  if (!(flags & OPEN_TREE_CLONE))
+    return (uint64_t)-38;
+  struct thread *t = sched_get_current();
+  if (!t || (vfs_namespace_active() ? !capability_mount_ns_admin(t)
+                                    : !capability_has_init_ns(t, CAP_SYS_ADMIN)))
+    return (uint64_t)-1;
+  char path[256];
+  if (!path_ptr || !is_user_range((void *)path_ptr, 1))
+    return (uint64_t)-14;
+  long n = strncpy_from_user(path, (void *)path_ptr, sizeof(path));
+  if (n < 0) return (uint64_t)-14;
+  if ((uint64_t)n >= sizeof(path)) return (uint64_t)-36;
+
+  vfs_node_t *node;
+  if (!path[0]) {
+    if (!(flags & AT_EMPTY_PATH_) || (int)dfd == AT_FDCWD)
+      return (uint64_t)-2;
+    node = fd_node_get(t, dfd);
+    if (!node)
+      return (uint64_t)-9;
+  } else {
+    vfs_node_t *base = NULL;
+    if (path[0] != '/' && (int)dfd != AT_FDCWD) {
+      base = fd_node_get(t, dfd);
+      if (!base)
+        return (uint64_t)-9;
+    }
+    vfs_node_t *dir = base ? base : (path[0] == '/' ? fs_root
+                                     : (t->cwd_node ? t->cwd_node : fs_root));
+    vfs_node_t *found = vfs_resolve_path_at(dir, path);
+    if (base)
+      fd_node_put(&base);
+    if (!found)
+      return (uint64_t)-2;
+    node = found;
+  }
+
+  /* A clone is a copy of the mount itself, not of this namespace's path
+   * view of it: attach the backing tree, as fsmount() attaches its root.
+   * Mounting a view of a view broke lookups below the new mount point
+   * (polkit's sandbox could not find .../polkit.service/memory.pressure). */
+  if (node->view_backing) {
+    vfs_node_t *backing = vfs_backing_node(node);
+    vfs_open(backing);
+    vfs_close(node);
+    node = backing;
+  }
+  const char *type = tmpfs_cgroup_of(node) ? "cgroup2" : "bind";
+  spinlock_acquire(&detached_lock);
+  unsigned slot = detached_next++ % DETACHED_MAX;
+  detached[slot].root = node;
+  strncpy(detached[slot].type, type, sizeof(detached[slot].type) - 1);
+  detached[slot].type[sizeof(detached[slot].type) - 1] = 0;
+  spinlock_release(&detached_lock);
+
+  int fd = fd_install_node(t, node, flags & OPEN_TREE_CLOEXEC,
+                           O_PATH | ((node->flags & FS_TYPE_MASK) == FS_DIRECTORY
+                                         ? O_DIRECTORY : 0),
+                           "anon_inode:[mount]");
+  if (fd < 0) {
+    spinlock_acquire(&detached_lock);
+    if (detached[slot].root == node)
+      detached[slot].root = NULL;
+    spinlock_release(&detached_lock);
+    vfs_close(node);
+  }
+  return (uint64_t)fd;
+}
+
 void syscall_register_mount_api(void) {
+  syscall_register(SYS_OPEN_TREE, sys_open_tree);
   syscall_register(SYS_FSOPEN, sys_fsopen);
   syscall_register(SYS_FSCONFIG, sys_fsconfig);
   syscall_register(SYS_FSMOUNT, sys_fsmount);

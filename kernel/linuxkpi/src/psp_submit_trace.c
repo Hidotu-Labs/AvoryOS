@@ -15,14 +15,14 @@ void linuxkpi_psp_ring_set_wptr(struct psp_context *psp, uint32_t value)
   if (trace) {
     struct psp_gfx_cmd_resp *cmd = psp->cmd_buf_mem;
     id = cmd->cmd_id;
-    klogf("[INFO] LinuxKPI: PSP publish enter cmd=%x cmd_gpu=%llx "
+    kprintf("[INFO] LinuxKPI: PSP publish enter cmd=%x cmd_gpu=%llx "
           "fence_gpu=%llx fence=%u wptr=%u\n", id,
           (unsigned long long)psp->cmd_buf_mc_addr,
           (unsigned long long)psp->fence_buf_mc_addr,
           (unsigned)atomic_read(&psp->fence_value), value);
     if (id == GFX_CMD_ID_SETUP_TMR || id == GFX_CMD_ID_SETUP_VMR) {
       struct psp_gfx_cmd_setup_tmr *tmr = &cmd->cmd.cmd_setup_tmr;
-      klogf("[INFO] LinuxKPI: PSP TMR payload gpu=%llx system=%llx "
+      kprintf("[INFO] LinuxKPI: PSP TMR payload gpu=%llx system=%llx "
             "size=%x flags=%x vram_start=%llx vram_end=%llx base_offset=%llx\n",
             ((unsigned long long)tmr->buf_phy_addr_hi << 32) | tmr->buf_phy_addr_lo,
             ((unsigned long long)tmr->system_phy_addr_hi << 32) | tmr->system_phy_addr_lo,
@@ -32,7 +32,7 @@ void linuxkpi_psp_ring_set_wptr(struct psp_context *psp, uint32_t value)
             (unsigned long long)psp->adev->vm_manager.vram_base_offset);
     } else if (id == GFX_CMD_ID_LOAD_IP_FW) {
       struct psp_gfx_cmd_load_ip_fw *fw = &cmd->cmd.cmd_load_ip_fw;
-      klogf("[INFO] LinuxKPI: PSP firmware payload type=%x gpu=%llx size=%x\n",
+      kprintf("[INFO] LinuxKPI: PSP firmware payload type=%x gpu=%llx size=%x\n",
             (unsigned)fw->fw_type,
             ((unsigned long long)fw->fw_phy_addr_hi << 32) | fw->fw_phy_addr_lo,
             fw->fw_size);
@@ -43,6 +43,6 @@ void linuxkpi_psp_ring_set_wptr(struct psp_context *psp, uint32_t value)
    * PSP completed or accepted the command. Do not sample the response here.
    */
   if (trace)
-    klogf("[INFO] LinuxKPI: PSP publish returned cmd=%x wptr=%u\n", id, value);
+    kprintf("[INFO] LinuxKPI: PSP publish returned cmd=%x wptr=%u\n", id, value);
 }
 #endif

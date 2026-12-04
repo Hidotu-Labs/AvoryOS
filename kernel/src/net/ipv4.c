@@ -9,6 +9,7 @@
 #include "net/ipv6.h"
 #include "sched/sched.h"
 #include "sched/wait.h"
+#include "socket/af_netlink.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -764,12 +765,13 @@ bool net_phase4_init(void) {
     wait_queue_init(&arp_wait[i]);
   spinlock_init(&reasm_lock);
   memset(reasm, 0, sizeof(reasm));
-  config.address = IPV4_ADDR(10, 0, 2, 15);
-  config.netmask = IPV4_ADDR(255, 255, 255, 0);
-  config.gateway = IPV4_ADDR(10, 0, 2, 2);
+  /* Leave the interface unconfigured until DHCP or an administrator
+   * assigns an address. Network managers otherwise assume this address
+   * belongs to an externally configured connection. */
+  config = (struct ipv4_config){0};
   address_conflict = false;
   net_set_rx_handler(ethernet_receive);
-  klog_puts("[NET] Ethernet, ARP and IPv4 initialized\n");
+  kprintf("%s", ("[NET] Ethernet, ARP and IPv4 initialized\n"));
   return true;
 }
 
@@ -784,11 +786,15 @@ void ipv4_arp_flush(void) {
 void ipv4_apply_config(const struct ipv4_config *cfg) {
   if (!cfg) return;
   spinlock_acquire(&arp_lock);
+  struct ipv4_config next = *cfg;
+  if (!next.netmask)
+    next.netmask = 0xffffff00u;
+  struct ipv4_config previous = config;
   memset(arp_cache, 0, sizeof(arp_cache));
-  config.address = cfg->address;
-  config.netmask = cfg->netmask ? cfg->netmask : 0xffffff00u;
-  config.gateway = cfg->gateway;
+  config = next;
   address_conflict = false;
+  /* Publish updates in the same order in which they were installed. */
+  netlink_notify_ipv4_config(&previous, &next);
   spinlock_release(&arp_lock);
 }
 
