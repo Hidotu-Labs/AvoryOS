@@ -25,6 +25,7 @@
  */
 
 #include "usb_mouse.h"
+#include "usb_kbd.h"
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
 #include <ascension/io/io.h>
@@ -1766,6 +1767,11 @@ static void usb_mouse_worker(void) {
   struct thread *self = sched_get_current();
   for (;;) {
     uint64_t wait_ms = usb_mouse_poll_fallbacks();
+    if (usb_kbd_active_count() > 0) {
+      usb_kbd_poll();
+      if (wait_ms > 8)
+        wait_ms = 8;
+    }
     self->wakeup_ticks = lapic_timer_get_ms() + wait_ms;
     self->state = THREAD_SLEEPING;
     sched_yield();

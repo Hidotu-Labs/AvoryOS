@@ -877,6 +877,13 @@ bool sched_get_thread_snapshot(uint32_t tid,
   }
 
   memset(snapshot, 0, sizeof(*snapshot));
+  snapshot->blocked_signals = __atomic_load_n(&t->signal_mask, __ATOMIC_RELAXED);
+  for (unsigned i = 0; i < 64; i++) {
+    void *handler = __atomic_load_n(&t->signal_handlers[i].sa_handler,
+                                   __ATOMIC_RELAXED);
+    if (handler != (void *)SIG_DFL && handler != (void *)SIG_IGN)
+      snapshot->caught_signals |= 1ULL << i;
+  }
   snapshot->tid = t->tid;
   snapshot->tgid = t->tgid;
   snapshot->parent_tid = t->parent ? t->parent->tid : 0;

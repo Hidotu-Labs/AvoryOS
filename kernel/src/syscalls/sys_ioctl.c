@@ -531,7 +531,10 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
   }
   case 0x5451:
     ret = 0;
-    break; // KDSIGACCEPT
+    break; // FIOCLEX
+  case 0x4B4E: // KDSIGACCEPT: systemd asks for SIGWINCH on Alt+ArrowUp
+    ret = fb_is_console_node(node) ? 0 : (uint64_t)-25;
+    break;
   case 0x541D:
     ret = 0;
     break; // TIOCCONS

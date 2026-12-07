@@ -26,6 +26,7 @@
 #include "../sched/net_namespace.h"
 #include "../fs/mount_namespace.h"
 #include "../sched/wait.h"
+#include "../socket/epoll.h"
 #include "../smp/cpu.h"
 #include "sys_io_shared.h"
 #include "syscall.h"
@@ -44,7 +45,15 @@ extern spinlock_t tid_lock;
 extern struct thread *global_thread_list;
 extern void signal_notify_thread(struct thread *t, int sig);
 
-struct pidfd_ctx { uint32_t pid; };
+struct pidfd_ctx {
+  uint32_t pid;
+  vfs_node_t *node;
+  struct pidfd_ctx *next;
+  bool exit_notified;
+};
+
+static spinlock_t pidfd_list_lock = SPINLOCK_INIT;
+static struct pidfd_ctx *pidfd_list;
 
 /* Waiters that care about "some process changed state": pollers on a pidfd and
  * blocked waitid(P_PIDFD) callers.  The parent-only wake in process_do_exit()
@@ -61,6 +70,30 @@ struct pidfd_ctx { uint32_t pid; };
 static wait_queue_t pidfd_event_wait = { .lock = SPINLOCK_INIT, .head = NULL };
 
 void pidfd_wake_waiters(void) { wait_queue_wake_all(&pidfd_event_wait); }
+
+void pidfd_notify_exit(uint32_t pid) {
+  pidfd_wake_waiters();
+  /* The shared wait queue wakes poll(), but epoll waits on its own queue.
+   * Pin each matching node before dropping the registry lock. */
+  for (;;) {
+    vfs_node_t *node = NULL;
+    spinlock_acquire(&pidfd_list_lock);
+    for (struct pidfd_ctx *ctx = pidfd_list; ctx; ctx = ctx->next) {
+      if (ctx->pid != pid || ctx->exit_notified)
+        continue;
+      ctx->exit_notified = true;
+      if (vfs_node_tryref(ctx->node)) {
+        node = ctx->node;
+        break;
+      }
+    }
+    spinlock_release(&pidfd_list_lock);
+    if (!node)
+      break;
+    epoll_notify_event(node, EPOLLIN | EPOLLPRI | EPOLLRDNORM);
+    vfs_close(node);
+  }
+}
 
 static bool pidfd_task_state(uint32_t pid, bool *exited) {
   bool found = false;
@@ -89,10 +122,17 @@ static int pidfd_poll(vfs_node_t *node, int events) {
 }
 
 static void pidfd_close(vfs_node_t *node) {
-  if (node && node->device) {
-    kfree(node->device);
-    node->device = NULL;
-  }
+  struct pidfd_ctx *ctx = node->device;
+  if (!ctx) return;
+  spinlock_acquire(&pidfd_list_lock);
+  struct pidfd_ctx **link = &pidfd_list;
+  while (*link && *link != ctx)
+    link = &(*link)->next;
+  if (*link)
+    *link = ctx->next;
+  spinlock_release(&pidfd_list_lock);
+  node->device = NULL;
+  kfree(ctx);
 }
 
 /* Linux's extensible PIDFD_GET_INFO ABI. Only advertise fields that this
@@ -177,7 +217,7 @@ int64_t process_pidfd_reserve(struct thread *t, int *out_fd, vfs_node_t **out_no
   int fd = alloc_fd(t);
   if (fd < 0)
     return (uint64_t)-24; // EMFILE
-  struct pidfd_ctx *ctx = kmalloc(sizeof(*ctx));
+  struct pidfd_ctx *ctx = kcalloc(1, sizeof(*ctx));
   vfs_node_t *node = kmalloc(sizeof(*node));
   if (!ctx || !node) {
     if (ctx) kfree(ctx);
@@ -208,6 +248,11 @@ void process_pidfd_publish(struct thread *t, int fd, vfs_node_t *node,
   const uint64_t PIDFD_NONBLOCK = 0x800;
   struct pidfd_ctx *ctx = (struct pidfd_ctx *)node->device;
   ctx->pid = pid;
+  ctx->node = node;
+  spinlock_acquire(&pidfd_list_lock);
+  ctx->next = pidfd_list;
+  pidfd_list = ctx;
+  spinlock_release(&pidfd_list_lock);
   spinlock_acquire(&t->files->lock);
   t->fds[fd] = node;
   spinlock_release(&t->files->lock);

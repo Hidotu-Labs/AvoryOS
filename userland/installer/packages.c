@@ -32,8 +32,9 @@ static const char *const base_pkgs[] = {
 /* Shared by every graphical desktop (Xorg + SDDM display manager). */
 static const char *const xorg_pkgs[] = {
     "xorg-server", "xorg-xinit", "xorg-xauth", "xorg-xrandr",
-    "xorg-setxkbmap", "xorg-xkbcomp", "xkeyboard-config",
-    "xf86-input-libinput", "xf86-input-evdev", "mesa", "mesa-utils", "vulkan-radeon", "libdrm",
+    "xorg-setxkbmap", "xorg-xkbcomp", "xorg-xmodmap", "xorg-xrdb", "xkeyboard-config",
+    "xf86-input-libinput", "xf86-input-evdev", "mesa", "mesa-utils",
+    "vulkan-radeon", "vulkan-nouveau", "libdrm",
     "xorg-fonts-misc", "ttf-dejavu", "noto-fonts", "xdg-utils",
     "xdg-user-dirs", "sddm",
     NULL

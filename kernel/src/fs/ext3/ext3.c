@@ -27,7 +27,8 @@ static uint64_t g_journal_last_stall_report_ms;
 /* Capture transient stalls while they still exist. Several writers can warn
  * about one owner; cap full reports to one per 30 s across every mount. No
  * journal/cache/wait-queue lock may be held by this caller. */
-static void ext3_report_stall(void) {
+static void ext3_report_stall(ext2_mount_t *mnt, uint32_t waiter) {
+  const ext3_journal_state_t *trans = &mnt->journal;
   uint64_t now = lapic_timer_get_ms();
   uint64_t previous = __atomic_load_n(&g_journal_last_stall_report_ms,
                                      __ATOMIC_RELAXED);
@@ -36,7 +37,16 @@ static void ext3_report_stall(void) {
                                    now, false, __ATOMIC_RELAXED,
                                    __ATOMIC_RELAXED))
     return;
-  lockdiag_dump_all("JBD2 transaction wait exceeded 5 seconds");
+  /* The overlay is often the only output on real hardware (no serial), so
+   * put the owner in the reason line itself. */
+  static char reason[192];
+  snprintf(reason, sizeof(reason),
+           "JBD2 wait >5s: dev=%s waiter=%u owner=%u '%s' phase=%s depth=%u "
+           "blocks=%u ip=%llx",
+           mnt->dev ? mnt->dev->name : "?", waiter, trans->owner_tid, trans->owner_comm,
+           trans->phase ? trans->phase : "?", trans->depth,
+           trans->blocks_in_trans, (unsigned long long)trans->owner_ip);
+  lockdiag_dump_all(reason);
 }
 
 static void journal_register_mount(ext2_mount_t *mnt) {
@@ -539,7 +549,7 @@ int ext3_journal_start(ext2_mount_t *mnt) {
             (unsigned long long)trans->metadata_unchanged,
             __atomic_load_n(&trans->granted_tid, __ATOMIC_ACQUIRE));
       warned = true;
-      ext3_report_stall();
+      ext3_report_stall(mnt, tid);
     }
     if (!current) {
       sched_yield(); /* early boot has no scheduler thread to park */

@@ -686,7 +686,7 @@ static uint32_t xhci_drain_events(struct xhci_controller *hc,
     } else if (XHCI_TRB_TYPE_GET(event.control) == XHCI_TRB_PORT_STATUS) {
       uint8_t port = (event.parameter >> 24) & 0xFFU;
       if (port && port <= 32)
-        hc->pending_ports |= 1U << (port - 1);
+        __atomic_fetch_or(&hc->pending_ports, 1U << (port - 1), __ATOMIC_RELEASE);
     }
     __atomic_sub_fetch(&hc->event_dispatching, 1, __ATOMIC_ACQ_REL);
   }
@@ -2068,8 +2068,7 @@ static void xhci_remove_device(struct usb_hcd *hcd, struct usb_device *dev) {
 }
 
 static void xhci_service_ports(struct xhci_controller *hc) {
-  uint32_t pending = hc->pending_ports;
-  hc->pending_ports = 0;
+  uint32_t pending = __atomic_exchange_n(&hc->pending_ports, 0, __ATOMIC_ACQ_REL);
   for (uint8_t port = 0; port < hc->max_ports; port++) {
     uint32_t offset = XHCI_PORTSC + port * 0x10U;
     uint32_t ps = mmio_read32(hc->op, offset);
@@ -2726,8 +2725,9 @@ static void xhci_irq(struct registers *regs) {
     mmio_write32(hc->runtime + 0x20, 0,
                  (iman & XHCI_IMAN_IE) | XHCI_IMAN_IP);
     xhci_drain_events(hc, 0);
-    if (!__atomic_load_n(&hc->enumerating, __ATOMIC_ACQUIRE))
-      xhci_service_ports(hc);
+    /* Port reset and USB enumeration can sleep/poll for tens of milliseconds
+     * per device; xhci_poll() drains pending_ports in process context so the
+     * IRQ handler never stalls a CPU with interrupts disabled. */
     usb_kbd_poll();
     usb_mouse_poll();
     __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
@@ -2838,7 +2838,9 @@ void xhci_msix_watchdog(void) {
     }
     bool enumerating = __atomic_load_n(&hc->enumerating, __ATOMIC_ACQUIRE) ||
                        !__atomic_load_n(&hc->probed, __ATOMIC_ACQUIRE);
-    if (!enumerating && hc->events_seen != before)
+    if (!enumerating &&
+        (hc->events_seen != before ||
+         __atomic_load_n(&hc->pending_ports, __ATOMIC_ACQUIRE) != 0))
       xhci_service_ports(hc);
     /* Port removal is initiated in IRQ context. If a stream transition was
      * already in flight, the IRQ only marked it pending; retry here once the

@@ -5,6 +5,7 @@
 #include "../console/klog.h"
 #include "../drivers/storage/block.h"
 #include "../fb/framebuffer.h"
+#include "../fs/fuse.h"
 #include "../fs/mount_namespace.h"
 #include "../fs/procfs.h"
 #include "../fs/vfs.h"
@@ -30,7 +31,8 @@ extern int exfat_statfs_impl(vfs_node_t *, struct statfs_buf *);
 void fill_kstat(struct kstat *ks, vfs_node_t *node) {
     /* Mount views own path ancestry, while the inode owns its metadata. */
     node = vfs_backing_node(node);
-    ks->st_dev   = 0;
+    uint32_t fuse_minor = fuse_device_minor(node);
+    ks->st_dev   = (fuse_minor & 0xffu) | ((uint64_t)(fuse_minor & ~0xffu) << 12);
     ks->st_ino   = (uint64_t)node->inode;
     ks->st_nlink = node->get_nlink ? node->get_nlink(node) : 1;
 
@@ -350,6 +352,7 @@ static uint64_t sys_statx(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     kstx.stx_atime.tv_sec = (int64_t)node->atime;
     kstx.stx_mtime.tv_sec = (int64_t)node->mtime;
     kstx.stx_ctime.tv_sec = (int64_t)node->ctime;
+    kstx.stx_dev_minor = fuse_device_minor(node);
     /* Device numbers for Qt's mount matching (see fill_kstat): block devices
      * report their own number as rdev, files on block filesystems report
      * their filesystem's number as dev. */

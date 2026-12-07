@@ -159,6 +159,20 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
 
   unix_sock_t *server_usk = (unix_sock_t *)server_sock->sk;
   server_usk->passcred = dusk->passcred;
+  /* Inherit the listener's credentials until accept() reassigns ownership to
+   * the accepting thread; otherwise a client calling SO_PEERCRED before
+   * accept() runs sees its own connector PID instead of the server's. */
+  server_usk->owner_pid = dusk->owner_pid;
+  server_usk->owner_uid = dusk->owner_uid;
+  server_usk->owner_gid = dusk->owner_gid;
+  server_usk->owner_group_count = dusk->owner_group_count;
+  if (server_usk->owner_group_count > 0) {
+    uint32_t max_groups = sizeof(server_usk->owner_groups) / sizeof(server_usk->owner_groups[0]);
+    if (server_usk->owner_group_count > max_groups)
+      server_usk->owner_group_count = max_groups;
+    memcpy(server_usk->owner_groups, dusk->owner_groups,
+           server_usk->owner_group_count * sizeof(uint32_t));
+  }
 
   int connect_error = 0;
   uint64_t deadline = usk->sndtimeo_ms > 0

@@ -101,4 +101,6 @@ uint32_t klog_bootlog_read(uint32_t offset, uint32_t size, uint8_t *buffer);
  * log (AP bring-up, drivers, VFS, ...) only reaches the serial port. */
 void klog_set_console_sink(bool enabled);
 
+void klog_ring_write(const char *s, size_t len);
+
 #endif

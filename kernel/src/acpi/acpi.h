@@ -420,6 +420,11 @@ void *acpi_early_find_table(struct limine_rsdp_response *response,
 
 // Parses and logs FADT information. Returns true if FADT found.
 bool acpi_parse_fadt(void);
+/* Constant SystemMemory OperationRegions (DSDT + SSDTs) sized within
+ * [min_len, max_len]. Returns the count stored in base/len. */
+unsigned acpi_find_sysmem_regions(uint64_t min_len, uint64_t max_len,
+                                  uint64_t *base, uint64_t *len,
+                                  unsigned max);
 
 // Power control (backed by ACPI FADT)
 // acpi_poweroff: enter the firmware-described S5 (soft-off) state; never returns.

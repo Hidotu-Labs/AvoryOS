@@ -791,7 +791,8 @@ int ascentdrm_ioctl_atomic(struct vfs_node *node, struct drm_file *file,
     /* Pace to the next vblank like the legacy flip path: instant delivery
      * lets compositors present uncapped. An interrupted wait still sends
      * the event; the commit happened, so failing would lie. */
-    vblank_wait_next();
+    if (!(req->flags & DRM_MODE_PAGE_FLIP_ASYNC))
+      vblank_wait_next();
     struct drm_event_vblank ev = {0};
     ev.base.type = DRM_EVENT_FLIP_COMPLETE;
     ev.base.length = sizeof(struct drm_event_vblank);

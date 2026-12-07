@@ -14,6 +14,7 @@
 #include <linuxkpi/native_prime.h>
 #include <linuxkpi/native_vfs.h>
 #include <linuxkpi/gpu_diag.h>
+#include <linuxkpi/log.h>
 #include <linuxkpi/native_sched.h>
 
 struct native_prime_bo {
@@ -305,20 +306,16 @@ int linuxkpi_prime_map(void *buffer, void **mapping, void **address) {
   ret = dma_buf_vmap_unlocked(buf, &m->map);
   if (ret)
     goto fail_sgt;
-  if (m->map.is_iomem) {
-    stage = GPU_PRIME_IOMEM;
-    ret = -EOPNOTSUPP;
-    dma_buf_vunmap_unlocked(buf, &m->map);
-    goto fail_sgt;
-  }
   *mapping = m;
-  *address = m->map.vaddr;
+  *address = m->map.is_iomem ? (void __force *)m->map.vaddr_iomem : m->map.vaddr;
   return 0;
 fail_sgt:
   dma_buf_unmap_attachment_unlocked(m->attach, m->sgt, DMA_BIDIRECTIONAL);
 fail_attach:
   dma_buf_detach(buf, m->attach);
 fail:
+  kprintf("[PRIME] map failed stage=%u ret=%d size=%zu\n", stage, ret,
+          buf->size);
   gpu_diag_prime_error(stage, buf, 0, buf->size, ret);
   kfree(m);
   return ret;

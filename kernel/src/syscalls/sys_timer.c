@@ -10,6 +10,7 @@
 #include "../lock/spinlock.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
+#include "../sched/capability.h"
 #include "../sched/sched.h"
 #include "../smp/cpu.h"
 #include "arch/uaccess.h"
@@ -523,7 +524,18 @@ static uint64_t sys_clock_settime(uint64_t clockid, uint64_t tp_ptr,
     return (uint64_t)-22;
   if (!tp_ptr || !vmm_is_user_addr_range_valid(tp_ptr, 16))
     return (uint64_t)-14;
-  return (uint64_t)-1; // EPERM: no RTC-write path (mirrors settimeofday)
+  /* Only CLOCK_REALTIME is settable (Linux: EINVAL for the others). systemd
+   * PID 1 raises a clock that reads before its build epoch this way. */
+  if ((uint32_t)clockid != 0)
+    return (uint64_t)-22;
+  if (!capability_has(sched_get_current(), 25 /* CAP_SYS_TIME */))
+    return (uint64_t)-1;
+  int64_t ts[2];
+  if (copy_from_user(ts, (const void *)tp_ptr, sizeof(ts)) != 0)
+    return (uint64_t)-14;
+  if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000LL)
+    return (uint64_t)-22;
+  return (uint64_t)(int64_t)rtc_set_realtime((uint64_t)ts[0]);
 }
 
 void syscall_register_timer(void) {

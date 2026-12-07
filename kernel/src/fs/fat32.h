@@ -144,6 +144,12 @@ typedef struct {
   uint32_t refs;
   uint32_t next_free_hint;
   bool fsinfo_invalidated;
+  vfs_node_t *cursor_node;
+  uint32_t cursor_offset;
+  uint32_t cursor_cluster;
+  uint32_t fat_cache_sector;
+  bool fat_cache_valid;
+  uint8_t *fat_cache_buf;
 } fat32_mount_t;
 
 /* Native x86_64 VFAT directory ioctl ABI. Names are lengths, not record sizes. */

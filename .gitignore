@@ -12,10 +12,10 @@
 /limine/
 /toolchain/
 /edk2-ovmf/
-/AetherDE/
 /assets/minecraft.jar
 /assets/game.unx
 /assets/assets
+/userland/quake2
 *.d
 !/config/systemd/logind.conf.d/
 !/config/systemd/seatd.service.d/

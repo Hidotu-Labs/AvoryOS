@@ -15,10 +15,15 @@
 #include <linux/io.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/firmware.h>
 #include <linuxkpi/log.h>
 #include <linuxkpi/native_acpi.h>
 
 extern bool linuxkpi_original_amdgpu_get_bios(struct amdgpu_device *adev);
+/* kernel/src/acpi/acpi.c (builtin types only). */
+extern unsigned acpi_find_sysmem_regions(uint64_t min_len, uint64_t max_len,
+                                         uint64_t *base, uint64_t *len,
+                                         unsigned max);
 
 static bool linuxkpi_check_atom_bios(struct amdgpu_device *adev, size_t size) {
   uint16_t bios_header_start;
@@ -203,6 +208,108 @@ static bool linuxkpi_amdgpu_shadow_bios(struct amdgpu_device *adev) {
   return true;
 }
 
+#define LINUXKPI_VBIOS_MAX (256u * 1024u)
+
+/* Accept a candidate image in a fresh kmalloc buffer: AtomBIOS-checked,
+ * owned by adev on success, freed otherwise. */
+static bool linuxkpi_take_bios(struct amdgpu_device *adev, uint8_t *buf,
+                               size_t len, const char *source) {
+  adev->bios = buf;
+  if (!len || !linuxkpi_check_atom_bios(adev, len)) {
+    kprintf("[INFO] LinuxKPI: %s VBIOS failed AtomBIOS check (len=%zu)\n",
+            source, len);
+    amdgpu_bios_release(adev);
+    return false;
+  }
+  adev->bios_size = (uint32_t)len;
+  dev_info(adev->dev, "Fetched VBIOS from %s (%u bytes)\n", source,
+           adev->bios_size);
+  return true;
+}
+
+/* User-supplied image (e.g. extracted on Linux from
+ * /sys/kernel/debug/dri/N/amdgpu_vbios): amdgpu/vbios-VVVV-DDDD.bin. */
+static bool linuxkpi_amdgpu_file_bios(struct amdgpu_device *adev) {
+  char name[48];
+  const struct firmware *fw = NULL;
+  snprintf(name, sizeof(name), "amdgpu/vbios-%04x-%04x.bin",
+           adev->pdev->vendor, adev->pdev->device);
+  if (firmware_request_nowarn(&fw, name, adev->dev) || !fw)
+    return false;
+  size_t len = fw->size < LINUXKPI_VBIOS_MAX ? fw->size : LINUXKPI_VBIOS_MAX;
+  uint8_t *buf = kmemdup(fw->data, len, GFP_KERNEL);
+  release_firmware(fw);
+  return buf && linuxkpi_take_bios(adev, buf, len, name);
+}
+
+/* Option ROM header at rom[0..avail): 0x55AA, PCIR naming vendor:device
+ * with display base class. Returns the image size or 0. */
+static size_t linuxkpi_rom_match(const uint8_t __iomem *rom, size_t avail,
+                                 uint16_t vendor, uint16_t device) {
+  if (avail < 0x200 || readb(rom) != 0x55 || readb(rom + 1) != 0xAA)
+    return 0;
+  size_t size = (size_t)readb(rom + 2) * 512u;
+  uint16_t pcir = readw(rom + 0x18);
+  if (size < 0x200 || size > avail || pcir < 0x1A || (size_t)pcir + 0x18 > size)
+    return 0;
+  if (readl(rom + pcir) != 0x52494350u /* "PCIR" */ ||
+      readw(rom + pcir + 4) != vendor || readw(rom + pcir + 6) != device ||
+      readb(rom + pcir + 0x0F) != PCI_BASE_CLASS_DISPLAY)
+    return 0;
+  return size;
+}
+
+/* What ACPI _ATRM returns on hybrid laptops: the dGPU ROM image the
+ * firmware copied into a SystemMemory OperationRegion. Only regions the
+ * DSDT/SSDTs declare with constant bounds are read, each through an
+ * uncached ioremap() - never a blind walk of reserved RAM, which can hit
+ * SMRAM or chipset windows and machine-check the CPU. */
+static bool linuxkpi_amdgpu_atrm_region_bios(struct amdgpu_device *adev) {
+  uint64_t base[16], len[16];
+  unsigned n = acpi_find_sysmem_regions(0x8000, LINUXKPI_VBIOS_MAX, base, len,
+                                        16);
+  for (unsigned i = 0; i < n; i++) {
+    /* Firmware RAM buffers live below the 32-bit MMIO hole. */
+    if (base[i] < 0x100000 || base[i] + len[i] > 0xE0000000ULL)
+      continue;
+    const uint8_t __iomem *rom = ioremap(base[i], len[i]);
+    if (!rom)
+      continue;
+    /* Insyde firmware lays the _ATRM buffer out as Field { RVBS, 32,
+     * VBS1, ... }: a DWORD image size followed by the image itself, so the
+     * ROM header sits at +4 (region length = 4 + image size). Others put
+     * the image at +0. */
+    size_t size = 0, off = 0;
+    static const size_t offs[] = {0, 4};
+    for (unsigned k = 0; k < ARRAY_SIZE(offs) && !size; k++) {
+      off = offs[k];
+      size = linuxkpi_rom_match(rom + off, len[i] - off, adev->pdev->vendor,
+                                adev->pdev->device);
+    }
+    if (size && off == 4) {
+      size_t rvbs = readl(rom);
+      if (rvbs > size && rvbs <= len[i] - 4)
+        size = rvbs;
+    }
+    uint8_t *buf = size ? kmalloc(size, GFP_KERNEL) : NULL;
+    if (buf)
+      memcpy_fromio(buf, rom + off, size);
+    uint32_t head = readl(rom), head2 = readl(rom + 4);
+    iounmap((void __iomem *)rom);
+    kprintf("[INFO] LinuxKPI: ACPI SystemMemory region 0x%llx+0x%llx: %s "
+            "(+%zu, %zu bytes; head %08x %08x)\n",
+            (unsigned long long)base[i], (unsigned long long)len[i],
+            size ? "matching option ROM" : "no option ROM", off, size, head,
+            head2);
+    if (buf && linuxkpi_take_bios(adev, buf, size, "ACPI ATRM region"))
+      return true;
+  }
+  if (!n)
+    kprintf("[INFO] LinuxKPI: no ROM-sized SystemMemory OperationRegion in "
+            "DSDT/SSDTs\n");
+  return false;
+}
+
 bool amdgpu_get_bios(struct amdgpu_device *adev) {
   if (!adev || !adev->pdev)
     return false;
@@ -218,6 +325,14 @@ bool amdgpu_get_bios(struct amdgpu_device *adev) {
     return true;
 
   if (linuxkpi_amdgpu_shadow_bios(adev)) {
+    adev->is_atom_fw = adev->asic_type >= CHIP_VEGA10;
+    return true;
+  }
+
+  /* Hybrid-graphics dGPUs: no VFCT entry, empty ROM BAR, and _ATRM needs
+   * the AML interpreter LinuxKPI does not have. */
+  if (linuxkpi_amdgpu_file_bios(adev) ||
+      linuxkpi_amdgpu_atrm_region_bios(adev)) {
     adev->is_atom_fw = adev->asic_type >= CHIP_VEGA10;
     return true;
   }

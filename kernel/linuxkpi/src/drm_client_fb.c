@@ -9,6 +9,7 @@
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_client.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -279,6 +280,24 @@ void drm_client_setup(struct drm_device *dev,
 
   if (dev->driver->name && !strcmp(dev->driver->name, "vkms"))
     return;
+
+  /* Do not steal the EFIFB console on virtual-only devices (e.g. amdgpu_vkms
+   * on displayless dGPUs); keep console output on the real firmware FB. */
+  {
+    struct drm_connector_list_iter conn_iter;
+    struct drm_connector *conn;
+    bool has_real = false;
+    drm_connector_list_iter_begin(dev, &conn_iter);
+    drm_for_each_connector_iter(conn, &conn_iter) {
+      if (conn->connector_type != DRM_MODE_CONNECTOR_VIRTUAL) {
+        has_real = true;
+        break;
+      }
+    }
+    drm_connector_list_iter_end(&conn_iter);
+    if (!has_real)
+      return;
+  }
 
   con = kzalloc(sizeof(*con), GFP_KERNEL);
   if (!con)

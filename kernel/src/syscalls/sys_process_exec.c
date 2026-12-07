@@ -518,65 +518,42 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
   struct thread *current = sched_get_current();
   uint64_t old_cr3 = current->cr3;
   struct mm_struct *old_mm = current->mm;
-  struct vma_list old_vmas;
-  uint64_t old_brk_base = old_mm->brk_base;
-  uint64_t old_brk_current = old_mm->brk_current;
-  uint64_t old_mmap_next_addr = old_mm->mmap_next_addr;
-  bool old_compat32 = old_mm->compat32;
-  bool shared_mm = false;
 
-  /* Pre-allocate the replacement address space.  Dropping the shared reference
-   * before knowing that this allocation succeeds is what made the -ENOMEM path
-   * below wrong: for a moment this thread held no reference at all to the mm it
-   * was still running on, so a sibling exiting in that window could free it
-   * under us. */
-  struct mm_struct *new_mm = NULL;
-  spinlock_acquire(&current->mm->lock);
-  bool may_be_shared = (current->mm->ref_count > 1);
-  spinlock_release(&current->mm->lock);
-  if (may_be_shared) {
-    new_mm = kmalloc(sizeof(struct mm_struct));
-    if (!new_mm) {
-      /* Nothing has been modified yet: free the execve scratch buffers and
-       * report the failure, staying on the current address space. */
-      vfs_close(exec_file);
-      if (path != stack_path) kfree(path);
-      exec_args_free(&strs, k_argv, k_envp);
-      return (uint64_t)-12;
-    }
+  /* Like Linux exec_mmap(): the new image always gets a fresh mm_struct, and
+   * the old one is released only through its reference count.
+   *
+   * Background walkers (KSM, vma_unmap_mapping_range) capture a thread's
+   * (mm, cr3) pair under tid_lock and use it after dropping that lock. Exec
+   * used to keep the same mm_struct when it held the only reference: it
+   * swapped in the new image's VMAs and queued the old CR3's page tables
+   * for freeing. A walker that had just captured the pair then walked the
+   * new image's VMAs through freed (and soon reused) page tables, which
+   * zapped fresh mappings (ld.so's ld.so.cache view at MMAP_REGION_BASE) and
+   * corrupted whatever the frames had become. With a fresh mm, every mm
+   * keeps one CR3 for its whole life, so a captured pair stays coherent and
+   * its last mm_put() frees the right tables. */
+  struct mm_struct *new_mm = kmalloc(sizeof(struct mm_struct));
+  if (!new_mm) {
+    vfs_close(exec_file);
+    if (path != stack_path) kfree(path);
+    exec_args_free(&strs, k_argv, k_envp);
+    return (uint64_t)-12;
   }
+  memset(new_mm, 0, sizeof(*new_mm));
+  vma_list_init(&new_mm->vmas);
+  new_mm->ref_count = 1;
+  new_mm->pcid = pcid_alloc();
+  new_mm->mmap_next_addr = MMAP_REGION_BASE;
+  new_mm->pkey_alloc_mask = 1;
+  spinlock_init(&new_mm->lock);
 
-  // Unshare mm_struct if shared (e.g. after vfork or in a thread)
-  spinlock_acquire(&current->mm->lock);
-  if (new_mm && current->mm->ref_count > 1) {
-    shared_mm = true;
-    current->mm->ref_count--;
-    spinlock_release(&current->mm->lock);
-
-    vma_list_init(&new_mm->vmas);
-    new_mm->ref_count = 1;
-    new_mm->pcid = pcid_alloc();
-    new_mm->brk_base = 0;
-    new_mm->brk_current = 0;
-    new_mm->mmap_next_addr = MMAP_REGION_BASE;
-    new_mm->mlockall_future = false;
-    spinlock_init(&new_mm->lock);
-    current->mm = new_mm;
-
-    vma_list_init(&old_vmas);
-  } else {
-    spinlock_release(&current->mm->lock);
-    /* Every other owner is gone by now, so the pre-allocated mm is not needed. */
-    if (new_mm)
-      kfree(new_mm);
-    // Save the old VMA list before destroying it — we need it to
-    // identify MAP_SHARED pages when freeing the old address space.
-    old_vmas = current->mm->vmas;
-    vma_list_init(&current->mm->vmas); // Reset to empty for the new program
-    current->mm->mlockall_future = false;
-  }
-
+  /* Publish mm and cr3 together so a walker never pairs one with the
+   * other's address space. */
+  extern spinlock_t tid_lock;
+  spinlock_acquire(&tid_lock);
+  current->mm = new_mm;
   current->cr3 = (uint64_t)new_pml4;
+  spinlock_release(&tid_lock);
   cpu_set_active_cr3(current->cr3);
   __asm__ volatile("mov %0, %%cr3" ::"r"(current->cr3) : "memory");
 
@@ -591,38 +568,19 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
     kprintf("%s", ("[PROC] execve failed path=\""));
     kprintf("%s", (path));
     kprintf("%s", ("\" errno=8 (elf_load)\n"));
+    /* ENOEXEC (including a #! script) leaves the caller on its original,
+     * untouched address space; this thread never gave up its reference. */
+    spinlock_acquire(&tid_lock);
+    current->mm = old_mm;
     current->cr3 = old_cr3;
+    spinlock_release(&tid_lock);
     cpu_set_active_cr3(current->cr3);
     __asm__ volatile("mov %0, %%cr3" ::"r"(current->cr3) : "memory");
-    if (shared_mm) {
-      // A vfork/CLONE_VM exec temporarily detached from the shared mm.
-      // ENOEXEC (including a #! script) must leave the caller on the original
-      // address space with its program break intact.
-      struct mm_struct *failed_mm = current->mm;
-      if (failed_mm->pcid) {
-        pcid_free(failed_mm->pcid);
-        failed_mm->pcid = 0;
-      }
-      vma_list_destroy(&failed_mm->vmas);
-      kfree(failed_mm);
-
-
-      current->mm = old_mm;
-      spinlock_acquire(&old_mm->lock);
-      old_mm->ref_count++;
-      spinlock_release(&old_mm->lock);
-    } else {
-      vma_list_destroy(&current->mm->vmas);
-      current->mm->vmas = old_vmas;
-      current->mm->brk_base = old_brk_base;
-      current->mm->brk_current = old_brk_current;
-      current->mm->mmap_next_addr = old_mmap_next_addr;
-      current->mm->compat32 = old_compat32;
-    }
+    /* A walker may hold a reference on the candidate mm; whoever drops the
+     * last one frees it together with the partially built tables. */
+    mm_put(new_mm, (uint64_t)new_pml4);
     if (path != stack_path) kfree(path);
     exec_args_free(&strs, k_argv, k_envp);
-    // Note: new_pml4 is leaked if elf_load fails. Fixing that would require
-    // vmm_destroy_pml4 or similar, but for now we focus on the reported leak.
     return (uint64_t)-8; // ENOEXEC
   }
 
@@ -774,17 +732,15 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
   // Map the vsyscall page into the new address space
   vmm_map_vsyscall_page((uint64_t *)current->cr3);
 
-  // Hand the old address space (from fork) to background teardown now that
-  // the new one is loaded.  We've already switched CR3, so no CPU can be
-  // walking these tables.  Queued nodes drain on idle CPUs (bounded by the
-  // reap-queue safety net), so execve no longer pays the ~60 us page-table
-  // walk inline.  The queue steals old_vmas (re-initing it), making the
-  // destroy below a no-op in the queued case; on OOM it falls back to the
-  // inline free internally.  Shared mm (vfork/thread exec) has nothing to
-  // free: old_vmas there is an empty placeholder.
-  if (old_cr3 != 0 && !shared_mm) {
+  /* The old image is released through vmm_queue_free_mm(): the page walk
+   * runs on idle CPUs (bounded by the reap-queue safety net), so execve does
+   * not pay the ~60 us teardown inline. This thread has switched CR3. */
+  /* Drop this thread's reference on the old image. Sibling threads being
+   * killed, a vfork parent, or a background walker may still hold others;
+   * the last holder frees it with the CR3 that belongs to it. */
+  if (__atomic_sub_fetch(&old_mm->ref_count, 1, __ATOMIC_ACQ_REL) == 0) {
     TSC_BEGIN(exec_free_old);
-    vmm_queue_free_user_pages_vma(old_cr3, &old_vmas);
+    vmm_queue_free_mm(old_cr3, old_mm);
     TSC_END(exec_free_old);
   }
   /* Fault counters describe the new image only, so /proc/<pid>/status shows
@@ -799,10 +755,6 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
   __atomic_store_n(&current->mm->nr_syscalls, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&current->mm->syscall_cycles, 0, __ATOMIC_RELAXED);
 
-  // Now destroy the old VMA tree nodes
-  TSC_BEGIN(exec_vma_destroy);
-  vma_list_destroy(&old_vmas);
-  TSC_END(exec_vma_destroy);
 
   // Cleanup kernel-side copies
   exec_args_free(&strs, k_argv, k_envp);

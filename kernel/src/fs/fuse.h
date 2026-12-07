@@ -13,8 +13,13 @@ bool fuse_mount_busy(vfs_node_t *node);
 void fuse_detach_mount(vfs_node_t *node);
 /* Any inode of a FUSE mount (view nodes resolve to their backing inode). */
 bool fuse_is_inode(vfs_node_t *node);
+/* Anonymous major-zero device shared by all inodes on one FUSE connection. */
+uint32_t fuse_device_minor(vfs_node_t *node);
+/* On a writable open with O_TRUNC, use atomic FUSE OPEN when negotiated. */
+int fuse_open_truncated(vfs_node_t *node, uint32_t access_mode);
 /* SETATTR atime/mtime; the caller has done the permission check. */
 int fuse_set_times(vfs_node_t *node, uint32_t atime, uint32_t mtime);
 /* RENAME across directories of one connection; -EXDEV otherwise. */
 int fuse_rename_cross(vfs_node_t *old_dir, char *old_name, vfs_node_t *new_dir, char *new_name);
+void fuse_lockdiag_dump(void);
 #endif

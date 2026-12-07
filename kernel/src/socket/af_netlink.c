@@ -762,13 +762,13 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
       memcpy(&request, buf, sizeof(request));
     }
 
-    /* RTM_SETLINK expects an acknowledgement, not a dump terminator. */
-    if (request.nlmsg_type == RTM_SETLINK) {
-      int error = netlink_reply_error(nsk, &request, -95);
-      if (error)
-        return error;
-      return (ssize_t)len;
-    }
+    /* RTM_SETLINK is the legacy spelling of a link change (systemd's
+     * loopback-setup uses it to bring "lo" up).  Treat it exactly like
+     * RTM_NEWLINK on an existing ifindex so it gets a real acknowledgement
+     * instead of EOPNOTSUPP. */
+    const uint16_t orig_type = request.nlmsg_type;
+    if (request.nlmsg_type == RTM_SETLINK)
+      request.nlmsg_type = RTM_NEWLINK;
 
     uint32_t reply_pid = nsk->portid ? (uint32_t)nsk->portid : request.nlmsg_pid;
     struct net_device *dev = sock->net_ns ? NULL : net_device_default_acquire();
@@ -792,6 +792,7 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
       struct { struct nlmsghdr_min hdr; int32_t error; struct nlmsghdr_min request; } ack = {0};
       ack.hdr.nlmsg_len = sizeof(ack); ack.hdr.nlmsg_type = 2;
       ack.hdr.nlmsg_seq = request.nlmsg_seq; ack.hdr.nlmsg_pid = reply_pid; ack.request = request;
+      ack.request.nlmsg_type = orig_type;
       ack.error = -22;
       uint8_t payload[256];
       struct thread *cur = sched_get_current();
@@ -849,6 +850,7 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
       struct { struct nlmsghdr_min hdr; int32_t error; struct nlmsghdr_min request; } ack = {0};
       ack.hdr.nlmsg_len = sizeof(ack); ack.hdr.nlmsg_type = 2;
       ack.hdr.nlmsg_seq = request.nlmsg_seq; ack.hdr.nlmsg_pid = reply_pid; ack.request = request;
+      ack.request.nlmsg_type = orig_type;
       ack.error = -22;
       uint8_t payload[512];
       if (!capability_has_init_ns(sched_get_current(), CAP_NET_ADMIN)) {

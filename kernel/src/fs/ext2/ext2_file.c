@@ -825,7 +825,11 @@ int ext2_utime_impl(vfs_node_t *node, uint32_t atime, uint32_t mtime) {
   inode.i_mtime = mtime;
   inode.i_ctime = ext2_current_time();
 
-  ext3_journal_start(mnt);
+  /* Writing without ownership (EINTR while queued) would bypass the journal
+   * and race another owner's checkpoint of the same inode block. */
+  int jrc = ext3_journal_start(mnt);
+  if (jrc)
+    return jrc;
   if (ext2_write_inode(mnt, node->inode, &inode)) {
     ext3_journal_stop(mnt);
     return -1;
@@ -1019,7 +1023,11 @@ int ext2_mknod_impl(vfs_node_t *node, char *name, uint16_t permission,
   /* A socket owns no data: e2fsck rejects one that still carries the empty
    * extent root (EXTENTS_FL plus a header in i_block) that create gave it,
    * and its directory entry must say SOCK, not REG_FILE. */
-  ext3_journal_start(mnt);
+  int jrc = ext3_journal_start(mnt);
+  if (jrc) {
+    kfree(new_node);
+    return jrc;
+  }
   inode.i_mode = (inode.i_mode & 0x0FFF) | (is_fifo ? EXT2_S_IFIFO : EXT2_S_IFSOCK);
   inode.i_flags &= ~EXT4_EXTENTS_FL;
   memset(inode.i_block, 0, sizeof(inode.i_block));

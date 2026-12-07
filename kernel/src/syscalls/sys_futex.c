@@ -1043,10 +1043,12 @@ retry:
   spinlock_acquire(&futex_hash[bucket].lock);
 
   /* Re-check under the bucket lock: the owner may have released (or died)
-   * while the waiters bit was being set. */
-  uint32_t cur = futex_uaccess_load32(uaddr, __ATOMIC_RELAXED);
+   * while the waiters bit was being set, or a new owner may have acquired the
+   * lock in userspace without FUTEX_WAITERS. */
+  uint32_t cur = futex_uaccess_load32(uaddr, __ATOMIC_ACQUIRE);
   uint32_t owner = cur & FUTEX_TID_MASK;
-  if (owner == 0 || owner == self_tid || futex_pi_owner_gone(owner)) {
+  if (owner == 0 || owner == self_tid || futex_pi_owner_gone(owner) ||
+      !(cur & FUTEX_WAITERS)) {
     spinlock_release(&futex_hash[bucket].lock);
     goto retry;
   }

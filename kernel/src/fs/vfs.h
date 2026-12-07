@@ -43,6 +43,8 @@
 #define FS_FIFO_SHARED 0x1000
 /* Private per-filesystem node flag (used by exFAT for NoFatChain streams). */
 #define FS_EXFAT_CONTIG 0x2000
+// Readiness edges are delivered by the producer, even for always-readable files.
+#define FS_POLL_NOTIFY_EDGES 0x4000
 #define FS_TYPE_MASK 0x0F
 
 /* Live-object markers.  A node or cached page that has been freed has its
@@ -508,6 +510,7 @@ typedef struct vfs_mount_info {
   uint64_t mount_id;
   uint64_t parent_id;
   uint64_t flags;
+  uint32_t anonymous_minor;
   char mountpoint[128];
   char target[128];
   char dev_name[64];

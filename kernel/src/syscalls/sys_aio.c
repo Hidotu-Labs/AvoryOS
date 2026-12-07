@@ -1586,8 +1586,11 @@ static uint64_t sys_inotify_rm_watch(uint64_t fd, uint64_t wd,
 // memfd_create
 // ---------------------------------------------------------------------------
 
-#define MFD_CLOEXEC      0x0001U
+#define MFD_CLOEXEC       0x0001U
 #define MFD_ALLOW_SEALING 0x0002U
+#define MFD_HUGETLB       0x0004U
+#define MFD_NOEXEC_SEAL   0x0008U
+#define MFD_EXEC          0x0010U
 
 static uint64_t sys_memfd_create(uint64_t name_ptr, uint64_t flags_arg,
                                   uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1617,6 +1620,10 @@ static uint64_t sys_memfd_create(uint64_t name_ptr, uint64_t flags_arg,
     if (!node) return (uint64_t)-12;
     node->uid = t->fsuid;
     node->gid = t->fsgid;
+    /* Linux shmem_file_setup() creates memfds executable (0777) by default
+     * and when MFD_EXEC is passed, stripping execute bits only for
+     * MFD_NOEXEC_SEAL. AppImage runtimes rely on execve(/proc/self/fd/N). */
+    node->mask = (flags_arg & MFD_NOEXEC_SEAL) ? 0666 : 0777;
 
     t->fds[fd]        = node;
     t->fd_offsets[fd] = 0;

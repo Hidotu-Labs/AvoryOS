@@ -465,6 +465,9 @@ static bool ahci_port_acquire(struct ahci_drive *drive) {
     if (!drive->port_busy) {
       drive->port_busy = true;
       spinlock_release(&drive->lock);
+      /* The port stays owned across sleeps. Keep its owner runnable at the
+       * kernel priority ceiling while filesystem transactions wait on it. */
+      sched_critical_enter();
       return true;
     }
     spinlock_release(&drive->lock);
@@ -512,6 +515,7 @@ static void ahci_port_release(struct ahci_drive *drive) {
     wait_queue_wake_all(&drive->port_wq);
   else
     wait_queue_wake_one(&drive->port_wq);
+  sched_critical_exit();
 }
 
 /* Program the command header and FIS for a slot, then hand it to the HBA.

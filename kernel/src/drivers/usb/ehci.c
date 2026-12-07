@@ -20,6 +20,9 @@ static int ehci_count = 0;
 static struct ehci_int_pipe int_pipes[EHCI_MAX_INT_PIPES];
 static int int_pipe_count = 0;
 
+// Global bulk pipe array (shared across all EHCI controllers)
+static struct ehci_bulk_pipe bulk_pipes[EHCI_MAX_BULK_PIPES];
+
 // Helpers
 static void ehci_enumerate_ports(struct ehci_controller *hc);
 
@@ -56,33 +59,34 @@ static void ehci_bios_handover(struct ehci_controller *hc) {
   uint32_t hccparams = ehci_read_cap32(hc, EHCI_CAP_HCCPARAMS);
   uint8_t eecp_offset = (hccparams >> 8) & 0xFF;
 
-  if (eecp_offset < 0x40) {
-    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: No EECP found (BIOS handover not needed).\n"));
-    return;
-  }
-
-  uint32_t legsup =
-      pci_config_read32(hc->pci_bus, hc->pci_slot, hc->pci_func, eecp_offset);
-
-  // Officially claim ownership
-  pci_config_write32(hc->pci_bus, hc->pci_slot, hc->pci_func, eecp_offset,
-                     legsup | EHCI_LEGACY_OS_OWNED);
-
-  if (legsup & EHCI_LEGACY_BIOS_OWNED) {
-    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: BIOS owns controller. Waiting for handover...\n"));
-    uint64_t deadline = lapic_timer_get_ms() + 1000;
-    while (lapic_timer_get_ms() < deadline) {
-      legsup = pci_config_read32(hc->pci_bus, hc->pci_slot, hc->pci_func,
-                                 eecp_offset);
-      if (!(legsup & EHCI_LEGACY_BIOS_OWNED))
-        break;
-      hal_cpu_relax();
+  for (int guard = 0; eecp_offset >= 0x40 && guard < 32; guard++) {
+    uint32_t legsup =
+        pci_config_read32(hc->pci_bus, hc->pci_slot, hc->pci_func, eecp_offset);
+    if ((legsup & 0xFF) == EHCI_EECP_ID_LEGACY) {
+      pci_config_write32(hc->pci_bus, hc->pci_slot, hc->pci_func, eecp_offset,
+                         legsup | EHCI_LEGACY_OS_OWNED);
+      if (legsup & EHCI_LEGACY_BIOS_OWNED) {
+        kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: BIOS owns controller. Waiting for handover...\n"));
+        uint64_t deadline = lapic_timer_get_ms() + 1000;
+        while (lapic_timer_get_ms() < deadline) {
+          legsup = pci_config_read32(hc->pci_bus, hc->pci_slot, hc->pci_func,
+                                     eecp_offset);
+          if (!(legsup & EHCI_LEGACY_BIOS_OWNED))
+            break;
+          hal_cpu_relax();
+        }
+      }
+      pci_config_write32(hc->pci_bus, hc->pci_slot, hc->pci_func,
+                         eecp_offset + 4, 0);
+      return;
     }
+    uint8_t next = (legsup >> 8) & 0xFF;
+    if (next == eecp_offset)
+      break;
+    eecp_offset = next;
   }
 
-  // Disable SMI on USB events
-  pci_config_write32(hc->pci_bus, hc->pci_slot, hc->pci_func, eecp_offset + 4,
-                     0);
+  kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: No EECP legacy cap found (BIOS handover not needed).\n"));
 }
 
 // Reset and Initialization
@@ -228,12 +232,64 @@ static void ehci_reset_port(struct ehci_controller *hc, uint8_t port) {
 
 // Control Transfers
 
-int ehci_control_transfer(struct ehci_controller *hc, uint8_t addr,
-                          struct usb_control_request *req, void *data,
-                          uint16_t len, bool low_speed) {
-  (void)low_speed;
+/* Ring the Async Advance Doorbell (IAAD) after unlinking a QH from the
+ * asynchronous schedule so the HC drops any cached QH/qTD pointers before
+ * we reuse the memory for the next transfer. */
+static void ehci_async_doorbell(struct ehci_controller *hc) {
+  if (!(ehci_read_op(hc, EHCI_REG_USBCMD) & EHCI_CMD_ASE))
+    return;
+  ehci_write_op(hc, EHCI_REG_USBSTS, EHCI_STS_IAA);
+  uint32_t cmd = ehci_read_op(hc, EHCI_REG_USBCMD);
+  ehci_write_op(hc, EHCI_REG_USBCMD, cmd | EHCI_CMD_IAAD);
+  uint64_t deadline = lapic_timer_get_ms() + 20;
+  while (lapic_timer_get_ms() < deadline) {
+    if (ehci_read_op(hc, EHCI_REG_USBSTS) & EHCI_STS_IAA) {
+      ehci_write_op(hc, EHCI_REG_USBSTS, EHCI_STS_IAA);
+      return;
+    }
+    hal_cpu_relax();
+  }
+}
 
-  // Setup Stage qTD
+static void ehci_fill_qh_ep(struct ehci_qh *qh, uint8_t addr, uint8_t ep_num,
+                            enum usb_speed speed, uint16_t mps,
+                            bool is_control, struct usb_device *tt_hub,
+                            uint8_t tt_port, uint8_t s_mask, uint8_t c_mask) {
+  uint32_t eps;
+  if (speed == USB_SPEED_LOW)
+    eps = QH_EP_SPEED_LOW;
+  else if (speed == USB_SPEED_FULL)
+    eps = QH_EP_SPEED_FULL;
+  else
+    eps = QH_EP_SPEED_HIGH;
+
+  uint32_t c_flag = (is_control && eps != QH_EP_SPEED_HIGH) ? (1U << 27) : 0U;
+  qh->ep_char = (uint32_t)addr | ((uint32_t)(ep_num & 0x0F) << 8) | eps |
+                (1U << 14) | ((uint32_t)mps << 16) | c_flag;
+
+  uint32_t caps = (1U << 30); /* Mult = 1 */
+  if (tt_hub && (speed == USB_SPEED_LOW || speed == USB_SPEED_FULL)) {
+    caps |= ((uint32_t)(tt_hub->address & 0x7F) << 16) |
+            ((uint32_t)(tt_port & 0x7F) << 23);
+  }
+  caps |= (uint32_t)s_mask | ((uint32_t)c_mask << 8);
+  qh->ep_caps = caps;
+}
+
+static int ehci_control_xfer_internal(struct ehci_controller *hc, uint8_t addr,
+                                      enum usb_speed speed, uint16_t mps,
+                                      struct usb_device *tt_hub,
+                                      uint8_t tt_port,
+                                      struct usb_control_request *req,
+                                      void *data, uint16_t len) {
+  if (!hc || !hc->present || len > 4032)
+    return -1;
+
+  if (mps == 0)
+    mps = (speed == USB_SPEED_LOW) ? 8 : 64;
+
+  spinlock_acquire(&hc->async_lock);
+
   struct ehci_qtd *setup_qtd = &hc->qtd_pool[0];
   struct ehci_qtd *data_qtd = (len > 0) ? &hc->qtd_pool[1] : NULL;
   struct ehci_qtd *status_qtd = (len > 0) ? &hc->qtd_pool[2] : &hc->qtd_pool[1];
@@ -257,26 +313,29 @@ int ehci_control_transfer(struct ehci_controller *hc, uint8_t addr,
     bool is_in = (req->request_type & 0x80) != 0;
     if (!is_in && data)
       memcpy((uint8_t *)hc->transfer_buffer + 64, data, len);
+    else if (is_in)
+      memset((uint8_t *)hc->transfer_buffer + 64, 0, len);
     data_qtd->next = status_phys;
-    data_qtd->alt_next = EHCI_PTR_TERMINATE;
+    data_qtd->alt_next = status_phys;
     data_qtd->token = ((is_in ? QTD_PID_IN : QTD_PID_OUT) << 8) | (3 << 10) |
-                      (len << 16) | (1 << 31) | QTD_TOKEN_ACTIVE;
-    data_qtd->buffer[0] = hc->transfer_buffer_phys + 64;
+                      ((uint32_t)len << 16) | (1U << 31) | QTD_TOKEN_ACTIVE;
+    uint32_t buf_phys = hc->transfer_buffer_phys + 64;
+    data_qtd->buffer[0] = buf_phys;
+    data_qtd->buffer[1] = (buf_phys & ~0xFFFU) + 0x1000U;
   }
 
   bool status_in = (len == 0 || !(req->request_type & 0x80));
   status_qtd->next = EHCI_PTR_TERMINATE;
   status_qtd->alt_next = EHCI_PTR_TERMINATE;
   status_qtd->token = ((status_in ? QTD_PID_IN : QTD_PID_OUT) << 8) |
-                      (3 << 10) | (0 << 16) | (1 << 31) | QTD_TOKEN_ACTIVE;
+                      (3 << 10) | (0 << 16) | (1U << 31) | QTD_TOKEN_ACTIVE;
 
   struct ehci_qh *qh = &hc->qh_pool[0];
   uint32_t qh_phys = hc->qh_pool_phys;
   memset(qh, 0, sizeof(struct ehci_qh));
-  qh->link = EHCI_PTR_TERMINATE;
-  qh->ep_char = addr | (0 << 8) | (64 << 16) | (2 << 12) | (1 << 14);
-  qh->ep_caps = (1 << 30);
+  ehci_fill_qh_ep(qh, addr, 0, speed, mps, true, tt_hub, tt_port, 0, 0);
   qh->overlay.next = setup_phys;
+  qh->overlay.alt_next = EHCI_PTR_TERMINATE;
 
   asm volatile("mfence" ::: "memory");
   qh->link = hc->async_qh->link;
@@ -292,17 +351,31 @@ int ehci_control_transfer(struct ehci_controller *hc, uint8_t addr,
         success = true;
       break;
     }
+    if ((setup_qtd->token & QTD_TOKEN_HALTED) ||
+        (data_qtd && (data_qtd->token & QTD_TOKEN_HALTED))) {
+      break;
+    }
     hal_cpu_relax();
   }
 
   hc->async_qh->link = qh->link;
   asm volatile("mfence" ::: "memory");
+  ehci_async_doorbell(hc);
 
   if (success && data && len > 0 && (req->request_type & 0x80)) {
     memcpy(data, (uint8_t *)hc->transfer_buffer + 64, len);
   }
 
+  spinlock_release(&hc->async_lock);
   return success ? 0 : -1;
+}
+
+int ehci_control_transfer(struct ehci_controller *hc, uint8_t addr,
+                          struct usb_control_request *req, void *data,
+                          uint16_t len, bool low_speed) {
+  return ehci_control_xfer_internal(
+      hc, addr, low_speed ? USB_SPEED_LOW : USB_SPEED_HIGH,
+      low_speed ? 8 : 64, NULL, 0, req, data, len);
 }
 
 static int ehci_hcd_control_transfer(struct usb_hcd *hcd, uint8_t addr,
@@ -310,8 +383,20 @@ static int ehci_hcd_control_transfer(struct usb_hcd *hcd, uint8_t addr,
                                      void *data, uint16_t len,
                                      enum usb_speed speed) {
   struct ehci_controller *hc = (struct ehci_controller *)hcd->priv;
-  return ehci_control_transfer(hc, addr, req, data, len,
-                               usb_speed_is_low(speed));
+  return ehci_control_xfer_internal(
+      hc, addr, speed, (speed == USB_SPEED_LOW) ? 8 : 64, NULL, 0, req, data,
+      len);
+}
+
+static int ehci_hcd_control_device(struct usb_hcd *hcd, struct usb_device *dev,
+                                   struct usb_control_request *req, void *data,
+                                   uint16_t len) {
+  if (!hcd || !dev)
+    return -1;
+  struct ehci_controller *hc = (struct ehci_controller *)hcd->priv;
+  return ehci_control_xfer_internal(
+      hc, dev->address, dev->speed, dev->desc.max_packet_size, dev->tt_hub,
+      dev->tt_port, req, data, len);
 }
 
 
@@ -358,9 +443,10 @@ struct ehci_int_pipe *ehci_setup_int_in(struct ehci_controller *hc,
 
   // ep_char: device address, endpoint number, high speed, max packet size
   // Bit 14 = DTC (Data Toggle Control from qTD)
+  /* DTC = 0: the QH overlay carries the data toggle and the HC advances it
+   * per transaction; resubmit preserves it (see ehci_int_pipe_resubmit). */
   pipe->qh->ep_char = ((uint32_t)dev_addr) | ((uint32_t)ep_num << 8) |
-                      QH_EP_SPEED_HIGH | ((uint32_t)max_packet << 16) |
-                      (1 << 14); // DTC = 1 (toggle from qTD)
+                      QH_EP_SPEED_HIGH | ((uint32_t)max_packet << 16);
 
   // ep_caps: Mult = 1 (one transaction per microframe minimum)
   // High-speed interrupt endpoints: S-mask determines which microframes to
@@ -438,14 +524,38 @@ struct ehci_int_pipe *ehci_setup_int_in(struct ehci_controller *hc,
   return pipe;
 }
 
+/* Completion is read from the qTD the HC retires (it writes the final
+ * token back there), never from the QH overlay: software zeroes the overlay
+ * on open and on every resubmit, so an inactive overlay only means "not
+ * fetched yet". Reading it reported an empty report before the HC had run
+ * the transfer, then resubmitted on top of the real one. */
+static inline uint32_t ehci_int_pipe_token(const struct ehci_int_pipe *pipe) {
+  asm volatile("" ::: "memory");
+  return *(volatile uint32_t *)&pipe->qtd[pipe->cur_idx]->token;
+}
+
+/* Self-heal: an Active qTD the HC can never reach (idle overlay whose next
+ * pointer is terminated) would silence the endpoint for good. In that state
+ * the HC does not write the overlay, so relinking it is race-free. */
+static void ehci_int_pipe_kick(struct ehci_int_pipe *pipe) {
+  volatile struct ehci_qh *qh = pipe->qh;
+  if ((qh->overlay.token & QTD_TOKEN_ACTIVE) || !(qh->overlay.next & 1U))
+    return;
+  if (qh->overlay.token & (1U << 6)) /* Halted: resubmit clears it */
+    return;
+  asm volatile("mfence" ::: "memory");
+  qh->overlay.next = pipe->qtd_phys[pipe->cur_idx];
+  asm volatile("mfence" ::: "memory");
+}
+
 bool ehci_int_pipe_completed(struct ehci_int_pipe *pipe) {
   if (!pipe || !pipe->active)
     return false;
-  asm volatile("" ::: "memory");
-  // Check the overlay area of the QH — the HC copies qTD status here
-  // When the Active bit clears, the transfer is done
-  uint32_t token = pipe->qh->overlay.token;
-  return !(token & QTD_TOKEN_ACTIVE);
+  if (ehci_int_pipe_token(pipe) & QTD_TOKEN_ACTIVE) {
+    ehci_int_pipe_kick(pipe);
+    return false;
+  }
+  return true;
 }
 
 void ehci_int_pipe_resubmit(struct ehci_int_pipe *pipe) {
@@ -455,10 +565,10 @@ void ehci_int_pipe_resubmit(struct ehci_int_pipe *pipe) {
   int old_active = pipe->cur_idx;
   int new_active = 1 - old_active;
 
-  // Get the toggle bit from the completed transfer (preserved in overlay)
-  uint32_t old_token = pipe->qh->overlay.token;
-  uint32_t toggle = old_token & (1 << 31); // Data toggle bit
-  toggle ^= (1 << 31);                     // Flip for next transfer
+  /* With DTC = 0 the toggle lives in the overlay and the HC has already
+   * advanced it for the packet it just accepted. Keep it as-is: flipping it
+   * again made every other report look like a retransmission. */
+  uint32_t toggle = pipe->qh->overlay.token & (1U << 31);
 
   // Build the new active qTD
   struct ehci_qtd *qtd = pipe->qtd[new_active];
@@ -468,22 +578,445 @@ void ehci_int_pipe_resubmit(struct ehci_int_pipe *pipe) {
   qtd->token = (QTD_PID_IN << 8) | (3 << 10) |      // C_ERR = 3
                (1 << 15) |                          // IOC = generate interrupt
                ((uint32_t)pipe->max_packet << 16) | // Total bytes
-               toggle |                             // Data toggle
                QTD_TOKEN_ACTIVE;
   qtd->buffer[0] = pipe->data_buf_phys;
+  qtd->buffer[1] = (pipe->data_buf_phys & ~0xFFFU) + 0x1000U;
 
   pipe->cur_idx = new_active;
 
   asm volatile("mfence" ::: "memory");
 
-  // Repoint the QH overlay to the new qTD
-  // The HC will pick this up on the next periodic schedule traversal
-  pipe->qh->overlay.next = pipe->qtd_phys[new_active];
+  /* The QH stays linked in the periodic schedule, so the HC can visit it
+   * between any two of these stores. Write the idle, unhalted token (only the
+   * toggle kept, like Linux qh_update(); this also clears a Halted overlay
+   * after a split-transaction error) while overlay.next still has the T-bit
+   * from the retired qTD, and publish overlay.next last. The old order
+   * (next, then token) let the HC advance onto the new qTD in between; the
+   * token store then overwrote the now-active overlay with an idle one whose
+   * next is TERMINATE, the qTD stayed Active forever, the keyboard went
+   * silent, and software repeat kept typing the last held key. */
   pipe->qh->overlay.alt_next = EHCI_PTR_TERMINATE;
-  pipe->qh->overlay.token = 0; // Clear — HC reloads from qTD
-  pipe->qh->current = 0;       // Force re-fetch
+  pipe->qh->overlay.token = toggle;
+  asm volatile("mfence" ::: "memory");
+  pipe->qh->overlay.next = pipe->qtd_phys[new_active];
 
   asm volatile("mfence" ::: "memory");
+}
+
+static struct usb_interrupt_pipe *ehci_hcd_interrupt_open(
+    struct usb_hcd *hcd, struct usb_device *dev, uint8_t endpoint,
+    uint16_t max_packet, uint8_t interval, void *buffer, uint64_t buffer_phys) {
+  if (!hcd || !dev || !(endpoint & 0x80U) || !max_packet || !buffer ||
+      !buffer_phys || buffer_phys >= 0x100000000ULL) {
+    return NULL;
+  }
+  struct ehci_controller *hc = (struct ehci_controller *)hcd->priv;
+  if (!hc || !hc->present || int_pipe_count >= EHCI_MAX_INT_PIPES)
+    return NULL;
+
+  int pipe_idx = -1;
+  for (int i = 0; i < EHCI_MAX_INT_PIPES; i++) {
+    if (!int_pipes[i].active) {
+      pipe_idx = i;
+      break;
+    }
+  }
+  if (pipe_idx < 0)
+    return NULL;
+  if (pipe_idx >= int_pipe_count)
+    int_pipe_count = pipe_idx + 1;
+
+  struct ehci_int_pipe *pipe = &int_pipes[pipe_idx];
+  memset(pipe, 0, sizeof(*pipe));
+  pipe->hc = hc;
+  pipe->data_buf = buffer;
+  pipe->data_buf_phys = (uint32_t)buffer_phys;
+  pipe->max_packet = max_packet;
+  pipe->interval = interval;
+  pipe->active = true;
+  pipe->cur_idx = 0;
+
+  pipe->qh = &hc->int_qh_pool[pipe_idx];
+  pipe->qh_phys = hc->int_qh_pool_phys + (pipe_idx * sizeof(struct ehci_qh));
+  pipe->qtd[0] = &hc->int_qtd_pool[pipe_idx * 2];
+  pipe->qtd_phys[0] =
+      hc->int_qtd_pool_phys + (pipe_idx * 2 * sizeof(struct ehci_qtd));
+  pipe->qtd[1] = &hc->int_qtd_pool[pipe_idx * 2 + 1];
+  pipe->qtd_phys[1] =
+      hc->int_qtd_pool_phys + ((pipe_idx * 2 + 1) * sizeof(struct ehci_qtd));
+
+  memset(pipe->qh, 0, sizeof(struct ehci_qh));
+  uint8_t c_mask = (dev->speed == USB_SPEED_HIGH) ? 0x00 : 0x1C;
+  ehci_fill_qh_ep(pipe->qh, dev->address, endpoint, dev->speed, max_packet,
+                  false, dev->tt_hub, dev->tt_port, 0x01, c_mask);
+  /* Interrupt QHs keep the toggle in the overlay (DTC = 0); see
+   * ehci_int_pipe_resubmit(). Bulk keeps DTC = 1 and tracks it in software. */
+  pipe->qh->ep_char &= ~(1U << 14);
+
+  memset(pipe->qtd[0], 0, sizeof(struct ehci_qtd));
+  pipe->qtd[0]->next = EHCI_PTR_TERMINATE;
+  pipe->qtd[0]->alt_next = EHCI_PTR_TERMINATE;
+  pipe->qtd[0]->token = (QTD_PID_IN << 8) | (3 << 10) | (1 << 15) |
+                        ((uint32_t)max_packet << 16) | QTD_TOKEN_ACTIVE;
+  pipe->qtd[0]->buffer[0] = (uint32_t)buffer_phys;
+  pipe->qtd[0]->buffer[1] = ((uint32_t)buffer_phys & ~0xFFFU) + 0x1000U;
+
+  memset(pipe->qtd[1], 0, sizeof(struct ehci_qtd));
+
+  pipe->qh->overlay.next = pipe->qtd_phys[0];
+  pipe->qh->overlay.alt_next = EHCI_PTR_TERMINATE;
+  pipe->qh->overlay.token = 0;
+
+  uint16_t ms_interval = interval ? interval : 1;
+  if (dev->speed == USB_SPEED_HIGH) {
+    /* HS bInterval is 1..16 -> 2^(bInterval-1) microframes; convert to ms */
+    uint16_t uframes = (interval >= 1 && interval <= 16)
+                           ? (uint16_t)(1U << (interval - 1U))
+                           : 8;
+    ms_interval = (uframes + 7U) / 8U;
+    if (ms_interval == 0)
+      ms_interval = 1;
+  }
+  /* Use a uniform 4 ms periodic cadence so all interrupt QHs share the same
+   * periodic_list[i] head pointer and never clobber qh->link across frames. */
+  (void)ms_interval;
+  const uint16_t sched_interval = 4;
+
+  asm volatile("mfence" ::: "memory");
+  pipe->qh->link = hc->periodic_list[0];
+  for (int i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i += sched_interval) {
+    hc->periodic_list[i] = pipe->qh_phys | EHCI_PTR_QH;
+  }
+  asm volatile("mfence" ::: "memory");
+
+  uint32_t cmd = ehci_read_op(hc, EHCI_REG_USBCMD);
+  if (!(cmd & EHCI_CMD_PSE)) {
+    cmd |= EHCI_CMD_PSE;
+    ehci_write_op(hc, EHCI_REG_USBCMD, cmd);
+    for (int i = 0; i < 100000; i++) {
+      if (ehci_read_op(hc, EHCI_REG_USBSTS) & EHCI_STS_PSS)
+        break;
+      hal_cpu_relax();
+    }
+  }
+
+  pipe->usb_pipe.dev = dev;
+  pipe->usb_pipe.hcd_data = pipe;
+  pipe->usb_pipe.buffer = buffer;
+  pipe->usb_pipe.buffer_phys = buffer_phys;
+  pipe->usb_pipe.buffer_len = max_packet;
+  pipe->usb_pipe.endpoint = endpoint;
+  pipe->usb_pipe.active = true;
+  return &pipe->usb_pipe;
+}
+
+static bool ehci_hcd_interrupt_completed(struct usb_hcd *hcd,
+                                         struct usb_interrupt_pipe *usb_pipe) {
+  (void)hcd;
+  if (!usb_pipe || !usb_pipe->active)
+    return false;
+  struct ehci_int_pipe *pipe = (struct ehci_int_pipe *)usb_pipe->hcd_data;
+  if (!pipe || !pipe->active)
+    return false;
+  uint32_t token = ehci_int_pipe_token(pipe);
+  if (token & QTD_TOKEN_ACTIVE) {
+    ehci_int_pipe_kick(pipe);
+    return false;
+  }
+
+  uint32_t rem = (token >> 16) & 0x7FFFU;
+  uint16_t actual = (rem <= pipe->max_packet)
+                        ? (uint16_t)(pipe->max_packet - rem)
+                        : 0;
+  usb_pipe->actual_length = actual;
+  usb_pipe->last_length = actual;
+  usb_pipe->last_completion = (token & 0x7CU) ? 1 : 0;
+  return true;
+}
+
+static int ehci_hcd_interrupt_resubmit(struct usb_hcd *hcd,
+                                       struct usb_interrupt_pipe *usb_pipe) {
+  (void)hcd;
+  if (!usb_pipe || !usb_pipe->active)
+    return -1;
+  struct ehci_int_pipe *pipe = (struct ehci_int_pipe *)usb_pipe->hcd_data;
+  if (!pipe || !pipe->active)
+    return -1;
+  ehci_int_pipe_resubmit(pipe);
+  return 0;
+}
+
+static void ehci_hcd_interrupt_cancel(struct usb_hcd *hcd,
+                                      struct usb_interrupt_pipe *usb_pipe) {
+  (void)hcd;
+  if (!usb_pipe)
+    return;
+  struct ehci_int_pipe *pipe = (struct ehci_int_pipe *)usb_pipe->hcd_data;
+  if (!pipe || !pipe->active)
+    return;
+  struct ehci_controller *hc = pipe->hc;
+  uint32_t qh_entry = pipe->qh_phys | EHCI_PTR_QH;
+  for (int i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i++) {
+    if (hc->periodic_list[i] == qh_entry)
+      hc->periodic_list[i] = pipe->qh->link;
+  }
+  asm volatile("mfence" ::: "memory");
+  pipe->active = false;
+  usb_pipe->active = false;
+}
+
+// Bulk Transfers (Asynchronous Schedule)
+
+static struct usb_bulk_pipe *ehci_hcd_bulk_open(struct usb_hcd *hcd,
+                                                struct usb_device *dev,
+                                                uint8_t endpoint,
+                                                uint16_t max_packet,
+                                                uint8_t max_burst) {
+  (void)max_burst;
+  if (!hcd || !dev || !max_packet)
+    return NULL;
+  struct ehci_controller *hc = (struct ehci_controller *)hcd->priv;
+  if (!hc || !hc->present)
+    return NULL;
+
+  struct ehci_bulk_pipe *pipe = NULL;
+  for (int i = 0; i < EHCI_MAX_BULK_PIPES; i++) {
+    if (!bulk_pipes[i].active) {
+      pipe = &bulk_pipes[i];
+      break;
+    }
+  }
+  if (!pipe)
+    return NULL;
+
+  uint64_t page_phys = 0;
+  void *page = dma_alloc_page(&page_phys);
+  if (!page || page_phys >= 0x100000000ULL)
+    return NULL;
+  memset(page, 0, 4096);
+
+  pipe->active = true;
+  pipe->hc = hc;
+  pipe->qh = (struct ehci_qh *)page;
+  pipe->qh_phys = (uint32_t)page_phys;
+  pipe->qtds = (struct ehci_qtd *)((uint8_t *)page + 128);
+  pipe->qtds_phys = (uint32_t)page_phys + 128;
+  pipe->toggle = 0;
+
+  pipe->usb_pipe.dev = dev;
+  pipe->usb_pipe.hcd_data = pipe;
+  pipe->usb_pipe.endpoint = endpoint;
+  pipe->usb_pipe.max_packet = max_packet;
+  pipe->usb_pipe.active = true;
+  return &pipe->usb_pipe;
+}
+
+static int ehci_hcd_bulk_transfer(struct usb_hcd *hcd,
+                                  struct usb_bulk_pipe *usb_pipe, void *buf,
+                                  uint64_t phys, uint32_t len,
+                                  uint32_t *actual, uint32_t timeout_ms) {
+  (void)buf;
+  if (actual)
+    *actual = 0;
+  if (!hcd || !usb_pipe || !usb_pipe->active || !usb_pipe->dev)
+    return USB_BULK_ERR;
+  if (!usb_pipe->dev->connected)
+    return USB_BULK_GONE;
+  if (len > 0 && (!phys || phys >= 0x100000000ULL))
+    return USB_BULK_ERR;
+
+  struct ehci_controller *hc = (struct ehci_controller *)hcd->priv;
+  struct ehci_bulk_pipe *pipe = (struct ehci_bulk_pipe *)usb_pipe->hcd_data;
+  if (!hc || !hc->present || !pipe || !pipe->active)
+    return USB_BULK_ERR;
+
+  bool is_in = (usb_pipe->endpoint & 0x80U) != 0;
+  uint8_t pid = is_in ? QTD_PID_IN : QTD_PID_OUT;
+  uint16_t mps = usb_pipe->max_packet ? usb_pipe->max_packet : 512;
+
+  /* Build chained qTDs: each qTD covers up to 16 KiB (safe across any page
+   * alignment using buffer[0..4]). */
+  uint32_t num_qtds = 0;
+  uint32_t remaining = len;
+  uint32_t cur_phys = (uint32_t)phys;
+  uint32_t qtd_len[EHCI_BULK_MAX_QTDS];
+
+  if (len == 0) {
+    num_qtds = 1;
+    qtd_len[0] = 0;
+  } else {
+    while (remaining > 0) {
+      if (num_qtds >= EHCI_BULK_MAX_QTDS)
+        return USB_BULK_ERR;
+      uint32_t chunk = (remaining > 16384U) ? 16384U : remaining;
+      qtd_len[num_qtds++] = chunk;
+      remaining -= chunk;
+    }
+  }
+
+  spinlock_acquire(&hc->async_lock);
+
+  memset(pipe->qtds, 0, num_qtds * sizeof(struct ehci_qtd));
+  uint32_t toggle = pipe->toggle ? 1U : 0U;
+  for (uint32_t i = 0; i < num_qtds; i++) {
+    struct ehci_qtd *q = &pipe->qtds[i];
+    uint32_t chunk = qtd_len[i];
+    uint32_t next_phys = (i + 1 < num_qtds)
+                             ? (pipe->qtds_phys + (i + 1) * sizeof(struct ehci_qtd))
+                             : EHCI_PTR_TERMINATE;
+    q->next = next_phys;
+    q->alt_next = EHCI_PTR_TERMINATE;
+    q->token = ((uint32_t)pid << 8) | (3U << 10) |
+               ((i + 1 == num_qtds) ? (1U << 15) : 0U) |
+               (chunk << 16) | (toggle << 31) | QTD_TOKEN_ACTIVE;
+    if (chunk > 0) {
+      q->buffer[0] = cur_phys;
+      uint32_t page = (cur_phys & ~0xFFFU) + 0x1000U;
+      for (int b = 1; b < 5; b++) {
+        q->buffer[b] = page;
+        page += 0x1000U;
+      }
+      cur_phys += chunk;
+    }
+    /* Advance expected toggle for subsequent qTDs in the chain. */
+    uint32_t pkts = (chunk == 0) ? 1U : ((chunk + mps - 1U) / mps);
+    if (pkts & 1U)
+      toggle ^= 1U;
+  }
+
+  memset(pipe->qh, 0, sizeof(struct ehci_qh));
+  ehci_fill_qh_ep(pipe->qh, usb_pipe->dev->address, usb_pipe->endpoint,
+                  usb_pipe->dev->speed, mps, false, usb_pipe->dev->tt_hub,
+                  usb_pipe->dev->tt_port, 0, 0);
+  pipe->qh->overlay.next = pipe->qtds_phys;
+  pipe->qh->overlay.alt_next = EHCI_PTR_TERMINATE;
+
+  asm volatile("mfence" ::: "memory");
+  pipe->qh->link = hc->async_qh->link;
+  hc->async_qh->link = pipe->qh_phys | EHCI_PTR_QH;
+  asm volatile("mfence" ::: "memory");
+
+  uint32_t eff_timeout = timeout_ms ? timeout_ms : 2000;
+  uint64_t deadline = lapic_timer_get_ms() + eff_timeout;
+  bool timed_out = false;
+  bool halted = false;
+  uint32_t err_token = 0;
+
+  for (;;) {
+    asm volatile("" ::: "memory");
+    if (!usb_pipe->dev->connected) {
+      break;
+    }
+    struct ehci_qtd *last = &pipe->qtds[num_qtds - 1];
+    if (!(last->token & QTD_TOKEN_ACTIVE)) {
+      break;
+    }
+    /* Check for early halt/short-packet stop on any earlier qTD */
+    bool stopped = false;
+    for (uint32_t i = 0; i < num_qtds; i++) {
+      uint32_t tok = pipe->qtds[i].token;
+      if (tok & QTD_TOKEN_ACTIVE)
+        break;
+      if (tok & (QTD_TOKEN_HALTED | QTD_TOKEN_BUFF_ERR | QTD_TOKEN_BABBLE |
+                 QTD_TOKEN_XACT_ERR)) {
+        halted = true;
+        err_token = tok;
+        stopped = true;
+        break;
+      }
+      uint32_t rem = (tok >> 16) & 0x7FFFU;
+      if (rem > 0) {
+        /* Short packet: alt_next is TERMINATE so HC stopped here */
+        stopped = true;
+        break;
+      }
+    }
+    if (stopped)
+      break;
+
+    if (lapic_timer_get_ms() >= deadline) {
+      timed_out = true;
+      break;
+    }
+    hal_cpu_relax();
+  }
+
+  hc->async_qh->link = pipe->qh->link;
+  asm volatile("mfence" ::: "memory");
+  ehci_async_doorbell(hc);
+
+  uint32_t xferred = 0;
+  for (uint32_t i = 0; i < num_qtds; i++) {
+    uint32_t tok = pipe->qtds[i].token;
+    if (tok & QTD_TOKEN_ACTIVE)
+      break;
+    uint32_t rem = (tok >> 16) & 0x7FFFU;
+    if (rem <= qtd_len[i])
+      xferred += (qtd_len[i] - rem);
+    pipe->toggle = (uint8_t)((tok >> 31) & 1U);
+    if (tok & (QTD_TOKEN_HALTED | QTD_TOKEN_BUFF_ERR | QTD_TOKEN_BABBLE |
+               QTD_TOKEN_XACT_ERR)) {
+      halted = true;
+      err_token = tok;
+      break;
+    }
+    if (rem > 0)
+      break;
+  }
+  if (actual)
+    *actual = xferred;
+
+  spinlock_release(&hc->async_lock);
+
+  if (!usb_pipe->dev->connected)
+    return USB_BULK_GONE;
+  if (timed_out)
+    return USB_BULK_TIMEOUT;
+  if (halted) {
+    if ((err_token & QTD_TOKEN_HALTED) &&
+        !(err_token & (QTD_TOKEN_XACT_ERR | QTD_TOKEN_BUFF_ERR |
+                       QTD_TOKEN_BABBLE))) {
+      return USB_BULK_STALL;
+    }
+    return USB_BULK_ERR;
+  }
+  return USB_BULK_OK;
+}
+
+static int ehci_hcd_bulk_clear_halt(struct usb_hcd *hcd,
+                                    struct usb_bulk_pipe *usb_pipe) {
+  (void)hcd;
+  if (!usb_pipe || !usb_pipe->active)
+    return -1;
+  struct ehci_bulk_pipe *pipe = (struct ehci_bulk_pipe *)usb_pipe->hcd_data;
+  if (!pipe)
+    return -1;
+  pipe->toggle = 0;
+  return 0;
+}
+
+static int ehci_hcd_hub_configure(struct usb_hcd *hcd, struct usb_device *hub,
+                                  uint8_t nports, bool multi_tt,
+                                  uint8_t tt_think_time) {
+  (void)hcd;
+  (void)hub;
+  (void)nports;
+  (void)multi_tt;
+  (void)tt_think_time;
+  /* EHCI has no controller-level hub slot context; TT hub/port are programmed
+   * per child endpoint QH in ehci_fill_qh_ep(). */
+  return 0;
+}
+
+static void ehci_hcd_bulk_close(struct usb_hcd *hcd,
+                                struct usb_bulk_pipe *usb_pipe) {
+  (void)hcd;
+  if (!usb_pipe)
+    return;
+  struct ehci_bulk_pipe *pipe = (struct ehci_bulk_pipe *)usb_pipe->hcd_data;
+  if (pipe)
+    pipe->active = false;
+  usb_pipe->active = false;
 }
 
 // IRQ Handler
@@ -532,6 +1065,8 @@ static void ehci_irq_handler(struct registers *regs) {
 void ehci_init(void) {
   ehci_count = 0;
   int_pipe_count = 0;
+  memset(int_pipes, 0, sizeof(int_pipes));
+  memset(bulk_pipes, 0, sizeof(bulk_pipes));
   kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " Searching for EHCI controllers...\n"));
 
   for (uint32_t i = 0; i < pci_get_device_count(); i++) {
@@ -587,7 +1122,10 @@ void ehci_init(void) {
             hc->pci_bus, hc->pci_slot, hc->pci_func, hc->vendor_id,
             hc->device_id);
 
-      uintptr_t phys_base = pdev->bar[0] & 0xFFFFFFF0;
+      uintptr_t phys_base = pdev->bar[0] & 0xFFFFFFF0ULL;
+      if ((pdev->bar[0] & 0x06U) == 0x04U) {
+        phys_base |= ((uint64_t)pdev->bar[1] << 32);
+      }
       uintptr_t virt_base = phys_base + pmm_get_hhdm_offset();
 
       /* The kernel HHDM already covers physical MMIO addresses. Reinstalling
@@ -606,6 +1144,10 @@ void ehci_init(void) {
 
       kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Resetting controller...\n"));
       ehci_controller_reset(hc);
+      ehci_write_op(hc, EHCI_REG_USBSTS, 0x3F);
+
+      // Clear segment register before programming ASYNCLISTADDR/PERIODICLISTBASE
+      ehci_write_op(hc, EHCI_REG_CTRLDSSEGMENT, 0);
 
       kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " EHCI: Initializing schedules...\n"));
       ehci_init_schedule(hc);
@@ -619,9 +1161,6 @@ void ehci_init(void) {
                       EHCI_INTR_USBINT | EHCI_INTR_ERROR | EHCI_INTR_PCD |
                           EHCI_INTR_HSE);
       }
-
-      // Clear segment register (we use 32-bit addresses)
-      ehci_write_op(hc, EHCI_REG_CTRLDSSEGMENT, 0);
 
       uint32_t cmd = ehci_read_op(hc, EHCI_REG_USBCMD);
       cmd |= EHCI_CMD_RS | EHCI_CMD_ASE;
@@ -639,16 +1178,38 @@ void ehci_init(void) {
       // This MUST happen before UHCI probes ports
       ehci_write_op(hc, EHCI_REG_CONFIGFLAG, 1);
 
-      // Wait 200ms for ports to detect connections after CONFIGFLAG is set.
+      // If Port Power Control (PPC) is set in HCSPARAMS, power on all root ports
+      if (hcsparams & EHCI_HCS_PPC) {
+        for (uint8_t p = 0; p < hc->num_ports; p++) {
+          uint32_t reg = EHCI_REG_PORTSC + (p * 4);
+          uint32_t portsc = ehci_read_op(hc, reg);
+          if (!(portsc & EHCI_PORT_POWER)) {
+            ehci_write_op(hc, reg, portsc | EHCI_PORT_POWER);
+          }
+        }
+      }
+
+      // Wait 200ms for ports to detect connections after CONFIGFLAG/PP is set.
       // The USB 2.0 spec requires time for port routing and device detection.
       // Without this delay, port enumeration may find no connected devices.
       ehci_delay_ms(200);
 
+      spinlock_init(&hc->async_lock);
       hc->hcd.priv = hc;
       hc->hcd.name = "ehci";
       hc->hcd.control_transfer = ehci_hcd_control_transfer;
+      hc->hcd.control_device = ehci_hcd_control_device;
       hc->hcd.address_device = NULL;
       hc->hcd.device_removed = NULL;
+      hc->hcd.interrupt_open = ehci_hcd_interrupt_open;
+      hc->hcd.interrupt_completed = ehci_hcd_interrupt_completed;
+      hc->hcd.interrupt_resubmit = ehci_hcd_interrupt_resubmit;
+      hc->hcd.interrupt_cancel = ehci_hcd_interrupt_cancel;
+      hc->hcd.hub_configure = ehci_hcd_hub_configure;
+      hc->hcd.bulk_open = ehci_hcd_bulk_open;
+      hc->hcd.bulk_transfer = ehci_hcd_bulk_transfer;
+      hc->hcd.bulk_clear_halt = ehci_hcd_bulk_clear_halt;
+      hc->hcd.bulk_close = ehci_hcd_bulk_close;
 
       hc->present = true;
     }

@@ -368,6 +368,9 @@ ifneq ($(linux-obj-y),)
     # Release kernel doorbells while the TTM managers still own their BO.
     obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c.o: override LINUX_CPPFLAGS += -Damdgpu_ttm_fini=linuxkpi_original_amdgpu_ttm_fini
     obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c.o: override LINUX_CPPFLAGS += -Damdgpu_get_bios=linuxkpi_original_amdgpu_get_bios
+    obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c.o: override LINUX_CPPFLAGS += -Damdgpu_driver_load_kms=linuxkpi_original_amdgpu_driver_load_kms
+    obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c.o: override LINUX_CPPFLAGS += -Damdgpu_display_supported_domains=linuxkpi_original_amdgpu_display_supported_domains
+    obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_object.c.o: override LINUX_CPPFLAGS += -Damdgpu_bo_pin=linuxkpi_original_amdgpu_bo_pin
     obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_ib.c.o: override LINUX_CPPFLAGS += -Damdgpu_ib_schedule=linuxkpi_original_amdgpu_ib_schedule
     obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c.o: override LINUX_CPPFLAGS += -include linuxkpi/include/linuxkpi/amdgpu_init_reset.h
     obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c.o: override LINUX_CPPFLAGS += -Damdgpu_gem_va_ioctl=linuxkpi_original_amdgpu_gem_va_ioctl
@@ -380,7 +383,7 @@ ifneq ($(linux-obj-y),)
     obj-$(ARCH)/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_psp.c.o: override LINUX_CPPFLAGS += -include linuxkpi/include/linuxkpi/psp_ring_trace.h
     obj-$(ARCH)/linux/drivers/dma-buf/dma-fence.c.o: override LINUX_CPPFLAGS += -Ddma_fence_signal=linuxkpi_original_dma_fence_signal
     obj-$(ARCH)/linux/drivers/dma-buf/dma-resv.c.o: override LINUX_CPPFLAGS += -Ddma_resv_add_fence=linuxkpi_original_dma_resv_add_fence
-    obj-$(ARCH)/linuxkpi/src/amdgpu_memory.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_trace.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_teardown.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_init_reset.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_vbios.c.o obj-$(ARCH)/linuxkpi/src/psp_submit_trace.c.o obj-$(ARCH)/linuxkpi/src/psp_completion_trace.c.o obj-$(ARCH)/linuxkpi/src/psp_reinit.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_ib_visibility.c.o: override LINUX_CPPFLAGS += \
+    obj-$(ARCH)/linuxkpi/src/amdgpu_memory.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_trace.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_teardown.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_init_reset.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_vbios.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_headless_kms.c.o obj-$(ARCH)/linuxkpi/src/psp_submit_trace.c.o obj-$(ARCH)/linuxkpi/src/psp_completion_trace.c.o obj-$(ARCH)/linuxkpi/src/psp_reinit.c.o obj-$(ARCH)/linuxkpi/src/amdgpu_ib_visibility.c.o: override LINUX_CPPFLAGS += \
         -DAVORYOS_AMDGPU_MEMORY_POLICY \
         -Ilinux/drivers/gpu/drm/amd/amdgpu \
         -Ilinux/drivers/gpu/drm/amd/include \

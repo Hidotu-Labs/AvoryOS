@@ -28,7 +28,9 @@
 #define AFUSE_CREATE 35
 #define AFUSE_DESTROY 38
 /* INIT flags offered by the kernel. */
+#define AFUSE_ATOMIC_O_TRUNC (1u << 3)
 #define AFUSE_BIG_WRITES (1u << 5)
+#define AFUSE_OPEN_TRUNC 0x200u
 /* SETATTR valid bits. */
 #define AFATTR_MODE (1u << 0)
 #define AFATTR_UID (1u << 1)

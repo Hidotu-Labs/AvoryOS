@@ -639,6 +639,8 @@ _Static_assert(offsetof(struct thread, fpu_state) == 64,
  * tid_lock is unsafe because the reaper may free it immediately.
  */
 struct sched_thread_snapshot {
+  uint64_t blocked_signals;
+  uint64_t caught_signals;
   uint32_t uts_namespace_id;
   uint32_t ipc_namespace_id;
   uint32_t pid_namespace_id;

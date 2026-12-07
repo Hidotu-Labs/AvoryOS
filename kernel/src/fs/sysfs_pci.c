@@ -33,6 +33,7 @@ enum pci_attr_kind {
   PCI_ATTR_MODALIAS,
   PCI_ATTR_UEVENT,
   PCI_ATTR_ENABLE,
+  PCI_ATTR_BOOT_VGA,
   PCI_ATTR_DRIVER_OVERRIDE
 };
 
@@ -197,6 +198,31 @@ static uint64_t bar_start(struct pci_device *pci, unsigned bar) {
   return raw & ((raw & 1) ? ~0x3ULL : ~0xfULL);
 }
 
+static bool pci_is_boot_vga(const struct pci_device *pci) {
+  const struct pci_device *boot_vga = NULL;
+  const struct pci_device *first_vga = NULL;
+  const struct pci_device *first_disp = NULL;
+  uint32_t count = pci_get_device_count();
+
+  for (uint32_t i = 0; i < count; i++) {
+    struct pci_device *pd = asc_pci_get_device(i);
+    if (!pd || pd->class_code != 0x03)
+      continue;
+    if (!first_disp)
+      first_disp = pd;
+    if (pd->subclass == 0x00) {
+      if (!first_vga)
+        first_vga = pd;
+      if (!boot_vga &&
+          (pci_config_read16(pd->bus, pd->slot, pd->func, 0x04) & 0x03) != 0)
+        boot_vga = pd;
+    }
+  }
+  if (!boot_vga)
+    boot_vga = first_vga ? first_vga : first_disp;
+  return pci && pci == boot_vga;
+}
+
 static int pci_show(void *opaque, char *buf, size_t size) {
   struct pci_attr_context *ctx = opaque;
   struct pci_device *pci = ctx ? ctx->pci : NULL;
@@ -255,6 +281,8 @@ static int pci_show(void *opaque, char *buf, size_t size) {
     uint16_t command = pci_config_read16(pci->bus, pci->slot, pci->func, 0x04);
     return snprintf(buf, size, "%u\n", (command & 3) != 0);
   }
+  case PCI_ATTR_BOOT_VGA:
+    return snprintf(buf, size, "%u\n", pci_is_boot_vga(pci) ? 1u : 0u);
   case PCI_ATTR_DRIVER_OVERRIDE:
     return snprintf(buf, size, "%s\n",
                     pci->kernel_device ? pci->kernel_device->driver_override
@@ -538,6 +566,8 @@ void sysfs_pci_init(vfs_node_t *pci_bus_dir, vfs_node_t *devices_root) {
     add_pci_attribute(dir, "modalias", 0444, pci, PCI_ATTR_MODALIAS, false);
     add_pci_attribute(dir, "uevent", 0444, pci, PCI_ATTR_UEVENT, false);
     add_pci_attribute(dir, "enable", 0644, pci, PCI_ATTR_ENABLE, true);
+    if (pci->class_code == 0x03)
+      add_pci_attribute(dir, "boot_vga", 0444, pci, PCI_ATTR_BOOT_VGA, false);
     add_pci_attribute(dir, "driver_override", 0644, pci,
                       PCI_ATTR_DRIVER_OVERRIDE, true);
     add_config_file(dir, pci);

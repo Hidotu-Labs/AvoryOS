@@ -2,6 +2,7 @@
 #include "usb_kbd.h"
 #include "../../apic/lapic_timer.h"
 #include "../../lock/lockdiag.h"
+#include "../../lock/spinlock.h"
 #include "../../console/console.h"
 #include "../../console/klog.h"
 #include <ascension/io/io.h>
@@ -739,17 +740,40 @@ static int usb_kbd_clear_halt(struct usb_device *dev, uint8_t ep_addr) {
   return usb_control_transfer(dev, &req, NULL, 0);
 }
 
+static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index);
+
+/* EHCI and xHCI enumerate in parallel, so two probes can race for a slot.
+ * A slot is reserved under a short lock until its probe finishes; a
+ * successful probe has set `active` by then. */
+static spinlock_t kbd_slot_lock = SPINLOCK_INIT;
+static bool kbd_slot_claimed[MAX_USB_KEYBOARDS];
+
 bool usb_kbd_probe(struct usb_device *dev) {
   int state_index = -1;
+  uint64_t flags;
+  spinlock_acquire_save(&kbd_slot_lock, &flags);
   for (int i = 0; i < kbd_count; i++)
-    if (!__atomic_load_n(&keyboards[i].active, __ATOMIC_ACQUIRE)) {
+    if (!kbd_slot_claimed[i] &&
+        !__atomic_load_n(&keyboards[i].active, __ATOMIC_ACQUIRE)) {
       state_index = i;
       break;
     }
   if (state_index < 0 && kbd_count < MAX_USB_KEYBOARDS)
     state_index = kbd_count++;
+  if (state_index >= 0)
+    kbd_slot_claimed[state_index] = true;
+  spinlock_release_restore(&kbd_slot_lock, flags);
   if (state_index < 0)
     return false;
+
+  bool ok = usb_kbd_probe_slot(dev, state_index);
+  spinlock_acquire_save(&kbd_slot_lock, &flags);
+  kbd_slot_claimed[state_index] = false;
+  spinlock_release_restore(&kbd_slot_lock, flags);
+  return ok;
+}
+
+static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
 
   // Only cast to uhci_controller if this device is actually on a UHCI HCD.
   struct uhci_controller *hc = NULL;

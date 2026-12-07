@@ -95,6 +95,14 @@ static void klog_ring_append(const char *s, size_t len) {
   spinlock_release(&klog_ring_lock);
 }
 
+/* Raw append to the /proc/klog ring, no console or serial output. Lockdiag
+ * mirrors its hang report here so it can be read on machines without a
+ * serial port (the on-screen overlay truncates it). */
+void klog_ring_write(const char *s, size_t len) {
+  if (s && len)
+    klog_ring_append(s, len);
+}
+
 void klog_freeze_boot_log(void) { klog_boot_frozen = true; }
 
 uint32_t klog_bootlog_length(void) { return klog_boot_len; }

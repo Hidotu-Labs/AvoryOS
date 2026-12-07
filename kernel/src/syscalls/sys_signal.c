@@ -1661,8 +1661,83 @@ void signal_notify_parent_jobctl(struct thread *child, int code, int status) {
   signal_queue_parent_group(parent, SIGCHLD, child_pid, code, queue, true);
 }
 
+/* tid_lock held. Queue a process-directed signal on a thread group, matching
+ * Linux's complete_signal() semantics:
+ * - SIGKILL / SIGSTOP apply to every live thread in the group.
+ * - Otherwise, deliver to a single thread that does not mask the signal,
+ *   preferring the thread-group leader (tid == tgid) so worker threads don't
+ *   steal process signals like SIGINT/SIGTERM from the main thread.
+ * - If every thread masks the signal, mark all live threads pending so
+ *   sigwait()/sigpending()/signalfd() on any thread can observe it. */
+static uint32_t signal_queue_tgid_locked(uint32_t tgid, int sig,
+                                         uint32_t sender_pid, int32_t code,
+                                         bool claim_wake,
+                                         struct thread **notify,
+                                         uint32_t notify_count,
+                                         uint32_t capacity) {
+  extern struct thread *global_thread_list;
+  uint64_t bit = 1ULL << (sig - 1);
+  bool broadcast = (sig == SIGKILL || sig == SIGSTOP);
+  struct thread *leader = NULL;
+  struct thread *fallback = NULL;
+
+  if (!broadcast) {
+    for (struct thread *t = global_thread_list; t; t = t->global_next) {
+      if (t->tgid != tgid || t->state == THREAD_DEAD ||
+          t->state == THREAD_ZOMBIE)
+        continue;
+      if (!(t->signal_mask & bit)) {
+        if (t->tid == tgid) {
+          leader = t;
+          break;
+        }
+        if (!fallback)
+          fallback = t;
+      }
+    }
+  }
+
+  struct thread *target = leader ? leader : fallback;
+  if (target) {
+    target->pending_signals |= bit;
+    target->signal_sender_pid[sig - 1] = sender_pid;
+    target->signal_sender_code[sig - 1] = code;
+    if (notify_count < capacity) {
+      if (claim_wake)
+        __atomic_add_fetch(&target->futex_wake_claims, 1, __ATOMIC_ACQ_REL);
+      notify[notify_count++] = target;
+    }
+    return notify_count;
+  }
+
+  for (struct thread *t = global_thread_list; t; t = t->global_next) {
+    if (t->tgid != tgid || t->state == THREAD_DEAD ||
+        t->state == THREAD_ZOMBIE)
+      continue;
+    t->pending_signals |= bit;
+    t->signal_sender_pid[sig - 1] = sender_pid;
+    t->signal_sender_code[sig - 1] = code;
+    if (notify_count < capacity) {
+      if (claim_wake)
+        __atomic_add_fetch(&t->futex_wake_claims, 1, __ATOMIC_ACQ_REL);
+      notify[notify_count++] = t;
+    }
+  }
+  return notify_count;
+}
+
+static bool signal_tgid_in_notify(struct thread *const *notify,
+                                  uint32_t notify_count, uint32_t tgid) {
+  for (uint32_t i = 0; i < notify_count; i++) {
+    if (notify[i]->tgid == tgid)
+      return true;
+  }
+  return false;
+}
+
 // Send signal to all processes in a process group
-void signal_send_pgid(uint32_t pgid, int sig) {  if (sig <= 0 || sig > 64)
+void signal_send_pgid(uint32_t pgid, int sig) {
+  if (sig <= 0 || sig > 64)
     return;
 
   extern struct thread *global_thread_list;
@@ -1682,21 +1757,22 @@ void signal_send_pgid(uint32_t pgid, int sig) {  if (sig <= 0 || sig > 64)
   while (t) {
     if (t->pgid == pgid && t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD &&
         (!sender || sender->euid == 0 || sender->uid == t->uid ||
-         sender->euid == t->uid || (sig == SIGCONT && sender->sid == t->sid))) {
+         sender->euid == t->uid || (sig == SIGCONT && sender->sid == t->sid)) &&
+        !signal_tgid_in_notify(notify, notify_count, t->tgid)) {
       resumed |= jobctl_signal_prepare_locked(t, sig);
-      t->pending_signals |= (1ULL << (sig - 1));
-      t->signal_sender_pid[sig - 1] = sender_pid;
-      t->signal_sender_code[sig - 1] = 0; /* SI_USER */
-      if (notify_count < capacity)
-        notify[notify_count++] = t;
+      notify_count = signal_queue_tgid_locked(
+          t->tgid, sig, sender_pid, 0 /* SI_USER */, true, notify,
+          notify_count, capacity);
     }
     t = t->global_next;
   }
   spinlock_release(&tid_lock);
   if (resumed)
     jobctl_flush_continued();
-  for (uint32_t i = 0; i < notify_count; i++)
+  for (uint32_t i = 0; i < notify_count; i++) {
     signal_notify_thread(notify[i], sig);
+    __atomic_sub_fetch(&notify[i]->futex_wake_claims, 1, __ATOMIC_RELEASE);
+  }
   kfree(notify);
 }
 
@@ -1729,13 +1805,12 @@ static uint64_t sys_kill(uint64_t pid_val, uint64_t sig, uint64_t a2,
         current->euid != t->uid && current->uid != t->suid && current->euid != t->suid &&
         !(sig == SIGCONT && current->sid == t->sid)) continue;
     allowed = true;
-    if (!sig || !pid_namespace_signal_allowed(current, t, sig) || count >= capacity) continue;
+    if (!sig || !pid_namespace_signal_allowed(current, t, sig) ||
+        signal_tgid_in_notify(notify, count, t->tgid))
+      continue;
     resumed |= jobctl_signal_prepare_locked(t, (int)sig);
-    t->pending_signals |= 1ULL << (sig - 1);
-    t->signal_sender_pid[sig - 1] = current->tgid;
-    t->signal_sender_code[sig - 1] = 0;
-    __atomic_add_fetch(&t->futex_wake_claims, 1, __ATOMIC_ACQ_REL);
-    notify[count++] = t;
+    count = signal_queue_tgid_locked(
+        t->tgid, (int)sig, current->tgid, 0, true, notify, count, capacity);
   }
   spinlock_release(&tid_lock);
   if (resumed)

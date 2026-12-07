@@ -2241,8 +2241,36 @@ u32 pcie_bandwidth_available(struct pci_dev *dev, struct pci_dev **limiting_dev,
 }
 
 int pci_reset_function(struct pci_dev *dev) {
-  (void)dev;
-  return -ENOTSUPP;
+  u32 devcap = 0;
+  int ret;
+
+  if (!dev)
+    return -EINVAL;
+  if (!pci_is_pcie(dev))
+    return -ENOTSUPP;
+  if (pcie_capability_read_dword(dev, PCI_EXP_DEVCAP, &devcap) != 0 ||
+      !(devcap & PCI_EXP_DEVCAP_FLR))
+    return -ENOTSUPP;
+
+  ret = pci_save_state(dev);
+  if (ret)
+    return ret;
+
+  if (!pci_wait_for_pending_transaction(dev))
+    dev_warn(&dev->dev, "PCIe FLR: pending transaction timeout before reset\n");
+
+  ret = pcie_capability_set_word(dev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_BCR_FLR);
+  if (ret) {
+    pci_restore_state(dev);
+    return -EIO;
+  }
+
+  /* PCIe spec requires at least 100 ms after initiating FLR before accessing
+   * configuration space or device registers. */
+  msleep(100);
+  (void)pci_wait_for_pending_transaction(dev);
+  pci_restore_state(dev);
+  return 0;
 }
 
 int pci_reset_bus(struct pci_dev *dev) {
@@ -2258,6 +2286,16 @@ int pcie_set_readrq(struct pci_dev *dev, int rq) {
   int ret = pcie_capability_clear_and_set_word_locked(
       dev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_READRQ, encoding);
   return ret ? -EIO : 0;
+}
+
+/* Max read request size in bytes (128..4096), as Linux returns it. amdgpu's
+ * SI init (si.c) reads it and raises it to 512 when smaller. */
+int pcie_get_readrq(struct pci_dev *dev) {
+  u16 ctl = 0;
+  if (!dev)
+    return -EINVAL;
+  pcie_capability_read_word(dev, PCI_EXP_DEVCTL, &ctl);
+  return 128 << ((ctl & PCI_EXP_DEVCTL_READRQ) >> 12);
 }
 
 u32 pci_rebar_get_possible_sizes(struct pci_dev *pdev, int bar) {

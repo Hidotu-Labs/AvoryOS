@@ -10,7 +10,7 @@
 #include "sched/sched.h"
 #include "sched/wait.h"
 
-#define DEVFRAME_MAX 512
+#define DEVFRAME_MAX 4096
 
 struct devframe_range {
   uint64_t base, size;

@@ -1,5 +1,6 @@
 #include "devfs.h"
 #include "fuse.h"
+#include <ascension/drivers/ntsync/ntsync.h>
 #include "../console/klog.h"
 #include "../fs/ramfs.h"
 #include "../fs/mount_namespace.h"
@@ -253,6 +254,7 @@ void devfs_init(void) {
   // userspace mknod gets EEXIST and open/write hits this node.
   devfs_setup_chardev(dev_dir, "kmsg", kmsg_read, kmsg_write, NULL, NULL,
                       NULL, NULL, NULL, NULL, 0, 0);
+  ntsync_init(dev_dir);
 
   vfs_close(dev_dir);
   fuse_init();

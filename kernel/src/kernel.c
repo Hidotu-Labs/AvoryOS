@@ -8,6 +8,8 @@
 #include "drivers/audio/sb16.h"
 #include "drivers/serial.h"
 #include "fb/framebuffer.h"
+#include "drivers/timer/rtc.h"
+#include "fs/sysfs.h"
 #include "hal/hal.h"
 #include "kinit/boot_prof.h"
 #include "kinit/kinit.h"
@@ -28,6 +30,17 @@
 __attribute__((used,
                section(".limine_requests_start"))) static volatile uint64_t
     limine_requests_start_marker[4] = LIMINE_REQUESTS_START_MARKER;
+
+__attribute__((used, section(".limine_requests"))) static volatile struct
+    limine_firmware_type_request firmware_type_request = {
+        .id = LIMINE_FIRMWARE_TYPE_REQUEST_ID, .revision = 0};
+
+/* Firmware wall clock at boot (UEFI GetTime / Limine's RTC parser): the
+ * primary source for CLOCK_REALTIME, since raw CMOS reads must guess the
+ * century register and encoding. */
+__attribute__((used, section(".limine_requests"))) static volatile struct
+    limine_date_at_boot_request date_at_boot_request = {
+        .id = LIMINE_DATE_AT_BOOT_REQUEST_ID, .revision = 0};
 
 __attribute__((used, section(".limine_requests"))) static volatile uint64_t
     limine_base_revision[3] = LIMINE_BASE_REVISION(0);
@@ -309,6 +322,17 @@ __attribute__((no_stack_protector)) void kmain(void) {
 
   if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
     halt();
+  }
+
+  if (date_at_boot_request.response &&
+      date_at_boot_request.response->timestamp > 0)
+    rtc_set_firmware_boot_time(
+        (uint64_t)date_at_boot_request.response->timestamp);
+
+  if (firmware_type_request.response) {
+    uint64_t type = firmware_type_request.response->firmware_type;
+    sysfs_set_efi_boot(type == LIMINE_FIRMWARE_TYPE_EFI32 ||
+                       type == LIMINE_FIRMWARE_TYPE_EFI64);
   }
 
   if (executable_cmdline_request.response &&

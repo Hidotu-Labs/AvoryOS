@@ -394,6 +394,7 @@ static void ld_emit(const char *s, size_t n) {
   if (!s || !n)
     return;
   serial_write_sync(s, n);
+  klog_ring_write(s, n); /* readable via /proc/klog without serial */
   if (!ld_scr_capturing)
     return;
 
@@ -1232,6 +1233,33 @@ void lockdiag_dump_all(const char *reason) {
   ld_dec(g_init_tsc ? cycles_to_ms(now - g_init_tsc, mhz) : 0);
   ld_str("ms");
 
+  /* Journal owner first: the on-screen overlay truncates after ~45 lines,
+   * and on real hardware without serial the full listing further down never
+   * reaches anyone. This is the one task a JBD2 stall is waiting on. */
+  {
+    ext3_journal_state_t *jr = lockdiag_root_journal();
+    uint32_t owner = jr && __atomic_load_n(&jr->active, __ATOMIC_ACQUIRE)
+                         ? __atomic_load_n(&jr->owner_tid, __ATOMIC_RELAXED)
+                         : 0;
+    bool locked = owner && spinlock_try_acquire(&tid_lock);
+    if (locked) {
+      for (const struct thread *t = global_thread_list; t; t = t->global_next) {
+        if (t->tid != owner)
+          continue;
+        ld_str("\n[LOCKDIAG] JOURNAL OWNER: ");
+        dump_thread(t);
+        ld_str(" on_cpu=");
+        ld_dec(__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE));
+        ld_str(" on_rq="); ld_dec(t->se.on_rq);
+        ld_str(" wake_at="); ld_dec(t->wakeup_ticks);
+        if (!__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE))
+          dump_parked_stack(t);
+        break;
+      }
+      spinlock_release(&tid_lock);
+    }
+  }
+
   uint64_t ack = lockdiag_probe_cpus(LOCKDIAG_PROBE_TIMEOUT_MS);
 
   ld_str("\n[LOCKDIAG] probe acks: cpu");
@@ -1242,6 +1270,34 @@ void lockdiag_dump_all(const char *reason) {
       continue;
     char ch = (ack & (1ULL << i)) ? 'Y' : 'N';
     ld_emit(&ch, 1);
+  }
+  {
+    extern uint64_t ascentdrm_efifb_commits, ascentdrm_prime_import_ok,
+        ascentdrm_prime_import_err;
+    extern uint32_t ascentdrm_efifb_last_fb, ascentdrm_efifb_last_pb,
+        ascentdrm_efifb_last_nz;
+    extern int32_t ascentdrm_prime_last_err;
+    int32_t last_err =
+        __atomic_load_n(&ascentdrm_prime_last_err, __ATOMIC_RELAXED);
+    ld_str("\n[LOCKDIAG] DRM EFIFB: fb=");
+    ld_dec(__atomic_load_n(&ascentdrm_efifb_last_fb, __ATOMIC_RELAXED));
+    ld_str(" pb=");
+    ld_dec(__atomic_load_n(&ascentdrm_efifb_last_pb, __ATOMIC_RELAXED));
+    ld_str(" nz=");
+    ld_dec(__atomic_load_n(&ascentdrm_efifb_last_nz, __ATOMIC_RELAXED));
+    ld_str(" commits=");
+    ld_dec(__atomic_load_n(&ascentdrm_efifb_commits, __ATOMIC_RELAXED));
+    ld_str(" prime_ok=");
+    ld_dec(__atomic_load_n(&ascentdrm_prime_import_ok, __ATOMIC_RELAXED));
+    ld_str(" prime_err=");
+    ld_dec(__atomic_load_n(&ascentdrm_prime_import_err, __ATOMIC_RELAXED));
+    ld_str(" last_err=");
+    if (last_err < 0) {
+      ld_str("-");
+      ld_dec((uint64_t)(-(int64_t)last_err));
+    } else {
+      ld_dec((uint64_t)last_err);
+    }
   }
 
   for (uint32_t i = 0; i < count && i < MAX_CPUS; i++)
@@ -1752,6 +1808,9 @@ void lockdiag_dump_all(const char *reason) {
     ld_str("\n[LOCKDIAG] tid_lock BUSY - cannot enumerate threads; rebuild with "
            "make LOCKDIAG_OWNER=1 to name the holder");
   }
+
+  extern void fuse_lockdiag_dump(void);
+  fuse_lockdiag_dump();
 
   /* A log that stops while the kernel still runs looks identical to a hang:
    * only the BSP's timer tick drains this ring, so a growing backlog means the

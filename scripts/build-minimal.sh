@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the minimal AvoryOS root filesystem and disk image with Axon packages:
-# Bash/Coreutils, Xorg, SDDM + Cinnamon, and D-Bus.
+# Bash/Coreutils, Xorg, SDDM + Cinnamon, and D-Bus on x86-64-v2 or newer CPUs.
 #
 # The regular setup-rootfs target builds the full desktop rootfs. This script
 # keeps an independent minimal rootfs under build/minimal/.
@@ -28,11 +28,50 @@ die() { echo "[!] $*" >&2; exit 1; }
 
 mkdir -p "$BUILD_DIR" "$ROOTFS_DIR"
 
+refresh_legacy_isa_rootfs() {
+    local sync_dir="${ROOTFS_DIR}/var/lib/axon/sync"
+    local packages backup
+
+    # Axon skips installed packages even when the repository republishes a
+    # build under the same version. Compare the installed archive size with
+    # the synced manifest for the packages rebuilt for older CPUs.
+    packages="$(python3 - "${ROOTFS_DIR}" "${sync_dir}/ascension.txt" <<'PY'
+from pathlib import Path
+import sys
+
+root, manifest = map(Path, sys.argv[1:])
+compatible_rebuilds = {"coreutils", "lua", "sqlite", "zstd"}
+for line in manifest.read_text().splitlines():
+    fields = line.split("|")
+    if len(fields) < 5 or fields[0] not in compatible_rebuilds:
+        continue
+    name, _, size, url = fields[:4]
+    for desc in (root / "var/lib/pacman/local").glob(f"{name}-*/desc"):
+        values = dict(section.split("\n", 1) for section in
+                      desc.read_text().strip().split("\n\n") if "\n" in section)
+        if (values.get("%NAME%") == name and values.get("%URL%") == url
+                and values.get("%SIZE%") != size):
+            print(name)
+            break
+PY
+)"
+    [ -n "$packages" ] || return 0
+
+    # Reprovision the generated root as a unit so old package files and
+    # metadata cannot survive a same-version replacement. Keep the old tree.
+    backup="$(mktemp -d "${BUILD_DIR}/rootfs-before-v2.XXXXXX")"
+    mv "${ROOTFS_DIR}" "${backup}/rootfs"
+    install -d "${sync_dir}"
+    cp -a "${backup}/rootfs/var/lib/axon/sync/." "${sync_dir}/"
+    log "Rebuilding for x86-64-v2 after package rebuilds (${packages//$'\n'/, }). Previous rootfs: ${backup}/rootfs"
+}
+
 install_packages() {
     ensure_axon
     log "Provisioning minimal rootfs with Axon..."
     make -C "${AXON_SOURCE_DIR}" axon
     axon_rootfs_sync "${ROOTFS_DIR}"
+    refresh_legacy_isa_rootfs
     axon_rootfs_bootstrap "${ROOTFS_DIR}"
     # Cinnamon pulls in systemd. Minimal boots BusyBox init, so tmpfiles and
     # the journal catalog are never used, and both hooks fail in the build
@@ -98,15 +137,9 @@ install_avory_tools() {
     chmod 0755 "${ROOTFS_DIR}/usr/bin/avory-installer"
     ln -sfn avory-installer "${ROOTFS_DIR}/usr/bin/install-avoryos"
 
-    log "Building DRM device discovery tool for AvoryOS Minimal..."
-    rm -f "${ROOTFS_DIR}/usr/bin/drm-identify"
-    "$glibc_cc" -O2 -Wall -Wextra -fno-stack-protector \
-        --sysroot="${ROOTFS_DIR}" -Wl,-T,"${link_ld}" \
-        -I"${ROOT_DIR}/kernel/linux/include/uapi/drm" \
-        "${ROOT_DIR}/userland/drm_identify.c" \
-        -o "${ROOTFS_DIR}/usr/bin/drm-identify"
-    chmod 0755 "${ROOTFS_DIR}/usr/bin/drm-identify"
-    install -m 0755 "${ROOT_DIR}/initrd/drm-pick.sh" "${ROOTFS_DIR}/usr/bin/drm-pick.sh"
+    rm -f "${ROOTFS_DIR}/usr/bin/drm-identify" \
+          "${ROOTFS_DIR}/usr/bin/drm-pick.sh" \
+          "${ROOTFS_DIR}/usr/local/bin/avory-xorg-init"
 
     mkdir -p "${ROOTFS_DIR}/usr/share/avory-xorg" \
              "${ROOTFS_DIR}/etc/X11/xinit/xinitrc.d" \
@@ -119,6 +152,22 @@ install_avory_tools() {
         "${ROOTFS_DIR}/etc/X11/xinit/xinitrc.d/44-nouveau-env.sh"
     install -m 0644 "${ROOT_DIR}/config/xorg/44-nouveau-env.sh" \
         "${ROOTFS_DIR}/etc/profile.d/avory-nouveau.sh"
+
+    # Use the utility and boot payloads from the same Limine build as the ISO.
+    install -d "${ROOTFS_DIR}/usr/local/bin" "${ROOTFS_DIR}/usr/share/limine"
+    # The rootfs libc.a carries SFrame sections from a newer binutils than
+    # the toolchain's ld 2.41 understands (one "no .sframe will be created"
+    # error per object). Link with the host ld when there is one.
+    local _ld_dir=""
+    if command -v ld >/dev/null 2>&1; then
+        _ld_dir="$(mktemp -d)"
+        ln -s "$(command -v ld)" "${_ld_dir}/ld"
+    fi
+    "$glibc_cc" ${_ld_dir:+-B"${_ld_dir}/"} --sysroot="${ROOTFS_DIR}" -O2 -static -no-pie \
+        "${ROOT_DIR}/limine/limine.c" -o "${ROOTFS_DIR}/usr/local/bin/avory-limine"
+    [ -n "$_ld_dir" ] && rm -rf "$_ld_dir"
+    install -m 0644 "${ROOT_DIR}/limine/BOOTX64.EFI" \
+        "${ROOT_DIR}/limine/limine-bios.sys" "${ROOTFS_DIR}/usr/share/limine/"
 
     if [ -f "${ROOT_DIR}/assets/boo.png" ] && [ -d "${ROOTFS_DIR}/usr/share/limine" ]; then
         install -m 0644 "${ROOT_DIR}/assets/boo.png" "${ROOTFS_DIR}/usr/share/limine/boo.png"
@@ -268,204 +317,6 @@ done
 EOF
     chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-net-init"
 
-    cat > "${ROOTFS_DIR}/usr/local/bin/avory-xorg-init" <<'EOF'
-#!/bin/sh
-# Select the active DRM display card for Xorg (preferring amdgpu or nouveau
-# with glamor over the kernel's software ascentdrm card0 fallback).
-CONF="/etc/X11/xorg.conf.d/10-modesetting.conf"
-IDENTIFY="/bin/drm-identify"
-PICK="/bin/drm-pick.sh"
-
-[ -x "$IDENTIFY" ] || exit 0
-inv="$("$IDENTIFY" 2>/dev/null || true)"
-[ -n "$inv" ] || exit 0
-
-# If Nouveau has a render node and NVK ICD is installed, try the PRIME
-# selector first (Nouveau renders, VirtIO/ascentdrm presents); if Nouveau
-# itself owns the connected display, fall through to single-GPU glamor.
-if [ -x /usr/bin/avory-nouveau-xorg ] &&
-   [ -r /usr/share/vulkan/icd.d/nouveau_icd.json ] &&
-   [ -r /usr/share/avory-xorg/10-modesetting-nouveau.conf ] &&
-   ! printf '%s\n' "$inv" | awk '$2=="amdgpu" && $4==1 {found=1} END {exit !found}' &&
-   printf '%s\n' "$inv" | awk '$2=="nouveau" && $5!="-" {found=1} END {exit !found}'; then
-    if /usr/bin/avory-nouveau-xorg "$IDENTIFY" /usr/share/avory-xorg/10-modesetting-nouveau.conf > "${CONF}.tmp" 2>/dev/null; then
-        mv -f "${CONF}.tmp" "$CONF"
-        exit 0
-    fi
-    rm -f "${CONF}.tmp"
-fi
-
-# If amdgpu has a render node (e.g. iGPU) while the connected display is on
-# ascentdrm/virtio_gpu (e.g. Nouveau had no firmware so EFI fb owns the screen),
-# use AMDGPU PRIME instead of falling back to llvmpipe.
-amd_render_card="$(printf '%s\n' "$inv" | awk '$2=="amdgpu" && $5!="-" {print $1; exit}')"
-amd_connected="$(printf '%s\n' "$inv" | awk '$2=="amdgpu" && $4==1 {print $1; exit}')"
-nouveau_connected="$(printf '%s\n' "$inv" | awk '$2=="nouveau" && $4==1 && $5!="-" {print $1; exit}')"
-virt_disp_card="$(printf '%s\n' "$inv" | awk '($2=="ascentdrm" || $2=="virtio_gpu") && $4==1 {print $1; exit}')"
-if [ -n "$amd_render_card" ] && [ -z "$amd_connected" ] && [ -z "$nouveau_connected" ] &&
-   [ -n "$virt_disp_card" ] &&
-   [ ! -f /etc/avory-no-glamor ] && ! grep -qw 'avory_no_glamor=1' /proc/cmdline 2>/dev/null; then
-    mkdir -p /etc/X11/xorg.conf.d
-    cat > "${CONF}.tmp" <<XEOF
-Section "OutputClass"
-    Identifier  "AMDPrimary"
-    MatchDriver "amdgpu"
-    Driver      "modesetting"
-    Option      "PrimaryGPU" "true"
-EndSection
-
-Section "ServerLayout"
-    Identifier  "AvoryLayout"
-    Screen      0 "Screen0" 0 0
-    InputDevice "Keyboard0" "CoreKeyboard"
-    InputDevice "Mouse0" "CorePointer"
-    Option      "AutoAddDevices" "false"
-    Option      "AutoAddGPU" "true"
-    Option      "AutoBindGPU" "true"
-EndSection
-
-Section "Device"
-    Identifier  "RenderGPU"
-    Driver      "modesetting"
-    Option      "kmsdev" "${amd_render_card}"
-    Option      "AccelMethod" "glamor"
-    Option      "PageFlip" "false"
-    Option      "SWcursor" "false"
-EndSection
-
-Section "Device"
-    Identifier  "VirtualDisplay"
-    Driver      "modesetting"
-    Option      "kmsdev" "${virt_disp_card}"
-    Option      "AccelMethod" "none"
-    Option      "SWcursor" "false"
-EndSection
-
-Section "Screen"
-    Identifier  "Screen0"
-    Device      "RenderGPU"
-    GPUDevice   "VirtualDisplay"
-    DefaultDepth 24
-EndSection
-
-Section "InputDevice"
-    Identifier  "Keyboard0"
-    Driver      "evdev"
-    Option      "Device" "/dev/input/event0"
-    Option      "CoreKeyboard" "true"
-EndSection
-
-Section "InputDevice"
-    Identifier  "Mouse0"
-    Driver      "evdev"
-    Option      "Device" "/dev/input/event1"
-    Option      "CorePointer" "true"
-EndSection
-XEOF
-    mv -f "${CONF}.tmp" "$CONF"
-    exit 0
-fi
-
-card=""
-if [ -x "$PICK" ]; then
-    card="$("$PICK" --display 2>/dev/null || true)"
-fi
-if [ -z "$card" ]; then
-    card="$(printf '%s\n' "$inv" | awk '$2=="amdgpu" && $4==1 {print $1; exit}')"
-fi
-if [ -z "$card" ]; then
-    card="$(printf '%s\n' "$inv" | awk '$2=="nouveau" && $4==1 {print $1; exit}')"
-fi
-if [ -z "$card" ]; then
-    card="$(printf '%s\n' "$inv" | awk '$4==1 {print $1; exit}')"
-fi
-[ -n "$card" ] || card="/dev/dri/card0"
-
-driver="$(printf '%s\n' "$inv" | awk -v c="$card" '$1==c {print $2; exit}')"
-render="$(printf '%s\n' "$inv" | awk -v c="$card" '$1==c {print $5; exit}')"
-dev_id="$(cat "/sys/class/drm/${card##*/}/device/device" 2>/dev/null | tr 'A-Z' 'a-z')"
-
-legacy_vi=0
-case "$dev_id" in
-    0x98e4|0x9870|0x9874|0x9875|0x9876|0x9877)
-        if ! grep -qw 'avory_force_glamor=1' /proc/cmdline 2>/dev/null; then
-            legacy_vi=1
-        fi
-        ;;
-esac
-
-accel="none"
-swcursor="true"
-pageflip=""
-primary_id="AMDPrimary"
-primary_drv="amdgpu"
-if [ "$driver" = "nouveau" ]; then
-    primary_id="NouveauPrimary"
-    primary_drv="nouveau"
-fi
-if [ "$driver" = "amdgpu" ] && [ "$legacy_vi" -eq 1 ]; then
-    pageflip='    Option      "PageFlip" "true"'
-elif { [ "$driver" = "amdgpu" ] || [ "$driver" = "nouveau" ]; } &&
-   [ -n "$render" ] && [ "$render" != "-" ] &&
-   [ ! -f /etc/avory-no-glamor ] && ! grep -qw 'avory_no_glamor=1' /proc/cmdline 2>/dev/null; then
-    accel="glamor"
-    swcursor="false"
-    pageflip='    Option      "PageFlip" "false"'
-elif [ "$driver" = "virtio_gpu" ] && [ -n "$render" ] && [ "$render" != "-" ]; then
-    accel="glamor"
-fi
-
-mkdir -p /etc/X11/xorg.conf.d
-cat > "${CONF}.tmp" <<XEOF
-Section "OutputClass"
-    Identifier  "${primary_id}"
-    MatchDriver "${primary_drv}"
-    Driver      "modesetting"
-    Option      "PrimaryGPU" "true"
-EndSection
-
-Section "ServerLayout"
-    Identifier  "AvoryLayout"
-    Screen      0 "Screen0" 0 0
-    InputDevice "Keyboard0" "CoreKeyboard"
-    InputDevice "Mouse0" "CorePointer"
-    Option      "AutoAddDevices" "false"
-    Option      "AutoAddGPU" "false"
-    Option      "AutoBindGPU" "false"
-EndSection
-
-Section "Device"
-    Identifier  "Card0"
-    Driver      "modesetting"
-    Option      "kmsdev" "${card}"
-    Option      "AccelMethod" "${accel}"
-    Option      "SWcursor" "${swcursor}"
-${pageflip}
-EndSection
-
-Section "Screen"
-    Identifier  "Screen0"
-    Device      "Card0"
-EndSection
-
-Section "InputDevice"
-    Identifier  "Keyboard0"
-    Driver      "evdev"
-    Option      "Device" "/dev/input/event0"
-    Option      "CoreKeyboard" "true"
-EndSection
-
-Section "InputDevice"
-    Identifier  "Mouse0"
-    Driver      "evdev"
-    Option      "Device" "/dev/input/event1"
-    Option      "CorePointer" "true"
-EndSection
-XEOF
-mv -f "${CONF}.tmp" "$CONF"
-EOF
-    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-xorg-init"
-
     cat > "${ROOTFS_DIR}/usr/local/bin/gpu-diag" <<'EOF'
 #!/bin/sh
 {
@@ -481,7 +332,13 @@ for device in /sys/class/drm/card*/device; do
 done
 echo "=== klog ==="
 if [ -r /proc/klog ]; then
-    tail -c 65536 /proc/klog 2>/dev/null | grep -v 'execve failed' | grep -iE "VFCT|ACPI|VBIOS|amdgpu|drm|firmware|ring|fence|timeout|vblank|flip|irq|msi|stoney|smu|failed|SIGSEGV|ldconfig" | tail -n 35
+    tail -c 65536 /proc/klog 2>/dev/null | grep -v 'execve failed' | grep -iE "VFCT|ACPI|VBIOS|BIOS ROM|OPTROM|amdgpu|drm|firmware|ring|fence|timeout|vblank|flip|irq|msi|stoney|smu|failed|ldconfig" | grep -v 'USER FAULT' | tail -n 35
+fi
+echo "=== user faults ==="
+if [ -r /proc/klog ]; then
+    # Each report is the "[ USER FAULT ]" line plus indented detail lines
+    # (reason, RIP + VMA, vector, error code, last syscall).
+    grep -A12 'USER FAULT' /proc/klog 2>/dev/null | grep -E 'USER FAULT|^  ' | tail -n 60
 fi
 echo "=== interrupts ==="
 if [ -r /proc/interrupts ]; then
@@ -527,6 +384,20 @@ EOF
     printf '%s\n' "$MACHINE_ID" > "${ROOTFS_DIR}/etc/machine-id"
     ln -sfn /etc/machine-id "${ROOTFS_DIR}/var/lib/dbus/machine-id"
 
+    cat > "${ROOTFS_DIR}/usr/local/bin/avory-installer-boot" <<'EOF'
+#!/bin/sh
+grep -qw avory_installer /proc/cmdline || exit 0
+
+export HOME=/root TERM=linux
+exec </dev/tty1 >/dev/tty1 2>&1
+if ! /usr/bin/setsid -c -w /usr/bin/avory-installer; then
+    printf '\nThe AvoryOS installer did not start or exited with an error.\n'
+fi
+printf '\nRun avory-installer to reopen the installer, or exit to start the live desktop.\n'
+exec /usr/bin/setsid -c -w /bin/bash -i
+EOF
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-installer-boot"
+
     # BusyBox init uses a small inittab instead of a separate service manager.
     # The AvoryOS kernel only exposes /dev/tty1, so X runs there; a dead
     # session is respawned instead of dropping to a missing console. The
@@ -542,11 +413,8 @@ EOF
 ::sysinit:/bin/mount -t tmpfs -o rw,nosuid,nodev,mode=1777 tmpfs /tmp
 ::sysinit:/bin/mount -t tmpfs -o rw,nosuid,nodev,mode=0755 tmpfs /run
 ::sysinit:/bin/mkdir -p /run/dbus /run/user/0 /tmp/.X11-unix
+::sysinit:/usr/local/bin/avory-installer-boot
 ::sysinit:/usr/local/bin/avory-net-init
-::sysinit:/usr/local/bin/avory-xorg-init
-
-# Installer boot entry: run the installer on tty1 before the desktop starts.
-::sysinit:/bin/sh -c 'grep -qw avory_installer /proc/cmdline && HOME=/root setsid -c -w /usr/sbin/avory-installer <>/dev/tty1 >&0 2>&1; true'
 
 # Session plumbing SDDM expects from systemd/logind: the system bus, writable
 # sddm dirs (the image is packed root-owned) and per-user XDG runtime dirs.
@@ -556,8 +424,8 @@ EOF
 ::sysinit:/bin/sh -c 'awk -F: "\$3 == 0 || (\$3 >= 1000 && \$3 < 60000) { print \$3 }" /etc/passwd | xargs -r -I{} install -d -m 0700 -o {} /run/user/{}'
 
 # SDDM (Xorg) + Cinnamon on tty1 (the only tty the AvoryOS kernel exposes).
-# Unset BusyBox init's HOME=/ so sddm-helper resolves each user's home.
-tty1::respawn:/usr/bin/env -u HOME /usr/bin/sddm
+# BusyBox recovery desktop keeps a private session bus, since logind is absent.
+tty1::respawn:/usr/local/bin/avory-sddm-busybox
 
 # Shutdown & reboot
 ::shutdown:/bin/umount -a -r
@@ -628,7 +496,7 @@ RememberLastSession=true
 MinimumVT=1
 SessionDir=/usr/share/xsessions
 DisplayCommand=/usr/local/bin/avory-sddm-display
-SessionLogFile=/tmp/xorg-session.log
+SessionLogFile=.local/share/sddm/xorg-session.log
 EOF
     cat > "${ROOTFS_DIR}/var/lib/sddm/state.conf" <<'EOF'
 [Last]
@@ -662,13 +530,31 @@ EOF
     # Minimal is X11-only; don't offer Cinnamon's experimental Wayland session.
     rm -f "${ROOTFS_DIR}/usr/share/wayland-sessions/cinnamon-wayland.desktop"
 
-    # Arch's sddm Xsession falls back to dbus-launch, which is built without
-    # X11 support; give the session a bus with dbus-run-session instead.
-    _sddm_xsession="${ROOTFS_DIR}/usr/share/sddm/scripts/Xsession"
-    if [ -f "$_sddm_xsession" ] && ! grep -q "dbus-run-session" "$_sddm_xsession"; then
-        sed -i 's|^[[:space:]]*exec \$@$|    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] \&\& command -v dbus-run-session >/dev/null 2>\&1; then\n        exec dbus-run-session -- $@\n    fi\n    exec $@|' "$_sddm_xsession"
+    cat > "${ROOTFS_DIR}/usr/local/bin/avory-sddm-busybox" <<'EOF'
+#!/bin/sh
+mkdir -p /etc/sddm.conf.d
+printf '[X11]\nSessionCommand=/usr/local/bin/avory-sddm-session\n' > /etc/sddm.conf.d/90-avory-busybox.conf
+unset HOME
+exec /usr/bin/sddm
+EOF
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-sddm-busybox"
+
+    # The Xsession hooks publish DISPLAY and XAUTHORITY to D-Bus. Give them
+    # a bus before they run, including on the BusyBox live boot.
+    cat > "${ROOTFS_DIR}/usr/local/bin/avory-sddm-session" <<'EOF'
+#!/bin/sh
+session=/usr/share/sddm/scripts/Xsession
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    if [ -S "$runtime/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+    else
+        exec /usr/bin/dbus-run-session -- "$session" "$@"
     fi
-    unset _sddm_xsession
+fi
+exec "$session" "$@"
+EOF
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-sddm-session"
 
     # No logind: give login sessions an XDG_RUNTIME_DIR (inittab creates
     # /run/user/<uid> for root and every regular account at boot).
@@ -676,6 +562,7 @@ EOF
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ] && [ -O "/run/user/$(id -u)" ]; then
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 fi
+export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
 EOF
     chmod 0644 "${ROOTFS_DIR}/etc/profile.d/avory-xdg-runtime.sh"
 
@@ -683,23 +570,30 @@ EOF
     # render GPU to output-only GPUs on the PRIME (VirtualDisplay) profile.
     cat > "${ROOTFS_DIR}/usr/local/bin/avory-sddm-display" <<'EOF'
 #!/bin/sh
-if [ -r /etc/X11/xorg.conf.d/10-modesetting.conf ] &&
-   grep -q 'Identifier[[:space:]]*"VirtualDisplay"' /etc/X11/xorg.conf.d/10-modesetting.conf &&
-   command -v xrandr >/dev/null 2>&1; then
+{
+if command -v xrandr >/dev/null 2>&1; then
+    xrandr --listproviders 2>&1 || true
     _prime_src="$(xrandr --listproviders 2>/dev/null | awk '/Source Output/ {print $4; exit}')"
     _prime_sinks="$(xrandr --listproviders 2>/dev/null | awk -v s="$_prime_src" '/Sink Output/ && $4 != s {print $4}')"
     if [ -n "$_prime_src" ] && [ -n "$_prime_sinks" ]; then
         for _prime_sink in $_prime_sinks; do
-            xrandr --setprovideroutputsource "$_prime_sink" "$_prime_src" 2>/dev/null || true
+            xrandr --setprovideroutputsource "$_prime_sink" "$_prime_src" 2>&1 || true
         done
         _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" && $1 ~ /^[A-Za-z0-9-]+-[0-9]+-[0-9]+$/ {print $1; exit}')"
+        [ -n "$_prime_out" ] || _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" && $1 !~ /^Virtual-/ {print $1; exit}')"
         [ -n "$_prime_out" ] || _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" {print $1; exit}')"
         if [ -n "$_prime_out" ]; then
-            xrandr --output "$_prime_out" --auto --primary --set "PRIME Synchronization" 0 2>/dev/null ||
-                xrandr --output "$_prime_out" --auto --primary 2>/dev/null || true
+            _off_args=""
+            for _virt_out in $(xrandr --query 2>/dev/null | awk '$2 == "connected" && $1 ~ /^Virtual-/ {print $1}'); do
+                [ "$_virt_out" = "$_prime_out" ] || _off_args="$_off_args --output $_virt_out --off"
+            done
+            xrandr --output "$_prime_out" --auto --primary --set "PRIME Synchronization" 0 $_off_args 2>&1 ||
+                xrandr --output "$_prime_out" --auto --primary $_off_args 2>&1 || true
         fi
     fi
+    xrandr --query 2>&1 || true
 fi
+} >/var/log/avory-sddm-display.log 2>&1
 if [ -f /etc/X11/xinit/Xresources ]; then
     xrdb -merge /etc/X11/xinit/Xresources 2>/dev/null || true
 fi
@@ -746,26 +640,52 @@ EOF
     rm -f "${ROOTFS_DIR}/usr/local/bin/icewm-dynamic-menu"
     rm -rf "${ROOTFS_DIR}/root/.icewm"
 
-    # Xorg on AvoryOS: the kernel's native DRM is card0, input comes from the
-    # kernel evdev nodes.  Same configuration the regular rootfs uses.
+    # Xorg on AvoryOS: native OutputClass matching selects primary render GPU
+    # and binds output-only display sinks via AutoAddGPU/AutoBindGPU.
     cat > "${ROOTFS_DIR}/etc/X11/xorg.conf.d/10-modesetting.conf" <<'EOF'
-Section "ServerLayout"
-    Identifier  "AvoryLayout"
-    Screen      0 "Screen0" 0 0
-    InputDevice "Keyboard0" "CoreKeyboard"
-    InputDevice "Mouse0" "CorePointer"
-    Option      "AutoAddDevices" "false"
+Section "OutputClass"
+    Identifier  "AMDPrimary"
+    MatchDriver "amdgpu"
+    Driver      "modesetting"
+    Option      "PrimaryGPU" "true"
+    Option      "AccelMethod" "glamor"
+    Option      "PageFlip" "false"
+    Option      "SWcursor" "false"
 EndSection
 
-Section "Device"
-    Identifier  "Card0"
+Section "OutputClass"
+    Identifier  "NouveauPrimary"
+    MatchDriver "nouveau"
     Driver      "modesetting"
+    Option      "PrimaryGPU" "true"
+    Option      "AccelMethod" "glamor"
+    Option      "PageFlip" "false"
+    Option      "SWcursor" "false"
+EndSection
+
+Section "OutputClass"
+    Identifier  "VirtioGPU"
+    MatchDriver "virtio-pci"
+    Driver      "modesetting"
+    Option      "AccelMethod" "glamor"
     Option      "SWcursor" "true"
 EndSection
 
-Section "Screen"
-    Identifier  "Screen0"
-    Device      "Card0"
+Section "OutputClass"
+    Identifier  "AscentDRM"
+    MatchDriver "ascentdrm"
+    Driver      "modesetting"
+    Option      "AccelMethod" "none"
+    Option      "SWcursor" "false"
+EndSection
+
+Section "ServerLayout"
+    Identifier  "AvoryLayout"
+    InputDevice "Keyboard0" "CoreKeyboard"
+    InputDevice "Mouse0" "CorePointer"
+    Option      "AutoAddDevices" "false"
+    Option      "AutoAddGPU" "true"
+    Option      "AutoBindGPU" "true"
 EndSection
 
 Section "InputDevice"
@@ -812,18 +732,36 @@ EOF
     configure_systemd
 }
 
-# Installed Minimal boots systemd (init=/usr/lib/systemd/systemd); the BusyBox
-# inittab stays for the live image and the "Rcs" fallback entry. Mirrors the
-# full image's systemd setup in setup-rootfs.sh, minus the Plasma/uname parts.
+# The live and installed desktops boot systemd. BusyBox handles installation
+# and the installed "Rcs" fallback.
 configure_systemd() {
     local etc="${ROOTFS_DIR}/etc/systemd/system"
     [ -x "${ROOTFS_DIR}/usr/lib/systemd/systemd" ] || return 0
     mkdir -p "${etc}/multi-user.target.wants"
 
+    # Arch's 10-arch generator only sets a fixed PATH. Set it directly so
+    # early systemd startup does not need to execute the shell generator.
+    install -d "${etc}.conf.d" "${etc}-environment-generators"
+    cat > "${etc}.conf.d/10-avory-path.conf" <<'EOF'
+[Manager]
+DefaultEnvironment=PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+EOF
+    ln -sfn /dev/null "${etc}-environment-generators/10-arch"
+
     install -D -m 0644 "${ROOT_DIR}/config/systemd/avory-minimal-init.service" \
         "${etc}/avory-minimal-init.service"
     ln -sfn ../avory-minimal-init.service \
         "${etc}/multi-user.target.wants/avory-minimal-init.service"
+
+    # SDDM uses the vendor unit, PAM, logind and the vendor tmpfiles rules.
+    install -D -m 0644 "${ROOT_DIR}/config/systemd/sddm.service.d/avoryos.conf" \
+        "${etc}/sddm.service.d/avoryos.conf"
+    if [ ! -x "${ROOTFS_DIR}/usr/bin/plymouth" ]; then
+        for unit in emergency.service rescue.service; do
+            install -d "${etc}/${unit}.d"
+            printf '[Service]\nExecStartPre=\n' > "${etc}/${unit}.d/avoryos.conf"
+        done
+    fi
 
     # SDDM on tty1 as the display manager; boot to the graphical target.
     if [ -f "${ROOTFS_DIR}/usr/lib/systemd/system/sddm.service" ]; then
@@ -847,6 +785,8 @@ configure_systemd() {
     done
     install -D -m 0644 "${ROOT_DIR}/config/systemd/logind.conf.d/avoryos.conf" \
         "${ROOTFS_DIR}/etc/systemd/logind.conf.d/avoryos.conf"
+    install -D -m 0644 "${ROOT_DIR}/config/systemd/xdg-user-dirs-background.conf" \
+        "${ROOTFS_DIR}/etc/systemd/user/xdg-user-dirs.service.d/avoryos.conf"
 }
 
 build_caches() {
@@ -1019,6 +959,23 @@ build_disk() {
 case "${1:-rootfs}" in
     rootfs)
         build_rootfs
+        ;;
+    packages)
+        if [ -f "${ROOTFS_DIR}/etc/alpine-release" ]; then
+            chmod -R u+w "$ROOTFS_DIR" 2>/dev/null || true
+            rm -rf "$ROOTFS_DIR"
+            mkdir -p "$ROOTFS_DIR"
+        fi
+        install_packages
+        build_caches
+        touch "$STAMP"
+        log "Minimal packages ready: ${ROOTFS_DIR}"
+        ;;
+    tools)
+        install_avory_tools
+        configure_rootfs
+        touch "${ROOTFS_DIR}/.avoryos-minimal-tools"
+        log "Minimal tools & config updated: ${ROOTFS_DIR}"
         ;;
     disk)
         build_disk

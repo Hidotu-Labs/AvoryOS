@@ -3,6 +3,7 @@
 #include "packages.h"
 #include "tui.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -44,7 +45,7 @@ static int copy_file(const char *src, const char *dst, mode_t mode) {
         close(in_fd);
         return -1;
     }
-    char buf[16384];
+    char buf[65536];
     ssize_t n;
     while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
         ssize_t off = 0;
@@ -112,7 +113,8 @@ static bool target_is_minimal(void) {
     char line[512];
     bool found = false;
     while (!found && fgets(line, sizeof(line), f))
-        found = line[0] != '#' && strstr(line, "/usr/bin/sddm") != NULL;
+        found = line[0] != '#' && (strstr(line, "/usr/bin/sddm") != NULL ||
+                                  strstr(line, "/usr/local/bin/avory-sddm-busybox") != NULL);
     fclose(f);
     return found;
 }
@@ -226,6 +228,7 @@ int run_cmd_logged(const char *const argv[], const char *stdin_data,
             }
         }
 
+        setenv("DM_DISABLE_UDEV", "1", 1);
         execvp(argv[0], (char *const *)argv);
         fprintf(stderr, "execvp(%s) failed: %s\n", argv[0], strerror(errno));
         _exit(127);
@@ -266,11 +269,19 @@ int run_cmd_logged(const char *const argv[], const char *stdin_data,
 
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) return -1;
-    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    /* Shell convention: a child killed by signal N reports 128 + N, so
+     * callers can tell a crashed tool from a tool that reported failure. */
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status)
+           : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
     if (rc != 0) {
         char err[128];
-        snprintf(err, sizeof(err), "[exit %d] %s", rc, argv[0]);
+        if (WIFSIGNALED(status)) {
+            snprintf(err, sizeof(err), "[signal %d] %s", WTERMSIG(status), argv[0]);
+        } else {
+            snprintf(err, sizeof(err), "[exit %d] %s", rc, argv[0]);
+        }
         install_log(err);
+        if (cb) cb(pct, stage, err, ctx);
     }
     return rc;
 }
@@ -292,6 +303,7 @@ int run_cmd_capture(const char *const argv[], char *out, size_t out_sz) {
             close(devnull);
         }
         close(p[1]);
+        setenv("DM_DISABLE_UDEV", "1", 1);
         execvp(argv[0], (char *const *)argv);
         _exit(127);
     }
@@ -312,6 +324,7 @@ int run_cmd_capture(const char *const argv[], char *out, size_t out_sz) {
 }
 
 void install_unmount_target(void) {
+    sync();
     umount2(TARGET_MOUNT "/dev", 2);
     umount2(TARGET_MOUNT "/proc", 2);
     umount2(TARGET_MOUNT "/sys", 2);
@@ -351,36 +364,287 @@ void install_unmount_target(void) {
     umount2(TARGET_MOUNT, 2);
 }
 
+static void lookup_target_ugid(const char *user, char *uid_out, size_t uid_sz,
+                               char *gid_out, size_t gid_sz) {
+    snprintf(uid_out, uid_sz, "1000");
+    snprintf(gid_out, gid_sz, "1000");
+    FILE *f = fopen(TARGET_MOUNT "/etc/passwd", "r");
+    if (!f) return;
+    char line[512];
+    size_t ulen = strlen(user);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, user, ulen) == 0 && line[ulen] == ':') {
+            char *p = line + ulen + 1;
+            char *c1 = strchr(p, ':');
+            if (!c1) break;
+            char *u_start = c1 + 1;
+            char *c2 = strchr(u_start, ':');
+            if (!c2) break;
+            char *g_start = c2 + 1;
+            char *c3 = strchr(g_start, ':');
+            if (!c3) break;
+            *c2 = '\0';
+            *c3 = '\0';
+            snprintf(uid_out, uid_sz, "%s", u_start);
+            snprintf(gid_out, gid_sz, "%s", g_start);
+            break;
+        }
+    }
+    fclose(f);
+}
+
+/* Update or delete an entry keyed by `key:` in a colon-delimited /etc file.
+ * If `new_line` is NULL, the matching line is removed; otherwise it replaces
+ * the existing line or is appended if not found. */
+static int update_colon_db_line(const char *path, const char *key,
+                                const char *new_line, mode_t mode) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    FILE *in = fopen(path, "r");
+    FILE *out = fopen(tmp, "w");
+    if (!out) {
+        if (in) fclose(in);
+        return -1;
+    }
+
+    size_t klen = strlen(key);
+    bool replaced = false;
+    if (in) {
+        char line[1024];
+        while (fgets(line, sizeof(line), in)) {
+            if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
+                if (new_line) {
+                    fputs(new_line, out);
+                    size_t nl = strlen(new_line);
+                    if (nl == 0 || new_line[nl - 1] != '\n') fputc('\n', out);
+                }
+                replaced = true;
+            } else {
+                fputs(line, out);
+            }
+        }
+        fclose(in);
+    }
+
+    if (!replaced && new_line) {
+        fputs(new_line, out);
+        size_t nl = strlen(new_line);
+        if (nl == 0 || new_line[nl - 1] != '\n') fputc('\n', out);
+    }
+
+    fclose(out);
+    chmod(tmp, mode);
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static bool find_colon_db_line(const char *path, const char *key,
+                               char *out, size_t out_sz) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    size_t klen = strlen(key);
+    char line[1024];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+                line[--len] = '\0';
+            snprintf(out, out_sz, "%s", line);
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void add_user_to_group(const char *group_path, const char *group_name,
+                              const char *user) {
+    char line[1024];
+    if (!find_colon_db_line(group_path, group_name, line, sizeof(line))) return;
+    /* Format: name:x:gid:m1,m2 */
+    char *c1 = strchr(line, ':');
+    char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+    char *c3 = c2 ? strchr(c2 + 1, ':') : NULL;
+    if (!c3) return;
+    const char *members = c3 + 1;
+    size_t ulen = strlen(user);
+    for (const char *p = members; *p; ) {
+        const char *comma = strchr(p, ',');
+        size_t mlen = comma ? (size_t)(comma - p) : strlen(p);
+        if (mlen == ulen && strncmp(p, user, ulen) == 0) return;
+        p = comma ? (comma + 1) : (p + mlen);
+    }
+    char updated[1536];
+    snprintf(updated, sizeof(updated), "%s%s%s", line,
+             (*members != '\0') ? "," : "", user);
+    update_colon_db_line(group_path, group_name, updated, 0644);
+}
+
+static void remove_tree_c(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) {
+        unlink(path);
+        return;
+    }
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+                continue;
+            char child[512];
+            snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+            remove_tree_c(child);
+        }
+        closedir(d);
+    }
+    rmdir(path);
+}
+
+static void chown_tree_c(const char *path, uid_t uid, gid_t gid) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    lchown(path, uid, gid);
+    if (!S_ISDIR(st.st_mode)) return;
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        char child[512];
+        snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        chown_tree_c(child, uid, gid);
+    }
+    closedir(d);
+}
+
+static void copy_tree_chown_c(const char *src, const char *dst,
+                              uid_t uid, gid_t gid) {
+    DIR *d = opendir(src);
+    if (!d) return;
+    ensure_dir(dst, 0755);
+    chown(dst, uid, gid);
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        char s[512], t[512];
+        snprintf(s, sizeof(s), "%s/%s", src, ent->d_name);
+        snprintf(t, sizeof(t), "%s/%s", dst, ent->d_name);
+        struct stat st;
+        if (lstat(s, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            copy_tree_chown_c(s, t, uid, gid);
+        } else if (S_ISLNK(st.st_mode)) {
+            char lbuf[512];
+            ssize_t ln = readlink(s, lbuf, sizeof(lbuf) - 1);
+            if (ln >= 0) {
+                lbuf[ln] = '\0';
+                unlink(t);
+                if (symlink(lbuf, t) == 0) lchown(t, uid, gid);
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            if (copy_file(s, t, st.st_mode & 0777) == 0) {
+                chown(t, uid, gid);
+            }
+        }
+    }
+    closedir(d);
+}
+
+static int hash_password_sha512(const char *password, char *out, size_t out_sz) {
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0) return -1;
+    if (pipe(out_p) != 0) {
+        close(in_p[0]); close(in_p[1]);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(in_p[1]);
+        close(out_p[0]);
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]);
+        close(out_p[1]);
+        const char *argv[] = {"/usr/bin/openssl", "passwd", "-6", "-stdin", NULL};
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+    if (pid < 0) {
+        close(in_p[1]); close(out_p[0]);
+        return -1;
+    }
+    size_t plen = strlen(password);
+    write(in_p[1], password, plen);
+    write(in_p[1], "\n", 1);
+    close(in_p[1]);
+
+    size_t total = 0;
+    while (total + 1 < out_sz) {
+        ssize_t r = read(out_p[0], out + total, out_sz - 1 - total);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    out[total] = '\0';
+    close(out_p[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    while (total > 0 && (out[total - 1] == '\n' || out[total - 1] == '\r'))
+        out[--total] = '\0';
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0 && out[0] == '$') ? 0 : -1;
+}
+
 static void set_account_password(const char *user, const char *password,
                                  install_progress_fn cb, int pct,
                                  const char *stage, void *ctx) {
+    if (cb) cb(pct, stage, user, ctx);
+
+    char hash[256];
+    if (hash_password_sha512(password, hash, sizeof(hash)) == 0) {
+        char pw_line[1024];
+        if (find_colon_db_line(TARGET_MOUNT "/etc/passwd", user, pw_line, sizeof(pw_line))) {
+            char *c1 = strchr(pw_line, ':');
+            char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+            if (c1 && c2) {
+                char updated[1536];
+                *c1 = '\0';
+                snprintf(updated, sizeof(updated), "%s:x:%s", pw_line, c2 + 1);
+                update_colon_db_line(TARGET_MOUNT "/etc/passwd", user, updated, 0644);
+            }
+        }
+        char sh_line[1024];
+        if (find_colon_db_line(TARGET_MOUNT "/etc/shadow", user, sh_line, sizeof(sh_line))) {
+            char *c1 = strchr(sh_line, ':');
+            char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+            if (c1 && c2) {
+                char updated[1536];
+                *c1 = '\0';
+                snprintf(updated, sizeof(updated), "%s:%s:%s", sh_line, hash, c2 + 1);
+                update_colon_db_line(TARGET_MOUNT "/etc/shadow", user, updated, 0000);
+            }
+        } else {
+            char created[512];
+            snprintf(created, sizeof(created), "%s:%s:19000:0:99999:7:::", user, hash);
+            update_colon_db_line(TARGET_MOUNT "/etc/shadow", user, created, 0000);
+        }
+        return;
+    }
+
     char pw_in[128];
     snprintf(pw_in, sizeof(pw_in), "%s:%s\n", user, password);
-
-    const char *chroot_chpw[] = {"chroot", TARGET_MOUNT, "/usr/bin/chpasswd", NULL};
-    if (run_cmd_logged(chroot_chpw, pw_in, cb, pct, stage, ctx) == 0) {
-        return;
-    }
-
     const char *root_chpw[] = {"chpasswd", "--root", TARGET_MOUNT, NULL};
-    if (run_cmd_logged(root_chpw, pw_in, cb, pct, stage, ctx) == 0) {
-        return;
-    }
-
-    /* Fallback when PAM/chpasswd fails in the live chroot: hash with openssl
-     * and update /etc/shadow + /etc/passwd directly. */
-    const char *cmd =
-        "u=\"$1\"; p=\"$2\"; "
-        "h=$(printf '%s\\n' \"$p\" | /usr/bin/openssl passwd -6 -stdin 2>/dev/null) || exit 1; "
-        "sed -i -E \"s|^(${u}):[^:]*:|\\1:x:|\" /etc/passwd; "
-        "if [ -f /etc/shadow ] && grep -q \"^${u}:\" /etc/shadow; then "
-        "  awk -F: -v OFS=: -v u=\"$u\" -v h=\"$h\" '$1==u{$2=h} {print}' /etc/shadow > /etc/shadow.tmp && "
-        "  chmod 0000 /etc/shadow.tmp && mv /etc/shadow.tmp /etc/shadow; "
-        "else "
-        "  printf '%s:%s:19000:0:99999:7:::\\n' \"$u\" \"$h\" >> /etc/shadow; "
-        "fi";
-    const char *fallback_argv[] = {"chroot", TARGET_MOUNT, "/bin/sh", "-c", cmd, "sh", user, password, NULL};
-    run_cmd_logged(fallback_argv, NULL, cb, pct, stage, ctx);
+    run_cmd_logged(root_chpw, pw_in, cb, pct, stage, ctx);
 }
 
 void install_enter_chroot(void) {
@@ -512,16 +776,44 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         }
     }
 
-    /* Mount root */
-    if (cb) cb(42, "Mounting target root filesystem...", root_dev, ctx);
-    ensure_dir(TARGET_MOUNT, 0755);
-    if (mount(root_dev, TARGET_MOUNT, "ext4", 0, NULL) != 0) {
-        const char *m_argv[] = {"mount", "-t", "ext4", root_dev, TARGET_MOUNT, NULL};
-        if (run_cmd_logged(m_argv, NULL, cb, 42, "Mounting root...", ctx) != 0) {
-            snprintf(err_buf, err_sz, "Failed to mount %s on %s", root_dev, TARGET_MOUNT);
+    /* Validate newly formatted filesystems before writing the installation.
+     * Leave preserved partitions to the normal boot-time filesystem check. */
+    for (int i = 0; i < part_count; i++) {
+        const part_entry_t *p = &parts[i];
+        if (p->is_free || p->role == PART_NONE || p->fs != FS_EXT4 ||
+            (!wipe_disk && !p->format))
+            continue;
+        const char *check[] = {"e2fsck", "-p", p->dev_path, NULL};
+        int status = run_cmd_logged(check, NULL, cb, 41, "Checking new filesystem...", ctx);
+        if (status > 128)
+            status = run_cmd_logged(check, NULL, cb, 41, "Re-checking new filesystem...", ctx);
+        if (status > 128) {
+            /* mke2fs just succeeded on this partition; a checker that dies
+             * from a signal says nothing about the filesystem itself. */
+            char warn[160];
+            snprintf(warn, sizeof(warn),
+                     "warning: e2fsck crashed (signal %d) on freshly formatted %s; continuing",
+                     status - 128, p->dev_path);
+            install_log(warn);
+            if (cb) cb(41, "Checking new filesystem...", warn, ctx);
+            continue;
+        }
+        if (status != 0 && status != 1) {
+            snprintf(err_buf, err_sz, "Filesystem check failed on %s. See %s",
+                     p->dev_path, LOG_PATH);
             pkgsel_free(sel);
             return -1;
         }
+    }
+
+    /* Mount root */
+    if (cb) cb(42, "Mounting target root filesystem...", root_dev, ctx);
+    if (ensure_dir(TARGET_MOUNT, 0755) != 0 ||
+        mount(root_dev, TARGET_MOUNT, "ext4", 0, NULL) != 0) {
+        snprintf(err_buf, err_sz, "Failed to mount %s on %s: %s",
+                 root_dev, TARGET_MOUNT, strerror(errno));
+        pkgsel_free(sel);
+        return -1;
     }
 
     /* Mount additional ext4 partitions shallowest-first before copying files */
@@ -546,11 +838,11 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         part_entry_t *p = &parts[extra_idx[k]];
         char mpath[192];
         snprintf(mpath, sizeof(mpath), TARGET_MOUNT "%s", p->mountpoint);
-        ensure_dir(mpath, 0755);
         if (cb) cb(44, "Mounting additional partition...", p->mountpoint, ctx);
-        const char *m_argv[] = {"mount", "-t", "ext4", p->dev_path, mpath, NULL};
-        if (run_cmd_logged(m_argv, NULL, cb, 44, "Mounting partition...", ctx) != 0) {
-            snprintf(err_buf, err_sz, "Failed to mount %s on %s", p->dev_path, mpath);
+        if (ensure_dir(mpath, 0755) != 0 ||
+            mount(p->dev_path, mpath, "ext4", 0, NULL) != 0) {
+            snprintf(err_buf, err_sz, "Failed to mount %s on %s: %s",
+                     p->dev_path, mpath, strerror(errno));
             install_unmount_target();
             pkgsel_free(sel);
             return -1;
@@ -693,7 +985,7 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
     if (root_partuuid[0]) {
         snprintf(root_arg, sizeof(root_arg), "root=PARTUUID=%s", root_partuuid);
     } else {
-        snprintf(root_arg, sizeof(root_arg), "root=PARTLABEL=AvoryOS-Root");
+        snprintf(root_arg, sizeof(root_arg), "root=%s", root_dev);
     }
 
     FILE *lconf = fopen(TARGET_MOUNT "/boot/limine/limine.conf", "w");
@@ -847,17 +1139,20 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         install_log("mtools ESP write failed; falling back to mounting ESP...");
         ensure_dir(TARGET_MOUNT "/boot/efi", 0755);
         const char *mnt_esp[] = {"mount", "-t", "vfat", esp_dev, TARGET_MOUNT "/boot/efi", NULL};
-        if (mount(esp_dev, TARGET_MOUNT "/boot/efi", "vfat", 0, NULL) != 0 &&
-            run_cmd_logged(mnt_esp, NULL, cb, 83, "Mounting ESP fallback...", ctx) != 0) {
-            snprintf(err_buf, err_sz, "Failed to write ESP (%s)", esp_dev);
-            install_unmount_target();
-            return -1;
+        if (mount(esp_dev, TARGET_MOUNT "/boot/efi", "vfat", 0, NULL) != 0) {
+            if (run_cmd_logged(mnt_esp, NULL, cb, 83, "Mounting ESP fallback...", ctx) != 0) {
+                snprintf(err_buf, err_sz, "Failed to write ESP (%s)", esp_dev);
+                install_unmount_target();
+                return -1;
+            }
         }
+        if (cb) cb(83, "Writing ESP (vfat fallback)...", esp_dev, ctx);
         bool vfat_ok = true;
         for (size_t i = 0; i < sizeof(esp_files) / sizeof(esp_files[0]); i++) {
             if (!esp_files[i].want) continue;
             char dst_path[512];
             snprintf(dst_path, sizeof(dst_path), TARGET_MOUNT "/boot/efi%s", esp_files[i].dst + 2);
+            if (cb) cb(83, "Writing ESP (vfat fallback)...", esp_files[i].dst, ctx);
             char *slash = strrchr(dst_path, '/');
             if (slash) {
                 *slash = '\0';
@@ -895,6 +1190,7 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
     }
 
     if (!preserve_existing_limine && is_uefi &&
+        access("/sys/firmware/efi/efivars", F_OK) == 0 &&
         (access("/usr/bin/efibootmgr", X_OK) == 0 || access("/usr/sbin/efibootmgr", X_OK) == 0)) {
         char pnum_s[16] = "1";
         for (int i = 0; i < part_count; i++) {
@@ -908,10 +1204,12 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         run_cmd_logged(efi_argv, NULL, cb, 84, "Registering UEFI boot entry...", ctx);
     }
 
-    if (!(!wipe_disk && (disk->is_nvme || esp_preserved)) && (wipe_disk || !is_uefi)) {
-        const char *limine_argv[] = {"limine", "bios-install", disk->dev_path, NULL};
+    if (!is_uefi && (wipe_disk || (!disk->is_nvme && !esp_preserved))) {
+        const char *limine = access("/usr/local/bin/avory-limine", X_OK) == 0
+                           ? "/usr/local/bin/avory-limine" : "limine";
+        const char *limine_argv[] = {limine, "bios-install", disk->dev_path, NULL};
         if (run_cmd_logged(limine_argv, NULL, cb, 84, "Installing Limine BIOS stage...", ctx) != 0) {
-            if (wipe_disk && !is_uefi) {
+            if (wipe_disk) {
                 snprintf(err_buf, err_sz, "Failed to install Limine BIOS stage onto %s", disk->dev_path);
                 install_unmount_target();
                 return -1;
@@ -1059,106 +1357,107 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
          * different username so the chosen user gets UID 1000 and is the
          * primary account in SDDM. */
         if (strcmp(cfg->username, "avory") != 0) {
-            const char *udel[] = {
-                "chroot", TARGET_MOUNT, "/bin/sh", "-c",
-                "userdel -r avory 2>/dev/null || true; rm -rf /home/avory",
-                NULL
-            };
-            run_cmd_logged(udel, NULL, cb, 94, "Removing live default user...", ctx);
+            if (cb) cb(94, "Removing live default user...", NULL, ctx);
+            update_colon_db_line(TARGET_MOUNT "/etc/passwd", "avory", NULL, 0644);
+            update_colon_db_line(TARGET_MOUNT "/etc/shadow", "avory", NULL, 0000);
+            update_colon_db_line(TARGET_MOUNT "/etc/group", "avory", NULL, 0644);
+            remove_tree_c(TARGET_MOUNT "/home/avory");
         }
 
+        if (cb) cb(95, "Creating user account...", cfg->username, ctx);
         const char *comment = cfg->fullname[0] ? cfg->fullname : cfg->username;
-        /* Use useradd -M (home dir is created and populated from /etc/skel
-         * below) to avoid useradd's internal skel copy hitting EBADF; fall back
-         * to direct /etc/passwd, /etc/group, /etc/shadow creation if useradd
-         * fails in the live chroot. */
-        const char *uadd[] = {
-            "chroot", TARGET_MOUNT, "/bin/sh", "-c",
-            "if id -u \"$2\" >/dev/null 2>&1; then exit 0; fi; "
-            "rm -f /etc/.pwd.lock /etc/passwd.lock /etc/shadow.lock "
-            "/etc/group.lock /etc/gshadow.lock /etc/subuid.lock /etc/subgid.lock; "
-            "grps=''; "
-            "for g in wheel audio video input; do "
-            "  grep -q \"^${g}:\" /etc/group 2>/dev/null && grps=\"${grps:+$grps,}$g\"; "
-            "done; "
-            "if [ -n \"$grps\" ]; then "
-            "  /usr/bin/useradd -M -s /bin/bash -c \"$1\" -G \"$grps\" \"$2\" || true; "
-            "else "
-            "  /usr/bin/useradd -M -s /bin/bash -c \"$1\" \"$2\" || true; "
-            "fi; "
-            "if ! id -u \"$2\" >/dev/null 2>&1; then "
-            "  rm -f /etc/.pwd.lock /etc/passwd.lock /etc/shadow.lock "
-            "  /etc/group.lock /etc/gshadow.lock /etc/subuid.lock /etc/subgid.lock; "
-            "  uid=1000; "
-            "  while awk -F: -v u=\"$uid\" '$3==u{found=1} END{exit !found}' /etc/passwd 2>/dev/null; do "
-            "    uid=$((uid + 1)); "
-            "  done; "
-            "  gid=\"$uid\"; "
-            "  if ! grep -q \"^$2:\" /etc/group 2>/dev/null; then "
-            "    printf '%s:x:%s:\\n' \"$2\" \"$gid\" >> /etc/group; "
-            "  else "
-            "    gid=$(awk -F: -v g=\"$2\" '$1==g{print $3; exit}' /etc/group); "
-            "  fi; "
-            "  printf '%s:x:%s:%s:%s:/home/%s:/bin/bash\\n' \"$2\" \"$uid\" \"$gid\" \"$1\" \"$2\" >> /etc/passwd; "
-            "  if [ -f /etc/shadow ] && ! grep -q \"^$2:\" /etc/shadow 2>/dev/null; then "
-            "    printf '%s:!:19000:0:99999:7:::\\n' \"$2\" >> /etc/shadow; "
-            "  fi; "
-            "  for g in wheel audio video input; do "
-            "    if grep -q \"^${g}:\" /etc/group 2>/dev/null; then "
-            "      awk -F: -v OFS=: -v g=\"$g\" -v u=\"$2\" "
-            "        '$1==g{if($4==\"\")$4=u; else if((\",\"$4\",\")!~(\",\"u\",\"))$4=$4\",\"u} {print}' "
-            "        /etc/group > /etc/group.tmp && mv /etc/group.tmp /etc/group; "
-            "    fi; "
-            "  done; "
-            "fi; "
-            "id -u \"$2\" >/dev/null 2>&1",
-            "sh", comment, cfg->username,
-            NULL
-        };
-        if (run_cmd_logged(uadd, NULL, cb, 95, "Creating user account...", ctx) != 0) {
-            snprintf(err_buf, err_sz, "Failed to create user account '%s'. See %s", cfg->username, LOG_PATH);
+        char existing[1024];
+        if (!find_colon_db_line(TARGET_MOUNT "/etc/passwd", cfg->username, existing, sizeof(existing))) {
+            uid_t uid = 1000;
+            FILE *pf = fopen(TARGET_MOUNT "/etc/passwd", "r");
+            if (pf) {
+                char line[1024];
+                while (fgets(line, sizeof(line), pf)) {
+                    char *c1 = strchr(line, ':');
+                    char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+                    if (c2) {
+                        unsigned long v = strtoul(c2 + 1, NULL, 10);
+                        if (v >= uid && v < 60000) uid = (uid_t)(v + 1);
+                    }
+                }
+                fclose(pf);
+            }
+            gid_t gid = uid;
+            char grp_line[1024];
+            if (find_colon_db_line(TARGET_MOUNT "/etc/group", cfg->username, grp_line, sizeof(grp_line))) {
+                char *c1 = strchr(grp_line, ':');
+                char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+                if (c2) gid = (gid_t)strtoul(c2 + 1, NULL, 10);
+            } else {
+                char new_grp[256];
+                snprintf(new_grp, sizeof(new_grp), "%s:x:%lu:", cfg->username, (unsigned long)gid);
+                update_colon_db_line(TARGET_MOUNT "/etc/group", cfg->username, new_grp, 0644);
+            }
+
+            char new_pw[512];
+            snprintf(new_pw, sizeof(new_pw), "%s:x:%lu:%lu:%s:/home/%s:/bin/bash",
+                     cfg->username, (unsigned long)uid, (unsigned long)gid, comment, cfg->username);
+            if (update_colon_db_line(TARGET_MOUNT "/etc/passwd", cfg->username, new_pw, 0644) != 0) {
+                snprintf(err_buf, err_sz, "Failed to create user account '%s'. See %s", cfg->username, LOG_PATH);
+                install_unmount_target();
+                return -1;
+            }
+
+            if (access(TARGET_MOUNT "/etc/shadow", F_OK) == 0 &&
+                !find_colon_db_line(TARGET_MOUNT "/etc/shadow", cfg->username, existing, sizeof(existing))) {
+                char new_sh[256];
+                snprintf(new_sh, sizeof(new_sh), "%s:!:19000:0:99999:7:::", cfg->username);
+                update_colon_db_line(TARGET_MOUNT "/etc/shadow", cfg->username, new_sh, 0000);
+            }
+
+            const char *groups[] = {"wheel", "audio", "video", "input", NULL};
+            for (int g = 0; groups[g]; g++) {
+                add_user_to_group(TARGET_MOUNT "/etc/group", groups[g], cfg->username);
+            }
+        }
+
+        if (cb) cb(95, "Preparing user home directory...", cfg->username, ctx);
+        char uid_s[32], gid_s[32];
+        lookup_target_ugid(cfg->username, uid_s, sizeof(uid_s), gid_s, sizeof(gid_s));
+        uid_t uid = (uid_t)strtoul(uid_s, NULL, 10);
+        gid_t gid = (gid_t)strtoul(gid_s, NULL, 10);
+        char home_dir[256];
+        snprintf(home_dir, sizeof(home_dir), TARGET_MOUNT "/home/%s", cfg->username);
+        if (ensure_dir(home_dir, 0700) != 0 ||
+            chown(home_dir, uid, gid) != 0 || chmod(home_dir, 0700) != 0) {
+            snprintf(err_buf, err_sz, "Cannot prepare home directory for %s: %s",
+                     cfg->username, strerror(errno));
             install_unmount_target();
             return -1;
         }
-
-        /* Create/populate the user's home directory from OUTSIDE chroot so
-         * submounts under TARGET_MOUNT (such as a separate /home partition)
-         * receive the files directly. */
-        char uid_s[32] = "1000", gid_s[32] = "1000";
-        const char *id_u[] = {"chroot", TARGET_MOUNT, "id", "-u", cfg->username, NULL};
-        const char *id_g[] = {"chroot", TARGET_MOUNT, "id", "-g", cfg->username, NULL};
-        if (run_cmd_capture(id_u, uid_s, sizeof(uid_s)) == 0) {
-            uid_s[strcspn(uid_s, "\r\n ")] = '\0';
-        }
-        if (run_cmd_capture(id_g, gid_s, sizeof(gid_s)) == 0) {
-            gid_s[strcspn(gid_s, "\r\n ")] = '\0';
-        }
-        char home_cmd[768];
-        snprintf(home_cmd, sizeof(home_cmd),
-                 "h='" TARGET_MOUNT "/home/%s'; "
-                 "mkdir -p \"$h\" && cp -a '" TARGET_MOUNT "/etc/skel/.' \"$h\"/ 2>/dev/null || true; "
-                 "chown -R %s:%s \"$h\" 2>/dev/null || true; "
-                 "chmod 0700 \"$h\" 2>/dev/null || true",
-                 cfg->username, uid_s, gid_s);
-        const char *home_argv[] = {"/bin/sh", "-c", home_cmd, NULL};
-        run_cmd_logged(home_argv, NULL, cb, 95, "Preparing user home directory...", ctx);
+        copy_tree_chown_c(TARGET_MOUNT "/etc/skel", home_dir, uid, gid);
 
         if (cfg->user_password[0]) {
-            char pw_prep[256];
-            snprintf(pw_prep, sizeof(pw_prep),
-                     "sed -i -E 's/^(%s):[^:]*:/\\1:x:/' /etc/passwd", cfg->username);
-            const char *prep_argv[] = {"chroot", TARGET_MOUNT, "/bin/sh", "-c", pw_prep, NULL};
-            run_cmd_logged(prep_argv, NULL, cb, 96, "Preparing user password...", ctx);
-
             set_account_password(cfg->username, cfg->user_password, cb, 96, "Setting user password...", ctx);
         } else {
-            char pw_cmd[256];
-            snprintf(pw_cmd, sizeof(pw_cmd),
-                     "sed -i -E 's/^(%s):[^:]*:/\\1::/' /etc/passwd; "
-                     "[ -f /etc/shadow ] && sed -i -E 's/^(%s):[^:]*:/\\1::/' /etc/shadow || true",
-                     cfg->username, cfg->username);
-            const char *pw_empty[] = {"chroot", TARGET_MOUNT, "/bin/sh", "-c", pw_cmd, NULL};
-            run_cmd_logged(pw_empty, NULL, cb, 96, "Configuring passwordless user...", ctx);
+            if (cb) cb(96, "Configuring passwordless user...", cfg->username, ctx);
+            char pw_line[1024];
+            if (find_colon_db_line(TARGET_MOUNT "/etc/passwd", cfg->username, pw_line, sizeof(pw_line))) {
+                char *c1 = strchr(pw_line, ':');
+                char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+                if (c1 && c2) {
+                    char updated[1536];
+                    *c1 = '\0';
+                    snprintf(updated, sizeof(updated), "%s::%s", pw_line, c2 + 1);
+                    update_colon_db_line(TARGET_MOUNT "/etc/passwd", cfg->username, updated, 0644);
+                }
+            }
+            char sh_line[1024];
+            if (find_colon_db_line(TARGET_MOUNT "/etc/shadow", cfg->username, sh_line, sizeof(sh_line))) {
+                char *c1 = strchr(sh_line, ':');
+                char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+                if (c1 && c2) {
+                    char updated[1536];
+                    *c1 = '\0';
+                    snprintf(updated, sizeof(updated), "%s::%s", sh_line, c2 + 1);
+                    update_colon_db_line(TARGET_MOUNT "/etc/shadow", cfg->username, updated, 0000);
+                }
+            }
         }
     }
 
@@ -1175,11 +1474,8 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
             char u_xinit[256];
             snprintf(u_xinit, sizeof(u_xinit), TARGET_MOUNT "/home/%s/.xinitrc", cfg->username);
             write_xinitrc(u_xinit, xinit_cmd, xkb_layout);
-            char uid_s[32] = "1000", gid_s[32] = "1000";
-            const char *id_u[] = {"chroot", TARGET_MOUNT, "id", "-u", cfg->username, NULL};
-            const char *id_g[] = {"chroot", TARGET_MOUNT, "id", "-g", cfg->username, NULL};
-            if (run_cmd_capture(id_u, uid_s, sizeof(uid_s)) == 0) uid_s[strcspn(uid_s, "\r\n ")] = '\0';
-            if (run_cmd_capture(id_g, gid_s, sizeof(gid_s)) == 0) gid_s[strcspn(gid_s, "\r\n ")] = '\0';
+            char uid_s[32], gid_s[32];
+            lookup_target_ugid(cfg->username, uid_s, sizeof(uid_s), gid_s, sizeof(gid_s));
             chown(u_xinit, (uid_t)strtoul(uid_s, NULL, 10), (gid_t)strtoul(gid_s, NULL, 10));
         }
     }
@@ -1203,12 +1499,20 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
             fclose(inittab);
         }
 
-        const char *sddm_chown[] = {
-            "chroot", TARGET_MOUNT, "/bin/sh", "-c",
-            "chown -R sddm:sddm /var/lib/sddm 2>/dev/null || true",
-            NULL
-        };
-        run_cmd_logged(sddm_chown, NULL, cb, 97, "Configuring display manager...", ctx);
+        if (cb) cb(97, "Configuring display manager...", NULL, ctx);
+        if (minimal_sddm && cfg->desktop == DE_CINNAMON && cfg->username[0]) {
+            FILE *state = fopen(TARGET_MOUNT "/var/lib/sddm/state.conf", "w");
+            if (state) {
+                fprintf(state, "[Last]\nSession=/usr/share/xsessions/cinnamon.desktop\nUser=%s\n",
+                        cfg->username);
+                fclose(state);
+            }
+        }
+        char sddm_uid[32], sddm_gid[32];
+        lookup_target_ugid("sddm", sddm_uid, sizeof(sddm_uid), sddm_gid, sizeof(sddm_gid));
+        chown_tree_c(TARGET_MOUNT "/var/lib/sddm",
+                     (uid_t)strtoul(sddm_uid, NULL, 10),
+                     (gid_t)strtoul(sddm_gid, NULL, 10));
 
         ensure_dir(TARGET_MOUNT "/etc/sddm.conf.d", 0755);
         ensure_dir(TARGET_MOUNT "/etc/sddm", 0755);
@@ -1225,7 +1529,7 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         }
         FILE *vtconf = fopen(TARGET_MOUNT "/etc/sddm.conf.d/99-avory.conf", "w");
         if (vtconf) {
-            fputs("[X11]\nMinimumVT=1\nSessionLogFile=/tmp/xorg-session.log\n"
+            fputs("[X11]\nMinimumVT=1\nSessionLogFile=.local/share/sddm/xorg-session.log\n"
                   "DisplayCommand=/etc/sddm/display-setup.sh\n", vtconf);
             fclose(vtconf);
         }
@@ -1342,9 +1646,6 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
                     "::sysinit:/bin/mkdir -p /run/dbus /run/user/0 /tmp/.X11-unix\n");
             if (access(TARGET_MOUNT "/usr/local/bin/avory-net-init", X_OK) == 0) {
                 fputs("::sysinit:/usr/local/bin/avory-net-init\n", inittab);
-            }
-            if (access(TARGET_MOUNT "/usr/local/bin/avory-xorg-init", X_OK) == 0) {
-                fputs("::sysinit:/usr/local/bin/avory-xorg-init\n", inittab);
             }
             fprintf(inittab,
                     "tty1::respawn:%s\n"

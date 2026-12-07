@@ -531,10 +531,20 @@ int usb_hub_child_discovered(struct usb_device *hub, uint8_t port,
   return usb_device_attach(hub->hcd, hub, port, 0, speed);
 }
 
+static inline void usb_delay_ms(uint64_t ms) {
+  extern uint64_t lapic_timer_get_ms(void);
+  uint64_t until = lapic_timer_get_ms() + ms;
+  while (lapic_timer_get_ms() < until)
+    __asm__ volatile("pause" ::: "memory");
+}
+
 void usb_enumerate_device(struct usb_device *dev) {
   kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET " USB: Enumerating device...\n"));
   dev->enumerate_attempts++;
   dev->enumerate_failed = false;
+
+  // USB 2.0 spec TRSTRCY: allow >=10 ms reset recovery before first GET_DESCRIPTOR.
+  usb_delay_ms(15);
 
   struct usb_control_request req;
 
@@ -557,7 +567,9 @@ void usb_enumerate_device(struct usb_device *dev) {
   kprintf("%s", ("\n"));
 
   // 2. Set Address
-  uint8_t new_addr = device_count; // Simple addressing for now
+  static uint32_t next_usb_addr = 1;
+  uint32_t raw_addr = __atomic_fetch_add(&next_usb_addr, 1, __ATOMIC_RELAXED);
+  uint8_t new_addr = (uint8_t)((raw_addr % 127U) + 1U);
   req.request_type = 0x00;         // OUT
   req.request = USB_REQ_SET_ADDRESS;
   req.value = new_addr;
@@ -581,8 +593,7 @@ void usb_enumerate_device(struct usb_device *dev) {
     return;
   }
 
-  for (int i = 0; i < 1000; i++)
-    io_wait(); // Wait for address to settle
+  usb_delay_ms(5);
 
   // 3. Get Full Device Descriptor
   req.request_type = 0x80; // IN

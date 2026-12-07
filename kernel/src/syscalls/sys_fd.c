@@ -813,7 +813,9 @@ device_vfs_lookup:
       if (node_owned) vfs_close(node);
       return (uint64_t)-13;
     }
-    int truncate_result = vfs_truncate(node, 0);
+    int truncate_result = fuse_is_inode(node)
+                              ? fuse_open_truncated(node, flags & O_ACCMODE)
+                              : vfs_truncate(node, 0);
     if (truncate_result != 0) {
       if (node_owned) vfs_close(node);
       return (uint64_t)truncate_result;
@@ -3286,7 +3288,14 @@ static uint64_t sys_mount(uint64_t source_ptr, uint64_t target_ptr,
         if ((uint64_t)length >= sizeof(options)) return (uint64_t)-36;
         vfs_node_t *point = vfs_resolve_path_at(base, target);
         if (!point) return (uint64_t)-2;
-        int result = fuse_mount_at(point, source, fstype, target, flags, options);
+        /* fusermount changes into its target directory and mounts on ".".
+         * Keep that lookup semantics but expose the absolute mountpoint. */
+        char reported_path[256];
+        const char *mount_path = target;
+        if (fd_make_path(reported_path, sizeof(reported_path),
+                         task ? task->cwd_path : NULL, target))
+            mount_path = reported_path;
+        int result = fuse_mount_at(point, source, fstype, mount_path, flags, options);
         vfs_close(point);
         return (uint64_t)result;
     }

@@ -6,12 +6,7 @@
 
 #define VBLANK_DEFAULT_HZ 60
 #define VBLANK_MIN_HZ 24
-#define VBLANK_MAX_HZ 240
-/* Highest rate frames are paced at. A faster mode is paced at an exact
- * integer fraction of it (165 Hz -> 82.5 Hz, 144 -> 72, 120 -> 60): every
- * guest frame then stays up for the same number of host refreshes. At the
- * full rate virgl compositing misses frames and the cadence turns uneven. */
-#define VBLANK_PACE_MAX_HZ 100
+#define VBLANK_MAX_HZ 1000
 
 static spinlock_t vblank_lock = SPINLOCK_INIT;
 static wait_queue_t vblank_wq;
@@ -34,10 +29,7 @@ void vblank_set_refresh_hz(uint32_t hz) {
   spinlock_acquire(&vblank_lock);
   vblank_ensure_locked();
   uint64_t now = lapic_timer_get_ns();
-  uint32_t divisor = 1;
-  while (hz / divisor > VBLANK_PACE_MAX_HZ)
-    divisor++;
-  uint64_t new_period = 1000000000ULL * divisor / hz;
+  uint64_t new_period = 1000000000ULL / hz;
   /* Store the sequence separately from the clock epoch. Reconstructing
    * an epoch for sequence zero would underflow when the mode slows down. */
   if (new_period != vblank_period) {

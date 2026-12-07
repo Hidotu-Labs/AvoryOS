@@ -91,7 +91,8 @@ SYSTEMD_UNIT_FILES := config/systemd/avory-login.service \
 	config/systemd/seatd.service.d/avoryos.conf \
 	config/systemd/systemd-hostnamed.service.d/avoryos.conf \
 	config/systemd/systemd-vconsole-setup.service.d/avoryos.conf \
-	config/systemd/logind.conf.d/avoryos.conf
+	config/systemd/logind.conf.d/avoryos.conf \
+	config/systemd/xdg-user-dirs-background.conf
 
 $(ARCH_STAMP): $(SYSTEMD_UNIT_FILES) scripts/setup-rootfs.sh scripts/axon-common.sh scripts/configure-pacman.sh \
 		scripts/rootfs-packages.txt $(AXON_PROFILE_FILES) \
@@ -464,19 +465,27 @@ avoryos-dist.iso: limine/limine kernel disk.img limine.conf create_dist_usb.sh
 MINIMAL_ISO := avoryos-minimal.iso
 MINIMAL_DISK := build/minimal/disk.img
 MINIMAL_STAMP := build/minimal/rootfs/.avoryos-minimal
+MINIMAL_TOOLS_STAMP := build/minimal/rootfs/.avoryos-minimal-tools
 
 $(MINIMAL_STAMP): scripts/build-minimal.sh scripts/axon-common.sh \
 		scripts/configure-pacman.sh scripts/minimal-rootfs-packages.txt \
+		config/axon/mirrorlist $(GLIBC_TOOLCHAIN_STAMP)
+	chmod +x scripts/build-minimal.sh
+	./scripts/build-minimal.sh packages
+
+$(MINIMAL_TOOLS_STAMP): $(MINIMAL_STAMP) scripts/build-minimal.sh \
+		config/systemd/avory-minimal-init.service config/systemd/sddm.service.d/avoryos.conf \
+		limine/limine.c limine/limine-bios-hdd.h limine/limine-bios.sys limine/BOOTX64.EFI \
+		config/systemd/xdg-user-dirs-background.conf \
 		$(wildcard config/sddm/themes/avory/*) \
-		config/axon/mirrorlist config/init/udhcpc.script initrd/drm-pick.sh \
+		config/init/udhcpc.script \
 		scripts/tests/capture-glx-stall.sh \
-		userland/drm_identify.c $(GLIBC_TOOLCHAIN_STAMP) \
 		$(wildcard userland/installer/*.c userland/installer/*.h)
 	chmod +x scripts/build-minimal.sh
-	./scripts/build-minimal.sh rootfs
+	./scripts/build-minimal.sh tools
 
 .PHONY: minimal-rootfs
-minimal-rootfs: $(MINIMAL_STAMP)
+minimal-rootfs: $(MINIMAL_STAMP) $(MINIMAL_TOOLS_STAMP)
 
 MINIMAL_HWDB := build/minimal/rootfs/etc/udev/hwdb.bin
 $(MINIMAL_HWDB): $(MINIMAL_STAMP)
@@ -485,7 +494,7 @@ $(MINIMAL_HWDB): $(MINIMAL_STAMP)
 
 # Make already rebuilt the rootfs above when needed; letting the disk step
 # redo it would touch the stamp and force a full repack on every run.
-$(MINIMAL_DISK): $(MINIMAL_STAMP) $(MINIMAL_HWDB) scripts/build-minimal.sh
+$(MINIMAL_DISK): $(MINIMAL_STAMP) $(MINIMAL_TOOLS_STAMP) $(MINIMAL_HWDB) scripts/build-minimal.sh
 	MINIMAL_SKIP_ROOTFS=1 ./scripts/build-minimal.sh disk
 
 .PHONY: minimal-disk
@@ -541,7 +550,6 @@ USERLAND_DISK_APPS := \
 	userland/booter.elf \
 	userland/classicube.elf \
 	userland/dns_lookup.elf \
-	userland/drm_identify.elf \
 	userland/hello_glibc.elf \
 	userland/kilo.elf \
 	userland/kria.elf \
@@ -563,6 +571,7 @@ USERLAND_DISK_APPS := \
 	userland/test_elf32.elf \
 	userland/test_fb_perf.elf \
 	userland/test_futex_clock.elf \
+	userland/test_ntsync.elf \
 	userland/test_futex_pi.elf \
 	userland/test_heap_smp.elf \
 	userland/test_hugepages.elf \
@@ -658,7 +667,7 @@ DISK_NON_APP_DEPS := GNUmakefile \
 	$(QUAKE2_STAMP) scripts/build-quake2.sh scripts/quake2-sdl2-config.in \
 	$(QUAKE2_BUNDLE_FILES) \
 	assets/logo.png userland/terrain.png \
-	userland/texpacks/classicube.zip initrd/weston.ini initrd/drm-pick.sh \
+	userland/texpacks/classicube.zip initrd/weston.ini \
 	initrd/avory-drm.sh
 
 # Userland app edits update only their installed files in the cached ext4
@@ -689,7 +698,7 @@ disk.img: config/xorg/44-nouveau-env.sh
 disk.img: scripts/image-firmware-install.sh
 disk.img: build/test_fw.bin build/firmware/.stamp
 disk.img: $(ARCH_STAMP) $(QUAKE2_BUNDLE_FILES)
-disk.img: assets/logo.png userland/terrain.png userland/texpacks/classicube.zip initrd/weston.ini initrd/drm-pick.sh initrd/avory-drm.sh
+disk.img: assets/logo.png userland/terrain.png userland/texpacks/classicube.zip initrd/weston.ini initrd/avory-drm.sh
 
 disk.img: GNUmakefile scripts/incremental-disk-apps.py scripts/image_copy.py scripts/disk-build-cache.py scripts/verify-desktop-image.sh
 
@@ -835,6 +844,8 @@ disk.img: disk-full-force
 		echo "write userland/test_tlb_stress.elf bin/test_tlb_stress"; \
 		echo "rm bin/test_futex_clock"; \
 		echo "write userland/test_futex_clock.elf bin/test_futex_clock"; \
+		echo "rm bin/test_ntsync"; \
+		echo "write userland/test_ntsync.elf bin/test_ntsync"; \
 		echo "rm bin/test_syscompat"; \
 		echo "write userland/test_syscompat.elf bin/test_syscompat"; \
 		echo "rm bin/test_futex_pi"; \
@@ -1023,10 +1034,7 @@ disk.img: disk-full-force
 		echo "rm bin/startx.sh"; \
 		echo "rm bin/startw.sh"; \
 		echo "rm bin/drm-pick.sh"; \
-		echo "write initrd/drm-pick.sh bin/drm-pick.sh"; \
 		echo "rm bin/drm-identify"; \
-		echo "write userland/drm_identify.elf bin/drm-identify"; \
-		echo "set_inode_field bin/drm-identify mode 0100755"; \
 		echo "rm etc/profile.d/avory-drm.sh"; \
 		echo "write initrd/avory-drm.sh etc/profile.d/avory-drm.sh"; \
 		echo "mkdir etc/xdg/plasma-workspace"; \
@@ -1036,7 +1044,6 @@ disk.img: disk-full-force
 		echo "set_inode_field etc/xdg/plasma-workspace/env/avory-drm.sh mode 0100644"; \
 		echo "rm etc/weston.ini"; \
 		echo "write initrd/weston.ini etc/weston.ini"; \
-		echo "set_inode_field bin/drm-pick.sh mode 0100755"; \
 		echo "set_inode_field etc/profile.d/avory-drm.sh mode 0100644"; \
 		echo "set_inode_field var/lib/sddm mode 040775"; \
 		_sddm_u=$$(awk -F: '/^sddm:/{print $$3; exit}' build/arch/rootfs/etc/passwd 2>/dev/null); \

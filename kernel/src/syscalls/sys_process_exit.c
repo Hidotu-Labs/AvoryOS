@@ -245,7 +245,10 @@ void process_do_exit(uint64_t status) {
       ptrace_tracee_exit(current);
       /* Anyone waiting on a pidfd for this process (poll or waitid(P_PIDFD))
        * is woken here to observe its terminal state. */
-      pidfd_wake_waiters();
+      if (current->tid == current->tgid)
+        pidfd_notify_exit(current->tid);
+      else
+        pidfd_wake_waiters();
       /* ... and the parent's SIGCHLD handler runs here, the way Linux sends
        * do_notify_parent() right after publishing the zombie. */
       signal_notify_parent_exit(current);

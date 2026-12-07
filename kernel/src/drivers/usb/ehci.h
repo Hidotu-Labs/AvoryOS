@@ -8,6 +8,7 @@
  * companion controllers (UHCI/OHCI) to handle Low/Full speed devices.
  */
 
+#include "../../lock/spinlock.h"
 #include "usb.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -30,11 +31,15 @@
 #define EHCI_REG_CONFIGFLAG 0x40       // Configured Flag Register
 #define EHCI_REG_PORTSC 0x44           // Port Status/Control (starts here)
 
+// HCSPARAMS bits
+#define EHCI_HCS_PPC (1 << 4) // Port Power Control
+
 // PORTSC bits
 #define EHCI_PORT_CONNECT (1 << 0)
 #define EHCI_PORT_EN_CHANGE (1 << 1)
 #define EHCI_PORT_ENABLE (1 << 2)
 #define EHCI_PORT_RESET (1 << 8)
+#define EHCI_PORT_POWER (1 << 12)
 #define EHCI_PORT_OWNER (1 << 13)
 
 // USBCMD bits
@@ -72,13 +77,16 @@
 #define EHCI_HCC_EECP (0xFF << 8) // EHCI Extended Capabilities Pointer
 
 // EHCI Queue Element Transfer Descriptor (qTD)
-// Must be 32-byte aligned.
+// Must be 32-byte aligned. Includes Appendix B 64-bit ext_buffer[5] so
+// 64-bit EHCI controllers (HCCPARAMS.64bit == 1) do not read into adjacent qTDs.
 struct ehci_qtd {
-  volatile uint32_t next;      // Next qTD pointer
-  volatile uint32_t alt_next;  // Alternate next qTD pointer
-  volatile uint32_t token;     // Status, PID, Length, Toggle, etc.
-  volatile uint32_t buffer[5]; // Buffer pointers (page-aligned)
-} __attribute__((packed));
+  volatile uint32_t next;          // 0x00: Next qTD pointer
+  volatile uint32_t alt_next;      // 0x04: Alternate next qTD pointer
+  volatile uint32_t token;         // 0x08: Status, PID, Length, Toggle, etc.
+  volatile uint32_t buffer[5];     // 0x0C: Buffer pointers (page-aligned)
+  volatile uint32_t ext_buffer[5]; // 0x20: Upper 32 bits (64-bit controllers)
+  uint32_t reserved[3];            // 0x34: Pad to 64 bytes (32-byte aligned)
+} __attribute__((packed, aligned(32)));
 
 #define QTD_TOKEN_ACTIVE (1 << 7)
 #define QTD_TOKEN_HALTED (1 << 6)
@@ -96,16 +104,13 @@ struct ehci_qtd {
 // EHCI Queue Head (QH)
 // Must be 32-byte aligned.
 struct ehci_qh {
-  volatile uint32_t link;    // Horizontal link pointer
-  volatile uint32_t ep_char; // Endpoint characteristics
-  volatile uint32_t ep_caps; // Endpoint capabilities
-  volatile uint32_t current; // Current qTD pointer
-  struct ehci_qtd overlay;   // Overlay area (32 bytes)
+  volatile uint32_t link;    // 0x00: Horizontal link pointer
+  volatile uint32_t ep_char; // 0x04: Endpoint characteristics
+  volatile uint32_t ep_caps; // 0x08: Endpoint capabilities
+  volatile uint32_t current; // 0x0C: Current qTD pointer
+  struct ehci_qtd overlay;   // 0x10..0x4F: Overlay area (includes 64-bit ext_buffer)
 
-  // Padding to make QH exactly 64 bytes if needed, though EHCI qTD is 32.
-  // 16 (header) + 32 (overlay) = 48 bytes.
-  // QH should be 64-byte aligned and typically 64 bytes in size.
-  uint32_t reserved[4];
+  uint32_t reserved[4];      // 0x50..0x5F: Pad to 96 bytes (32-byte aligned)
 } __attribute__((packed, aligned(32)));
 
 #define QH_TYPE_ITD (0 << 1)
@@ -134,7 +139,7 @@ struct ehci_qh {
 
 // EHCI Interrupt Pipe (for persistent interrupt IN endpoints)
 // Parallels the OHCI interrupt pipe architecture for HID device support.
-#define EHCI_MAX_INT_PIPES 8
+#define EHCI_MAX_INT_PIPES 16
 
 struct ehci_int_pipe {
   bool active;
@@ -148,6 +153,21 @@ struct ehci_int_pipe {
   uint32_t data_buf_phys;
   uint16_t max_packet;
   uint8_t interval; // Polling interval (in microframes, 125us units)
+  struct usb_interrupt_pipe usb_pipe;
+};
+
+#define EHCI_MAX_BULK_PIPES 16
+#define EHCI_BULK_MAX_QTDS 62
+
+struct ehci_bulk_pipe {
+  bool active;
+  struct ehci_controller *hc;
+  struct ehci_qh *qh;
+  uint32_t qh_phys;
+  struct ehci_qtd *qtds;
+  uint32_t qtds_phys;
+  uint8_t toggle;
+  struct usb_bulk_pipe usb_pipe;
 };
 
 // EHCI controller state
@@ -188,6 +208,7 @@ struct ehci_controller {
   uint32_t transfer_buffer_phys;
 
   struct usb_hcd hcd;
+  spinlock_t async_lock;
 };
 
 #define EHCI_MAX_CONTROLLERS 4

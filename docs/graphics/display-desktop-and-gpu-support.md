@@ -1,8 +1,9 @@
 # Display, desktop, and GPU support
 
 The kernel has a framebuffer console, a native DRM implementation, and a
-VirtIO-GPU path. `initrd/drm-pick.sh` and the installed Xorg configuration
-select a display/render-device profile at startup. The desktop image can use
+VirtIO-GPU path. Kernel sysfs (`boot_vga` and PCI/DRM `DRIVER=` uevents) and
+Xorg `OutputClass` (`AutoAddGPU`/`AutoBindGPU`) select the display and render
+device at startup. The desktop image can use
 Xorg or Wayland components; exact sessions and acceleration depend on the
 image and device.
 
@@ -31,6 +32,6 @@ test. Avoid copying claims from old investigation notes.
 
 Sources: [DRM and VirtIO-GPU code](../../kernel/src/drivers/gpu/),
 [LinuxKPI GPU imports](../../kernel/linuxkpi/),
-[display profile selection](../../initrd/drm-pick.sh),
+[kernel sysfs GPU attributes](../../kernel/src/fs/sysfs_pci.c),
 [display configuration](../../config/xorg/),
 [QEMU profiles](../../GNUmakefile).

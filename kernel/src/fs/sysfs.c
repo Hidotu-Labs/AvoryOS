@@ -1106,6 +1106,12 @@ static bool sysfs_init_is_systemd(void) {
 
 // Main init
 
+static bool sysfs_efi_boot;
+
+void sysfs_set_efi_boot(bool enabled) {
+  sysfs_efi_boot = enabled;
+}
+
 void sysfs_init(void) {
   if (!fs_root)
     return;
@@ -1141,6 +1147,12 @@ void sysfs_init(void) {
   uevent_root = sysfs_root;
   vfs_mount_ex(sys_dir, sysfs_root, "sysfs", "sysfs", "/sys");
   vfs_close(sys_dir);
+
+  if (sysfs_efi_boot) {
+    vfs_node_t *firmware = sysfs_mkdir(sysfs_root, "firmware");
+    if (firmware)
+      sysfs_mkdir(firmware, "efi");
+  }
 
   // /sys/bus/pci/devices
   vfs_node_t *bus_dir = sysfs_mkdir(sysfs_root, "bus");
@@ -1713,6 +1725,8 @@ void asc_sysfs_drm_minor_remove(void *class_dir, const char *name,
   asc_sysfs_remove(parent, name);
 }
 
+static bool sysfs_child_exists(vfs_node_t *dir, const char *name);
+
 void sysfs_register_ascentdrm(int card_minor) {
   if (!drm_class_root || !sysfs_devices_root || !sysfs_dev_char_root ||
       card_minor < 0)
@@ -1811,13 +1825,19 @@ void sysfs_register_ascentdrm(int card_minor) {
   sysfs_symlink(card_dir, "device", "../..");
 
   char gpu_uevent[128];
+  const char *ascent_drv = virtio_gpu_pci_device() ? "virtio-pci" : "ascentdrm";
+  if (native_pci && !native_pci->linux_driver_name)
+    sysfs_pci_linux_driver((struct pci_device *)native_pci, ascent_drv);
   snprintf(gpu_uevent, sizeof(gpu_uevent),
-           "DRIVER=virtio-pci\nPCI_ID=%04x:%04x\nPCI_SLOT_NAME=%s\n"
+           "DRIVER=%s\nPCI_ID=%04x:%04x\nPCI_SLOT_NAME=%s\n"
            "SUBSYSTEM=pci\n",
+           ascent_drv,
            native_pci ? native_pci->vendor_id : 0x1234,
            native_pci ? native_pci->device_id : 0x1111, pci_addr);
   sysfs_mkfile(gpu_dev, "uevent", gpu_uevent);
   sysfs_symlink(gpu_dev, "subsystem", "../../../bus/pci");
+  if (!sysfs_child_exists(gpu_dev, "boot_vga"))
+    sysfs_mkfile(gpu_dev, "boot_vga", "1\n");
 
   {
     uint32_t vid = 0x1234, did = 0x1111, cls = 0x030000;

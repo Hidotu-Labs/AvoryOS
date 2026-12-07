@@ -52,20 +52,45 @@ void kinit_wait_storage_ready(void) {
     sched_yield();
 }
 
-static void usb_init_run(void) {
-  usb_init();
+static volatile bool usb_legacy_hc_done = false;
+
+/* EHCI plus its UHCI/OHCI companions. EHCI must hand FS/LS ports over before
+ * the companions probe, so these stay ordered among themselves; they do not
+ * depend on xHCI. EHCI init spends 200 ms+ per controller settling ports and
+ * then walks rate-matching hubs, which used to hold xHCI (and its keyboard)
+ * back by seconds on real laptops. */
+static void usb_legacy_hc_run(void) {
   ehci_init();
   ehci_hand_to_companion();
-  xhci_init();
   uhci_init();
   ohci_init();
+  __atomic_store_n(&usb_legacy_hc_done, true, __ATOMIC_RELEASE);
+}
+
+static void usb_init_run(void) {
+  usb_init();
+  /* Process-context HID polling must be up before any keyboard enumerates:
+   * on EHCI it is the only poller when the controller's INTx never fires,
+   * and the storage/audio smoke probes below can take seconds. */
+  usb_mouse_start_worker();
+
+  struct thread *legacy_thr =
+      sched_create_kernel_thread(usb_legacy_hc_run, NULL, true);
+  if (legacy_thr) {
+    strcpy(legacy_thr->comm, "ehci-init");
+    xhci_init();
+    while (!__atomic_load_n(&usb_legacy_hc_done, __ATOMIC_ACQUIRE))
+      sched_yield();
+  } else {
+    xhci_init();
+    usb_legacy_hc_run();
+  }
   usb_audio_boot_smoke();
   usb_storage_boot_smoke();
 #ifdef USB_MOUSE_SELFTEST
   usb_mouse_selftest();
 #endif
   usb_audio_start_worker();
-  usb_mouse_start_worker();
   __atomic_store_n(&usb_init_done, true, __ATOMIC_RELEASE);
 }
 

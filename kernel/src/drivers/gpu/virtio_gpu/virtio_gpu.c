@@ -180,6 +180,7 @@ static struct {
     uint32_t crtc, head;
     uint64_t cookie, submit_ns;
     bool event;
+    bool async_flip;
 } gpu_async_flip;
 static uint64_t gpu_last_flip_event_ns;
 /* Frame-stall watcher inputs: the compositor thread that issues PAGE_FLIP and
@@ -3089,7 +3090,7 @@ release_scanout:
 }
 static int virtio_gpu_submit_flip(struct drm_file *file, struct vfs_node *node,
                                   uint32_t crtc, struct drm_framebuffer *framebuffer,
-                                  uint64_t cookie, bool event) {
+                                  uint64_t cookie, bool event, bool async_flip) {
     if (!gpu_flip_worker_started || !framebuffer || !framebuffer->gem_obj)
         return -95;
     {
@@ -3126,6 +3127,7 @@ static int virtio_gpu_submit_flip(struct drm_file *file, struct vfs_node *node,
     gpu_async_flip.head = head;
     gpu_async_flip.cookie = cookie;
     gpu_async_flip.event = event;
+    gpu_async_flip.async_flip = async_flip;
     __atomic_store_n(&gpu_async_flip_state, 1, __ATOMIC_RELEASE);
     wait_queue_wake_all(&gpu_flip_wait);
     return 0;
@@ -3192,7 +3194,7 @@ static void virtio_gpu_flip_worker(void) {
              * the present already ran past the boundary, deliver now. */
             uint64_t vb_start = lapic_timer_get_ns();
             uint32_t target = vblank_sequence_at(flip.submit_ns) + 1;
-            if (vblank_sequence() < target)
+            if (!flip.async_flip && vblank_sequence() < target)
                 vblank_wait_for(target);
             uint64_t now = lapic_timer_get_ns();
             __atomic_add_fetch(&gpu.stats.flip_events, 1, __ATOMIC_RELAXED);
@@ -3213,7 +3215,7 @@ static void virtio_gpu_flip_worker(void) {
             event.base.type = DRM_EVENT_FLIP_COMPLETE;
             event.base.length = sizeof(event);
             event.user_data = flip.cookie;
-            event.sequence = target;
+            event.sequence = flip.async_flip ? vblank_sequence() : target;
             vblank_timestamp(event.sequence, &event.tv_sec, &event.tv_usec);
             event.crtc_id = flip.crtc;
         }

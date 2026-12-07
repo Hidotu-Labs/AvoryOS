@@ -461,7 +461,11 @@ int virtio_gpu_blob_map(uint32_t res_id, uint64_t size, uint64_t *shm_offset, ui
     uint32_t pages = venus_pages_for(size);
     if (!res_id || !pages || !shm_offset || !map_info) return -22;
     uint64_t off = 0;
-    if (!venus_shm_alloc(pages, &off)) return -12;
+    if (!venus_shm_alloc(pages, &off)) {
+        kprintf("[VENUS] shm alloc failed: res=%u pages=%u/%llu\n",
+              res_id, pages, (unsigned long long)venus_shm_pages);
+        return -12;
+    }
 
     struct virtio_gpu_resource_map_blob req = {0};
     req.hdr = header(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0);
@@ -1102,6 +1106,8 @@ static int device_blob_map(struct drm_gem_object *obj, struct virgl_resource *re
         res->mapped = true;
         ret = devframe_register(phys, obj->size, obj, &device_blob_ops);
         if (ret) {
+            kprintf("[VENUS] devframe_register failed: res=%u size=%llu ret=%d\n",
+                  res->id, (unsigned long long)obj->size, ret);
             res->mapped = false;
             virtio_gpu_blob_unmap(res->id, obj->size, shm_off);
             return ret;
@@ -1288,14 +1294,15 @@ static int exec(struct drm_file *file, struct vg_exec *p, uint32_t abi_size) {
      * fence only after that queue's GPU work completes; ring 0 (and a fence
      * without a ring) retires immediately on the host CPU timeline, which
      * let Venus present frames the GPU had not finished. */
-    if (p->flags & ~7U || !p->size || p->size > MAX_SUBMIT || (p->size & 3) ||
+    if (p->flags & ~7U || p->size > MAX_SUBMIT || (p->size & 3) ||
         p->count >= DRM_MAX_HANDLES_PER_FILE ||
         (abi_size > 32 && (p->ring_idx >= 64 || p->num_in || p->num_out))) {
         kprintf("[VIRGL] exec rejected: flags=%#x size=%u count=%u ring=%u in=%u out=%u abi=%u\n",
               p->flags, p->size, p->count, p->ring_idx, p->num_in, p->num_out, abi_size);
         return -22;
     }
-    if (!user(p->command, p->size) || (p->count && !user(p->handles, p->count * 4))) return -14;
+    if ((p->size && !user(p->command, p->size)) ||
+        (p->count && !user(p->handles, p->count * 4))) return -14;
     int ret = context(file);
     if (ret) return ret;
 #ifdef LINUXKPI_LINUX_IMPORTED
@@ -1376,7 +1383,7 @@ static int exec(struct drm_file *file, struct vg_exec *p, uint32_t abi_size) {
         /* Snapshot commands directly into the reserved job DMA. Avoid a large
          * temporary heap allocation and a second copy on every submission. */
         ret = virtio_gpu_render_submit_parts(&packet, sizeof(packet),
-                       (void *)p->command, p->size,
+                       p->size ? (void *)p->command : NULL, p->size,
                        objects, p->count, notify, notify_data) ? 0 : -5;
 #ifdef LINUXKPI_LINUX_IMPORTED
         if (ret && out_fence) linuxkpi_virgl_fence_put(out_fence);
@@ -1386,7 +1393,7 @@ static int exec(struct drm_file *file, struct vg_exec *p, uint32_t abi_size) {
         struct virtio_gpu_cmd_submit *req = kmalloc(sizeof(*req) + p->size);
         if (!req) { ret = -12; goto out; }
         *req = packet;
-        memcpy(req + 1, (void *)p->command, p->size);
+        if (p->size) memcpy(req + 1, (void *)p->command, p->size);
         ret = command(req, sizeof(*req) + p->size);
         kfree(req);
     }
@@ -1716,7 +1723,8 @@ int virtio_gpu_virgl_ioctl(struct drm_file *file, uint32_t request, uint64_t arg
      * not a failure: Mesa's BO cache asks it of every candidate buffer, so it
      * fires hundreds of times a second while rendering. Logging each one to
      * the serial console from inside the client's ioctl cost frames. */
-    if (ret && venus_present() && !((request & 0xff) == 0x49 && ret == -22) &&
+    if (ret && venus_present() && ret != -4 &&
+        !((request & 0xff) == 0x49 && ret == -22) &&
         !((request & 0xff) == 0x48 && ret == -16))
         kprintf("[VIRGL] venus-era ioctl 0x%02x failed: %d\n", request & 0xff, ret);
     return ret;

@@ -1815,6 +1815,8 @@ static uint32_t procfs_pid_status_read(vfs_node_t *node, uint32_t offset,
       "VmRSS:\t%llu kB\n"
       "KHeapAlloc:\t%llu B\n"
       "PmmAlloc:\t%llu B\n"
+      "SigBlk:\t%016llx\n"
+      "SigCgt:\t%016llx\n"
       "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\n"
       "CapBnd:\t%016llx\nCapAmb:\t%016llx\n"
       "NoNewPrivs:\t%u\nSeccomp:\t%u\n"
@@ -1833,6 +1835,8 @@ static uint32_t procfs_pid_status_read(vfs_node_t *node, uint32_t offset,
       (unsigned long long)rss_kb,
       (unsigned long long)t.kheap_alloc_bytes,
       (unsigned long long)t.pmm_alloc_bytes,
+      (unsigned long long)t.blocked_signals,
+      (unsigned long long)t.caught_signals,
       (unsigned long long)t.cap_inheritable, (unsigned long long)t.cap_permitted,
       (unsigned long long)t.cap_effective, (unsigned long long)t.cap_bounding,
       (unsigned long long)t.cap_ambient, t.no_new_privs ? 1u : 0u, t.seccomp_mode,
@@ -2871,56 +2875,82 @@ static int procfs_pid_root_readlink(vfs_node_t *node, char *buf, uint32_t size) 
 
 extern void epoll_notify_event(struct vfs_node *node, uint32_t events);
 
-#define PROCFS_MOUNTINFO_WATCHERS_MAX 16
-static spinlock_t procfs_mountinfo_lock = SPINLOCK_INIT;
-static vfs_node_t *procfs_mountinfo_watchers[PROCFS_MOUNTINFO_WATCHERS_MAX];
+struct procfs_mountinfo_file {
+  struct list_head link;
+  vfs_node_t *node;
+  uint64_t generation;
+};
 
-static void procfs_mountinfo_watch_register(vfs_node_t *node) {
-  spinlock_acquire(&procfs_mountinfo_lock);
-  int free_slot = -1;
-  for (int i = 0; i < PROCFS_MOUNTINFO_WATCHERS_MAX; i++) {
-    vfs_node_t *w = procfs_mountinfo_watchers[i];
-    if (w == node) {
-      spinlock_release(&procfs_mountinfo_lock);
-      return;
-    }
-    if (!w || !procfs_pid_visible(w->impl)) {
-      procfs_mountinfo_watchers[i] = NULL;
-      if (free_slot < 0)
-        free_slot = i;
-    }
-  }
-  if (free_slot >= 0)
-    procfs_mountinfo_watchers[free_slot] = node;
-  spinlock_release(&procfs_mountinfo_lock);
-}
+static spinlock_t procfs_mountinfo_lock = SPINLOCK_INIT;
+static struct list_head procfs_mountinfo_files = {
+    .next = &procfs_mountinfo_files,
+    .prev = &procfs_mountinfo_files,
+};
 
 static int procfs_pid_mountinfo_poll(vfs_node_t *node, int events) {
-  if (!node || !procfs_pid_visible(node->impl))
-    return 0;
-  procfs_mountinfo_watch_register(node);
-  uint64_t cur_gen = vfs_get_mount_generation();
-  uint64_t seen_gen = (uint64_t)(uintptr_t)node->device;
+  struct procfs_mountinfo_file *file = node->device;
+  uint64_t seen = __atomic_load_n(&file->generation, __ATOMIC_RELAXED);
+  uint64_t generation = vfs_get_mount_generation();
   int revents = POLLIN;
-  if (cur_gen != seen_gen)
+
+  /* Acknowledge on poll: GLib monitors this fd and reads the table through
+   * separate opens. Leaving the event asserted makes its main loop spin. */
+  if (seen != generation &&
+      __atomic_compare_exchange_n(&file->generation, &seen, generation, false,
+                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED))
     revents |= POLLPRI | POLLERR;
-  return (revents & (events | POLLERR));
+  return revents & (events | POLLERR);
+}
+
+static void procfs_pid_mountinfo_close(vfs_node_t *node) {
+  struct procfs_mountinfo_file *file = node->device;
+  spinlock_acquire(&procfs_mountinfo_lock);
+  list_del(&file->link);
+  spinlock_release(&procfs_mountinfo_lock);
+  kfree(file);
+}
+
+static vfs_node_t *procfs_pid_mountinfo_open(vfs_node_t *metadata) {
+  vfs_node_t *node = kmalloc(sizeof(*node));
+  if (!node)
+    return NULL;
+  struct procfs_mountinfo_file *file = kmalloc(sizeof(*file));
+  if (!file) {
+    kfree(node);
+    return NULL;
+  }
+
+  procfs_node_init(node);
+  strcpy(node->name, metadata->name);
+  node->flags = FS_FILE | FS_POLL_NOTIFY_EDGES;
+  node->mask = metadata->mask;
+  node->uid = metadata->uid;
+  node->gid = metadata->gid;
+  node->inode = metadata->inode;
+  node->impl = metadata->impl;
+  node->length = metadata->length;
+  node->read = metadata->read;
+  node->poll = procfs_pid_mountinfo_poll;
+  node->close = procfs_pid_mountinfo_close;
+  node->device = file;
+  file->node = node;
+
+  spinlock_acquire(&procfs_mountinfo_lock);
+  file->generation = vfs_get_mount_generation();
+  list_add_tail(&file->link, &procfs_mountinfo_files);
+  spinlock_release(&procfs_mountinfo_lock);
+  return node;
 }
 
 void procfs_notify_mountinfo(void) {
-  vfs_node_t *targets[PROCFS_MOUNTINFO_WATCHERS_MAX];
-  int n = 0;
   spinlock_acquire(&procfs_mountinfo_lock);
-  for (int i = 0; i < PROCFS_MOUNTINFO_WATCHERS_MAX; i++) {
-    vfs_node_t *w = procfs_mountinfo_watchers[i];
-    if (w && procfs_pid_visible(w->impl))
-      targets[n++] = w;
-    else
-      procfs_mountinfo_watchers[i] = NULL;
+  struct list_head *pos;
+  list_for_each(pos, &procfs_mountinfo_files) {
+    struct procfs_mountinfo_file *file =
+        list_entry(pos, struct procfs_mountinfo_file, link);
+    epoll_notify_event(file->node, POLLPRI | POLLERR);
   }
   spinlock_release(&procfs_mountinfo_lock);
-  for (int i = 0; i < n; i++)
-    epoll_notify_event(targets[i], POLLPRI | POLLERR);
 }
 
 /* /proc/<pid>/mountinfo — libmount's kernel monitor opens _PATH_PROC_MOUNTINFO
@@ -2930,8 +2960,6 @@ void procfs_notify_mountinfo(void) {
 static uint32_t procfs_pid_mountinfo_read(vfs_node_t *node, uint32_t offset,
                                           uint32_t size, uint8_t *buffer) {
   if (!procfs_pid_visible(node->impl)) return 0;
-  if (offset == 0)
-    node->device = (void *)(uintptr_t)vfs_get_mount_generation();
   int count;
   vfs_mount_info_t *mounts = procfs_mount_snapshot(node->impl, &count);
   if (!mounts)
@@ -2956,7 +2984,8 @@ static uint32_t procfs_pid_mountinfo_read(vfs_node_t *node, uint32_t offset,
      * reason; pseudo filesystems keep 0:N like Linux. */
     char srcbuf[80];
     const char *dev = procfs_mount_src(rawdev, srcbuf, sizeof(srcbuf));
-    uint32_t major = 0, minor = (uint32_t)(i + 1);
+    uint32_t major = 0, minor = mounts[i].anonymous_minor;
+    if (!minor) minor = (uint32_t)(i + 1);
     struct block_device *bd = NULL;
     if (rawdev[0] != '/' && strcmp(rawdev, "none") != 0)
       bd = block_get_by_name(rawdev);
@@ -3433,9 +3462,8 @@ static vfs_node_t *make_pid_dir(uint32_t pid) {
     mountinfo_node->mask = 0444;
     mountinfo_node->impl = pid;
     mountinfo_node->length = 65536;
-    mountinfo_node->device = (void *)(uintptr_t)vfs_get_mount_generation();
     mountinfo_node->read = procfs_pid_mountinfo_read;
-    mountinfo_node->poll = procfs_pid_mountinfo_poll;
+    mountinfo_node->open_instance = procfs_pid_mountinfo_open;
     ramfs_mount_node(dir, mountinfo_node);
   }
 
@@ -5333,12 +5361,17 @@ void procfs_sys_init(vfs_node_t *procfs_root) {
     if (fs_dir) {
         procfs_add_file_node(fs_dir, "file-max",  procfs_sys_file_max_read, 16);
         procfs_add_file_node(fs_dir, "nr_open",   procfs_sys_nr_open_read, 16);
+        /* systemd raises both at boot; accept the write and keep reporting
+         * the real ceiling (it re-reads nr_open before setrlimit). */
         {
-            vfs_node_t *fm = vfs_finddir(fs_dir, "file-max");
-            if (fm) {
-                fm->write = procfs_sys_accept_write;
-                fm->mask = 0644;
-                vfs_close(fm);
+            const char *writable[] = {"file-max", "nr_open"};
+            for (unsigned i = 0; i < 2; i++) {
+                vfs_node_t *fm = vfs_finddir(fs_dir, writable[i]);
+                if (fm) {
+                    fm->write = procfs_sys_accept_write;
+                    fm->mask = 0644;
+                    vfs_close(fm);
+                }
             }
         }
         procfs_add_file_node(fs_dir, "mount-max", procfs_sys_mount_max_read, 16);

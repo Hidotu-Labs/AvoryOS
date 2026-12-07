@@ -33,8 +33,7 @@ def inject(disk, source, destination, mode=None):
         raise RuntimeError(result.stderr)
 
 
-def prepare_disk(source, out, sddm=False, drag=False, shell_recovery=False, firefox=False):
-    disk = out / 'root.img'
+def copy_root_partition(source, disk):
     table = json.loads(subprocess.check_output(['sfdisk', '--json', source]))['partitiontable']
     partition = next(p for p in table['partitions'] if p.get('name') == 'rootfs')
     sector = table['sectorsize']
@@ -50,6 +49,10 @@ def prepare_disk(source, out, sddm=False, drag=False, shell_recovery=False, fire
                         f'skip={offset}B', f'count={size}B', 'conv=sparse',
                         'status=none'], check=True)
 
+
+def prepare_disk(source, out, sddm=False, drag=False, shell_recovery=False, firefox=False):
+    disk = out / 'root.img'
+    copy_root_partition(source, disk)
     early_path = '/usr/bin/avory-early-init'
     early = subprocess.check_output(['debugfs', '-R', f'cat {early_path}', disk], text=True)
     shebang, body = early.split('\n', 1)

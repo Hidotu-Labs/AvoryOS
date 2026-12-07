@@ -46,7 +46,9 @@ done
 # The ext4 partition inside disk.img typically occupies ~900MB of a 2GB image.
 # We extract the partition, run resize2fs -M to shrink it to minimum, then
 # reassemble with the original MBR so the kernel can still read the MBR layout.
-TMPPART=$(mktemp /tmp/avoryos-part-XXXXXX.img)
+# The extracted partition is several GiB. Keep it on the build filesystem
+# by default so hosts with a RAM-backed /tmp can build the ISO.
+TMPPART=$(mktemp "${TMPDIR:-$PWD}/avoryos-part-XXXXXX.img")
 SHRUNK_DISK="${ISO_ROOT}/disk.img"   # written directly into the ISO root
 
 echo "[INFO] Extracting partition from ${DISK_IMG}..."

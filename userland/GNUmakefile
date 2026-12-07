@@ -19,7 +19,7 @@ $(GLIBC_STAMP): $(GLIBC_TOOLCHAIN_STAMP)
 	$(MAKE) -C $(ROOT_DIR) setup-rootfs
 
 .PHONY: all gpu-diagnostics
-all: admenu.elf avory-login.elf avory-installer.elf axon.elf hello_glibc.elf booter.elf reboot.elf shutdown.elf kilo.elf ls.elf lspci.elf lsblk.elf readelf.elf pong.elf raycast.elf asplay.elf dns_lookup.elf kria.elf drm_identify.elf
+all: admenu.elf avory-login.elf avory-installer.elf axon.elf hello_glibc.elf booter.elf reboot.elf shutdown.elf kilo.elf ls.elf lspci.elf lsblk.elf readelf.elf pong.elf raycast.elf asplay.elf dns_lookup.elf kria.elf
 
 # Pinned UnixBench components plus native RAM/startup/metadata workloads.
 BENCH_SRC := benchmarks/unixbench
@@ -183,6 +183,10 @@ test_futex_clock.elf: test_futex_clock.c $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \
 		test_futex_clock.c -o test_futex_clock.elf
 
+test_ntsync.elf: test_ntsync.c $(GLIBC_STAMP)
+	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \
+		test_ntsync.c -o test_ntsync.elf -lpthread
+
 test_tlb_stress.elf: test_tlb_stress.c $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \
 		test_tlb_stress.c -o test_tlb_stress.elf -lpthread
@@ -341,10 +345,6 @@ gpu-diagnostics: test_gpu_corruption.elf test_gpu_depth.elf test_gpu_constants.e
 test_kpi_drm.elf: test_kpi_drm.c $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \
 		test_kpi_drm.c -o test_kpi_drm.elf
-
-drm_identify.elf: drm_identify.c $(GLIBC_STAMP)
-	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) -I$(ROOT_DIR)/kernel/linux/include/uapi/drm \
-		drm_identify.c -o drm_identify.elf
 
 # Phase 4 C5 bochs canary: card discovery by DRM version name, dumb-buffer
 # mmap write/read and a full-CRTC atomic enable/disable.

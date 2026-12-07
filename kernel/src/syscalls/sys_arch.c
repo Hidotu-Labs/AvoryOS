@@ -342,8 +342,8 @@ static uint64_t sys_gettimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a2,
 
 // settimeofday(tv, tz) - syscall 164
 // NULL/NULL is a harmless no-op probe (returns 0, like Linux).  Actually
-// setting the clock is not supported - there is no RTC-write path - so any
-// real request fails EPERM after pointer validation.  A timezone-only call
+// Setting the clock rebases CLOCK_REALTIME (and the vDSO) for callers with
+// CAP_SYS_TIME; the CMOS RTC is not written back.  A timezone-only call
 // (systemd PID 1 does this at boot) succeeds: the kernel keeps time in UTC
 // and nothing reads sys_tz.
 static uint64_t sys_settimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a2,
@@ -362,7 +362,14 @@ static uint64_t sys_settimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a2,
     return (uint64_t)-14; // EFAULT
   if (!tv_ptr)
     return 0;
-  return (uint64_t)-1; // EPERM: setting the clock is not supported
+  if (!capability_has(sched_get_current(), 25 /* CAP_SYS_TIME */))
+    return (uint64_t)-1; // EPERM
+  int64_t tv[2];
+  if (copy_from_user(tv, (const void *)tv_ptr, sizeof(tv)))
+    return (uint64_t)-14;
+  if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000LL)
+    return (uint64_t)-22;
+  return (uint64_t)(int64_t)rtc_set_realtime((uint64_t)tv[0]);
 }
 
 // personality(persona) - syscall 135

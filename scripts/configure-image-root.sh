@@ -70,14 +70,11 @@ HOME_URL="https://github.com/Hidotu-Labs/AvoryOS"
 EOF
 cat > "${CONFIG_DIR}/fastfetch.jsonc" <<'EOF'
 {
-  "general": {"detectVersion": false},
   "logo": {"source": "/fastfetch/logo.txt", "type": "auto"},
   "modules": [
     "title", "separator", "os", "kernel", "uptime", "packages",
     {"type": "shell", "format": "bash"},
-    "de", "wm", "terminal", "cursor", "cpu",
-    {"type": "opengl", "key": "GPU", "library": "glx", "format": "{renderer}"},
-    "memory", "swap", "disk",
+    "de", "wm", "terminal", "cursor", "cpu", "gpu", "memory", "swap", "disk",
     {"type": "localip", "key": "Local IP", "showIpv6": false},
     "locale", "break", "colors"
   ]
@@ -99,7 +96,7 @@ fi
 # Ensure default KWin output layout disables the headless Virtual-1 output
 # while keeping HDMI-A-1 active across all accounts.
 # Fastfetch prefers each account's XDG config over the shared /.config file,
-# so seed the existing accounts and /etc/skel with the same GLX renderer view.
+# so seed the existing accounts and /etc/skel with the same config.
 # The image builder reserves /bin as a real directory for AvoryOS launchers,
 # so restore the essential usrmerge links needed by scripts and login shells.
 

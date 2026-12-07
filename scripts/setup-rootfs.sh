@@ -253,6 +253,8 @@ for unit in modprobe@.service systemd-modules-load.service \
 done
 install -D -m 0644 "${ROOT_DIR}/config/systemd/logind.conf.d/avoryos.conf" \
     "${ROOTFS_DIR}/etc/systemd/logind.conf.d/avoryos.conf"
+install -D -m 0644 "${ROOT_DIR}/config/systemd/xdg-user-dirs-background.conf" \
+    "${ROOTFS_DIR}/etc/systemd/user/xdg-user-dirs.service.d/avoryos.conf"
 install -D -m 0644 "${ROOT_DIR}/config/sddm/10-theme.conf" \
     "${ROOTFS_DIR}/etc/sddm.conf.d/10-theme.conf"
 

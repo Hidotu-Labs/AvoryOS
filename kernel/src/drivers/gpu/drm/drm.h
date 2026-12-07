@@ -812,7 +812,7 @@ typedef void (*drm_pageflip_fn_t)(struct drm_file *file, struct vfs_node *node,
                                   uint64_t user_data);
 typedef int (*drm_async_flip_fn_t)(struct drm_file *file, struct vfs_node *node,
                                   uint32_t crtc_id, struct drm_framebuffer *fb,
-                                  uint64_t user_data, bool event);
+                                  uint64_t user_data, bool event, bool async_flip);
 void ascentdrm_register_async_flip(drm_async_flip_fn_t submit);
 void ascentdrm_console_takeover(void);
 typedef int (*drm_create_dumb_fn_t)(struct drm_device *dev, uint32_t width,

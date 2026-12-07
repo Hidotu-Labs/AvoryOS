@@ -28,5 +28,6 @@ void process_pidfd_abort(struct thread *t, int fd, vfs_node_t *node);
 int process_pidfd_target(struct thread *t, uint32_t fd, uint32_t *pid_out);
 wait_queue_t *process_pidfd_wait_queue(void);
 void pidfd_wake_waiters(void);
+void pidfd_notify_exit(uint32_t pid);
 
 #endif

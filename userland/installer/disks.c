@@ -472,6 +472,15 @@ static bool wait_for_part_nums(const disk_t *d, part_entry_t *parts, int count) 
     return false;
 }
 
+static int run_format_with_retry(const char *const argv[], int pct,
+                                 const char *stage, install_progress_fn cb, void *ctx) {
+    int rc = run_cmd_logged(argv, NULL, cb, pct, stage, ctx);
+    if (rc < 0 || rc == 127) {
+        rc = run_cmd_logged(argv, NULL, cb, pct, stage, ctx);
+    }
+    return rc;
+}
+
 static int format_one_partition(const part_entry_t *p, int pct, install_progress_fn cb, void *ctx) {
     const char *lbl = p->label[0] ? p->label : "AvoryOS";
     if (p->fs == FS_FAT32) {
@@ -479,7 +488,7 @@ static int format_one_partition(const part_entry_t *p, int pct, install_progress
         const char *mk_vfat[] = {"mkfs.vfat", "-F", "32", "-n", lbl, p->dev_path, NULL};
         const char *bb_vfat[] = {"busybox", "mkfs.vfat", "-F", "32", "-n", lbl, p->dev_path, NULL};
         bool have_dosfstools = access("/usr/bin/mkfs.vfat", X_OK) == 0 || access("/usr/sbin/mkfs.vfat", X_OK) == 0;
-        return run_cmd_logged(have_dosfstools ? mk_vfat : bb_vfat, NULL, cb, pct, "Formatting ESP...", ctx);
+        return run_format_with_retry(have_dosfstools ? mk_vfat : bb_vfat, pct, "Formatting ESP...", cb, ctx);
     }
     if (p->fs == FS_SWAP) {
         if (cb) cb(pct, "Formatting swap partition...", p->dev_path, ctx);
@@ -487,7 +496,7 @@ static int format_one_partition(const part_entry_t *p, int pct, install_progress
         const char *bb_swap[] = {"busybox", "mkswap", p->dev_path, NULL};
         bool have_mkswap = access("/sbin/mkswap", X_OK) == 0 || access("/usr/sbin/mkswap", X_OK) == 0 ||
                            access("/bin/mkswap", X_OK) == 0 || access("/usr/bin/mkswap", X_OK) == 0;
-        return run_cmd_logged(have_mkswap ? mk_swap : bb_swap, NULL, cb, pct, "Formatting swap...", ctx);
+        return run_format_with_retry(have_mkswap ? mk_swap : bb_swap, pct, "Formatting swap...", cb, ctx);
     }
     if (p->fs == FS_EXT4) {
         char stage[96];
@@ -502,7 +511,7 @@ static int format_one_partition(const part_entry_t *p, int pct, install_progress
                   "^huge_file,^large_file,^dir_nlink,^extra_isize,^metadata_csum_seed,^orphan_file",
             p->dev_path, NULL
         };
-        return run_cmd_logged(mk_ext4, NULL, cb, pct, stage, ctx);
+        return run_format_with_retry(mk_ext4, pct, stage, cb, ctx);
     }
     return 0;
 }
@@ -664,6 +673,62 @@ int disks_shrink_partition(const disk_t *d, const part_entry_t *p,
     return 0;
 }
 
+static int partition_with_sfdisk(const disk_t *d, part_entry_t *parts, int count,
+                                 bool use_mbr, uint64_t rem_mib,
+                                 install_progress_fn cb, void *ctx) {
+    char script[2048];
+    size_t off = 0;
+    int n = snprintf(script + off, sizeof(script) - off,
+                     "label: %s\nunit: sectors\n\n", use_mbr ? "dos" : "gpt");
+    if (n < 0 || (size_t)n >= sizeof(script) - off) return -1;
+    off += (size_t)n;
+
+    if (!use_mbr) {
+        n = snprintf(script + off, sizeof(script) - off,
+                     "start=2048, size=2048, type=21686148-6449-6E6F-744E-656564454649, name=\"BIOSBoot\"\n");
+        if (n < 0 || (size_t)n >= sizeof(script) - off) return -1;
+        off += (size_t)n;
+    }
+
+    uint64_t start_mib = use_mbr ? 1 : 2;
+    for (int i = 0; i < count; i++) {
+        part_entry_t *p = &parts[i];
+        uint64_t sz = (p->size_mib == 0) ? rem_mib : p->size_mib;
+        uint64_t start_sec = start_mib * 2048ULL;
+        bool fill_last = (p->size_mib == 0 && i == count - 1);
+        start_mib += sz;
+
+        const char *type_str;
+        if (use_mbr) {
+            type_str = (p->role == PART_ESP || p->fs == FS_FAT32) ? "c" :
+                       (p->fs == FS_SWAP) ? "82" : "83";
+        } else {
+            type_str = (p->role == PART_ESP) ? "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" :
+                       (p->fs == FS_SWAP) ? "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" :
+                       "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+        }
+
+        if (fill_last) {
+            n = snprintf(script + off, sizeof(script) - off,
+                         "start=%llu, type=%s%s\n",
+                         (unsigned long long)start_sec, type_str,
+                         (use_mbr && p->role == PART_ESP) ? ", bootable" : "");
+        } else {
+            uint64_t sz_sec = sz * 2048ULL;
+            n = snprintf(script + off, sizeof(script) - off,
+                         "start=%llu, size=%llu, type=%s%s\n",
+                         (unsigned long long)start_sec,
+                         (unsigned long long)sz_sec, type_str,
+                         (use_mbr && p->role == PART_ESP) ? ", bootable" : "");
+        }
+        if (n < 0 || (size_t)n >= sizeof(script) - off) return -1;
+        off += (size_t)n;
+    }
+
+    const char *sf_argv[] = {"sfdisk", "--no-reread", "--force", d->dev_path, NULL};
+    return run_cmd_logged(sf_argv, script, cb, 16, "Creating partitions (sfdisk)...", ctx);
+}
+
 int disks_partition_and_format(const disk_t *d,
                                part_entry_t *parts, int count,
                                install_progress_fn cb, void *ctx) {
@@ -679,26 +744,6 @@ int disks_partition_and_format(const disk_t *d,
            NULL, ctx);
     }
 
-    const char *p_mklabel[] = {"parted", "-s", d->dev_path, "mklabel",
-                               use_mbr ? "msdos" : "gpt", NULL};
-    if (run_cmd_logged(p_mklabel, NULL, cb, 12,
-                       use_mbr ? "Creating MBR label..." : "Creating GPT label...",
-                       ctx) != 0) {
-        return -1;
-    }
-
-    if (!use_mbr) {
-        /* Reserve a 1 MiB BIOS Boot Partition (GUID 21686148-6449-6E6F-744E-656564454649)
-         * so `limine bios-install` can embed stage 2 on GPT disks for Legacy BIOS. */
-        const char *p_bios_part[] = {"parted", "-s", d->dev_path, "mkpart", "BIOSBoot", "1MiB", "2MiB", NULL};
-        if (run_cmd_logged(p_bios_part, NULL, cb, 13, "Creating BIOS boot partition...", ctx) != 0) return -1;
-        const char *p_bios_flag[] = {"parted", "-s", d->dev_path, "set", "1", "bios_grub", "on", NULL};
-        if (run_cmd_logged(p_bios_flag, NULL, cb, 13, "Setting bios_grub flag...", ctx) != 0) return -1;
-        /* Some Legacy BIOSes refuse to boot GPT MBR code unless protective MBR has 0x80. */
-        const char *p_pmbr_boot[] = {"parted", "-s", d->dev_path, "disk_set", "pmbr_boot", "on", NULL};
-        run_cmd_logged(p_pmbr_boot, NULL, cb, 13, "Setting PMBR boot flag...", ctx);
-    }
-
     uint64_t disk_mib = d->size_bytes / (1024ULL * 1024ULL);
     uint64_t overhead_mib = use_mbr ? 2 : 3;
     uint64_t usable_mib = (disk_mib > overhead_mib) ? (disk_mib - overhead_mib) : 0;
@@ -706,18 +751,42 @@ int disks_partition_and_format(const disk_t *d,
     for (int i = 0; i < count; i++) fixed_mib += parts[i].size_mib;
     uint64_t rem_mib = (usable_mib > fixed_mib) ? (usable_mib - fixed_mib) : 0;
 
+    /* Assign partition numbers and build a single-shot parted invocation so
+     * parted only opens the disk and syncs kernel partitions once. */
+    char arg_buf[MAX_PARTITIONS + 2][4][32];
+    const char *p_argv[64];
+    int ac = 0;
+    p_argv[ac++] = "parted";
+    p_argv[ac++] = "-s";
+    p_argv[ac++] = d->dev_path;
+    p_argv[ac++] = "mklabel";
+    p_argv[ac++] = use_mbr ? "msdos" : "gpt";
+
+    if (!use_mbr) {
+        p_argv[ac++] = "mkpart";
+        p_argv[ac++] = "BIOSBoot";
+        p_argv[ac++] = "1MiB";
+        p_argv[ac++] = "2MiB";
+        p_argv[ac++] = "set";
+        p_argv[ac++] = "1";
+        p_argv[ac++] = "bios_grub";
+        p_argv[ac++] = "on";
+        p_argv[ac++] = "disk_set";
+        p_argv[ac++] = "pmbr_boot";
+        p_argv[ac++] = "on";
+    }
+
     uint64_t start_mib = use_mbr ? 1 : 2;
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < count && ac + 10 < 64; i++) {
         part_entry_t *p = &parts[i];
         p->part_num = use_mbr ? (i + 1) : (i + 2);
-        char start_s[32], end_s[32], part_num_s[16], stage[96];
-        snprintf(start_s, sizeof(start_s), "%lluMiB", (unsigned long long)start_mib);
+        snprintf(arg_buf[i][0], sizeof(arg_buf[i][0]), "%lluMiB", (unsigned long long)start_mib);
 
         uint64_t sz = (p->size_mib == 0) ? rem_mib : p->size_mib;
         if (p->size_mib == 0 && i == count - 1) {
-            snprintf(end_s, sizeof(end_s), "100%%");
+            snprintf(arg_buf[i][1], sizeof(arg_buf[i][1]), "100%%");
         } else {
-            snprintf(end_s, sizeof(end_s), "%lluMiB", (unsigned long long)(start_mib + sz));
+            snprintf(arg_buf[i][1], sizeof(arg_buf[i][1]), "%lluMiB", (unsigned long long)(start_mib + sz));
         }
         start_mib += sz;
 
@@ -725,22 +794,26 @@ int disks_partition_and_format(const disk_t *d,
                                 (p->fs == FS_SWAP) ? "linux-swap" : "ext4";
         const char *lbl = p->label[0] ? p->label : (p->role == PART_ESP ? "EFI" : "AvoryOS");
 
-        int pct = 14 + (i * 8) / (count > 0 ? count : 1);
-        snprintf(stage, sizeof(stage), "Creating partition %d (%s)...", p->part_num, p->mountpoint);
-        const char *p_mkpart[] = {"parted", "-s", d->dev_path, "mkpart",
-                                  use_mbr ? "primary" : lbl,
-                                  parted_fs, start_s, end_s, NULL};
-        if (run_cmd_logged(p_mkpart, NULL, cb, pct, stage, ctx) != 0) return -1;
+        p_argv[ac++] = "mkpart";
+        p_argv[ac++] = use_mbr ? "primary" : lbl;
+        p_argv[ac++] = parted_fs;
+        p_argv[ac++] = arg_buf[i][0];
+        p_argv[ac++] = arg_buf[i][1];
 
         if (p->role == PART_ESP) {
-            snprintf(part_num_s, sizeof(part_num_s), "%d", p->part_num);
-            const char *p_flag[] = {"parted", "-s", d->dev_path, "set", part_num_s,
-                                    use_mbr ? "boot" : "esp", "on", NULL};
-            if (run_cmd_logged(p_flag, NULL, cb, pct + 1,
-                               use_mbr ? "Setting boot flag..." : "Setting ESP flag...",
-                               ctx) != 0) {
-                return -1;
-            }
+            snprintf(arg_buf[i][2], sizeof(arg_buf[i][2]), "%d", p->part_num);
+            p_argv[ac++] = "set";
+            p_argv[ac++] = arg_buf[i][2];
+            p_argv[ac++] = use_mbr ? "boot" : "esp";
+            p_argv[ac++] = "on";
+        }
+    }
+    p_argv[ac] = NULL;
+
+    if (run_cmd_logged(p_argv, NULL, cb, 15, "Partitioning disk...", ctx) != 0) {
+        install_log("parted failed; falling back to sfdisk");
+        if (partition_with_sfdisk(d, parts, count, use_mbr, rem_mib, cb, ctx) != 0) {
+            return -1;
         }
     }
 

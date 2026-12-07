@@ -861,9 +861,9 @@ uint64_t sys_vfork(struct syscall_regs *regs) {
     vma_list_destroy(&child->mm->vmas);
     kfree(child->mm);
   }
-  spinlock_acquire(&parent->mm->lock);
-  parent->mm->ref_count++;
-  spinlock_release(&parent->mm->lock);
+  /* Atomic: exec, the reaper, KSM and mm_put() all adjust ref_count with
+   * atomics, so a plain ++ (even under mm->lock) could lose an update. */
+  __atomic_add_fetch(&parent->mm->ref_count, 1, __ATOMIC_ACQ_REL);
   child->mm = parent->mm;
   child->cr3 = parent->cr3;
 

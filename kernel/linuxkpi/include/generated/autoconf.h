@@ -123,9 +123,13 @@
  * list and the #if arms in the sources.  Deliberately absent (see
  * docs/graphics/linuxkpi-driver-development.md): HWMON (weak stubs), POWER_SUPPLY (stock
  * stub), INTERVAL_TREE (amdgpu_vm.c defines its own), PROC_FS, PERF_EVENTS,
- * COMPAT, VGA_SWITCHEROO, HSA_AMD, DRM_AMD_ACP, DRM_AMDGPU_SI/CIK,
+ * COMPAT, VGA_SWITCHEROO, HSA_AMD, DRM_AMD_ACP, DRM_AMDGPU_CIK,
  * HMM_MIRROR, DRM_AMD_SECURE_DISPLAY, DRM_FBDEV_EMULATION, DRM_DP_AUX_BUS. */
 #define CONFIG_DRM_AMDGPU 1
+/* Southern Islands (GCN 1.0: Tahiti/Pitcairn/Verde/Oland/Hainan), e.g. the
+ * Radeon HD 8570M/8670M in the Lenovo G500. Without it amdgpu cannot bind
+ * and Xorg falls back to llvmpipe. radeon is not built, so si_support=1. */
+#define CONFIG_DRM_AMDGPU_SI 1
 #define CONFIG_DRM_AMD_DC 1
 #define CONFIG_DRM_AMD_DC_FP 1
 #define CONFIG_DRM_DISPLAY_HELPER 1

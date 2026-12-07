@@ -1219,6 +1219,15 @@ static uint32_t cgroupfs_io_pressure_read(vfs_node_t *node, uint32_t offset,
   return copy_window(text, len, offset, size, buffer);
 }
 
+static uint32_t cgroupfs_pressure_write(vfs_node_t *node, uint32_t offset,
+                                        uint32_t size, uint8_t *buffer) {
+  (void)node;
+  (void)offset;
+  if (!buffer || size == 0)
+    return (uint32_t)-22; /* -EINVAL */
+  return size;
+}
+
 void cgroupfs_bind_file(vfs_node_t *file, struct cgroupfs_group *group,
                         enum cgroupfs_file kind) {
   file->ptr = (vfs_node_t *)group;
@@ -1260,6 +1269,7 @@ void cgroupfs_bind_file(vfs_node_t *file, struct cgroupfs_group *group,
     break;
   case CGROUPFS_CPU_PRESSURE:
     file->read = cgroupfs_cpu_pressure_read;
+    file->write = cgroupfs_pressure_write;
     break;
   case CGROUPFS_MEM_CURRENT:
     file->read = cgroupfs_mem_current_read;
@@ -1292,6 +1302,7 @@ void cgroupfs_bind_file(vfs_node_t *file, struct cgroupfs_group *group,
     break;
   case CGROUPFS_MEM_PRESSURE:
     file->read = cgroupfs_mem_pressure_read;
+    file->write = cgroupfs_pressure_write;
     break;
   case CGROUPFS_PIDS_CURRENT:
     file->read = cgroupfs_pids_current_read;
@@ -1305,6 +1316,7 @@ void cgroupfs_bind_file(vfs_node_t *file, struct cgroupfs_group *group,
     break;
   case CGROUPFS_IO_PRESSURE:
     file->read = cgroupfs_io_pressure_read;
+    file->write = cgroupfs_pressure_write;
     break;
   }
 }

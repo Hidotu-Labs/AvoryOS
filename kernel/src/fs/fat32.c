@@ -36,6 +36,7 @@ static uint32_t fat_entry_cluster(const fat32_mount_t *mnt,
                                   const fat32_dir_entry_t *entry);
 
 static void fat32_mount_free(fat32_mount_t *mnt) {
+  kfree(mnt->fat_cache_buf);
   kfree(mnt->root_node);
   block_put(mnt->dev);
   kfree(mnt);
@@ -58,6 +59,8 @@ static void fat32_node_destroy(vfs_node_t *node) {
    * it), so that node still references the mount and keeps counting. */
   if (!mnt || ((node->flags & FS_PERSISTENT) && !(node->flags & FS_DELETED)))
     return;
+  if (mnt->cursor_node == node)
+    mnt->cursor_node = NULL;
   node->device = NULL;
   fat32_mount_put(mnt);
 }
@@ -178,13 +181,33 @@ uint32_t fat32_get_next_cluster(fat32_mount_t *mnt, uint32_t cluster) {
       (mnt->fat_type == 12 && offset_in_sector + 1 >= mnt->bytes_per_sector)
           ? 2u
           : 1u;
-  uint8_t *buffer = kmalloc(sec_count * mnt->bytes_per_sector);
-  if (!buffer)
-    return 0;
+  uint8_t *buffer = NULL;
+  bool cached = false;
+  if (sec_count == 1) {
+    if (!mnt->fat_cache_buf)
+      mnt->fat_cache_buf = kmalloc(mnt->bytes_per_sector);
+    if (mnt->fat_cache_buf) {
+      cached = true;
+      buffer = mnt->fat_cache_buf;
+      if (!mnt->fat_cache_valid || mnt->fat_cache_sector != fat_sector) {
+        if (fat_rw_bpb_sectors(mnt, fat_sector, 1, buffer, false) != 0) {
+          mnt->fat_cache_valid = false;
+          return 0;
+        }
+        mnt->fat_cache_sector = fat_sector;
+        mnt->fat_cache_valid = true;
+      }
+    }
+  }
+  if (!cached) {
+    buffer = kmalloc(sec_count * mnt->bytes_per_sector);
+    if (!buffer)
+      return 0;
 
-  if (fat_rw_bpb_sectors(mnt, fat_sector, sec_count, buffer, false) != 0) {
-    kfree(buffer);
-    return 0;
+    if (fat_rw_bpb_sectors(mnt, fat_sector, sec_count, buffer, false) != 0) {
+      kfree(buffer);
+      return 0;
+    }
   }
 
   uint32_t next_cluster;
@@ -200,7 +223,8 @@ uint32_t fat32_get_next_cluster(fat32_mount_t *mnt, uint32_t cluster) {
     next_cluster &= 0x0FFFFFFFu; // FAT32 uses only 28 bits
   }
 
-  kfree(buffer);
+  if (!cached)
+    kfree(buffer);
   return next_cluster;
 }
 
@@ -254,6 +278,7 @@ static int fat32_set_fat_entry(fat32_mount_t *mnt, uint32_t cluster,
     return -1;
 
   fat32_invalidate_fsinfo(mnt);
+  mnt->fat_cache_valid = false;
 
   uint32_t fat_offset = cluster * 4;
   uint32_t fat_sector =
@@ -389,6 +414,8 @@ static uint32_t fat32_alloc_cluster(fat32_mount_t *mnt, uint32_t prev_cluster) {
 // Free all clusters in a chain starting from the given cluster
 static int fat32_free_cluster_chain(fat32_mount_t *mnt,
                                     uint32_t start_cluster) {
+  if (mnt)
+    mnt->cursor_node = NULL;
   if (!FAT32_IS_VALID(start_cluster))
     return -1;
 
@@ -814,6 +841,12 @@ static uint32_t fat32_write_impl(vfs_node_t *node, uint32_t offset,
   uint32_t bytes_written = 0;
   uint32_t current_offset = 0;
 
+  if (mnt->cursor_node == node && mnt->cursor_offset <= offset &&
+      FAT32_IS_VALID(mnt->cursor_cluster)) {
+    cluster = mnt->cursor_cluster;
+    current_offset = mnt->cursor_offset;
+  }
+
   // Walk to the correct cluster, allocating as needed
   while (current_offset + cluster_size <= offset) {
     uint32_t next = fat32_get_next_cluster(mnt, cluster);
@@ -855,7 +888,6 @@ static uint32_t fat32_write_impl(vfs_node_t *node, uint32_t offset,
     }
 
     bytes_written += to_copy;
-    current_offset += cluster_size;
 
     if (bytes_written < size) {
       uint32_t next = fat32_get_next_cluster(mnt, cluster);
@@ -865,7 +897,14 @@ static uint32_t fat32_write_impl(vfs_node_t *node, uint32_t offset,
           break;
       }
       cluster = next;
+      current_offset += cluster_size;
     }
+  }
+
+  if (bytes_written > 0 && FAT32_IS_VALID(cluster)) {
+    mnt->cursor_node = node;
+    mnt->cursor_offset = current_offset;
+    mnt->cursor_cluster = cluster;
   }
 
   kfree(cluster_buf);
@@ -1090,6 +1129,12 @@ static uint32_t fat32_read_impl(vfs_node_t *node, uint32_t offset,
   uint32_t bytes_read = 0;
   uint32_t current_offset = 0;
 
+  if (mnt->cursor_node == node && mnt->cursor_offset <= offset &&
+      fat_is_valid_cluster(mnt, mnt->cursor_cluster)) {
+    cluster = mnt->cursor_cluster;
+    current_offset = mnt->cursor_offset;
+  }
+
   // Walk to the correct cluster
   while (fat_is_valid_cluster(mnt, cluster) &&
          current_offset + cluster_size <= offset) {
@@ -1114,6 +1159,12 @@ static uint32_t fat32_read_impl(vfs_node_t *node, uint32_t offset,
     current_offset += cluster_size;
 
     cluster = fat32_get_next_cluster(mnt, cluster);
+  }
+
+  if (fat_is_valid_cluster(mnt, cluster)) {
+    mnt->cursor_node = node;
+    mnt->cursor_offset = current_offset;
+    mnt->cursor_cluster = cluster;
   }
 
   kfree(cluster_buf);

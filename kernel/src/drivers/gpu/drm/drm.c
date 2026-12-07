@@ -796,6 +796,11 @@ void ascentdrm_damage_bench(void) {
   fb_swap_buffer_rect(0, 0, w, h);
 }
 
+uint64_t ascentdrm_efifb_commits = 0;
+uint32_t ascentdrm_efifb_last_fb = 0;
+uint32_t ascentdrm_efifb_last_pb = 0;
+uint32_t ascentdrm_efifb_last_nz = 0;
+
 static void drm_commit_damage(struct drm_device *dev,
                               const struct drm_clip_rect *clips,
                               uint32_t num_clips, uint32_t target_fb_id) {
@@ -814,6 +819,43 @@ static void drm_commit_damage(struct drm_device *dev,
   }
   if (!dev)
     return;
+
+  struct drm_gem_object *prime_objs[4] = {0};
+  int prime_sync_rets[4] = {0};
+  uint32_t prime_count = 0;
+
+  spinlock_acquire(&dev->lock);
+  struct drm_mode_object *scan_obj;
+  list_for_each_entry(scan_obj, &dev->kms_objects, list) {
+    if (scan_obj->type != DRM_MODE_OBJECT_CRTC)
+      continue;
+    struct drm_crtc *crtc = (struct drm_crtc *)scan_obj;
+    if ((!target_fb_id || crtc->base.id == target_fb_id ||
+         (crtc->fb && crtc->fb->base.id == target_fb_id)) &&
+        crtc->fb && crtc->fb->gem_obj &&
+        (crtc->fb->gem_obj->prime_buffer ||
+         __atomic_load_n(&crtc->fb->gem_obj->prime_reservation,
+                         __ATOMIC_ACQUIRE)) &&
+        prime_count < 4) {
+      struct drm_gem_object *g = crtc->fb->gem_obj;
+      bool dup = false;
+      for (uint32_t k = 0; k < prime_count; k++) {
+        if (prime_objs[k] == g) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        ascentdrm_gem_get(g);
+        prime_objs[prime_count++] = g;
+      }
+    }
+  }
+  spinlock_release(&dev->lock);
+
+  for (uint32_t k = 0; k < prime_count; k++)
+    prime_sync_rets[k] = ascentdrm_gem_begin_cpu(prime_objs[k]);
+
   spinlock_acquire(&dev->lock);
   uint64_t start_cycles = drm_read_cycles();
   uint64_t copied_bytes = 0;
@@ -830,7 +872,8 @@ static void drm_commit_damage(struct drm_device *dev,
   list_for_each_entry(obj, &dev->kms_objects, list) {
     if (obj->type == DRM_MODE_OBJECT_CRTC) {
       struct drm_crtc *crtc = (struct drm_crtc *)obj;
-      if ((!target_fb_id || (crtc->fb && crtc->fb->base.id == target_fb_id)) &&
+      if ((!target_fb_id || crtc->base.id == target_fb_id ||
+           (crtc->fb && crtc->fb->base.id == target_fb_id)) &&
           crtc->fb && crtc->fb->gem_obj && crtc->fb->gem_obj->virt_addr) {
         void *hw_fb = fb_get_base();
         if (hw_fb) {
@@ -844,16 +887,50 @@ static void drm_commit_damage(struct drm_device *dev,
           uint32_t sw_pitch = crtc->fb->pitch;
 
           bool direct_scanout = crtc->fb->gem_obj->virt_addr == hw_fb &&
-                                sw_pitch == hw_pitch;
+                                sw_pitch == hw_pitch &&
+                                crtc->fb->backing_offset == 0;
           if (direct_scanout)
             saw_direct_scanout = true;
+
+          uint64_t fb_off = crtc->fb->backing_offset < crtc->fb->gem_obj->size
+                                ? crtc->fb->backing_offset
+                                : 0;
+          const uint8_t *fb_src =
+              (const uint8_t *)crtc->fb->gem_obj->virt_addr + fb_off;
+
+          {
+            extern uint64_t ascentdrm_efifb_commits;
+            extern uint32_t ascentdrm_efifb_last_fb, ascentdrm_efifb_last_pb,
+                ascentdrm_efifb_last_nz;
+            __atomic_fetch_add(&ascentdrm_efifb_commits, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&ascentdrm_efifb_last_fb, crtc->fb->base.id,
+                             __ATOMIC_RELAXED);
+            __atomic_store_n(&ascentdrm_efifb_last_pb,
+                             crtc->fb->gem_obj->prime_buffer ? 1U : 0U,
+                             __ATOMIC_RELAXED);
+            uint64_t avail = crtc->fb->gem_obj->size - fb_off;
+            uint64_t span = (uint64_t)height * sw_pitch;
+            if (span > avail)
+              span = avail;
+            uint32_t total_px = (uint32_t)(span / 4);
+            uint32_t step = total_px > 64 ? total_px / 64 : 1;
+            const uint32_t *px = (const uint32_t *)fb_src;
+            uint32_t nz = 0;
+            for (uint32_t p = 0; p < total_px; p += step) {
+              if (px[p] != 0) {
+                nz = 1;
+                break;
+              }
+            }
+            __atomic_store_n(&ascentdrm_efifb_last_nz, nz, __ATOMIC_RELAXED);
+          }
 
           if (!direct_scanout && clips && num_clips) {
             uint32_t cpp = crtc->fb->bpp / 8;
             if (!cpp) cpp = 4;
             uint64_t blitted = drm_blit_damage(
                 (uint8_t *)hw_fb, hw_pitch,
-                (const uint8_t *)crtc->fb->gem_obj->virt_addr, sw_pitch,
+                fb_src, sw_pitch,
                 width, height, cpp, clips, num_clips);
             if (blitted) {
               copied_bytes += blitted;
@@ -905,7 +982,7 @@ static void drm_commit_damage(struct drm_device *dev,
             }
 #endif
 
-            memcpy_to_wc(hw_fb, crtc->fb->gem_obj->virt_addr,
+            memcpy_to_wc(hw_fb, fb_src,
                          (size_t)height * hw_pitch);
             copied_bytes += (uint64_t)height * hw_pitch;
             wrote_wc = true;
@@ -943,7 +1020,7 @@ static void drm_commit_damage(struct drm_device *dev,
             for (uint32_t y = 0; y < height; y++) {
               memcpy_to_wc(
                   (uint8_t *)hw_fb + y * hw_pitch,
-                  (uint8_t *)crtc->fb->gem_obj->virt_addr + y * sw_pitch,
+                  fb_src + y * sw_pitch,
                   copy_len);
             }
             copied_bytes += (uint64_t)copy_len * height;
@@ -978,8 +1055,7 @@ static void drm_commit_damage(struct drm_device *dev,
             int32_t cx = cursor->crtc_x - cursor->hotspot_x;
             int32_t cy = cursor->crtc_y - cursor->hotspot_y;
             uint8_t *src_base = (uint8_t *)cursor->fb->gem_obj->virt_addr;
-            uint8_t *primary_base =
-                (uint8_t *)crtc->fb->gem_obj->virt_addr;
+            uint8_t *primary_base = (uint8_t *)fb_src;
             uint8_t *dst_base = (uint8_t *)hw_fb;
             for (uint32_t sy = 0; sy < ch; sy++) {
               int32_t dy = cy + (int32_t)sy;
@@ -1043,6 +1119,13 @@ static void drm_commit_damage(struct drm_device *dev,
     drm_perf_stats.direct_scanout_commits++;
 
   spinlock_release(&dev->lock);
+
+  for (uint32_t k = 0; k < prime_count; k++) {
+    if (prime_sync_rets[k] == 0)
+      ascentdrm_gem_end_cpu(prime_objs[k]);
+    if (ascentdrm_gem_put_last(prime_objs[k]))
+      ascentdrm_gem_object_free(dev, prime_objs[k]);
+  }
 }
 
 static void drm_sync_cursor_backend(struct drm_device *dev, uint32_t flags,
@@ -1541,7 +1624,7 @@ static int drm_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
       cap->value = 1;
       break;
     case DRM_CAP_ASYNC_PAGE_FLIP:
-      cap->value = 0;
+      cap->value = 1;
       break;
     case 0x12:
       cap->value = 1;
@@ -2228,7 +2311,7 @@ static int drm_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
   case DRM_IOCTL_MODE_PAGE_FLIP: {
     struct drm_mode_crtc_page_flip *flip =
         (struct drm_mode_crtc_page_flip *)arg;
-    if (flip->flags & ~DRM_MODE_PAGE_FLIP_EVENT)
+    if (flip->flags & ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC))
       return -22;
 #if DRM_DEBUG_LOGGING
     klog_debug_puts("[DRM] PAGE_FLIP crtc=");
@@ -2254,7 +2337,9 @@ static int drm_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
     if (drm_async_flip) {
       int ret = drm_async_flip(file, node, flip->crtc_id,
                               (struct drm_framebuffer *)fb_obj,
-                              flip->user_data, (flip->flags & DRM_MODE_PAGE_FLIP_EVENT) != 0);
+                              flip->user_data,
+                              (flip->flags & DRM_MODE_PAGE_FLIP_EVENT) != 0,
+                              (flip->flags & DRM_MODE_PAGE_FLIP_ASYNC) != 0);
       if (!ret) {
         crtc->fb = (struct drm_framebuffer *)fb_obj;
         if (crtc->primary)
@@ -2288,7 +2373,8 @@ static int drm_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
        * present uncapped. An interrupted wait still delivers the event;
        * the flip already happened, so failing the ioctl would lie. */
       if (!g_ascent_drm_pageflip_fn) {
-        vblank_wait_next();
+        if (!(flip->flags & DRM_MODE_PAGE_FLIP_ASYNC))
+          vblank_wait_next();
         struct drm_event_vblank ev = {0};
         ev.base.type = DRM_EVENT_FLIP_COMPLETE;
         ev.base.length = sizeof(ev);

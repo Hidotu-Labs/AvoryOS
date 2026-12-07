@@ -1,8 +1,13 @@
 #include "drm.h"
+#include "console/klog.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include <linuxkpi/native_prime.h>
 #include <linuxkpi/gpu_diag.h>
+
+uint64_t ascentdrm_prime_import_ok = 0;
+uint64_t ascentdrm_prime_import_err = 0;
+int32_t ascentdrm_prime_last_err = 0;
 
 static uint64_t prime_native_page(void *opaque, unsigned int page) {
   struct drm_gem_object *obj = opaque;
@@ -117,18 +122,28 @@ int ascentdrm_prime_import(struct drm_file *file, int fd, uint32_t *handle) {
   size_t size;
   int ret = linuxkpi_prime_get(fd, &buffer, &size);
   if (ret) {
+    __atomic_fetch_add(&ascentdrm_prime_import_err, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&ascentdrm_prime_last_err, ret, __ATOMIC_RELAXED);
+    kprintf("[PRIME] import failed ret=%d fd=%d\n", ret, fd);
     gpu_diag_prime_error(GPU_PRIME_GET_FD, file, (uint32_t)fd, 0, ret);
     return ret;
   }
   obj = linuxkpi_prime_native_object(buffer);
   if (obj && obj->dev == dev) {
     *handle = ascentdrm_file_gem_register(file, obj);
-    if (!*handle)
+    if (!*handle) {
+      __atomic_fetch_add(&ascentdrm_prime_import_err, 1, __ATOMIC_RELAXED);
+      __atomic_store_n(&ascentdrm_prime_last_err, -12, __ATOMIC_RELAXED);
       gpu_diag_prime_error(GPU_PRIME_HANDLE, file, (uint32_t)fd, size, -12);
+    } else {
+      __atomic_fetch_add(&ascentdrm_prime_import_ok, 1, __ATOMIC_RELAXED);
+    }
     linuxkpi_prime_put(buffer);
     return *handle ? 0 : -12;
   }
   if (!size || size > UINT32_MAX || (size & 4095)) {
+    __atomic_fetch_add(&ascentdrm_prime_import_err, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&ascentdrm_prime_last_err, -22, __ATOMIC_RELAXED);
     gpu_diag_prime_error(GPU_PRIME_SIZE, file, (uint32_t)fd, size, -22);
     linuxkpi_prime_put(buffer);
     return -22;
@@ -140,19 +155,29 @@ int ascentdrm_prime_import(struct drm_file *file, int fd, uint32_t *handle) {
   spinlock_release(&dev->lock);
   if (existing) {
     *handle = ascentdrm_file_gem_register(file, existing);
-    if (!*handle)
+    if (!*handle) {
+      __atomic_fetch_add(&ascentdrm_prime_import_err, 1, __ATOMIC_RELAXED);
+      __atomic_store_n(&ascentdrm_prime_last_err, -12, __ATOMIC_RELAXED);
       gpu_diag_prime_error(GPU_PRIME_HANDLE, file, (uint32_t)fd, size, -12);
+    } else {
+      __atomic_fetch_add(&ascentdrm_prime_import_ok, 1, __ATOMIC_RELAXED);
+    }
     prime_native_release(existing);
     linuxkpi_prime_put(buffer);
     return *handle ? 0 : -12;
   }
   ret = linuxkpi_prime_map(buffer, &mapping, &address);
   if (ret) {
+    __atomic_fetch_add(&ascentdrm_prime_import_err, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&ascentdrm_prime_last_err, ret, __ATOMIC_RELAXED);
+    kprintf("[PRIME] import failed ret=%d fd=%d\n", ret, fd);
     linuxkpi_prime_put(buffer);
     return ret;
   }
   obj = kcalloc(1, sizeof(*obj));
   if (!obj) {
+    __atomic_fetch_add(&ascentdrm_prime_import_err, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&ascentdrm_prime_last_err, -12, __ATOMIC_RELAXED);
     gpu_diag_prime_error(GPU_PRIME_OBJECT_ALLOC, file, (uint32_t)fd, size, -12);
     linuxkpi_prime_unmap(mapping);
     linuxkpi_prime_put(buffer);
@@ -176,8 +201,13 @@ int ascentdrm_prime_import(struct drm_file *file, int fd, uint32_t *handle) {
     spinlock_release(&dev->lock);
     ascentdrm_gem_release_storage(obj);
     *handle = ascentdrm_file_gem_register(file, existing);
-    if (!*handle)
+    if (!*handle) {
+      __atomic_fetch_add(&ascentdrm_prime_import_err, 1, __ATOMIC_RELAXED);
+      __atomic_store_n(&ascentdrm_prime_last_err, -12, __ATOMIC_RELAXED);
       gpu_diag_prime_error(GPU_PRIME_HANDLE, file, (uint32_t)fd, size, -12);
+    } else {
+      __atomic_fetch_add(&ascentdrm_prime_import_ok, 1, __ATOMIC_RELAXED);
+    }
     prime_native_release(existing);
     return *handle ? 0 : -12;
   }
@@ -185,8 +215,13 @@ int ascentdrm_prime_import(struct drm_file *file, int fd, uint32_t *handle) {
   list_add_tail(&obj->list, &dev->gem_objects);
   spinlock_release(&dev->lock);
   *handle = ascentdrm_file_gem_register(file, obj);
-  if (!*handle)
+  if (!*handle) {
+    __atomic_fetch_add(&ascentdrm_prime_import_err, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&ascentdrm_prime_last_err, -12, __ATOMIC_RELAXED);
     gpu_diag_prime_error(GPU_PRIME_HANDLE, file, (uint32_t)fd, size, -12);
+  } else {
+    __atomic_fetch_add(&ascentdrm_prime_import_ok, 1, __ATOMIC_RELAXED);
+  }
   prime_native_release(obj);
   return *handle ? 0 : -12;
 #else

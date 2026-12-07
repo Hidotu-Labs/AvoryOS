@@ -8,6 +8,7 @@
 #include "../sched/sched.h"
 #include "../sched/wait.h"
 #include "../socket/epoll.h"
+#include "../syscalls/sys_io_shared.h"
 
 /* Native FUSE: lookup/read plus write-through data and namespace operations
  * (WRITE, CREATE, MKNOD, MKDIR, UNLINK, RMDIR, RENAME, LINK, SYMLINK, SETATTR).
@@ -17,6 +18,7 @@
 #define FUSE_CHUNK 65536u
 #define FUSE_MAX_REQUESTS 128u
 #define FUSE_MAX_CONNECTIONS 128u
+#define FUSE_FIRST_DEVICE_MINOR 0x10000u
 #define FUSE_INODE_MAGIC 0x46555345u
 struct fuse_request {
   struct fuse_request *next;
@@ -31,8 +33,9 @@ struct fuse_connection {
   wait_queue_t readers, changed;
   struct fuse_request *requests, *tail;
   uint64_t next_unique, mount_flags;
-  uint32_t refs, queued, nodes, uid, gid, max_read, minor, max_write;
-  bool mounted, disconnected, initialized, allow_other, detached;
+  uint32_t refs, dev_refs, queued, nodes, uid, gid, max_read, minor, max_write;
+  uint32_t device_slot;
+  bool mounted, disconnected, initialized, allow_other, detached, atomic_trunc;
   vfs_node_t *device;
 };
 /* Handle 0 is opened O_RDONLY for reads/readdir; handle 1 is opened for
@@ -42,7 +45,7 @@ struct fuse_connection {
 struct fuse_handle {
   uint64_t fh;
   uint32_t flags;
-  bool opening, opened;
+  bool opening, opened, truncated;
 };
 struct fuse_inode {
   uint32_t magic;
@@ -57,13 +60,30 @@ static const char *find_byte(const void *data, int byte, size_t length) {
   for (size_t i = 0; i < length; i++) if (p[i] == (unsigned char)byte) return (const char *)p + i;
   return NULL;
 }
-static uint32_t connection_count;
+static spinlock_t device_slots_lock = SPINLOCK_INIT;
+static bool device_slots[FUSE_MAX_CONNECTIONS];
+static struct fuse_connection *device_slot_conns[FUSE_MAX_CONNECTIONS];
+
+static uint32_t reserve_device_slot(void) {
+  spinlock_acquire(&device_slots_lock);
+  uint32_t slot = 0;
+  while (slot < FUSE_MAX_CONNECTIONS && device_slots[slot])
+    slot++;
+  if (slot < FUSE_MAX_CONNECTIONS)
+    device_slots[slot] = true;
+  spinlock_release(&device_slots_lock);
+  return slot;
+}
 static void conn_get(struct fuse_connection *c) {
   __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED);
 }
 static void conn_put(struct fuse_connection *c) {
   if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-    __atomic_sub_fetch(&connection_count, 1, __ATOMIC_RELAXED);
+    spinlock_acquire(&device_slots_lock);
+    if (device_slot_conns[c->device_slot] == c)
+      device_slot_conns[c->device_slot] = NULL;
+    device_slots[c->device_slot] = false;
+    spinlock_release(&device_slots_lock);
     kfree(c);
   }
 }
@@ -186,8 +206,9 @@ static void background(struct fuse_connection *c, uint32_t opcode, uint64_t nid,
   int error = submit(c, r);
   if (error) {
     req_put(r);
-    /* RELEASE/FORGET must not silently lose server-owned references. */
-    if (error != -107) disconnect(c);
+    /* RELEASE/FORGET must not silently lose server-owned references,
+     * but a signaled/dying caller (-EINTR) must not kill the mount. */
+    if (error != -107 && error != -4) disconnect(c);
   }
 }
 static int ready(struct fuse_connection *c) {
@@ -269,6 +290,7 @@ static uint32_t device_write(vfs_node_t *node, uint32_t off, uint32_t size, uint
         if (max_write > FUSE_CHUNK - sizeof(struct afuse_write_in))
           max_write = FUSE_CHUNK - sizeof(struct afuse_write_in);
         c->max_write = max_write;
+        c->atomic_trunc = (init.flags & AFUSE_ATOMIC_O_TRUNC) != 0;
         c->initialized = true;
       }
     }
@@ -289,25 +311,89 @@ static int device_poll(vfs_node_t *node, int events) {
     if (!r->sent && !r->done) { result |= events & (POLLIN | POLLRDNORM); break; }
   spinlock_release(&c->lock); return result;
 }
+#define FUSE_DEV_IOC_CLONE 0x8004E500u
+
+static int device_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg) {
+  if (request != FUSE_DEV_IOC_CLONE)
+    return -25; /* -ENOTTY */
+  if (!arg || !is_user_ptr(arg))
+    return -14; /* -EFAULT */
+  uint32_t oldfd = 0;
+  if (copy_from_user(&oldfd, (const void *)arg, sizeof(oldfd)))
+    return -14; /* -EFAULT */
+  struct thread *t = sched_get_current();
+  vfs_node_t *old_node = fd_node_get(t, oldfd);
+  if (!old_node)
+    return -9; /* -EBADF */
+  if (old_node->read != device_read || old_node == node) {
+    vfs_close(old_node);
+    return -22; /* -EINVAL */
+  }
+  struct fuse_connection *cur_c = node->device;
+  struct fuse_connection *target_c = old_node->device;
+  if (!cur_c || !target_c || cur_c == target_c) {
+    vfs_close(old_node);
+    return -22; /* -EINVAL */
+  }
+
+  spinlock_acquire(&cur_c->lock);
+  bool busy = cur_c->mounted || cur_c->initialized || cur_c->disconnected ||
+              cur_c->dev_refs != 1;
+  spinlock_release(&cur_c->lock);
+  if (busy) {
+    vfs_close(old_node);
+    return -22; /* -EINVAL */
+  }
+
+  spinlock_acquire(&target_c->lock);
+  if (target_c->disconnected) {
+    spinlock_release(&target_c->lock);
+    vfs_close(old_node);
+    return -19; /* -ENODEV */
+  }
+  target_c->dev_refs++;
+  conn_get(target_c);
+  spinlock_release(&target_c->lock);
+  vfs_close(old_node);
+
+  node->device = target_c;
+  node->wait_queue = &target_c->readers;
+  conn_put(cur_c);
+  return 0;
+}
+
 static void device_close(vfs_node_t *node) {
   struct fuse_connection *c = node->device;
-  spinlock_acquire(&c->lock); c->device = NULL; spinlock_release(&c->lock);
-  disconnect(c); conn_put(c);
+  bool last_dev = false;
+  spinlock_acquire(&c->lock);
+  if (c->device == node)
+    c->device = NULL;
+  if (c->dev_refs > 0 && --c->dev_refs == 0)
+    last_dev = true;
+  spinlock_release(&c->lock);
+  if (last_dev)
+    disconnect(c);
+  conn_put(c);
 }
 static vfs_node_t *device_open(vfs_node_t *template) {
   (void)template;
-  if (__atomic_add_fetch(&connection_count, 1, __ATOMIC_RELAXED) > FUSE_MAX_CONNECTIONS) {
-    __atomic_sub_fetch(&connection_count, 1, __ATOMIC_RELAXED); return NULL;
-  }
   struct fuse_connection *c = kcalloc(1, sizeof(*c));
   vfs_node_t *node = kmalloc(sizeof(*node));
-  if (!c || !node) { kfree(c); kfree(node); __atomic_sub_fetch(&connection_count, 1, __ATOMIC_RELAXED); return NULL; }
+  if (!c || !node) { kfree(c); kfree(node); return NULL; }
+  c->device_slot = reserve_device_slot();
+  if (c->device_slot == FUSE_MAX_CONNECTIONS) {
+    kfree(c); kfree(node); return NULL;
+  }
   spinlock_init(&c->lock); wait_queue_init(&c->readers); wait_queue_init(&c->changed);
-  c->refs = 1; c->max_read = FUSE_CHUNK; c->device = node;
+  c->refs = 1; c->dev_refs = 1; c->max_read = FUSE_CHUNK; c->device = node;
+  spinlock_acquire(&device_slots_lock);
+  device_slot_conns[c->device_slot] = c;
+  spinlock_release(&device_slots_lock);
   vfs_node_init(node); strcpy(node->name, "fuse");
   node->flags = FS_CHARDEV; node->mask = 0666; node->inode = (10u << 8) | 229u;
   node->refcount = 0; /* open_instance: sys_open_path installs the first ref. */
   node->device = c; node->read = device_read; node->write = device_write;
+  node->ioctl = device_ioctl;
   node->close = device_close; node->poll = device_poll; node->wait_queue = &c->readers;
   return node;
 }
@@ -347,6 +433,38 @@ static int inode_open_handle(vfs_node_t *node, int which) {
 }
 static int inode_open(vfs_node_t *node) {
   return inode_open_handle(node, FUSE_HANDLE_READ);
+}
+int fuse_open_truncated(vfs_node_t *node, uint32_t access_mode) {
+  vfs_node_t *backing = vfs_backing_node(node);
+  struct fuse_inode *n = inode_data(backing);
+  struct fuse_connection *c = n->conn;
+  int err = ready(c);
+  if (err) return err;
+  if (!c->atomic_trunc) return vfs_truncate(node, 0);
+
+  struct afuse_open_in in = {.flags = access_mode | AFUSE_OPEN_TRUNC};
+  struct afuse_open_out out;
+  err = rpc(c, AFUSE_OPEN, n->nodeid, &in, sizeof(in), &out, sizeof(out));
+  if (err < 0) return err;
+  if (err != sizeof(out)) return -5;
+
+  spinlock_acquire(&c->lock);
+  backing->length = 0;
+  node->length = 0;
+  struct fuse_handle *h = &n->h[FUSE_HANDLE_WRITE];
+  bool keep = !h->opening && !h->opened;
+  if (keep) {
+    h->fh = out.fh;
+    h->flags = access_mode;
+    h->opened = true;
+    h->truncated = true;
+  }
+  spinlock_release(&c->lock);
+  if (!keep) {
+    struct afuse_release_in release = {.fh = out.fh, .flags = access_mode};
+    background(c, AFUSE_RELEASE, n->nodeid, &release, sizeof(release), false);
+  }
+  return 0;
 }
 static void inode_close(vfs_node_t *node) {
   struct fuse_inode *n = inode_data(node);
@@ -392,7 +510,17 @@ static uint32_t inode_nlink(vfs_node_t *node) {
 }
 static uint32_t file_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
   struct fuse_inode *n = inode_data(node);
-  int err = inode_open(node); if (err) return (uint32_t)err;
+  struct fuse_handle *writer = &n->h[FUSE_HANDLE_WRITE];
+  spinlock_acquire(&n->conn->lock);
+  bool use_writer = writer->truncated && writer->flags == 2u; /* O_RDWR */
+  uint64_t fh = writer->fh;
+  spinlock_release(&n->conn->lock);
+  int err = 0;
+  if (!use_writer) {
+    err = inode_open(node);
+    if (err) return (uint32_t)err;
+    fh = n->h[FUSE_HANDLE_READ].fh;
+  }
   if (offset >= node->length) return 0;
   if (size > node->length - offset) size = node->length - offset;
   uint32_t done = 0;
@@ -401,7 +529,7 @@ static uint32_t file_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint
   while (done < size) {
     uint32_t count = size - done;
     if (count > n->conn->max_read) count = n->conn->max_read;
-    struct afuse_read_in in = {.fh = n->h[FUSE_HANDLE_READ].fh, .offset = (uint64_t)offset + done, .size = count};
+    struct afuse_read_in in = {.fh = fh, .offset = (uint64_t)offset + done, .size = count};
     err = rpc(n->conn, AFUSE_READ, n->nodeid, &in, sizeof(in), scratch, count);
     if (err <= 0) break;
     unsigned long failed = 0;
@@ -438,38 +566,33 @@ static int readlink(vfs_node_t *node, char *buffer, uint32_t size) {
   if (err > 0) { if ((uint32_t)err > size) err = size; memcpy(buffer, scratch, err); }
   kfree(scratch); return err;
 }
-static struct dirent *readdir(vfs_node_t *node, uint64_t index) {
+static struct dirent *readdir(vfs_node_t *node, uint64_t cookie) {
   struct fuse_inode *n = inode_data(node);
   if (inode_open(node)) return NULL;
-  uint8_t *data = kmalloc(8192);
+  uint8_t *data = kmalloc(4096);
   if (!data) return NULL;
-  uint64_t cookie = 0;
   struct dirent *result = NULL;
-  uint32_t seen = 0;
-  for (;;) {
-    struct afuse_read_in in = {.fh = n->h[FUSE_HANDLE_READ].fh, .offset = cookie, .size = 8192};
-    int got = rpc(n->conn, AFUSE_READDIR, n->nodeid, &in, sizeof(in), data, 8192);
-    if (got <= 0) break;
-    uint32_t pos = 0; uint64_t previous = cookie;
-    while (pos < (uint32_t)got) {
-      if ((uint32_t)got - pos < sizeof(struct afuse_dirent)) goto out;
-      struct afuse_dirent *d = (void *)(data + pos);
-      if (!d->namelen || d->namelen > 127 || d->ino > UINT32_MAX ||
-          d->namelen > (uint32_t)got - pos - sizeof(*d)) goto out;
-      uint32_t record = (sizeof(*d) + d->namelen + 7u) & ~7u;
-      if (record > (uint32_t)got - pos || find_byte(d->name, '/', d->namelen) || find_byte(d->name, 0, d->namelen)) goto out;
-      if (seen++ == index) {
-        result = vfs_readdir_buffer();
-        memcpy(result->name, d->name, d->namelen); result->name[d->namelen] = 0;
-        result->ino = d->ino; result->d_type = d->type;
-        goto out;
-      }
-      cookie = d->off; pos += record;
+  struct afuse_read_in in = {.fh = n->h[FUSE_HANDLE_READ].fh, .offset = cookie, .size = 4096};
+  int got = rpc(n->conn, AFUSE_READDIR, n->nodeid, &in, sizeof(in), data, 4096);
+  if (got >= (int)sizeof(struct afuse_dirent)) {
+    struct afuse_dirent *d = (void *)data;
+    uint32_t record = (sizeof(*d) + d->namelen + 7u) & ~7u;
+    if (d->namelen && d->namelen <= 127 && d->ino <= UINT32_MAX &&
+        d->namelen <= (uint32_t)got - sizeof(*d) &&
+        record <= (uint32_t)got &&
+        !find_byte(d->name, '/', d->namelen) &&
+        !find_byte(d->name, 0, d->namelen) &&
+        d->off != cookie) {
+      result = vfs_readdir_buffer();
+      memcpy(result->name, d->name, d->namelen);
+      result->name[d->namelen] = 0;
+      result->ino = d->ino;
+      result->d_type = d->type;
+      result->d_off = d->off;
     }
-    if (cookie == previous || seen > 1000000) break;
   }
-out:
-  kfree(data); return result;
+  kfree(data);
+  return result;
 }
 static int statfs(vfs_node_t *node, struct statfs_buf *out) {
   struct fuse_inode *n = inode_data(node);
@@ -671,6 +794,11 @@ bool fuse_is_inode(vfs_node_t *node) {
   node = vfs_backing_node(node);
   return node && node->close == inode_close && inode_data(node);
 }
+uint32_t fuse_device_minor(vfs_node_t *node) {
+  node = vfs_backing_node(node);
+  if (!node || node->close != inode_close) return 0;
+  return FUSE_FIRST_DEVICE_MINOR + inode_data(node)->conn->device_slot;
+}
 int fuse_set_times(vfs_node_t *node, uint32_t atime, uint32_t mtime) {
   node = vfs_backing_node(node);
   if (!fuse_is_inode(node)) return -22;
@@ -764,7 +892,7 @@ int fuse_mount_at(vfs_node_t *point, const char *source, const char *type,
   struct afuse_attr attr = {.ino = 1, .mode = 0040755, .nlink = 2, .uid = uid, .gid = gid};
   vfs_node_t *root = make_inode(c, 1, &attr, false, "fuse-root");
   struct afuse_init_in init = {.major = 7, .minor = 26, .max_readahead = FUSE_CHUNK,
-                               .flags = AFUSE_BIG_WRITES};
+                               .flags = AFUSE_BIG_WRITES | AFUSE_ATOMIC_O_TRUNC};
   struct fuse_request *request = request_new(AFUSE_INIT, 1, &init, sizeof(init), sizeof(struct afuse_init_out));
   if (!root || !request) err = -12;
   else { request->background = true; err = submit(c, request); if (!err) request = NULL; }
@@ -800,6 +928,47 @@ void fuse_detach_mount(vfs_node_t *node) {
   /* The resolving caller still pins the root. Its last close, or the last
    * open inode/mapping on a lazy detach, disconnects the daemon. */
 }
+void fuse_lockdiag_dump(void) {
+  extern int kprintf(const char *fmt, ...);
+  spinlock_acquire(&device_slots_lock);
+  for (uint32_t i = 0; i < FUSE_MAX_CONNECTIONS; i++) {
+    struct fuse_connection *c = device_slot_conns[i];
+    if (!c)
+      continue;
+    if (!spinlock_try_acquire(&c->lock)) {
+      kprintf("[LOCKDIAG] FUSE slot=%u lock=BUSY\n", i);
+      continue;
+    }
+    uint32_t unsent = 0, inflight = 0, done = 0;
+    uint32_t first_op = 0;
+    uint64_t first_uniq = 0;
+    int first_err = 0;
+    bool first_sent = false, first_done = false;
+    for (struct fuse_request *r = c->requests; r; r = r->next) {
+      if (!first_uniq) {
+        first_op = r->opcode;
+        first_uniq = r->unique;
+        first_err = r->error;
+        first_sent = r->sent;
+        first_done = r->done;
+      }
+      if (r->done) done++;
+      else if (r->sent) inflight++;
+      else unsent++;
+    }
+    kprintf("[LOCKDIAG] FUSE slot=%u refs=%u dev_refs=%u mounted=%d init=%d disc=%d queued=%u (unsent=%u inflight=%u done=%u) readers=%p changed=%p",
+            i, c->refs, c->dev_refs, (int)c->mounted, (int)c->initialized, (int)c->disconnected,
+            c->queued, unsent, inflight, done, c->readers.head, c->changed.head);
+    if (first_uniq) {
+      kprintf(" first={op=%u uniq=%llu sent=%d done=%d err=%d}",
+              first_op, (unsigned long long)first_uniq, (int)first_sent, (int)first_done, first_err);
+    }
+    kprintf("\n");
+    spinlock_release(&c->lock);
+  }
+  spinlock_release(&device_slots_lock);
+}
+
 void fuse_init(void) {
   vfs_node_t *node = kmalloc(sizeof(*node));
   if (!node) return;

@@ -1493,7 +1493,9 @@ struct dirent *vfs_readdir_buffer(void) {
   struct thread *t = sched_get_current();
   /* Before the scheduler starts, filesystem setup runs on the boot CPU. */
   static struct dirent boot_result;
-  return t ? &t->readdir_result : &boot_result;
+  struct dirent *d = t ? &t->readdir_result : &boot_result;
+  d->d_off = 0;
+  return d;
 }
 
 struct dirent *vfs_readdir(vfs_node_t *node, uint64_t cookie) {
@@ -2810,6 +2812,7 @@ int vfs_initial_mounts_get(vfs_mount_info_t *buffer, int max_count) {
       buffer[count].mount_id = fs_root->mount_id ? fs_root->mount_id : 1;
       buffer[count].parent_id = buffer[count].mount_id;
       vfs_node_t *backing = vfs_backing_node(fs_root);
+      buffer[count].anonymous_minor = fuse_device_minor(backing);
       buffer[count].flags =
           (backing ? backing->filesystem_mount_flags & 15 : 0) |
           ((backing && (backing->flags & FS_READONLY)) ? 1 : 0);
@@ -2826,6 +2829,7 @@ int vfs_initial_mounts_get(vfs_mount_info_t *buffer, int max_count) {
     buffer[count].mount_id = curr->mount_id;
     buffer[count].parent_id = fs_root && fs_root->mount_id ? fs_root->mount_id : 1;
     vfs_node_t *backing = vfs_backing_node(curr->target);
+    buffer[count].anonymous_minor = fuse_device_minor(backing);
     buffer[count].flags =
         (backing ? backing->filesystem_mount_flags & 15 : 0) |
           ((backing && (backing->flags & FS_READONLY)) ? 1 : 0);

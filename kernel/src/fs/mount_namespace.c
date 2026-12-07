@@ -4,6 +4,7 @@
  */
 #include "mount_namespace.h"
 #include "devfs.h"
+#include "fuse.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../sched/namespace.h"
@@ -1049,6 +1050,7 @@ int vfs_get_mounts_task(struct thread *task, vfs_mount_info_t *b, int max) {
     b[i].mount_id = m->id;
     b[i].parent_id = m->id == rootid ? rootid : m->parent_id;
     vfs_node_t *backing = vfs_backing_node(m->target);
+    b[i].anonymous_minor = fuse_device_minor(backing);
     b[i].flags = m->flags |
                  ((backing && (backing->flags & FS_READONLY)) ? 1ULL : 0ULL);
     const char *path = m->path;

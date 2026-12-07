@@ -522,6 +522,106 @@ static bool aml_read_integer(const uint8_t *aml, size_t end, size_t *cursor,
   return true;
 }
 
+/* Skip an AML NameString at aml[*cur]: root/parent prefixes, then a NullName,
+ * NameSeg, DualNamePath or MultiNamePath. */
+static bool aml_skip_name_string(const uint8_t *aml, size_t end, size_t *cur) {
+  size_t p = *cur;
+  while (p < end && (aml[p] == '\\' || aml[p] == '^'))
+    p++;
+  if (p >= end)
+    return false;
+  size_t segs;
+  if (aml[p] == 0x00) { /* NullName */
+    *cur = p + 1;
+    return true;
+  } else if (aml[p] == 0x2E) { /* DualNamePrefix */
+    segs = 2;
+    p++;
+  } else if (aml[p] == 0x2F) { /* MultiNamePrefix */
+    if (p + 1 >= end)
+      return false;
+    segs = aml[p + 1];
+    p += 2;
+  } else {
+    segs = 1;
+  }
+  if (segs * 4 > end - p)
+    return false;
+  *cur = p + segs * 4;
+  return true;
+}
+
+static void acpi_collect_sysmem_regions(const struct acpi_sdt_header *t,
+                                        uint64_t min_len, uint64_t max_len,
+                                        uint64_t *base, uint64_t *len,
+                                        unsigned max, unsigned *n) {
+  if (!t || t->length <= sizeof(*t))
+    return;
+  const uint8_t *aml = (const uint8_t *)t + sizeof(*t);
+  size_t end = t->length - sizeof(*t);
+  for (size_t i = 0; i + 2 < end && *n < max; i++) {
+    if (aml[i] != 0x5B || aml[i + 1] != 0x80) /* OperationRegionOp */
+      continue;
+    size_t p = i + 2;
+    uint64_t off = 0, size = 0;
+    if (!aml_skip_name_string(aml, end, &p) || p >= end ||
+        aml[p++] != 0x00 /* SystemMemory */ ||
+        !aml_read_integer(aml, end, &p, &off) ||
+        !aml_read_integer(aml, end, &p, &size))
+      continue;
+    if (!off || size < min_len || size > max_len || off + size < off)
+      continue;
+    bool dup = false;
+    for (unsigned k = 0; k < *n; k++)
+      dup |= base[k] == off;
+    if (dup)
+      continue;
+    base[*n] = off;
+    len[*n] = size;
+    (*n)++;
+  }
+}
+
+/* Constant SystemMemory OperationRegions in the DSDT and every SSDT whose
+ * length lies in [min_len, max_len]. Hybrid-graphics firmware declares the
+ * buffer its _ATRM method serves the dGPU VBIOS from this way. Reads AML
+ * only; never touches the regions themselves. */
+unsigned acpi_find_sysmem_regions(uint64_t min_len, uint64_t max_len,
+                                  uint64_t *base, uint64_t *len,
+                                  unsigned max) {
+  unsigned n = 0;
+  if (!base || !len || !max)
+    return 0;
+  struct acpi_fadt *fadt = acpi_get_fadt();
+  if (fadt) {
+    uint64_t dsdt_phys = fadt->dsdt;
+    if (fadt->header.length >=
+            offsetof(struct acpi_fadt, x_dsdt) + sizeof(fadt->x_dsdt) &&
+        fadt->x_dsdt)
+      dsdt_phys = fadt->x_dsdt;
+    if (dsdt_phys)
+      acpi_collect_sysmem_regions(
+          (const struct acpi_sdt_header *)(dsdt_phys + pmm_get_hhdm_offset()),
+          min_len, max_len, base, len, max, &n);
+  }
+  if (!root_sdt || root_sdt->length < sizeof(struct acpi_sdt_header))
+    return n;
+  size_t raw_len = root_sdt->length - sizeof(struct acpi_sdt_header);
+  size_t entries = use_xsdt ? (raw_len / 8) : (raw_len / 4);
+  for (size_t i = 0; i < entries && n < max; i++) {
+    uint64_t phys = use_xsdt
+                        ? ((struct acpi_xsdt *)root_sdt)->pointers[i]
+                        : (uint64_t)((struct acpi_rsdt *)root_sdt)->pointers[i];
+    if (!phys)
+      continue;
+    const struct acpi_sdt_header *h =
+        (const struct acpi_sdt_header *)(phys + pmm_get_hhdm_offset());
+    if (strncmp(h->signature, "SSDT", 4) == 0)
+      acpi_collect_sysmem_regions(h, min_len, max_len, base, len, max, &n);
+  }
+  return n;
+}
+
 /* Decode the standard AML Name(_S5, Package(...)) declaration. This is a
  * deliberately narrow AML reader: it accepts the integer encodings needed
  * for sleep types and refuses malformed or unsupported packages. */

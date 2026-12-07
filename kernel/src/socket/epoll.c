@@ -377,6 +377,11 @@ static void ep_rescan_items(eventpoll_t *ep) {
           __atomic_load_n(&_epi->oneshot_disabled, __ATOMIC_ACQUIRE)) {
         continue;
       }
+      /* An always-readable source such as mountinfo signals its changes
+       * explicitly. Rescanning its read readiness manufactures new edges. */
+      if ((_epi->node->flags & FS_POLL_NOTIFY_EDGES) &&
+          (__atomic_load_n(&_epi->registered_events, __ATOMIC_ACQUIRE) & EPOLLET))
+        continue;
       epitem_pin(_epi, (unsigned)batch_len);
       rescan_batch[batch_len++] = _epi;
     }
