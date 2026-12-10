@@ -83,5 +83,6 @@ void irq_update_affinity_hint(unsigned int irq, const struct cpumask *m);
  * users reach workqueue.h through their own includes, but the amdgpu headers
  * rely on it transitively.  Keep the chain intact here. */
 #include <linux/workqueue.h>
+#include <linux/tasklet.h>
 
 #endif /* __AVORY_LINUXKPI_INTERRUPT_H */

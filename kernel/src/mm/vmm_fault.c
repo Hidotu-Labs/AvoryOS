@@ -234,7 +234,7 @@ static bool vmm_anon_write_cluster(struct thread *current, uint64_t cr3,
       !vmm_zero_pool_usable(MPOL_DEFAULT))
     return false;
 
-  unsigned limit = previous >= 32 ? 64 : previous >= 16 ? 32 : 16;
+  unsigned limit = previous >= 8 ? 16 : 8;
   uint64_t remaining = (end - page) / PAGE_SIZE;
   unsigned count = remaining > limit ? limit : (unsigned)remaining;
   if (count < 2) return false;
@@ -559,6 +559,16 @@ static inline bool vma_wants_huge(uint64_t flags, bool write_fault) {
   return vmm_thp_mode() == THP_MODE_ALWAYS && write_fault &&
          (flags & MAP_PRIVATE) &&
          !(flags & (MAP_NOHUGEPAGE | MAP_STACK | MAP_GROWSDOWN | MAP_SYSV_SHM));
+}
+
+static inline bool vma_wants_file_huge(uint64_t flags, uint64_t prot,
+                                       bool write_fault) {
+  if (write_fault || (prot & PROT_WRITE))
+    return false;
+  if (flags & (MAP_NOHUGEPAGE | MAP_STACK | MAP_GROWSDOWN))
+    return false;
+  return (flags & MAP_HUGEPAGE) ||
+         vmm_thp_mode() == THP_MODE_ALWAYS;
 }
 
 static int vmm_handle_page_fault_inner(uint64_t cr2, uint64_t error_code,
@@ -1540,6 +1550,56 @@ retry_cow:
                           vma_start, vma_end, vma_offset, eff_file_size);
     } else {
       // 3. Shared or Read-Only file mapping (e.g. ELF .text / .rodata)
+      //    Try a 2 MB huge page when a full 2 MB file-backed window fits.
+      if (vma_wants_file_huge(vma_flags, vma_prot, write_fault)) {
+#define FILE_HUGE_PAGE_SIZE (2ULL * 1024 * 1024)
+        uint64_t hp_base = cr2 & ~(FILE_HUGE_PAGE_SIZE - 1ULL);
+        uint64_t hp_page_off = hp_base - vma_start;
+        uint64_t hp_file_off = vma_offset + hp_page_off;
+        if (hp_base >= vma_start && hp_base + FILE_HUGE_PAGE_SIZE <= vma_end &&
+            hp_page_off + FILE_HUGE_PAGE_SIZE <= eff_file_size &&
+            hp_file_off <= UINT32_MAX - FILE_HUGE_PAGE_SIZE &&
+            hp_file_off + FILE_HUGE_PAGE_SIZE <= node->length &&
+            vmm_huge_slot_free((uint64_t *)target_cr3, hp_base)) {
+          void *huge_phys = vmm_alloc_huge_page_numa(
+              vma_numa_policy, vma_numa_nodemask, vma_numa_preferred_node, cr2);
+          if (huge_phys) {
+            uint8_t *dst = (uint8_t *)((uint64_t)huge_phys + pmm_get_hhdm_offset());
+            bool hp_irq = pf_enable_irqs_for_wait();
+            uint32_t got = vfs_read(node, (uint32_t)hp_file_off,
+                                    (uint32_t)FILE_HUGE_PAGE_SIZE, dst);
+            pf_restore_irqs_after_wait(hp_irq);
+            if (got == FILE_HUGE_PAGE_SIZE) {
+              spinlock_acquire(&current->mm->lock);
+              struct vma *w = vma_find(&current->mm->vmas, cr2);
+              uint64_t w_file_size =
+                  w ? ((w->file_size > 0 || (w->flags & MAP_ELF_LOAD))
+                           ? w->file_size
+                           : (w->end - w->start))
+                    : 0;
+              bool valid = w && w->file_node == node && !w->linux_vma &&
+                           w->prot == vma_prot && w->flags == vma_flags &&
+                           hp_base >= w->start &&
+                           hp_base + FILE_HUGE_PAGE_SIZE <= w->end &&
+                           (hp_base - w->start) + FILE_HUGE_PAGE_SIZE <= w_file_size &&
+                           w->offset + (hp_base - w->start) == hp_file_off;
+              bool installed = valid &&
+                  vmm_map_huge_page((uint64_t *)target_cr3, hp_base,
+                                    (uint64_t)huge_phys,
+                                    dp_build_flags(w->prot) & ~PAGE_FLAG_RW);
+              spinlock_release(&current->mm->lock);
+              if (installed)
+                return 0;
+              pmm_free_pages(huge_phys, 512);
+              if (!valid)
+                return 0;
+            } else {
+              pmm_free_pages(huge_phys, 512);
+            }
+          }
+        }
+#undef FILE_HUGE_PAGE_SIZE
+      }
       //    Use shared VFS page-cache frame directly.
       uint32_t file_offset = (uint32_t)(vma_offset + page_offset);
       vfs_page_t *cached = vfs_cache_lookup(node, file_offset);

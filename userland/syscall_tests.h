@@ -1534,8 +1534,17 @@ long ret = syscall(164, NULL, NULL);
 
 // Syscall #165: mount
 static int test_sc_mount_165(void) {
-long ret = syscall(165, "none", "/tmp", "tmpfs", 0, NULL);
-  SC_ASSERT(ret == 0 || ret == -1);
+  pid_t pid = fork();
+  SC_ASSERT(pid >= 0);
+  if (pid == 0) {
+    if (unshare(CLONE_NEWNS) != 0)
+      _exit(1);
+    long ret = syscall(165, "none", "/tmp", "tmpfs", 0, NULL);
+    _exit((ret == 0 || ret == -1) ? 0 : 1);
+  }
+  int st = 0;
+  waitpid(pid, &st, 0);
+  SC_ASSERT(WIFEXITED(st) && WEXITSTATUS(st) == 0);
   return 1;
 }
 

@@ -153,6 +153,98 @@ install_avory_tools() {
     install -m 0644 "${ROOT_DIR}/config/xorg/44-nouveau-env.sh" \
         "${ROOTFS_DIR}/etc/profile.d/avory-nouveau.sh"
 
+    cat <<'WLDIAG' > "${ROOTFS_DIR}/usr/bin/wl-diag"
+#!/bin/sh
+echo "=== /proc/cmdline ==="
+cat /proc/cmdline
+echo "=== PCI devices ==="
+for d in /sys/bus/pci/devices/*; do
+    [ -e "$d" ] || continue
+    drv=""
+    [ -L "$d/driver" ] && drv=" driver=$(basename "$(readlink "$d/driver")")"
+    echo "$d: $(cat "$d/vendor" 2>/dev/null):$(cat "$d/device" 2>/dev/null) class=$(cat "$d/class" 2>/dev/null)$drv"
+done
+echo "=== /sys/class/net ==="
+ls -la /sys/class/net 2>/dev/null || true
+WLDIAG
+    chmod 0755 "${ROOTFS_DIR}/usr/bin/wl-diag"
+
+    cat <<'WLJOIN' > "${ROOTFS_DIR}/usr/bin/wl-join"
+#!/bin/sh
+if [ $# -lt 2 ]; then
+    echo "Usage: wl-join <SSID> <PSK>"
+    exit 1
+fi
+IFACE="${WL_IFACE:-wlan0}"
+ifconfig "$IFACE" up || ip link set "$IFACE" up
+wpa_passphrase "$1" "$2" > /tmp/wpa.conf
+wpa_supplicant -B -Dnl80211 -i "$IFACE" -c /tmp/wpa.conf
+sleep 3
+wpa_cli -i "$IFACE" status || true
+udhcpc -i "$IFACE" -n -q -t 5 || true
+ifconfig "$IFACE"
+WLJOIN
+    chmod 0755 "${ROOTFS_DIR}/usr/bin/wl-join"
+
+    cat <<'WLSCAN' > "${ROOTFS_DIR}/usr/bin/wl-scan"
+#!/bin/sh
+IFACE="${WL_IFACE:-wlan0}"
+ifconfig "$IFACE" up || ip link set "$IFACE" up
+mkdir -p /run/wpa_supplicant
+cat <<'EOF' > /tmp/wpa_scan.conf
+ctrl_interface=/run/wpa_supplicant
+EOF
+if ! wpa_cli -i "$IFACE" ping >/dev/null 2>&1; then
+    wpa_supplicant -B -Dnl80211 -i "$IFACE" -c /tmp/wpa_scan.conf
+    sleep 1
+fi
+wpa_cli -i "$IFACE" scan
+sleep 3
+wpa_cli -i "$IFACE" scan_results
+WLSCAN
+    chmod 0755 "${ROOTFS_DIR}/usr/bin/wl-scan"
+
+    cat <<'NETDIAG' > "${ROOTFS_DIR}/usr/bin/net-diag"
+#!/bin/sh
+echo "=== nmcli dev ==="
+nmcli dev 2>&1 || true
+echo "=== nmcli radio ==="
+nmcli radio 2>&1 || true
+echo "=== dmesg (nl80211/wl/wlan0) ==="
+dmesg 2>&1 | grep -iE "nl80211|wl|wlan0|cfg80211" | tail -n 20 || true
+echo "=== NetworkManager ==="
+journalctl -u NetworkManager --no-pager -n 15 2>&1 || true
+NETDIAG
+    chmod 0755 "${ROOTFS_DIR}/usr/bin/net-diag"
+    for suid_bin in \
+        "${ROOTFS_DIR}/usr/bin/sudo" \
+        "${ROOTFS_DIR}/usr/bin/su" \
+        "${ROOTFS_DIR}/usr/bin/unix_chkpwd" \
+        "${ROOTFS_DIR}/usr/sbin/unix_chkpwd" \
+        "${ROOTFS_DIR}/usr/bin/fusermount3" \
+        "${ROOTFS_DIR}/usr/bin/fusermount" \
+        "${ROOTFS_DIR}/usr/bin/passwd" \
+        "${ROOTFS_DIR}/usr/bin/chsh" \
+        "${ROOTFS_DIR}/usr/bin/chfn" \
+        "${ROOTFS_DIR}/usr/bin/newgrp" \
+        "${ROOTFS_DIR}/usr/bin/gpasswd" \
+        "${ROOTFS_DIR}/usr/bin/mount" \
+        "${ROOTFS_DIR}/usr/bin/umount" \
+        "${ROOTFS_DIR}/usr/bin/pkexec" \
+        "${ROOTFS_DIR}/usr/lib/polkit-1/polkit-agent-helper-1"; do
+        if [ -e "$suid_bin" ] && [ ! -L "$suid_bin" ]; then
+            chmod 4755 "$suid_bin"
+        fi
+    done
+    install -d -m 0750 "${ROOTFS_DIR}/etc/sudoers.d"
+    rm -f "${ROOTFS_DIR}/etc/sudoers.d/10-wheel"
+    printf '%%wheel ALL=(ALL:ALL) ALL\n' > "${ROOTFS_DIR}/etc/sudoers.d/10-wheel"
+    chmod 0440 "${ROOTFS_DIR}/etc/sudoers.d/10-wheel"
+    install -d -m 0755 "${ROOTFS_DIR}/etc/systemd"
+    : > "${ROOTFS_DIR}/etc/systemd/do-not-udevadm-trigger-on-update"
+    install -d -m 0755 "${ROOTFS_DIR}/etc/pacman.d/hooks"
+    ln -sfn /dev/null "${ROOTFS_DIR}/etc/pacman.d/hooks/30-systemd-daemon-reload-user.hook"
+
     # Use the utility and boot payloads from the same Limine build as the ISO.
     install -d "${ROOTFS_DIR}/usr/local/bin" "${ROOTFS_DIR}/usr/share/limine"
     # The rootfs libc.a carries SFrame sections from a newer binutils than
@@ -254,6 +346,9 @@ EOF
 127.0.0.1 localhost avoryos-minimal
 ::1 localhost
 EOF
+    cat > "${ROOTFS_DIR}/etc/locale.conf" <<'EOF'
+LANG=C.UTF-8
+EOF
 
     # QEMU user networking (slirp) resolver; overwritten by udhcpc on real LANs.
     rm -f "${ROOTFS_DIR}/etc/resolv.conf"
@@ -310,9 +405,9 @@ fi
 
 for iface in $ifaces; do
     "$BB" ifconfig "$iface" up 2>/dev/null || continue
-    "$BB" udhcpc -b -t 3 -T 1 -A 2 -i "$iface" \
+    "$BB" udhcpc -b -t 1 -T 1 -A 1 -i "$iface" \
         -s /usr/share/udhcpc/default.script \
-        -p "/run/udhcpc.${iface}.pid" >/var/log/udhcpc.log 2>&1 || true
+        -p "/run/udhcpc.${iface}.pid" >/var/log/udhcpc.log 2>&1 &
 done
 EOF
     chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-net-init"
@@ -432,10 +527,19 @@ tty1::respawn:/usr/local/bin/avory-sddm-busybox
 ::ctrlaltdel:/sbin/reboot
 EOF
     ln -sf /usr/bin/busybox "${ROOTFS_DIR}/sbin/init"
-    ln -sf /usr/bin/busybox "${ROOTFS_DIR}/sbin/reboot"
-    ln -sf /usr/bin/busybox "${ROOTFS_DIR}/sbin/poweroff"
-    ln -sf /usr/bin/busybox "${ROOTFS_DIR}/sbin/halt"
+    for _pwr_cmd in reboot poweroff halt; do
+        rm -f "${ROOTFS_DIR}/sbin/${_pwr_cmd}"
+        cat > "${ROOTFS_DIR}/sbin/${_pwr_cmd}" <<EOF
+#!/bin/sh
+if [ -d /run/systemd/system ]; then
+    exec /usr/bin/systemctl ${_pwr_cmd} "\$@"
+fi
+exec /usr/bin/busybox ${_pwr_cmd} "\$@"
+EOF
+        chmod 0755 "${ROOTFS_DIR}/sbin/${_pwr_cmd}"
+    done
 
+    rm -f "${ROOTFS_DIR}/sbin/shutdown"
     cat > "${ROOTFS_DIR}/sbin/shutdown" <<'EOF'
 #!/bin/sh
 mode="poweroff"
@@ -597,6 +701,9 @@ fi
 if [ -f /etc/X11/xinit/Xresources ]; then
     xrdb -merge /etc/X11/xinit/Xresources 2>/dev/null || true
 fi
+if command -v xsetroot >/dev/null 2>&1; then
+    xsetroot -cursor_name left_ptr 2>/dev/null || true
+fi
 exit 0
 EOF
     chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-sddm-display"
@@ -705,12 +812,12 @@ EOF
 
     # Write AvoryOS identity to Arch's usr/lib/os-release target.
     cat > "${ROOTFS_DIR}/usr/lib/os-release" <<'EOF'
-NAME="AvoryOS Minimal"
+NAME="AvoryOS"
 ID=avoryos
 ID_LIKE=arch
-VERSION="1.0 (Minimal)"
-VERSION_ID=1.0-minimal
-PRETTY_NAME="AvoryOS Minimal (bash + Xorg + Cinnamon)"
+VERSION="3.0.0 Beta"
+VERSION_ID=3.0.0-beta
+PRETTY_NAME="AvoryOS 3.0.0 Beta (bash + Xorg + Cinnamon)"
 HOME_URL="https://github.com/Hidotu-Labs/AvoryOS"
 EOF
     rm -f "${ROOTFS_DIR}/etc/os-release"
@@ -744,7 +851,14 @@ configure_systemd() {
     install -d "${etc}.conf.d" "${etc}-environment-generators"
     cat > "${etc}.conf.d/10-avory-path.conf" <<'EOF'
 [Manager]
-DefaultEnvironment=PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+DefaultEnvironment=PATH=/usr/local/sbin:/usr/local/bin:/usr/bin LANG=C.UTF-8
+DefaultTimeoutStopSec=5s
+EOF
+    install -d -m 0755 "${ROOTFS_DIR}/etc/systemd/user.conf.d"
+    cat > "${ROOTFS_DIR}/etc/systemd/user.conf.d/avoryos.conf" <<'EOF'
+[Manager]
+DefaultEnvironment=PATH=/usr/local/sbin:/usr/local/bin:/usr/bin LANG=C.UTF-8
+DefaultTimeoutStopSec=5s
 EOF
     ln -sfn /dev/null "${etc}-environment-generators/10-arch"
 
@@ -752,6 +866,21 @@ EOF
         "${etc}/avory-minimal-init.service"
     ln -sfn ../avory-minimal-init.service \
         "${etc}/multi-user.target.wants/avory-minimal-init.service"
+    # BusyBox's one-shot NTP client can step CLOCK_REALTIME without clock_adjtime.
+    install -m 0644 "${ROOT_DIR}/config/systemd/avory-clock-sync."{service,timer} "${etc}/"
+    install -d "${etc}/timers.target.wants"
+    ln -sfn ../avory-clock-sync.timer \
+        "${etc}/timers.target.wants/avory-clock-sync.timer"
+    if [ -e "${ROOTFS_DIR}/usr/lib/systemd/system/NetworkManager.service" ]; then
+        ln -sfn /usr/lib/systemd/system/NetworkManager.service \
+            "${etc}/multi-user.target.wants/NetworkManager.service"
+        mkdir -p "${etc}/NetworkManager.service.d"
+        printf '[Service]\nTimeoutStartSec=20\n' > "${etc}/NetworkManager.service.d/timeout.conf"
+    fi
+    if [ -e "${ROOTFS_DIR}/usr/lib/systemd/system/wpa_supplicant.service" ]; then
+        ln -sfn /usr/lib/systemd/system/wpa_supplicant.service \
+            "${etc}/multi-user.target.wants/wpa_supplicant.service"
+    fi
 
     # SDDM uses the vendor unit, PAM, logind and the vendor tmpfiles rules.
     install -D -m 0644 "${ROOT_DIR}/config/systemd/sddm.service.d/avoryos.conf" \

@@ -578,6 +578,10 @@ void vfs_cache_fault_readahead(vfs_node_t *node, uint32_t offset);
 void vfs_exec_profile_note_cold(vfs_node_t *node, uint32_t offset,
                                 const char *exe, uint64_t cold_index);
 void vfs_exec_profile_prefetch(const char *exe);
+void vfs_exec_profile_invalidate(void);
+void vfs_exec_profile_drop_node(vfs_node_t *node);
+void elf_meta_invalidate(void);
+void elf_meta_drop_node(vfs_node_t *node);
 bool vfs_cache_phase4_stress_test(void);
 bool vfs_cache_phase5_stress_test(void);
 

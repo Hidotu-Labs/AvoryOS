@@ -641,6 +641,7 @@ static void thread_exit(void) {
      * ...) stayed in the global thread list forever. */
     t->state = THREAD_DEAD;
     sched_queue_reap(t);
+    sched_kick_reaper();
   }
 
   while (1) {
@@ -878,11 +879,14 @@ bool sched_get_thread_snapshot(uint32_t tid,
 
   memset(snapshot, 0, sizeof(*snapshot));
   snapshot->blocked_signals = __atomic_load_n(&t->signal_mask, __ATOMIC_RELAXED);
+  snapshot->pending_signals = __atomic_load_n(&t->pending_signals, __ATOMIC_RELAXED);
   for (unsigned i = 0; i < 64; i++) {
     void *handler = __atomic_load_n(&t->signal_handlers[i].sa_handler,
                                    __ATOMIC_RELAXED);
     if (handler != (void *)SIG_DFL && handler != (void *)SIG_IGN)
       snapshot->caught_signals |= 1ULL << i;
+    else if (handler == (void *)SIG_IGN)
+      snapshot->ignored_signals |= 1ULL << i;
   }
   snapshot->tid = t->tid;
   snapshot->tgid = t->tgid;
@@ -1298,7 +1302,7 @@ void sched_reparent_children(struct thread *parent) {
     }
     if (child->pdeath_signal > 0 && child->pdeath_signal <= 64) {
       int psig = child->pdeath_signal;
-      child->pending_signals |= (1ULL << (psig - 1));
+      __atomic_or_fetch(&child->pending_signals, (1ULL << (psig - 1)), __ATOMIC_SEQ_CST);
       /* Sender unknown here; preserve SI_USER-style info. */
       if (pdeath_count < 64) {
         pdeath_notify[pdeath_count] = child;
@@ -1318,6 +1322,7 @@ void sched_reparent_children(struct thread *parent) {
   parent->children = NULL;
   spinlock_release(&tid_lock);
 
+  sched_kick_reaper();
   for (uint32_t i = 0; i < pdeath_count; i++)
     signal_notify_thread(pdeath_notify[i], pdeath_sig[i]);
 

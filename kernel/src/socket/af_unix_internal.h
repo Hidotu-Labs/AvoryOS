@@ -33,7 +33,7 @@
 // consuming.  That bound is what makes one conditional subtract enough to
 // wrap, instead of a second divide.
 
-#define UNIX_RECV_BUF_MIN 16384
+#define UNIX_RECV_BUF_MIN 4096
 
 static inline size_t unix_round_pow2(size_t n) {
   if (n <= UNIX_RECV_BUF_MIN)

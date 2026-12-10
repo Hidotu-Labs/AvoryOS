@@ -314,15 +314,23 @@ static uint64_t sys_clock_nanosleep(uint64_t clk_id, uint64_t flags,
   return 0;
 }
 
+static int sys_tz[2] = {0, 0};
+static bool sys_tz_warped = false;
+
 // gettimeofday(tv, tz) - syscall 97
-// tz is ignored in modern Linux; tv contains {tv_sec, tv_usec}
 static uint64_t sys_gettimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a2,
                                  uint64_t a3, uint64_t a4, uint64_t a5) {
-  (void)tz_ptr;
   (void)a2;
   (void)a3;
   (void)a4;
   (void)a5;
+
+  if (tz_ptr) {
+    if (!is_user_range((const void *)tz_ptr, sizeof(sys_tz)))
+      return (uint64_t)-14; // EFAULT
+    if (copy_to_user((void *)tz_ptr, sys_tz, sizeof(sys_tz)))
+      return (uint64_t)-14;
+  }
 
   if (!tv_ptr)
     return 0; // Linux allows NULL tv
@@ -341,11 +349,10 @@ static uint64_t sys_gettimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a2,
 }
 
 // settimeofday(tv, tz) - syscall 164
-// NULL/NULL is a harmless no-op probe (returns 0, like Linux).  Actually
-// Setting the clock rebases CLOCK_REALTIME (and the vDSO) for callers with
-// CAP_SYS_TIME; the CMOS RTC is not written back.  A timezone-only call
-// (systemd PID 1 does this at boot) succeeds: the kernel keeps time in UTC
-// and nothing reads sys_tz.
+// NULL/NULL is a harmless no-op probe (returns 0, like Linux).  Setting tv
+// rebases CLOCK_REALTIME, updates the vDSO, and writes back to the CMOS RTC.
+// The first timezone-only call (e.g. systemd / hwclock --systz for a local-time
+// RTC) warps CLOCK_REALTIME by tz_minuteswest * 60 seconds.
 static uint64_t sys_settimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a2,
                                  uint64_t a3, uint64_t a4, uint64_t a5) {
   (void)a2;
@@ -360,10 +367,29 @@ static uint64_t sys_settimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a2,
     return (uint64_t)-14; // EFAULT
   if (tz_ptr && !vmm_is_user_addr_range_valid(tz_ptr, 8))
     return (uint64_t)-14; // EFAULT
-  if (!tv_ptr)
-    return 0;
   if (!capability_has(sched_get_current(), 25 /* CAP_SYS_TIME */))
     return (uint64_t)-1; // EPERM
+
+  if (tz_ptr) {
+    int tz[2];
+    if (copy_from_user(tz, (const void *)tz_ptr, sizeof(tz)))
+      return (uint64_t)-14;
+    sys_tz[0] = tz[0];
+    sys_tz[1] = tz[1];
+    if (!tv_ptr && !sys_tz_warped) {
+      sys_tz_warped = true;
+      if (tz[0] != 0) {
+        int rc = rtc_warp_timezone(tz[0]);
+        if (rc != 0)
+          return (uint64_t)(int64_t)rc;
+      }
+    }
+  }
+
+  if (!tv_ptr)
+    return 0;
+
+  sys_tz_warped = true;
   int64_t tv[2];
   if (copy_from_user(tv, (const void *)tv_ptr, sizeof(tv)))
     return (uint64_t)-14;

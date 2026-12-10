@@ -157,7 +157,7 @@ void posix_timer_tick(void) {
         if (t->tid == tm->notify_tid && t->tgid == tm->owner_tgid) {
           target = t;
           had = (t->pending_signals & bit) != 0;
-          t->pending_signals |= bit;
+          __atomic_or_fetch(&t->pending_signals, bit, __ATOMIC_SEQ_CST);
           break;
         }
       }
@@ -175,7 +175,7 @@ void posix_timer_tick(void) {
           continue;
         if (t->pending_signals & bit)
           had = true;
-        t->pending_signals |= bit;
+        __atomic_or_fetch(&t->pending_signals, bit, __ATOMIC_SEQ_CST);
         if (notify_count < 64) {
           // One wake per thread; duplicates across timers are harmless.
           bool dup = false;

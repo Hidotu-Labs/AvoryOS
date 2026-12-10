@@ -2,6 +2,7 @@
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
 #include "../../cpu/irq.h"
+#include "../../sched/sched.h"
 #include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/dma_alloc.h"
@@ -29,8 +30,39 @@ static void ehci_enumerate_ports(struct ehci_controller *hc);
 /* io_wait() writes to legacy port 0x80 and therefore causes a VM exit for
  * every iteration under KVM.  EHCI waits are measured in real milliseconds;
  * use the already calibrated monotonic clock and PAUSE while polling. */
+static void ehci_sleep_or_relax(uint32_t ms) {
+  struct thread *self = sched_get_current();
+  hal_irq_state_t flags = hal_irq_save();
+  hal_irq_restore(flags);
+  if (ms && self && !self->is_idle && (flags & SPINLOCK_RFLAGS_IF)) {
+    uint64_t deadline = lapic_timer_get_ms() + ms;
+    while (lapic_timer_get_ms() < deadline) {
+      hal_irq_state_t iflags = hal_irq_save();
+      uint64_t now = lapic_timer_get_ms();
+      if (now >= deadline) {
+        hal_irq_restore(iflags);
+        break;
+      }
+      self->wakeup_ticks = lapic_timer_get_ticks() + (deadline - now);
+      self->state = THREAD_SLEEPING;
+      lapic_timer_rearm_if_earlier(deadline);
+      hal_irq_restore(iflags);
+      sched_yield();
+      self->wakeup_ticks = 0;
+      self->state = THREAD_RUNNING;
+    }
+    return;
+  }
+  hal_cpu_relax();
+}
+
 static void ehci_delay_ms(uint32_t ms) {
   uint64_t deadline = lapic_timer_get_ms() + ms;
+  if (ms && sched_get_current()) {
+    ehci_sleep_or_relax(ms);
+    if (lapic_timer_get_ms() >= deadline)
+      return;
+  }
   while (lapic_timer_get_ms() < deadline)
     hal_cpu_relax();
 }
@@ -355,7 +387,7 @@ static int ehci_control_xfer_internal(struct ehci_controller *hc, uint8_t addr,
         (data_qtd && (data_qtd->token & QTD_TOKEN_HALTED))) {
       break;
     }
-    hal_cpu_relax();
+    ehci_sleep_or_relax(1);
   }
 
   hc->async_qh->link = qh->link;
@@ -938,7 +970,7 @@ static int ehci_hcd_bulk_transfer(struct usb_hcd *hcd,
       timed_out = true;
       break;
     }
-    hal_cpu_relax();
+    ehci_sleep_or_relax(1);
   }
 
   hc->async_qh->link = pipe->qh->link;

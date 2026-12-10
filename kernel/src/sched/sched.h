@@ -302,6 +302,10 @@ struct thread {
   uint64_t ready_since_ms;     // Start of current runnable wait
   struct thread *reap_next;    // Used for automatic reaping of detached threads
   bool reap_queued;            // Protected by reap_queue_lock; includes in-flight reap
+  /* Set by process_do_exit() from just before it publishes ZOMBIE/DEAD until
+   * its final yield: the scheduler keeps such a thread on its CPU, because a
+   * ZOMBIE/DEAD thread that is switched out is never run again. */
+  bool exit_finishing;
   bool reap_remove_runqueue;   // Remote exit_group victim still needs unlink
   char cwd_path[256];          // Current working directory
   vfs_node_t *cwd_node;        // Current working directory VFS node
@@ -641,6 +645,8 @@ _Static_assert(offsetof(struct thread, fpu_state) == 64,
 struct sched_thread_snapshot {
   uint64_t blocked_signals;
   uint64_t caught_signals;
+  uint64_t pending_signals;
+  uint64_t ignored_signals;
   uint32_t uts_namespace_id;
   uint32_t ipc_namespace_id;
   uint32_t pid_namespace_id;
@@ -879,10 +885,15 @@ bool sched_get_fd_info_snapshot(uint32_t tid, uint32_t fd, uint64_t *out_pos,
 // Reap a zombie thread (remove from runqueue, free resources)
 void signal_release_queued_info(struct thread *t);
 bool sched_reap_thread(struct thread *t);
+bool sched_start_reaper(void);
+void sched_kick_reaper(void);
 void sched_queue_reap(struct thread *t);
 void sched_queue_reap_and_wait(struct thread *t);
 bool sched_prepare_thread_reap(struct thread *t);
 void sched_terminate_thread_group(struct thread *current);
+uint32_t sched_collect_child_waiters_locked(struct thread *parent,
+                                            struct thread **out, uint32_t cap);
+void sched_wake_child_waiters(struct thread **waiters, uint32_t n);
 uint32_t sched_exec_kill_siblings(struct thread *current);
 bool sched_share_files(struct thread *child, struct thread *parent);
 void sched_release_files(struct thread *t);

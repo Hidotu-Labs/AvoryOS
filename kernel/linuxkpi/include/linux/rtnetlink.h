@@ -11,6 +11,9 @@ int rtnl_trylock(void);
 int rtnl_is_locked(void);
 #define ASSERT_RTNL() WARN_ON(!rtnl_is_locked())
 #define rtnl_dereference(p) rcu_dereference(p)
+struct rtgenmsg {
+  unsigned char rtgen_family;
+};
 #else
 #include_next <linux/rtnetlink.h>
 #endif

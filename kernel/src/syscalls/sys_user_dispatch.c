@@ -62,7 +62,7 @@ bool syscall_user_dispatch_intercept(struct thread *t, struct syscall_regs *regs
   t->syscall_dispatch_call_addr = regs->rip;
   t->syscall_dispatch_number = (int32_t)regs->rax;
   t->signal_sender_pid[SIGSYS - 1] = 0;
-  t->pending_signals |= bit;
+  __atomic_or_fetch(&t->pending_signals, bit, __ATOMIC_SEQ_CST);
   /* Keep the original RAX/arguments and post-SYSCALL RIP in the ucontext.
    * The handler supplies a return value; no Linux syscall is executed. */
   signal_deliver_syscall(regs);

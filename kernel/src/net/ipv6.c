@@ -55,6 +55,11 @@ static bool addr_zero(const uint8_t a[16]) {
   return addr_equal(a, zero);
 }
 static bool addr_multicast(const uint8_t a[16]) { return a[0] == 0xff; }
+static bool addr_loopback(const uint8_t a[16]) {
+  static const uint8_t lo[16] = {0, 0, 0, 0, 0, 0, 0, 0,
+                                 0, 0, 0, 0, 0, 0, 0, 1};
+  return addr_equal(a, lo);
+}
 
 static uint32_t checksum_add(uint32_t sum, const uint8_t *p, size_t n) {
   while (n > 1) {
@@ -283,6 +288,17 @@ int ipv6_send_raw(const uint8_t destination[16], uint8_t next_header,
                   const void *payload, size_t length) {
   if (!destination || !payload)
     return -22;
+  if (addr_loopback(destination)) {
+    if (next_header == 17 && udp_handler) {
+      udp_handler(destination, destination, payload, length);
+      return 0;
+    }
+    if (next_header == 6 && tcp_handler) {
+      tcp_handler(destination, destination, payload, length);
+      return 0;
+    }
+    return -101;
+  }
   struct net_device *dev = net_device_default_acquire();
   if (!dev)
     return -100;

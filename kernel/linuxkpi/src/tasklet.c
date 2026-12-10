@@ -10,10 +10,12 @@ void tasklet_init(struct tasklet_struct *t, void (*func)(unsigned long),
   t->count = 0;
 }
 
-void tasklet_schedule(struct tasklet_struct *t) { schedule_work(&t->work); }
+void tasklet_schedule(struct tasklet_struct *t) {
+  linuxkpi_queue_tasklet_work(&t->work);
+}
 
 void tasklet_hi_schedule(struct tasklet_struct *t) {
-  schedule_work(&t->work);
+  tasklet_schedule(t);
 }
 
 void tasklet_disable_nosync(struct tasklet_struct *t) {

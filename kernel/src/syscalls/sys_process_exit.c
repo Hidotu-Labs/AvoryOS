@@ -138,9 +138,13 @@ void process_do_exit(uint64_t status) {
 
   if (current && current->is_forked_child) {
     TSC_BEGIN(exit_publish);
+    /* From here to the final yield this thread is ZOMBIE/DEAD but still has
+     * work to do; see exit_finishing in sched.h. */
+    __atomic_store_n(&current->exit_finishing, true, __ATOMIC_RELEASE);
     current->exit_status = (int)status;
 
-    struct thread *parent_to_wake = NULL;
+    struct thread *waiters[16];
+    uint32_t nr_waiters = 0;
 
     // Thread-group members are not waitable children. Keeping them as
     // zombies retains their large struct thread and kernel stack forever.
@@ -158,6 +162,7 @@ void process_do_exit(uint64_t status) {
       current->state = THREAD_DEAD;
       pidfd_wake_waiters();
       sched_queue_reap(current);
+      sched_kick_reaper();
     } else {
       /* Serialize zombie publication with wait4's transition to BLOCKED. */
       klog_debug_puts("[EXITDBG] publishing zombie\n");
@@ -200,27 +205,8 @@ void process_do_exit(uint64_t status) {
       if (current->tracer_tid)
         auto_reap = false;
       current->state = auto_reap ? THREAD_DEAD : THREAD_ZOMBIE;
-      if (current->parent) {
-        uint32_t parent_tgid = current->parent->tgid;
-        /* O(1) fast path: the single-threaded parent waiting in wait4() is
-         * itself blocked with the flag set.  Checking it first avoids a full
-         * global-list walk per exit (wake-one order was already arbitrary).
-         * Anything else falls back to the scan below. */
-        if (current->parent->tgid == parent_tgid &&
-            current->parent->waiting_for_child &&
-            current->parent->state == THREAD_BLOCKED) {
-          parent_to_wake = current->parent;
-        } else {
-          for (struct thread *waiter = global_thread_list; waiter;
-               waiter = waiter->global_next) {
-            if (waiter->tgid == parent_tgid && waiter->waiting_for_child &&
-                waiter->state == THREAD_BLOCKED) {
-              parent_to_wake = waiter;
-              break;
-            }
-          }
-        }
-      }
+      nr_waiters = sched_collect_child_waiters_locked(current->parent,
+                                                      waiters, 16);
       if (auto_reap && parent) {
         /* No waitable child should remain when SIGCHLD is explicitly ignored
          * or SA_NOCLDWAIT is set. Unlink it before waking waiters so their
@@ -252,8 +238,10 @@ void process_do_exit(uint64_t status) {
       /* ... and the parent's SIGCHLD handler runs here, the way Linux sends
        * do_notify_parent() right after publishing the zombie. */
       signal_notify_parent_exit(current);
-      if (auto_reap)
+      if (auto_reap) {
         sched_queue_reap(current);
+        sched_kick_reaper();
+      }
     }
 
     /* A vfork parent is blocked in sys_vfork(), before it can enter wait4().
@@ -261,11 +249,7 @@ void process_do_exit(uint64_t status) {
      * observe and reap this child. */
     vfork_release_parent(current);
 
-    if (parent_to_wake) {
-      klog_debug_puts("[EXITDBG] waking parent\n");
-      sched_wakeup(parent_to_wake);
-      klog_debug_puts("[EXITDBG] parent wake returned\n");
-    }
+    sched_wake_child_waiters(waiters, nr_waiters);
 
     // Reaping handles the address-space reference after this task is off-CPU.
     TSC_END(exit_publish);
@@ -277,6 +261,7 @@ void process_do_exit(uint64_t status) {
 
     // Sleep forever; the parent will reap us.
     klog_debug_puts("[EXITDBG] yielding zombie\n");
+    __atomic_store_n(&current->exit_finishing, false, __ATOMIC_RELEASE);
     while (1) {
       sched_yield();
     }
@@ -308,7 +293,13 @@ sys_exit_group(uint64_t status, uint64_t a1, uint64_t a2, uint64_t a3,
   (void)a3;
   (void)a4;
   (void)a5;
-  sched_terminate_thread_group(sched_get_current());
+  /* The leader's zombie is published inside sched_terminate_thread_group
+   * from current->exit_status, so set it first; it used to report a stale
+   * status when a non-leader thread called exit_group. */
+  struct thread *self = sched_get_current();
+  if (self)
+    self->exit_status = (int)status;
+  sched_terminate_thread_group(self);
   process_do_exit(status);
 }
 

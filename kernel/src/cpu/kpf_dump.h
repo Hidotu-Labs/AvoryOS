@@ -1,6 +1,8 @@
 #ifndef CPU_KPF_DUMP_H
 #define CPU_KPF_DUMP_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "isr.h"
 
@@ -29,5 +31,14 @@ void kpf_dump_panic_entry(const char *reason, struct registers *regs);
 // Panic on top of a panic that was still printing. Keep this path compact and
 // lock-free, then halt without attempting a second report.
 void kpf_dump_panic_recursion(const char *reason, struct registers *regs);
+
+// Read one byte through the faulting address space's page tables; false when
+// the address does not translate. Safe to call from the panic path.
+bool kpf_peek_byte(uint64_t vaddr, uint8_t *out_byte);
+
+// Collect up to `max` stack words from `sp` that point into the kernel image
+// just after a call instruction (likely return addresses), for the panic
+// screen. Uses the same bounds as the serial stack scan.
+size_t kpf_collect_return_addresses(uint64_t sp, uint64_t *out, size_t max);
 
 #endif

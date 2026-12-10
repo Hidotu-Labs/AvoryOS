@@ -133,5 +133,8 @@ typedef struct {
 } ahci_hba_mem_t;
 
 int ahci_init(void);
+struct thread;
+void ahci_release_thread_grants(const struct thread *thread);
+void ahci_shutdown(void);
 
 #endif

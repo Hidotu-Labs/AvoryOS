@@ -184,7 +184,7 @@ static uint32_t fifo_write(vfs_node_t *node, uint32_t offset, uint32_t size, uin
         spinlock_release(&fifo->lock);
         struct thread *t = sched_get_current();
         if (t) {
-            t->pending_signals |= (1ULL << (SIGPIPE - 1));
+            __atomic_or_fetch(&t->pending_signals, (1ULL << (SIGPIPE - 1)), __ATOMIC_SEQ_CST);
         }
         return (uint32_t)-32; // -EPIPE
     }
@@ -198,7 +198,7 @@ static uint32_t fifo_write(vfs_node_t *node, uint32_t offset, uint32_t size, uin
         }
         if (fifo->readers == 0) {
             spinlock_release(&fifo->lock);
-            if (t) t->pending_signals |= (1ULL << (SIGPIPE - 1));
+            if (t) __atomic_or_fetch(&t->pending_signals, (1ULL << (SIGPIPE - 1)), __ATOMIC_SEQ_CST);
             return (uint32_t)-32;
         }
         if (thread_has_pending_signal(t)) {

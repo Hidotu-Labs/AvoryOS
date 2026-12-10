@@ -7,6 +7,7 @@
 #include <linux/errno.h>
 #include <linux/gfp.h>
 #include <linux/hrtimer.h>
+#include <linux/mm.h>
 #include <linux/netdevice.h>
 #include <linux/ethtool.h>
 #include <linux/rtnetlink.h>
@@ -250,12 +251,18 @@ static enum linuxkpi_native_tx_result frontend_transmit(
     __atomic_sub_fetch(&frontend_tx_active, 1, __ATOMIC_RELEASE);
     return LINUXKPI_NATIVE_TX_BUSY;
   }
-  if (length > (unsigned long)~0U - (ETH_ZLEN - ETH_HLEN)) {
+  if (length > (unsigned long)~0U - NET_SKB_PAD - (ETH_ZLEN - ETH_HLEN)) {
     __atomic_sub_fetch(&frontend_tx_active, 1, __ATOMIC_RELEASE);
     return LINUXKPI_NATIVE_TX_FAILED;
   }
-  struct sk_buff *skb = alloc_skb((unsigned int)length + ETH_ZLEN - ETH_HLEN,
-                                  GFP_ATOMIC);
+  /* Drivers such as wl prepend their link headers to this Ethernet frame. */
+  gfp_t gfp = GFP_ATOMIC;
+  struct device *parent = dev->dev.parent;
+  if (dev->ieee80211_ptr && parent && parent->dma_mask &&
+      parent->dma_mask <= 0xffffffffULL)
+    gfp |= GFP_DMA32;
+  struct sk_buff *skb = __dev_alloc_skb(
+      (unsigned int)length + ETH_ZLEN - ETH_HLEN, gfp);
   if (!skb) {
     __atomic_sub_fetch(&frontend_tx_active, 1, __ATOMIC_RELEASE);
     return LINUXKPI_NATIVE_TX_FAILED;
@@ -279,8 +286,10 @@ static enum linuxkpi_native_tx_result frontend_transmit(
     network_offset += 4;
   }
   skb->protocol = htons(protocol);
-  if (length >= ETH_HLEN)
-    skb->network_header = (u16)network_offset;
+  if (length >= ETH_HLEN) {
+    skb_reset_mac_header(skb);
+    skb->network_header = skb->mac_header + network_offset;
+  }
   netdev_tx_t result = dev->netdev_ops->ndo_start_xmit(skb, dev);
   __atomic_sub_fetch(&frontend_tx_active, 1, __ATOMIC_RELEASE);
   if (result == NETDEV_TX_OK) {
@@ -306,6 +315,21 @@ bool linuxkpi_netdev_is_bound(struct net_device *dev) {
   bool bound = entry != NULL;
   spin_unlock_irqrestore(&frontend_lock, irq_flags);
   return bound;
+}
+
+struct net_device *linuxkpi_netdev_by_ifindex(int ifindex) {
+  unsigned long irq_flags;
+  struct net_device *found = NULL;
+  spin_lock_irqsave(&frontend_lock, irq_flags);
+  for (unsigned i = 0; i < FRONTEND_NETDEVS; i++) {
+    if (netdevs[i].used && netdevs[i].active && netdevs[i].dev &&
+        netdevs[i].dev->ifindex == ifindex) {
+      found = netdevs[i].dev;
+      break;
+    }
+  }
+  spin_unlock_irqrestore(&frontend_lock, irq_flags);
+  return found;
 }
 
 /* Test hook for the R3 failed-probe case: fail the next registration once,
@@ -363,8 +387,12 @@ int register_netdev(struct net_device *dev) {
 
   char requested_name[IFNAMSIZ];
   strscpy(requested_name, dev->name, sizeof(requested_name));
-  if (strchr(requested_name, '%'))
-    requested_name[0] = '\0';
+  if (strchr(requested_name, '%')) {
+    if (dev->ieee80211_ptr)
+      strscpy(requested_name, "wlan0", sizeof(requested_name));
+    else
+      requested_name[0] = '\0';
+  }
   if (dev->netdev_ops && dev->netdev_ops->ndo_init) {
     int ret = dev->netdev_ops->ndo_init(dev);
     if (ret) {
@@ -401,6 +429,7 @@ int register_netdev(struct net_device *dev) {
   entry->native = native;
   spin_unlock_irqrestore(&frontend_lock, irq_flags);
   linuxkpi_native_net_get_name(native, dev->name);
+  dev->ifindex = 2;
   dev->dev.init_name = dev->name;
   return 0;
 }
@@ -911,7 +940,6 @@ void eth_random_addr(u8 *addr) {
 
 struct sk_buff *__alloc_skb(unsigned int size, gfp_t priority, int flags,
                             int node) {
-  (void)priority;
   (void)flags;
   (void)node;
   size_t requested = size ? (size_t)size : 1;
@@ -924,8 +952,16 @@ struct sk_buff *__alloc_skb(unsigned int size, gfp_t priority, int flags,
   struct sk_buff *skb = kzalloc(sizeof(*skb), GFP_ATOMIC);
   if (!skb)
     return NULL;
-  skb->head = kmalloc(total, GFP_ATOMIC);
+  if (priority & GFP_DMA32) {
+    skb->dma32_head = alloc_pages(priority, get_order(total));
+    if (skb->dma32_head)
+      skb->head = page_address(skb->dma32_head);
+  } else {
+    skb->head = kmalloc(total, GFP_ATOMIC);
+  }
   if (!skb->head) {
+    if (skb->dma32_head)
+      __free_pages(skb->dma32_head, get_order(total));
     kfree(skb);
     return NULL;
   }
@@ -946,7 +982,11 @@ struct sk_buff *__alloc_skb(unsigned int size, gfp_t priority, int flags,
 void __kfree_skb(struct sk_buff *skb) {
   if (!skb)
     return;
-  kfree(skb->head);
+  if (skb->dma32_head)
+    __free_pages(skb->dma32_head,
+                 get_order(skb->end + SKB_DATA_ALIGN(sizeof(struct skb_shared_info))));
+  else
+    kfree(skb->head);
   kfree(skb);
 }
 

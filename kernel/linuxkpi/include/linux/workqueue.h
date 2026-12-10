@@ -138,6 +138,10 @@ struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags,
   alloc_workqueue(fmt, (flags), 1, ##args)
 void destroy_workqueue(struct workqueue_struct *wq);
 
+static inline void flush_scheduled_work(void) {
+  flush_workqueue(system_wq);
+}
+
 /* Bring-up: create system workqueues and their worker threads. */
 void linuxkpi_workqueue_init(void);
 

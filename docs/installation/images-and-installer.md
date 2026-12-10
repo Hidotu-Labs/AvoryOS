@@ -13,7 +13,7 @@ distribution ISO, and an independent minimal image.
   module, so the ISO can boot without a separate root disk. The packaging
   script extracts the ext4 partition, shrinks it, adds writable slack, and
   repairs the embedded MBR partition length before building the hybrid ISO.
-- `avoryos-minimal.iso` is built from the independent `build/minimal/` rootfs
+- `avoryos.3.0.0.beta.iso` is built from the independent `build/minimal/` rootfs
   and disk image. Its rootfs, package list, and disk are separate from the
   regular desktop root; the disk is an MBR image with an ext2 root partition.
 

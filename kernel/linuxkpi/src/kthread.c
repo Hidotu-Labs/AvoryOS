@@ -115,6 +115,7 @@ struct task_struct *kthread_create_on_node(int (*threadfn)(void *data),
   spin_lock(&k->lock);
   k->native = thread;
   spin_unlock(&k->lock);
+  linuxkpi_kthread_enqueue(thread);
   return task;
 }
 

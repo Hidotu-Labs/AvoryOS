@@ -22,6 +22,26 @@ int eth_mac_addr(struct net_device *dev, void *p);
 int eth_validate_addr(struct net_device *dev);
 int eth_platform_get_mac_address(struct device *dev, u8 *addr);
 
+static inline bool is_multicast_ether_addr(const u8 *addr) {
+  return (0x01 & addr[0]) != 0;
+}
+
+static inline u64 ether_addr_to_u64(const u8 *addr) {
+  u64 u = 0;
+  int i;
+  for (i = 0; i < ETH_ALEN; i++)
+    u = (u << 8) | addr[i];
+  return u;
+}
+
+static inline void u64_to_ether_addr(u64 u, u8 *addr) {
+  int i;
+  for (i = ETH_ALEN - 1; i >= 0; i--) {
+    addr[i] = (u8)(u & 0xff);
+    u >>= 8;
+  }
+}
+
 #else
 #include_next <linux/etherdevice.h>
 #endif

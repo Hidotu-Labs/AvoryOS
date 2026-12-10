@@ -211,8 +211,12 @@ static uint64_t gpu_phase8_started_ms;
 /* Render batches own independent DMA and resource references until their
  * fenced response is returned. Resource destruction runs outside the IRQ
  * lock, because it can itself submit a control command. */
-#define GPU_RENDER_JOBS 16U
+/* 2 preallocated 2 MiB slots (4 MiB) guarantee forward progress even under
+ * fragmentation; slots 2..GPU_RENDER_JOBS-1 grow on demand without dma_free. */
+#define GPU_RENDER_JOBS 8U
+#define GPU_RENDER_PREALLOC 2U
 _Static_assert(GPU_RENDER_JOBS <= 32, "render slot mask width");
+_Static_assert(GPU_RENDER_PREALLOC <= GPU_RENDER_JOBS, "prealloc count");
 struct gpu_render_job {
     dma_buffer_t *dma;
     struct drm_gem_object **objects;
@@ -225,12 +229,13 @@ static struct gpu_render_job gpu_render_jobs[GPU_RENDER_JOBS];
 static uint32_t gpu_render_capacity;
 static uint32_t gpu_render_pending;
 static bool gpu_render_failed;
+static bool gpu_render_growing;
 static void gpu_render_reclaim(void);
 static void gpu_render_prepare(void) {
-    /* Reserve the maximum packet size before desktop textures fragment the
-     * physical allocator. No render submission allocates contiguous DMA. */
+    /* Preallocate GPU_RENDER_PREALLOC max-size slots before desktop textures
+     * fragment the physical allocator; extra slots grow dynamically on demand. */
     uint32_t bytes = ((REQ_CAP + 7U) & ~7U) + sizeof(struct virtio_gpu_ctrl_hdr);
-    for (uint32_t i = 0; i < GPU_RENDER_JOBS; i++) {
+    for (uint32_t i = 0; i < GPU_RENDER_PREALLOC; i++) {
         gpu_render_jobs[i].dma = dma_alloc(bytes, DMA_FLAG_32BIT);
         if (!gpu_render_jobs[i].dma) break;
         gpu_render_capacity++;
@@ -3578,6 +3583,7 @@ bool virtio_gpu_render_submit_parts(const void *request, uint32_t request_size,
     while (!job) {
         gpu_drain_completions();
         gpu_render_reclaim();
+        bool try_grow = false;
         LOCKDIAG_SPOT_LOCK(LOCKDIAG_SPOT_GPU_POLL, &gpu_poll_lock);
         for (uint32_t i = 0; i < gpu_render_capacity; i++)
             if (!gpu_render_jobs[i].state) {
@@ -3585,7 +3591,25 @@ bool virtio_gpu_render_submit_parts(const void *request, uint32_t request_size,
                 job->state = 3;
                 break;
             }
+        if (!job && gpu_render_capacity < GPU_RENDER_JOBS && !gpu_render_growing) {
+            gpu_render_growing = true;
+            try_grow = true;
+        }
         LOCKDIAG_SPOT_UNLOCK(LOCKDIAG_SPOT_GPU_POLL, &gpu_poll_lock);
+        if (try_grow) {
+            uint32_t max_bytes = ((REQ_CAP + 7U) & ~7U) + sizeof(struct virtio_gpu_ctrl_hdr);
+            dma_buffer_t *fresh = dma_alloc(max_bytes, DMA_FLAG_ANYWHERE);
+            LOCKDIAG_SPOT_LOCK(LOCKDIAG_SPOT_GPU_POLL, &gpu_poll_lock);
+            if (fresh && gpu_render_capacity < GPU_RENDER_JOBS) {
+                job = &gpu_render_jobs[gpu_render_capacity++];
+                job->dma = fresh;
+                job->state = 3;
+                fresh = NULL;
+            }
+            gpu_render_growing = false;
+            LOCKDIAG_SPOT_UNLOCK(LOCKDIAG_SPOT_GPU_POLL, &gpu_poll_lock);
+            if (fresh) dma_free(fresh);
+        }
         if (!job) {
             if (lapic_timer_get_ms() - start >= GPU_TIMEOUT_MS) return false;
             gpu_wait_for_control(start);

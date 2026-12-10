@@ -8,6 +8,7 @@
 #include <ascension/arch/x86_64/gdt.h>
 #include "../cpu/fpu.h"
 #include "../cpu/msr.h"
+#include "../drivers/storage/ahci.h"
 #include "../drivers/storage/nvme.h"
 #include "../drivers/net/e1000.h"
 #include "../drivers/timer/rtc.h"
@@ -28,6 +29,7 @@
 #include "../sched/net_namespace.h"
 #include "../sched/user_namespace.h"
 #include "../fs/mount_namespace.h"
+#include "../fs/ext3/ext3.h"
 #include "../sched/wait.h"
 #include "../smp/cpu.h"
 #include "sys_io_shared.h"
@@ -2310,6 +2312,20 @@ static uint64_t sys_ioprio_get(uint64_t which, uint64_t who, uint64_t a2,
 #define LINUX_REBOOT_CMD_CAD_OFF       0x00000000
 #define LINUX_REBOOT_CMD_KEXEC         0x45584543
 
+static void reboot_prepare(void) {
+  /* Deferred unmaps can still dirty shared file pages. Drain them before
+   * syncing pages, then commit any journal transactions that writeback made. */
+  vmm_defer_sync();
+  sys_sync_all_open_files();
+  ext3_journal_commit_all();
+  ahci_shutdown();
+#ifdef LINUXKPI_LINUX_IMPORTED
+  linuxkpi_pci_shutdown();
+#endif
+  e1000_shutdown();
+  nvme_shutdown();
+}
+
 static uint64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd,
                            uint64_t arg, uint64_t a4, uint64_t a5) {
   (void)arg;
@@ -2329,39 +2345,21 @@ static uint64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd,
   case LINUX_REBOOT_CMD_RESTART:
   case LINUX_REBOOT_CMD_RESTART2:
     kprintf("%s", ("[REBOOT] System reboot requested via syscall.\n"));
-    sys_sync_all_open_files();
-    vmm_defer_sync();
-#ifdef LINUXKPI_LINUX_IMPORTED
-    linuxkpi_pci_shutdown();
-#endif
-    e1000_shutdown();
-    nvme_shutdown(); /* graceful CC.SHN before resetting the machine */
+    reboot_prepare();
     acpi_reboot();
     /* noreturn */
     break;
 
   case LINUX_REBOOT_CMD_POWER_OFF:
     kprintf("%s", ("[REBOOT] System power-off requested via syscall.\n"));
-    sys_sync_all_open_files();
-    vmm_defer_sync();
-#ifdef LINUXKPI_LINUX_IMPORTED
-    linuxkpi_pci_shutdown();
-#endif
-    e1000_shutdown();
-    nvme_shutdown(); /* graceful CC.SHN before power is removed */
+    reboot_prepare();
     acpi_poweroff();
     /* noreturn */
     break;
 
   case LINUX_REBOOT_CMD_HALT:
     kprintf("%s", ("[REBOOT] System halt requested via syscall.\n"));
-    sys_sync_all_open_files();
-    vmm_defer_sync();
-#ifdef LINUXKPI_LINUX_IMPORTED
-    linuxkpi_pci_shutdown();
-#endif
-    e1000_shutdown();
-    nvme_shutdown();
+    reboot_prepare();
     hal_irq_disable();
     for (;;) hal_cpu_halt();
     break;

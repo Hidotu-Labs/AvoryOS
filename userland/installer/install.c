@@ -1288,6 +1288,14 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         fclose(hosts);
     }
 
+    if (access(TARGET_MOUNT "/etc/locale.conf", F_OK) != 0) {
+        FILE *lf = fopen(TARGET_MOUNT "/etc/locale.conf", "w");
+        if (lf) {
+            fputs("LANG=C.UTF-8\n", lf);
+            fclose(lf);
+        }
+    }
+
     /* Timezone (/etc/localtime + /etc/timezone) */
     const char *tz = cfg->timezone[0] ? cfg->timezone : "UTC";
     char tz_target[160], tz_check[256];
@@ -1416,6 +1424,27 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
             }
         }
 
+        if (ensure_dir(TARGET_MOUNT "/etc/sudoers.d", 0750) == 0) {
+            chmod(TARGET_MOUNT "/etc/sudoers.d", 0750);
+            if (access(TARGET_MOUNT "/etc/sudoers.d/10-wheel", F_OK) != 0) {
+                FILE *sf = fopen(TARGET_MOUNT "/etc/sudoers.d/10-wheel", "w");
+                if (sf) {
+                    fputs("%wheel ALL=(ALL:ALL) ALL\n", sf);
+                    fclose(sf);
+                    chmod(TARGET_MOUNT "/etc/sudoers.d/10-wheel", 0440);
+                }
+            }
+        }
+        if (ensure_dir(TARGET_MOUNT "/etc/systemd", 0755) == 0 &&
+            access(TARGET_MOUNT "/etc/systemd/do-not-udevadm-trigger-on-update", F_OK) != 0) {
+            FILE *uf = fopen(TARGET_MOUNT "/etc/systemd/do-not-udevadm-trigger-on-update", "w");
+            if (uf)
+                fclose(uf);
+        }
+        if (ensure_dir(TARGET_MOUNT "/etc/pacman.d/hooks", 0755) == 0) {
+            symlink("/dev/null", TARGET_MOUNT "/etc/pacman.d/hooks/30-systemd-daemon-reload-user.hook");
+        }
+
         if (cb) cb(95, "Preparing user home directory...", cfg->username, ctx);
         char uid_s[32], gid_s[32];
         lookup_target_ugid(cfg->username, uid_s, sizeof(uid_s), gid_s, sizeof(gid_s));
@@ -1477,6 +1506,32 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
             char uid_s[32], gid_s[32];
             lookup_target_ugid(cfg->username, uid_s, sizeof(uid_s), gid_s, sizeof(gid_s));
             chown(u_xinit, (uid_t)strtoul(uid_s, NULL, 10), (gid_t)strtoul(gid_s, NULL, 10));
+        }
+    }
+
+    /* Ensure PAM/auth/mount helpers keep setuid root (04755) on target */
+    static const char *const suid_helpers[] = {
+        TARGET_MOUNT "/usr/bin/sudo",
+        TARGET_MOUNT "/usr/bin/su",
+        TARGET_MOUNT "/usr/bin/unix_chkpwd",
+        TARGET_MOUNT "/usr/sbin/unix_chkpwd",
+        TARGET_MOUNT "/usr/bin/fusermount3",
+        TARGET_MOUNT "/usr/bin/fusermount",
+        TARGET_MOUNT "/usr/bin/passwd",
+        TARGET_MOUNT "/usr/bin/chsh",
+        TARGET_MOUNT "/usr/bin/chfn",
+        TARGET_MOUNT "/usr/bin/newgrp",
+        TARGET_MOUNT "/usr/bin/gpasswd",
+        TARGET_MOUNT "/usr/bin/mount",
+        TARGET_MOUNT "/usr/bin/umount",
+        TARGET_MOUNT "/usr/bin/pkexec",
+        TARGET_MOUNT "/usr/lib/polkit-1/polkit-agent-helper-1",
+    };
+    for (size_t i = 0; i < sizeof(suid_helpers) / sizeof(suid_helpers[0]); i++) {
+        struct stat st;
+        if (lstat(suid_helpers[i], &st) == 0 && !S_ISLNK(st.st_mode)) {
+            chown(suid_helpers[i], 0, 0);
+            chmod(suid_helpers[i], 04755);
         }
     }
 
@@ -1544,6 +1599,18 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
             if (symlink("/usr/lib/systemd/system/sddm.service",
                         TARGET_MOUNT "/etc/systemd/system/display-manager.service") != 0) {
                 install_log("Warning: failed to enable systemd display-manager.service");
+            }
+        }
+        if (has_systemd) {
+            ensure_dir(TARGET_MOUNT "/etc/systemd/user/xdg-user-dirs.service.d", 0755);
+            FILE *xud = fopen(TARGET_MOUNT "/etc/systemd/user/xdg-user-dirs.service.d/avoryos.conf", "w");
+            if (xud) {
+                fputs("[Service]\n"
+                      "# Refresh user directories in the background so graphical-session-pre.target\n"
+                      "# and D-Bus/portal activation (e.g. gnome-terminal) do not stall.\n"
+                      "Type=simple\n",
+                      xud);
+                fclose(xud);
             }
         }
     } else if (has_systemd &&

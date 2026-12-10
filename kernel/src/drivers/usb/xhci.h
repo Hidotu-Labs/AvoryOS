@@ -4,6 +4,7 @@
 #include "../pci/pci.h"
 #include "usb.h"
 #include "../../lock/spinlock.h"
+#include "../../sched/wait.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -190,6 +191,7 @@ struct xhci_controller {
    * event and skip the next one, which loses control-transfer completions
    * (random enumeration failures) and interrupt reports. */
   spinlock_t event_lock;
+  wait_queue_t event_wq;
   /* Counts events copied from the ring but not fully dispatched. A stop path
    * waits for this to reach zero before returning packet ownership. */
   volatile uint32_t event_dispatching;

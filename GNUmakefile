@@ -462,7 +462,7 @@ avoryos-dist.iso: limine/limine kernel disk.img limine.conf create_dist_usb.sh
 # disk image under build/minimal/; create_dist_usb.sh packages it as a
 # self-contained ISO (the disk image is embedded as a Limine module, exactly
 # like avoryos-dist.iso).
-MINIMAL_ISO := avoryos-minimal.iso
+MINIMAL_ISO := avoryos.3.0.0.beta.iso
 MINIMAL_DISK := build/minimal/disk.img
 MINIMAL_STAMP := build/minimal/rootfs/.avoryos-minimal
 MINIMAL_TOOLS_STAMP := build/minimal/rootfs/.avoryos-minimal-tools
@@ -480,7 +480,10 @@ $(MINIMAL_TOOLS_STAMP): $(MINIMAL_STAMP) scripts/build-minimal.sh \
 		$(wildcard config/sddm/themes/avory/*) \
 		config/init/udhcpc.script \
 		scripts/tests/capture-glx-stall.sh \
-		$(wildcard userland/installer/*.c userland/installer/*.h)
+		$(wildcard userland/installer/*.c userland/installer/*.h) \
+		$(wildcard build/axon-src/src/*.c build/axon-src/src/*/*.c \
+		           build/axon-src/src/*/*.h build/axon-src/include/axon/*.h \
+		           build/axon-src/axon.conf)
 	chmod +x scripts/build-minimal.sh
 	./scripts/build-minimal.sh tools
 
@@ -1221,6 +1224,17 @@ kernel: setup
 	@mkdir -p build/nouveau-618
 	@cp kernel/bin-x86_64/kernel build/nouveau-618/kernel
 	@ln -sfn ../../kernel/linux build/nouveau-618/linux
+	@# Keep a symbolized copy per build tag: the panic screen prints the tag,
+	@# and a crash on real hardware is usually reported from an older build
+	@# than the one in kernel/bin. Debug sections are compressed; keep 8.
+	@tag=$$(awk '{print $$2; exit}' build/kernel-build-tag 2>/dev/null); \
+	if [ -n "$$tag" ]; then \
+		mkdir -p build/kernel-syms; \
+		objcopy --compress-debug-sections=zlib kernel/bin-x86_64/kernel \
+			build/kernel-syms/kernel-$$tag.elf.tmp && \
+		mv build/kernel-syms/kernel-$$tag.elf.tmp build/kernel-syms/kernel-$$tag.elf; \
+		ls -1t build/kernel-syms/kernel-*.elf | tail -n +9 | xargs -r rm -f; \
+	fi
 
 # Optional guest kernel command line baked into the ISO (limine `cmdline:`).
 # linuxkpi_param_parse() applies kpi_* module parameters from it, e.g.:

@@ -385,6 +385,9 @@ if [ -e "$FINAL_DEST" ]; then
     PREVIOUS_DEST="$(mktemp -d "$ROOT/kernel/.linux-previous.XXXXXXXX")"
     rmdir "$PREVIOUS_DEST"
     mv "$FINAL_DEST" "$PREVIOUS_DEST"
+    if [ -d "$PREVIOUS_DEST/vendor" ] && [ ! -e "$STAGED_DEST/vendor" ]; then
+        mv "$PREVIOUS_DEST/vendor" "$STAGED_DEST/vendor"
+    fi
 fi
 if ! mv "$STAGED_DEST" "$FINAL_DEST"; then
     [ -z "$PREVIOUS_DEST" ] || mv "$PREVIOUS_DEST" "$FINAL_DEST"

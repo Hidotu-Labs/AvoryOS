@@ -13,6 +13,7 @@
 
 typedef unsigned int sk_buff_data_t;
 #define SKB_DATA_ALIGN(size) (((size) + 15U) & ~15U)
+#define NET_SKB_PAD 64U
 #define MAX_SKB_FRAGS 17
 #define CHECKSUM_NONE 0
 #define CHECKSUM_UNNECESSARY 1
@@ -43,12 +44,17 @@ struct sk_buff {
   unsigned int len;
   unsigned int truesize;
   unsigned int queue_mapping;
+  u32 priority;
   unsigned char ip_summed, pkt_type;
+  u8 cloned:1;
   unsigned short mac_header;
   unsigned short network_header;
   unsigned short transport_header;
   sk_buff_data_t tail, end;
   unsigned char *head, *data;
+  struct page *dma32_head;
+  void (*destructor)(struct sk_buff *skb);
+  char cb[48] __aligned(8);
   refcount_t users;
 };
 
@@ -170,6 +176,56 @@ static inline int __skb_put_padto(struct sk_buff *skb, unsigned int len,
 static inline void skb_checksum_none_assert(const struct sk_buff *skb) {
   /* DEBUG_NET_WARN_ON_ONCE is disabled in this LinuxKPI profile. */
   (void)skb;
+}
+static inline struct sk_buff *__dev_alloc_skb(unsigned int length, gfp_t gfp_mask) {
+  if (length > (unsigned int)~0U - NET_SKB_PAD)
+    return NULL;
+#ifdef AVORY_WL_DMA32
+  /* Broadcom's OSL passes 32-bit DMA addresses to the device. */
+  gfp_mask |= GFP_DMA32;
+#endif
+  struct sk_buff *skb = alloc_skb(length + NET_SKB_PAD, gfp_mask);
+  if (skb)
+    skb_reserve(skb, NET_SKB_PAD);
+  return skb;
+}
+static inline struct sk_buff *dev_alloc_skb(unsigned int length) {
+  return __dev_alloc_skb(length, GFP_ATOMIC);
+}
+static inline void dev_kfree_skb(struct sk_buff *skb) {
+  kfree_skb(skb);
+}
+static inline unsigned int skb_headroom(const struct sk_buff *skb) {
+  return (unsigned int)(skb->data - skb->head);
+}
+static inline bool skb_is_nonlinear(const struct sk_buff *skb) {
+  return skb_shinfo(skb)->nr_frags != 0;
+}
+static inline void __skb_trim(struct sk_buff *skb, unsigned int len) {
+  if (skb->len > len) {
+    skb->len = len;
+    skb->tail = (sk_buff_data_t)(skb->data - skb->head) + len;
+  }
+}
+static inline struct sk_buff *skb_clone(struct sk_buff *skb, gfp_t priority) {
+  struct sk_buff *n;
+  unsigned int head_off;
+  if (!skb) return NULL;
+  head_off = skb_headroom(skb);
+  if (skb->dma32_head)
+    priority |= GFP_DMA32;
+  n = alloc_skb(head_off + skb->len, priority);
+  if (!n) return NULL;
+  skb_reserve(n, head_off);
+  __builtin_memcpy(skb_put(n, skb->len), skb->data, skb->len);
+  n->dev = skb->dev;
+  n->protocol = skb->protocol;
+  n->priority = skb->priority;
+  n->pkt_type = skb->pkt_type;
+  n->ip_summed = skb->ip_summed;
+  n->cloned = 1;
+  __builtin_memcpy(n->cb, skb->cb, sizeof(n->cb));
+  return n;
 }
 #else
 #include_next <linux/skbuff.h>

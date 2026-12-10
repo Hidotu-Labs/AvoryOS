@@ -1254,7 +1254,7 @@ void isr_report_user_fault(struct registers *regs, int sig,
       current->fault_addr = addr;
       current->fault_code = (uint32_t)regs->err_code;
     }
-    current->pending_signals |= (1ULL << (sig - 1));
+    __atomic_or_fetch(&current->pending_signals, (1ULL << (sig - 1)), __ATOMIC_SEQ_CST);
     if (have_fault_log)
       rawspinlock_release(&user_fault_log_lock);
   } else {

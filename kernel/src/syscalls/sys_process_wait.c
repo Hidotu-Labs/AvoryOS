@@ -264,13 +264,12 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
     // at the top of the next iteration once we hold tid_lock again and can
     // safely inspect the child list.
     if (should_block) {
-      /* Bounded fallback: a child exit that publishes its zombie but whose
-       * wake never reaches this thread (seen with Xwayland parked in wait4
-       * on an exited xkbcomp, which then never served its socket) must not
-       * park the caller forever.  The loop rescans after every round. */
-      current->wakeup_ticks = lapic_timer_get_ticks() + 20;
+      /* No timed rescan: every child state change wakes a waiter decided
+       * under tid_lock, the same lock BLOCKED was published under.  The old
+       * 20 ms poll covered exiting tasks that were preempted after publishing
+       * their zombie and never ran their parent wake (fixed with
+       * exit_finishing in process_do_exit). */
       sched_yield();
-      current->wakeup_ticks = 0;
       /* waiting_for_child is cleared at the top of the next loop iteration
        * after we reacquire tid_lock and rescan — do NOT clear it here. */
     }
@@ -615,8 +614,9 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
       return (uint64_t)-512; // ERESTARTSYS
 
     if (should_block) {
-      /* Keep a bounded fallback for pidfd waiters in case the process exits
-       * before the waiter can register on the notification queue. */
+      /* BLOCKED and waiting_for_child were published under tid_lock, so the
+       * child's exit wakes us even before this entry is queued.  Do not store
+       * BLOCKED again here: that overwrote a wake landing in between. */
       wait_queue_entry_t pidfd_entry;
       pidfd_entry.thread = current;
       pidfd_entry.next = NULL;
@@ -626,21 +626,14 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
       bool on_pidfd_wq = false;
 
       if (idtype == P_PIDFD) {
-        current->state = THREAD_BLOCKED;
         wait_queue_add(process_pidfd_wait_queue(), &pidfd_entry);
         on_pidfd_wq = true;
-        current->wakeup_ticks = lapic_timer_get_ticks() + 10;
       }
 
-      if (!on_pidfd_wq)
-        current->wakeup_ticks = lapic_timer_get_ticks() + 20;
       sched_yield();
 
-      if (!on_pidfd_wq)
-        current->wakeup_ticks = 0;
       if (on_pidfd_wq) {
         wait_queue_remove(process_pidfd_wait_queue(), &pidfd_entry);
-        current->wakeup_ticks = 0;
         if (current->state == THREAD_BLOCKED)
           current->state = THREAD_RUNNING;
       }
@@ -655,3 +648,4 @@ void syscall_register_process_wait(void) {
   syscall_register(SYS_WAIT4, sys_wait4);
   syscall_register(SYS_WAITID, sys_waitid);
 }
+

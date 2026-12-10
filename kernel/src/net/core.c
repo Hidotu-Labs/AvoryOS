@@ -29,7 +29,7 @@ _Static_assert(sizeof(struct rx_buffer) <= PAGE_SIZE, "RX buffer fits a page");
 static struct rx_buffer *hot_pool[NET_PACKET_HOT_CAPACITY];
 static uint32_t hot_count = 0;
 static uint32_t active_packets = 0;
-static uint64_t rx_page_limit;
+static uint64_t rx_page_limit = NET_PACKET_HOT_CAPACITY;
 static struct rx_buffer *queue_head, *queue_tail;
 static uint32_t queue_depth;
 static struct net_deferred_work *work_head, *work_tail;
@@ -44,13 +44,21 @@ static void *rx_tap_context;
 static uint32_t rx_tap_active;
 static bool ready;
 static bool devices_started;
+static wait_queue_t net_timer_wait;
+
+void net_timer_kick(void) {
+  wait_queue_wake_one(&net_timer_wait);
+}
 
 /* Refresh the pressure budget in thread context and outside the RX lock.
  * IRQ admission only reads the resulting cached limit. */
 static void refresh_rx_budget(void) {
   uint64_t available = pmm_get_free_pages();
+  uint64_t limit = (available + active_packets) / NET_RX_MEMORY_SHARE;
+  if (limit < NET_PACKET_HOT_CAPACITY)
+    limit = NET_PACKET_HOT_CAPACITY;
   spinlock_acquire(&lock);
-  rx_page_limit = (available + active_packets) / NET_RX_MEMORY_SHARE;
+  rx_page_limit = limit;
   spinlock_release(&lock);
 }
 
@@ -313,13 +321,36 @@ static void net_timer_worker(void) {
       last_budget = now;
     }
     tcp_timer_tick(now);
-    /* Publish the timer deadline before a tick can observe SLEEPING. */
+
+    wait_queue_entry_t entry = {.thread = self};
     hal_irq_state_t flags = hal_irq_save();
-    self->wakeup_ticks = lapic_timer_get_ticks() + 10;
     self->state = THREAD_SLEEPING;
+    wait_queue_add_tail(&net_timer_wait, &entry);
     hal_irq_restore(flags);
-    sched_yield();
+
+    uint64_t next_budget = last_budget + 1000;
+    uint64_t next_tcp = tcp_next_timer_ms();
+    uint64_t wake_ticks = (next_tcp && next_tcp < next_budget) ? next_tcp : next_budget;
+    uint64_t cur_ticks = lapic_timer_get_ticks();
+    if (wake_ticks <= cur_ticks)
+      wake_ticks = cur_ticks + 1;
+
+    flags = hal_irq_save();
+    bool still_sleeping = (self->state == THREAD_SLEEPING);
+    if (still_sleeping) {
+      self->wakeup_ticks = wake_ticks;
+      lapic_timer_rearm_if_earlier(wake_ticks);
+    }
+    hal_irq_restore(flags);
+
+    if (still_sleeping)
+      sched_yield();
+
+    flags = hal_irq_save();
+    self->state = THREAD_RUNNING;
     self->wakeup_ticks = 0;
+    wait_queue_remove(&net_timer_wait, &entry);
+    hal_irq_restore(flags);
   }
 }
 

@@ -84,6 +84,7 @@ struct nvme_iovq {
   /* Pipelined submitters park here; a drain wakes every batch waiter when any
    * completion landed, and each reaps its own CID set. */
   wait_queue_t batch_wq;
+  wait_queue_t cid_free_wq;
   struct nvme_prp_pool prp[NVME_CID_MAX];
   uint16_t vector;      /* MSI-X table index feeding this queue */
   uint16_t queue_index; /* 0-based position in ctrl->io[] */
@@ -169,6 +170,7 @@ struct nvme_controller {
    * the recovery path also uses it to wait for an in-flight recovery. */
   volatile uint32_t generation;
   volatile int recovering;
+  wait_queue_t recover_wq;
   volatile uint64_t cpu_seen;  /* CPUs observed by the I/O path (debug) */
   volatile uint64_t apic_seen; /* LAPIC IDs observed by the I/O path */
   volatile uint64_t hint_hits; /* times the affinity hint picked a queue */
@@ -1784,6 +1786,8 @@ static int nvme_take_verdict(struct nvme_iovq *vq, uint32_t cid) {
     vq->cid_in_use &= ~(1ull << cid);
   }
   spinlock_release(&vq->lock);
+  if (verdict)
+    wait_queue_wake_one(&vq->cid_free_wq);
   return verdict;
 }
 
@@ -1818,10 +1822,29 @@ static bool nvme_recover(struct nvme_controller *ctrl) {
     while (__atomic_load_n(&ctrl->recovering, __ATOMIC_ACQUIRE) &&
            ctrl->generation == generation &&
            lapic_timer_get_ms() < deadline) {
-      if (nvme_may_block())
+      if (nvme_may_block()) {
+        struct thread *self = sched_get_current();
+        wait_queue_entry_t wqe = {.thread = self};
+        hal_irq_state_t irq_flags = hal_irq_save();
+        self->wakeup_ticks = lapic_timer_get_ticks() + 10;
+        self->state = THREAD_BLOCKED;
+        wait_queue_add_tail(&ctrl->recover_wq, &wqe);
+        if (!__atomic_load_n(&ctrl->recovering, __ATOMIC_ACQUIRE) ||
+            ctrl->generation != generation) {
+          self->state = THREAD_RUNNING;
+          self->wakeup_ticks = 0;
+          hal_irq_restore(irq_flags);
+          wait_queue_remove(&ctrl->recover_wq, &wqe);
+          break;
+        }
+        hal_irq_restore(irq_flags);
         sched_yield();
-      else
+        self->wakeup_ticks = 0;
+        self->state = THREAD_RUNNING;
+        wait_queue_remove(&ctrl->recover_wq, &wqe);
+      } else {
         hal_cpu_relax();
+      }
     }
     return !ctrl->failed && ctrl->started && ctrl->io_ready;
   }
@@ -1832,6 +1855,7 @@ static bool nvme_recover(struct nvme_controller *ctrl) {
   if (!ok)
     nvme_fail_stop(ctrl, "reset recovery failed");
   __atomic_store_n(&ctrl->recovering, 0, __ATOMIC_RELEASE);
+  wait_queue_wake_all(&ctrl->recover_wq);
   return ok;
 }
 #endif
@@ -2153,10 +2177,32 @@ static int nvme_alloc_cid(struct nvme_controller *ctrl, struct nvme_iovq *vq) {
       nvme_fail_stop(ctrl, "CID exhaustion");
       return -1;
     }
-    if (nvme_may_block())
+    if (nvme_may_block()) {
+      struct thread *self = sched_get_current();
+      wait_queue_entry_t wqe = {.thread = self};
+      hal_irq_state_t irq_flags = hal_irq_save();
+      self->wakeup_ticks = lapic_timer_get_ticks() + 10;
+      self->state = THREAD_BLOCKED;
+      wait_queue_add_tail(&vq->cid_free_wq, &wqe);
+      spinlock_acquire(&vq->lock);
+      bool stop = ctrl->failed || !ctrl->io_ready;
+      int recheck = stop ? -1 : nvme_cid_claim_locked(vq);
+      spinlock_release(&vq->lock);
+      if (stop || recheck >= 0) {
+        self->state = THREAD_RUNNING;
+        self->wakeup_ticks = 0;
+        hal_irq_restore(irq_flags);
+        wait_queue_remove(&vq->cid_free_wq, &wqe);
+        return stop ? -1 : recheck;
+      }
+      hal_irq_restore(irq_flags);
       sched_yield();
-    else
+      self->wakeup_ticks = 0;
+      self->state = THREAD_RUNNING;
+      wait_queue_remove(&vq->cid_free_wq, &wqe);
+    } else {
       hal_cpu_relax();
+    }
   }
 }
 
@@ -2167,6 +2213,7 @@ static void nvme_free_cid(struct nvme_iovq *vq, uint32_t cid) {
   vq->cid_result[cid] = 0;
   vq->cid_in_use &= ~(1ull << cid);
   spinlock_release(&vq->lock);
+  wait_queue_wake_one(&vq->cid_free_wq);
 }
 
 /*

@@ -198,10 +198,20 @@ static socket_t *unix_get_live_peer(socket_t *sock, unix_sock_t **peer_out) {
 static void unix_notify_epoll(socket_t *s, uint32_t events) {
   if (!s)
     return;
-  if (s->node)
-    epoll_notify_event(s->node, events);
-  else if (s->fd >= 0)
-    epoll_notify_socket(s->fd, events);
+  vfs_node_t *node = NULL;
+  int fd = -1;
+  spinlock_acquire(&s->lock);
+  if (!s->closing && s->node && vfs_node_tryref(s->node))
+    node = s->node;
+  else if (!s->closing && !s->node && s->fd >= 0)
+    fd = s->fd;
+  spinlock_release(&s->lock);
+  if (node) {
+    epoll_notify_event(node, events);
+    vfs_close(node);
+  } else if (fd >= 0) {
+    epoll_notify_socket(fd, events);
+  }
 }
 
 // usk->wait is initialised from the socket's own wait queue, so the second
@@ -376,6 +386,12 @@ ssize_t unix_send_impl(socket_t *sock, const void *buf, size_t len, int flags) {
     pkt->data_len = len;
     pkt->scm = NULL;
     pkt->cred_pending = false;
+    if (usk->addr_len > 0) {
+      memcpy(&pkt->sender_addr, &usk->addr, sizeof(struct sockaddr_un));
+      pkt->sender_addr_len = usk->addr_len;
+    } else {
+      pkt->sender_addr_len = 0;
+    }
     if (len > 0 && buf)
       memcpy(pkt->data, buf, len);
 

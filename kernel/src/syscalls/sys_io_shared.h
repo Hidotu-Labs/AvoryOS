@@ -295,7 +295,7 @@ typedef struct {
   spinlock_t lock;
 } inotify_instance_t;
 
-extern inotify_instance_t inotify_instances[MAX_INOTIFY_INSTANCES];
+extern inotify_instance_t *inotify_instances[MAX_INOTIFY_INSTANCES];
 extern uint32_t next_instance_id;
 extern uint32_t next_watch_id;
 

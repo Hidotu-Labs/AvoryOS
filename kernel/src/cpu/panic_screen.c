@@ -1,6 +1,8 @@
 #include "panic_screen.h"
 
 #include "isr.h"
+#include "kpf_dump.h"
+#include "../build_info.h"
 #include "../apic/lapic.h"
 #include "../font/font.h"
 #include "../mm/vmm.h"
@@ -248,6 +250,12 @@ static void line_hex(struct text_line *line, uint64_t value) {
   }
 }
 
+static void line_hex_byte(struct text_line *line, uint8_t value) {
+  static const char hex[] = "0123456789ABCDEF";
+  char digits[3] = {hex[value >> 4], hex[value & 0xF], 0};
+  line_text(line, digits);
+}
+
 static void line_dec(struct text_line *line, uint64_t value) {
   char digits[21];
   uint32_t count = 0;
@@ -364,15 +372,13 @@ bool panic_screen_render(const char *reason, struct registers *regs,
   line_field(&line, "CR4=", cr4);
   emit_line(5, &line, 0xCDD6F4);
 
+  /* In 64-bit mode the CPU pushes SS:RSP for every exception, ring 0
+   * included, so regs->rsp is the interrupted stack pointer. The address of
+   * the frame itself says which stack the handler ran on. */
   line_init(&line);
-  line_text(&line, "Fault-time RSP=");
-  if ((regs->cs & 3) || regs->int_no == 8)
-    line_hex(&line, regs->rsp);
-  else
-    line_hex(&line, (uint64_t)(uintptr_t)&regs->rsp);
-  line_text(&line, (regs->cs & 3) ? "  from user frame" :
-                                      (regs->int_no == 8 ? "  saved by IST1" :
-                                                           "  reconstructed from ring-0 frame"));
+  line_field(&line, "Fault-time RSP=", regs->rsp);
+  line_field(&line, (regs->cs & 3) ? "(user)  frame@" : "(kernel)  frame@",
+             (uint64_t)(uintptr_t)regs);
   emit_line(6, &line, 0xCDD6F4);
 
   line_init(&line);
@@ -389,6 +395,51 @@ bool panic_screen_render(const char *reason, struct registers *regs,
   draw_register_pair(14, "R13=", regs->r13, "R14=", regs->r14);
   draw_register_pair(15, "R15=", regs->r15, NULL, 0);
 
+  /* Without a serial cable the screen is the only record, so it carries
+   * what is needed to symbolize the crash: the exact build, the code bytes
+   * (they identify the instruction even against a slightly different
+   * build) and the likely return addresses on the faulting stack. */
+  line_init(&line);
+  line_text(&line, "Build ");
+  line_text(&line, AVORY_BUILD_TAG);
+  line_text(&line, "  ");
+  line_text(&line, avory_build_id);
+  emit_line(16, &line, 0xF9E2AF);
+
+  line_init(&line);
+  line_text(&line, "Code:");
+  for (int i = -16; i < 16; i++) {
+    uint8_t byte;
+    line_text(&line, i == 0 ? " |" : " ");
+    if (kpf_peek_byte(regs->rip + (uint64_t)(int64_t)i, &byte))
+      line_hex_byte(&line, byte);
+    else
+      line_text(&line, "??");
+  }
+  emit_line(17, &line, 0xCDD6F4);
+
+  uint32_t row = 18;
+  /* #DF keeps its minimal path: no thread lookups on a possibly bad stack. */
+  if (!(regs->cs & 3) && regs->int_no != 8) {
+    uint64_t frames[16];
+    size_t nframes = kpf_collect_return_addresses(regs->rsp, frames, 16);
+    if (!nframes) {
+      line_init(&line);
+      line_text(&line, "Stack: no kernel return addresses found");
+      emit_line(row++, &line, 0xCDD6F4);
+    }
+    for (size_t i = 0; i < nframes; i += 4) {
+      line_init(&line);
+      line_text(&line, i ? "       " : "Stack: ");
+      for (size_t j = i; j < nframes && j < i + 4; j++) {
+        line_hex(&line, frames[j]);
+        line_text(&line, " ");
+      }
+      emit_line(row++, &line, 0xCDD6F4);
+    }
+  }
+  row++;
+
   line_init(&line);
   line_text(&line, "Peer NMI stop acknowledgements: ");
   uint64_t targets = __atomic_load_n(&panic_target_mask, __ATOMIC_ACQUIRE);
@@ -397,15 +448,15 @@ bool panic_screen_render(const char *reason, struct registers *regs,
   line_text(&line, "/");
   line_dec(&line, count_bits(targets));
   line_text(&line, " online peers");
-  emit_line(17, &line, 0x94E2D5);
+  emit_line(row++, &line, 0x94E2D5);
   line_init(&line);
   line_text(&line, "Direct scanout captured; DRM and backbuffer paths bypassed.");
-  emit_line(18, &line, 0x94E2D5);
+  emit_line(row++, &line, 0x94E2D5);
   line_init(&line);
   line_text(&line, regs->int_no == 8
                        ? "Serial has the compact double-fault register and control-state dump."
-                       : "Serial log has the page walk, code bytes and stack trace.");
-  emit_line(19, &line, 0x94E2D5);
+                       : "Serial log has the page walk and the full stack scan.");
+  emit_line(row, &line, 0x94E2D5);
   /* The firmware scanout is write-combining; push the completed crash screen
    * out before the owner enters its permanent halt loop. */
   __asm__ volatile("sfence" ::: "memory");

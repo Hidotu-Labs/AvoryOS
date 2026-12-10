@@ -957,6 +957,7 @@ void socket_vfs_close(struct vfs_node *node) {
 
   spinlock_acquire(&sock->lock);
   sock->closing = true;
+  sock->node = NULL;
   if (sock->domain == AF_UNIX && sock->sk) {
     unix_sock_t *usk = (unix_sock_t *)sock->sk;
     if (usk->peer && usk->peer->parent && socket_try_get(usk->peer->parent))

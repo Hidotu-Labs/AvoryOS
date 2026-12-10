@@ -7,7 +7,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define THREAD_STACK_SIZE 32768
+/* 24 KiB (6 pages): deepest observed kernel stack is ~16.9 KiB, so 16 KiB
+ * would overflow while 24 KiB saves 8 KiB per thread safely. */
+#define THREAD_STACK_SIZE 24576
 
 /* Global thread registry state */
 extern spinlock_t tid_lock;
@@ -33,7 +35,6 @@ void sched_free_tid_locked(uint32_t tid);
 
 /* Thread reaper operations */
 bool sched_thread_off_cpu(struct thread *t);
-void sched_process_reap_queue(struct thread *prev);
 void sched_drain_defer_backlog(void);
 
 /* Runqueue / Deadline helpers */

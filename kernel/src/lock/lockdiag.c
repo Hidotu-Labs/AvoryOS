@@ -783,11 +783,19 @@ uint64_t lockdiag_probe_cpus(uint32_t timeout_ms) {
  * the CPU that cannot cooperate. */
 static void dump_stack(uint64_t low, uint64_t high, int max_entries) {
   int shown = 0;
+  uint64_t *kpml4 = vmm_get_kernel_pml4();
+  uint64_t last_page = ~0ULL;
   ld_str("\n[LOCKDIAG]   stack:");
   /* stack_top is the exclusive end of the allocation. */
   for (uint64_t a = high & ~7ULL; a > low && a - low >= 8 &&
                                   shown < max_entries;) {
     a -= 8;
+    uint64_t page = a & ~0xFFFULL;
+    if (page != last_page) {
+      if (!kpml4 || vmm_virt_to_phys(kpml4, page) == 0)
+        break;
+      last_page = page;
+    }
     uint64_t v = *(const volatile uint64_t *)a;
     /* Below the image base is data or stale stack litter, never a frame. */
     if (v >= (uint64_t)__kernel_text_start &&
@@ -807,10 +815,18 @@ static void dump_parked_stack(const struct thread *t) {
   if (!t->stack_base || t->stack_size < 8 || t->rsp < t->stack_base ||
       t->rsp >= t->stack_base + t->stack_size)
     return;
+  uint64_t *kpml4 = vmm_get_kernel_pml4();
+  uint64_t last_page = ~0ULL;
   ld_str("\n[LOCKDIAG]   parked-stack (newest first):");
   unsigned shown = 0;
   uint64_t high = t->stack_base + t->stack_size - 8;
   for (uint64_t a = (t->rsp + 7) & ~7ULL; a <= high && shown < 16; a += 8) {
+    uint64_t page = a & ~0xFFFULL;
+    if (page != last_page) {
+      if (!kpml4 || vmm_virt_to_phys(kpml4, page) == 0)
+        break;
+      last_page = page;
+    }
     uint64_t v = *(const volatile uint64_t *)a;
     if (v >= (uint64_t)__kernel_text_start && v < (uint64_t)__kernel_text_end) {
       ld_str(" "); ld_hex(v); shown++;
@@ -1166,8 +1182,16 @@ static void dump_cpu(uint32_t id, uint64_t ack_mask, uint64_t now_tsc,
     ld_hex(__atomic_load_n(&g_spots[s].taken_ip, __ATOMIC_RELAXED));
   }
 
-  if (c->stack_top)
-    dump_stack(c->stack_top - CPU_STACK_SIZE, c->stack_top, 32);
+  if (c->stack_top) {
+    uint64_t low = c->stack_top - CPU_STACK_SIZE;
+    const struct thread *cur = c->current_thread;
+    if (cur && cur->stack_base && cur->stack_size &&
+        c->stack_top > cur->stack_base &&
+        c->stack_top <= cur->stack_base + cur->stack_size) {
+      low = cur->stack_base;
+    }
+    dump_stack(low, c->stack_top, 32);
+  }
 }
 
 static void dump_spots(uint64_t now_tsc, uint64_t mhz) {

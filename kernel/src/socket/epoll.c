@@ -3,6 +3,9 @@
 // Implements the epoll API for event multiplexing
 
 #include "epoll.h"
+/* TEMP: find producers that skip epoll_notify_event before dropping the
+ * rescan.  Remove with the rescan. */
+#define EPOLL_DEBUG_MISSED_WAKE 1
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
 #include "../fs/mount_namespace.h"
@@ -392,17 +395,27 @@ static void ep_rescan_items(eventpoll_t *ep) {
       if (ep_check_events(rb)) {
 #ifdef EPOLL_DEBUG_MISSED_WAKE
         /* Ready, yet no notification queued it: a producer missed its wake.
-         * Name it so the dropping path can be found. */
-        static volatile uint32_t missed_logs;
-        if (!__atomic_load_n(&rb->on_ready_list, __ATOMIC_ACQUIRE) &&
-            __atomic_fetch_add(&missed_logs, 1, __ATOMIC_RELAXED) < 40) {
-          struct thread *ct = sched_get_current();
-          kprintf("[EPOLL] rescan recovered a missed wake: comm='%s' tid=%u "
-                "node='%s' events=%#x\n",
-                ct ? ct->comm : "?", ct ? ct->tid : 0,
-                rb->node ? rb->node->name : "?",
-                (unsigned)__atomic_load_n(&rb->registered_events,
-                                          __ATOMIC_RELAXED));
+         * Logged once per poll handler, with its address for symbolization,
+         * so every producer the rescan is covering for can be found. */
+        if (!__atomic_load_n(&rb->on_ready_list, __ATOMIC_ACQUIRE) && rb->node) {
+          static void *seen[64];
+          static volatile uint32_t nseen;
+          void *fn = (void *)rb->node->poll;
+          bool known = false;
+          uint32_t n = __atomic_load_n(&nseen, __ATOMIC_RELAXED);
+          for (uint32_t k = 0; k < n && k < 64; k++)
+            if (seen[k] == fn) { known = true; break; }
+          if (!known && n < 64) {
+            seen[n] = fn;
+            __atomic_store_n(&nseen, n + 1, __ATOMIC_RELAXED);
+            struct thread *ct = sched_get_current();
+            kprintf("[EPOLL] missed wake: poll=%p node='%s' comm='%s' "
+                    "events=%#x ready=%#x\n", fn, rb->node->name,
+                    ct ? ct->comm : "?",
+                    (unsigned)__atomic_load_n(&rb->registered_events,
+                                              __ATOMIC_RELAXED),
+                    (unsigned)vfs_poll(rb->node, 0xffff));
+          }
         }
 #endif
         ep_add_to_ready_list(ep, rb);
@@ -738,11 +751,17 @@ int epoll_wait_impl(eventpoll_t *ep, struct epoll_event *events, int maxevents,
       current->wakeup_ticks = 0;
     }
 
-    // Re-check ready list one last time before releasing lock
-    if (ep->rdllist_count > 0 || !list_empty(&ep->rdllist)) {
+    // Re-check ready list and pending signals one last time before releasing lock
+    bool list_ready = ep->rdllist_count > 0 || !list_empty(&ep->rdllist);
+    bool sig_pending = !list_ready && thread_has_pending_signal(current);
+    if (list_ready || sig_pending) {
       current->state = THREAD_RUNNING;
       current->wakeup_ticks = 0;
       spinlock_release(&ep->lock);
+      if (sig_pending) {
+        returned = -4; // -EINTR
+        break;
+      }
       continue;
     }
 

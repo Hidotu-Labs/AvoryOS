@@ -96,6 +96,40 @@ void pmm_reclaim_bootloader(uint64_t kernel_phys_base) {
     }
   }
 
+  // Step 1b: Exclude already-managed pages and kernel/metadata ranges, and
+  // clear pmm_bitmap for the remaining reclaimable candidates so that
+  // vmm_protect_active_tables() can mark only pages still in use.
+  for (size_t b = 0; b < pmm_bitmap_size; b++) {
+    if (!temp_bitmap[b])
+      continue;
+    for (int i = 0; i < 8; i++) {
+      if (!(temp_bitmap[b] & (1 << i)))
+        continue;
+      uint64_t pfn = (uint64_t)b * 8 + i + pmm_lowest_page;
+      if (pfn >= pmm_highest_page) {
+        temp_bitmap[b] &= ~(1 << i);
+        continue;
+      }
+      uint64_t phys = pfn * PAGE_SIZE;
+      bool skip = pmm_bitmap_test(pmm_managed_bitmap, pfn - pmm_lowest_page);
+      if (!skip) {
+        for (size_t r = 0; r < pmm_kernel_range_count; r++) {
+          uint64_t rbase = pmm_kernel_ranges[r].base;
+          uint64_t rend = rbase + pmm_kernel_ranges[r].length;
+          if (phys >= rbase && phys < rend) {
+            skip = true;
+            break;
+          }
+        }
+      }
+      if (skip) {
+        temp_bitmap[b] &= ~(1 << i);
+      } else {
+        pmm_bitmap_clear_range(pmm_bitmap, pfn, 1);
+      }
+    }
+  }
+
   // Step 2: VMM marks active page tables as used in main bitmap
   vmm_protect_active_tables();
 

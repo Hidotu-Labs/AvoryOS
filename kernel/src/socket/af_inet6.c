@@ -14,8 +14,8 @@
 #include "socket/socket_internal.h"
 #include "arch/uaccess.h"
 
-#define UDP6_MAX 32
-#define UDP6_QUEUE 16
+#define UDP6_MAX 16
+#define UDP6_QUEUE 8
 #define UDP6_PAYLOAD 2048
 
 struct udp6_packet {
@@ -45,7 +45,7 @@ struct inet6_sock {
   bool shut_wr;
 };
 
-static struct inet6_sock udp6[UDP6_MAX];
+static struct inet6_sock *udp6[UDP6_MAX];
 static spinlock_t udp6_lock = SPINLOCK_INIT;
 static uint16_t next_port = 49152;
 
@@ -83,8 +83,8 @@ static uint16_t udp6_checksum(const uint8_t src[16], const uint8_t dst[16],
 
 static bool port_used(uint16_t port, const struct inet6_sock *skip) {
   for (int i = 0; i < UDP6_MAX; i++)
-    if (&udp6[i] != skip && udp6[i].used && udp6[i].bound &&
-        udp6[i].local_port == port)
+    if (udp6[i] && udp6[i] != skip && udp6[i]->used && udp6[i]->bound &&
+        udp6[i]->local_port == port)
       return true;
   return false;
 }
@@ -291,8 +291,11 @@ static ssize_t inet6_sendto(socket_t *sock, const void *buf, size_t len,
   if (mapped)
     return udp_sendto(s->udp4, buf, len, mapped_ip(address), port);
   const struct ipv6_config *cfg = ipv6_get_config();
+  static const uint8_t lo6[16] = {0, 0, 0, 0, 0, 0, 0, 0,
+                                  0, 0, 0, 0, 0, 0, 0, 1};
   const uint8_t *source = !zero_addr(s->local) ? s->local :
-      (address[0] == 0xfe ? cfg->link_local : cfg->global);
+      (same_addr(address, lo6) ? lo6 :
+       (address[0] == 0xfe ? cfg->link_local : cfg->global));
   uint8_t segment[8 + UDP6_PAYLOAD];
   put16(segment, s->local_port); put16(segment + 2, port);
   put16(segment + 4, (uint16_t)(len + 8)); segment[6] = segment[7] = 0;
@@ -438,11 +441,16 @@ static void inet6_destroy(socket_t *sock) {
   spinlock_acquire(&udp6_lock);
   struct udp_socket *u = s->udp4;
   s->udp4 = NULL;
+  s->used = false;
+  for (int i = 0; i < UDP6_MAX; i++) {
+    if (udp6[i] == s) {
+      udp6[i] = NULL;
+      break;
+    }
+  }
   spinlock_release(&udp6_lock);
   if (u) udp_socket_free(u);
   if (s->heap_allocated) kfree(s);
-  else { spinlock_acquire(&udp6_lock); memset(s, 0, sizeof(*s));
-         spinlock_release(&udp6_lock); }
   sock->sk = NULL;
 }
 
@@ -763,13 +771,18 @@ static int inet6_create(socket_t *sock, int protocol) {
   }
   if (sock->type != SOCK_DGRAM || (protocol && protocol != IPPROTO_UDP))
     return -93;
+  struct inet6_sock *s = kmalloc(sizeof(*s));
+  if (!s) return -105;
+  memset(s, 0, sizeof(*s));
+  s->used = true;
+  s->heap_allocated = true;
   spinlock_acquire(&udp6_lock);
-  struct inet6_sock *s = NULL;
-  for (int i = 0; i < UDP6_MAX; i++) if (!udp6[i].used) {
-    s = &udp6[i]; memset(s, 0, sizeof(*s)); s->used = true; break;
+  int slot = -1;
+  for (int i = 0; i < UDP6_MAX; i++) if (!udp6[i]) {
+    udp6[i] = s; slot = i; break;
   }
   spinlock_release(&udp6_lock);
-  if (!s) return -105;
+  if (slot < 0) { kfree(s); return -105; }
   s->v6only = true;
   s->parent = sock; wait_queue_init(&s->wait);
   sock->sk = s; sock->ops = &inet6_ops; return 0;
@@ -813,8 +826,8 @@ static void udp6_input(const uint8_t src[16], const uint8_t dst[16],
   uint16_t sport = get16(segment), dport = get16(segment + 2);
   spinlock_acquire(&udp6_lock);
   for (int i = 0; i < UDP6_MAX; i++) {
-    struct inet6_sock *s = &udp6[i];
-    if (!s->used || !s->bound || s->local_port != dport ||
+    struct inet6_sock *s = udp6[i];
+    if (!s || !s->used || !s->bound || s->local_port != dport ||
         (!zero_addr(s->local) && !same_addr(s->local, dst)) ||
         (s->connected && (!same_addr(s->remote, src) || s->remote_port != sport)))
       continue;

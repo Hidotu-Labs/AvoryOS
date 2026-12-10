@@ -192,7 +192,10 @@ static void ext2_bc_free_chain(ext2_bc_entry_t *e) {
 /* `install` false is for file data: return a cached image if one exists but
  * never add one, since the page cache already holds file contents. */
 static int ext2_read_block_impl(ext2_mount_t *mnt, uint64_t block_num,
-                                void *buffer, bool install) {
+                                void *buffer, bool install,
+                                uint64_t *seq_out) {
+  if (seq_out)
+    *seq_out = EXT2_NO_SEQ; /* journal-staged and hole images carry none */
   if (!mnt || !buffer || !mnt->block_size)
     return -1;
   if (ext3_journal_read_staged(mnt, block_num, buffer))
@@ -222,6 +225,8 @@ read_retry:
     memcpy(buffer, hit->data, mnt->block_size);
     if (!counted_miss)
       mnt->bc_hits++;
+    if (seq_out && !EXT2_SEQ(mnt, block_num)->writes_inflight)
+      *seq_out = EXT2_SEQ(mnt, block_num)->write_seq;
     spinlock_release(&mnt->cache_lock);
     return 0;
   }
@@ -267,6 +272,8 @@ read_retry:
     /* A writer populated this block while the device read was in flight.
      * Keep and return the newer cached version instead of restoring stale data. */
     memcpy(buffer, raced->data, mnt->block_size);
+    if (seq_out && !EXT2_SEQ(mnt, block_num)->writes_inflight)
+      *seq_out = EXT2_SEQ(mnt, block_num)->write_seq;
   } else {
     if (EXT2_SEQ(mnt, block_num)->write_seq != write_seq ||
         EXT2_SEQ(mnt, block_num)->writes_inflight) {
@@ -280,6 +287,8 @@ read_retry:
       goto read_retry;
     }
     ext2_bc_store_locked(mnt, block_num, buffer, &spare, &to_free);
+    if (seq_out)
+      *seq_out = write_seq;
   }
   spinlock_release(&mnt->cache_lock);
   if (spare)
@@ -290,11 +299,34 @@ read_retry:
 }
 
 int ext2_read_block(ext2_mount_t *mnt, uint64_t block_num, void *buffer) {
-  return ext2_read_block_impl(mnt, block_num, buffer, true);
+  return ext2_read_block_impl(mnt, block_num, buffer, true, NULL);
 }
 
 int ext2_read_block_data(ext2_mount_t *mnt, uint64_t block_num, void *buffer) {
-  return ext2_read_block_impl(mnt, block_num, buffer, false);
+  return ext2_read_block_impl(mnt, block_num, buffer, false, NULL);
+}
+
+/* Read a data block and report the write sequence the image belongs to, so a
+ * caller can read it early (outside the journal) and check later that no
+ * write, allocation or free touched it since. EXT2_NO_SEQ means the image
+ * cannot be revalidated (journal-staged, hole, or a write was in flight). */
+int ext2_read_block_data_seq(ext2_mount_t *mnt, uint64_t block_num,
+                             void *buffer, uint64_t *seq) {
+  return ext2_read_block_impl(mnt, block_num, buffer, false, seq);
+}
+
+/* True if nothing wrote, allocated or freed `block_num` since its image was
+ * read under `seq`. Sequences are per hash bucket, so a write to another
+ * block in the bucket also reports a change; that only costs a reread. */
+bool ext2_block_seq_unchanged(ext2_mount_t *mnt, uint64_t block_num,
+                              uint64_t seq) {
+  if (!mnt || seq == EXT2_NO_SEQ)
+    return false;
+  spinlock_acquire(&mnt->cache_lock);
+  bool same = EXT2_SEQ(mnt, block_num)->write_seq == seq &&
+              !EXT2_SEQ(mnt, block_num)->writes_inflight;
+  spinlock_release(&mnt->cache_lock);
+  return same;
 }
 
 /* An optional phase pointer belongs to the owning journal transaction. It

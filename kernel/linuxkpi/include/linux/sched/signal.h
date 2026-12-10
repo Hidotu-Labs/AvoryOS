@@ -21,4 +21,13 @@ static inline int signal_pending_state(unsigned int state,
 
 static inline bool signal_pending_lock(void) { return false; }
 
+static inline void allow_signal(int sig) { (void)sig; }
+
+static inline int send_sig(int sig, struct task_struct *p, int priv) {
+  (void)sig;
+  (void)p;
+  (void)priv;
+  return 0;
+}
+
 #endif /* __AVORY_LINUXKPI_SCHED_SIGNAL_H */

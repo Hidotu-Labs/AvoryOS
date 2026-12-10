@@ -743,7 +743,7 @@ uint64_t tlb_shootdown_caller_info(int slot, uint64_t *ip, uint64_t *total,
  * collapses into a context invalidation; mixed roots or kernel mappings retain
  * the conservative global fallback. */
 #define TLB_DEFER_SLOTS 32
-#define TLB_MAX_CPUS 64
+#define TLB_MAX_CPUS MAX_CPUS
 
 typedef struct {
   uint64_t addr;

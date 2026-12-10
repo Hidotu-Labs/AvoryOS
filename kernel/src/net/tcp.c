@@ -159,6 +159,20 @@ static void tcp_timer_refresh_locked(struct tcp_tcb *t)
     rb_insert_color(&t->timer_node, &timer_tree);
     t->timer_deadline = deadline;
     t->timer_queued = true;
+    if (rb_first(&timer_tree) == &t->timer_node) {
+        extern void net_timer_kick(void) __attribute__((weak));
+        if (net_timer_kick)
+            net_timer_kick();
+    }
+}
+
+uint64_t tcp_next_timer_ms(void)
+{
+    spinlock_acquire(&lock);
+    struct rb_node *node = rb_first(&timer_tree);
+    uint64_t deadline = node ? rb_entry(node, struct tcp_tcb, timer_node)->timer_deadline : 0;
+    spinlock_release(&lock);
+    return deadline;
 }
 
 static uint16_t g16(const uint8_t *p)

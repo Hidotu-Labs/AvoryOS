@@ -419,6 +419,99 @@ vfs_page_t *vfs_cache_insert(vfs_node_t *node, uint32_t offset,
   return new_page;
 }
 
+#define VFS_PAGE_LOAD_WQ_BUCKETS 64
+static wait_queue_t vfs_page_load_wq[VFS_PAGE_LOAD_WQ_BUCKETS];
+
+static inline wait_queue_t *vfs_page_load_wq_for(const vfs_page_t *page) {
+  return &vfs_page_load_wq[((uintptr_t)page >> 6) &
+                           (VFS_PAGE_LOAD_WQ_BUCKETS - 1)];
+}
+
+static inline void vfs_page_load_wake(const vfs_page_t *page) {
+  wait_queue_wake_all(vfs_page_load_wq_for(page));
+}
+
+/* Wait for another thread's in-flight fill of `page` to finish.
+ * Returns 0 when `page` is uptodate, 1 to retry lookup, -1 on hard timeout. */
+static int vfs_wait_page_load(vfs_node_t *node, vfs_page_t *page,
+                              uint32_t offset, uint64_t request_wait_start) {
+  uint64_t wait_start = lapic_timer_get_ms();
+  wait_queue_t *wq = vfs_page_load_wq_for(page);
+  for (;;) {
+    spinlock_acquire(&node->pages_lock);
+    bool loading = page->loading;
+    bool uptodate = page->uptodate;
+    spinlock_release(&node->pages_lock);
+    if (!loading) {
+      if (uptodate)
+        return 0;
+      /* A page whose fill failed can sit in the tree until its owner
+       * invalidates it.  Drop it and refill instead of reporting a
+       * short read to the caller. */
+      vfs_cache_put(node, page);
+      vfs_cache_invalidate(node, offset);
+      return 1;
+    }
+    if (lapic_timer_get_ms() - wait_start >= VFS_PAGE_LOAD_TIMEOUT_MS) {
+      uint64_t total_wait = lapic_timer_get_ms() - request_wait_start;
+      if (total_wait >= VFS_PAGE_LOAD_MAX_WAIT_MS) {
+        static uint32_t wait_timeouts;
+        uint32_t count = __atomic_add_fetch(&wait_timeouts, 1,
+                                            __ATOMIC_RELAXED);
+        if (vfs_should_log_failure(count)) {
+          struct thread *current = sched_get_current();
+          kprintf("[VFS] page fill wait timed out node='%s' inode=%u "
+                "page_off=%u waited_ms=%llu loading=%u refs=%u "
+                "comm='%s' tid=%u\n",
+                node->name, node->inode, offset,
+                (unsigned long long)total_wait, 1u,
+                vfs_page_ref_count(page),
+                (current && current->comm[0]) ? current->comm : "?",
+                current ? current->tid : 0);
+        }
+        vfs_cache_put(node, page);
+        vfs_cache_invalidate(node, offset);
+        return -1;
+      }
+      /* The owner never finished: a thread killed mid-fill, a blocked
+       * reader that will never be woken, or a recycled tree leaf.  Retire
+       * the entry so a fresh fill can make progress. */
+      vfs_cache_put(node, page);
+      vfs_cache_invalidate(node, offset);
+      return 1;
+    }
+
+    struct thread *self = sched_get_current();
+    hal_irq_state_t flags = hal_irq_save();
+    hal_irq_restore(flags);
+    if (!self || self->is_idle || !(flags & SPINLOCK_RFLAGS_IF)) {
+      sched_yield();
+      continue;
+    }
+
+    wait_queue_entry_t wqe = {.thread = self};
+    flags = hal_irq_save();
+    self->wakeup_ticks = lapic_timer_get_ticks() + 50;
+    self->state = THREAD_BLOCKED;
+    wait_queue_add_tail(wq, &wqe);
+    spinlock_acquire(&node->pages_lock);
+    bool still_loading = page->loading;
+    spinlock_release(&node->pages_lock);
+    if (!still_loading) {
+      self->state = THREAD_RUNNING;
+      self->wakeup_ticks = 0;
+      hal_irq_restore(flags);
+      wait_queue_remove(wq, &wqe);
+      continue;
+    }
+    hal_irq_restore(flags);
+    sched_yield();
+    self->wakeup_ticks = 0;
+    self->state = THREAD_RUNNING;
+    wait_queue_remove(wq, &wqe);
+  }
+}
+
 vfs_page_t *vfs_cache_get_or_create(vfs_node_t *node, uint32_t offset) {
   vfs_page_t *page;
   uint64_t request_wait_start = lapic_timer_get_ms();
@@ -441,52 +534,12 @@ retry:
   }
   page = vfs_cache_lookup(node, offset);
   if (page) {
-    uint64_t wait_start = lapic_timer_get_ms();
-    while (1) {
-      spinlock_acquire(&node->pages_lock);
-      bool loading = page->loading;
-      bool uptodate = page->uptodate;
-      spinlock_release(&node->pages_lock);
-      if (!loading) {
-        if (uptodate)
-          return page;
-        /* A page whose fill failed can sit in the tree until its owner
-         * invalidates it.  Drop it and refill instead of reporting a
-         * short read to the caller. */
-        vfs_cache_put(node, page);
-        vfs_cache_invalidate(node, offset);
-        goto retry;
-      }
-      if (lapic_timer_get_ms() - wait_start >= VFS_PAGE_LOAD_TIMEOUT_MS) {
-        uint64_t total_wait = lapic_timer_get_ms() - request_wait_start;
-        if (total_wait >= VFS_PAGE_LOAD_MAX_WAIT_MS) {
-          static uint32_t wait_timeouts;
-          uint32_t count = __atomic_add_fetch(&wait_timeouts, 1,
-                                               __ATOMIC_RELAXED);
-          if (vfs_should_log_failure(count)) {
-            struct thread *current = sched_get_current();
-            kprintf("[VFS] page fill wait timed out node='%s' inode=%u "
-                  "page_off=%u waited_ms=%llu loading=%u refs=%u "
-                  "comm='%s' tid=%u\n",
-                  node->name, node->inode, offset,
-                  (unsigned long long)total_wait, 1u,
-                  vfs_page_ref_count(page),
-                  (current && current->comm[0]) ? current->comm : "?",
-                  current ? current->tid : 0);
-          }
-          vfs_cache_put(node, page);
-          vfs_cache_invalidate(node, offset);
-          return NULL;
-        }
-        /* The owner never finished: a thread killed mid-fill, a blocked
-         * reader that will never be woken, or a recycled tree leaf.  Retire
-         * the entry so a fresh fill can make progress. */
-        vfs_cache_put(node, page);
-        vfs_cache_invalidate(node, offset);
-        goto retry;
-      }
-      sched_yield();
-    }
+    int rc = vfs_wait_page_load(node, page, offset, request_wait_start);
+    if (rc == 0)
+      return page;
+    if (rc > 0)
+      goto retry;
+    return NULL;
   }
   void *frame = pmm_alloc_page();
   if (!frame) {
@@ -561,46 +614,12 @@ retry:
       }
       return NULL;
     }
-    uint64_t wait_start = lapic_timer_get_ms();
-    while (1) {
-      spinlock_acquire(&node->pages_lock);
-      bool loading = page->loading;
-      bool uptodate = page->uptodate;
-      spinlock_release(&node->pages_lock);
-      if (!loading) {
-        if (uptodate)
-          return page;
-        vfs_cache_put(node, page);
-        vfs_cache_invalidate(node, offset);
-        goto retry;
-      }
-      if (lapic_timer_get_ms() - wait_start >= VFS_PAGE_LOAD_TIMEOUT_MS) {
-        uint64_t total_wait = lapic_timer_get_ms() - request_wait_start;
-        if (total_wait >= VFS_PAGE_LOAD_MAX_WAIT_MS) {
-          static uint32_t wait_timeouts;
-          uint32_t count = __atomic_add_fetch(&wait_timeouts, 1,
-                                               __ATOMIC_RELAXED);
-          if (vfs_should_log_failure(count)) {
-            struct thread *current = sched_get_current();
-            kprintf("[VFS] page fill wait timed out node='%s' inode=%u "
-                  "page_off=%u waited_ms=%llu loading=%u refs=%u "
-                  "comm='%s' tid=%u\n",
-                  node->name, node->inode, offset,
-                  (unsigned long long)total_wait, 1u,
-                  vfs_page_ref_count(page),
-                  (current && current->comm[0]) ? current->comm : "?",
-                  current ? current->tid : 0);
-          }
-          vfs_cache_put(node, page);
-          vfs_cache_invalidate(node, offset);
-          return NULL;
-        }
-        vfs_cache_put(node, page);
-        vfs_cache_invalidate(node, offset);
-        goto retry;
-      }
-      sched_yield();
-    }
+    int rc = vfs_wait_page_load(node, page, offset, request_wait_start);
+    if (rc == 0)
+      return page;
+    if (rc > 0)
+      goto retry;
+    return NULL;
   }
 
   uint32_t available = node->length > offset ? node->length - offset : 0;
@@ -618,6 +637,7 @@ retry:
   page->loading = false;
   bool ok = page->uptodate;
   spinlock_release(&node->pages_lock);
+  vfs_page_load_wake(page);
   if (!ok && read == to_read && evicted) {
     /* The read succeeded but reclaim evicted the page while it loaded. That
      * is a race, not an I/O error: drop it and look the offset up again.
@@ -941,6 +961,8 @@ uint32_t vfs_cache_readahead(vfs_node_t *node, uint32_t offset, uint32_t max_byt
     candidates[i]->loading = false;
   }
   spinlock_release(&node->pages_lock);
+  for (uint32_t i = 0; i < inserted; i++)
+    vfs_page_load_wake(candidates[i]);
 
   /* Pages that could not be read must not stay in the tree as valid zeros;
    * drop them so a later attempt can retry instead of poisoning the file. */
@@ -1246,6 +1268,51 @@ void vfs_exec_profile_prefetch(const char *exe) {
                              EXEC_PROFILE_RA_BYTES);
     vfs_close(todo[j].node);
   }
+}
+
+void vfs_exec_profile_invalidate(void) {
+  for (int i = 0; i < EXEC_PROFILE_SLOTS; i++) {
+    vfs_node_t *nodes[EXEC_PROFILE_ENTRIES];
+    uint32_t n = 0;
+    spinlock_acquire(&exec_profile_lock);
+    struct exec_profile *p = &exec_profiles[i];
+    if (p->used) {
+      n = p->count;
+      for (uint32_t j = 0; j < n; j++)
+        nodes[j] = p->ent[j].node;
+      p->count = 0;
+      p->used = false;
+      p->exe[0] = '\0';
+    }
+    spinlock_release(&exec_profile_lock);
+
+    for (uint32_t j = 0; j < n; j++)
+      vfs_close(nodes[j]);
+  }
+}
+
+void vfs_exec_profile_drop_node(vfs_node_t *node) {
+  if (!node)
+    return;
+  uint32_t dropped = 0;
+  spinlock_acquire(&exec_profile_lock);
+  for (int i = 0; i < EXEC_PROFILE_SLOTS; i++) {
+    struct exec_profile *p = &exec_profiles[i];
+    if (!p->used)
+      continue;
+    for (uint32_t j = 0; j < p->count;) {
+      if (p->ent[j].node == node) {
+        p->ent[j] = p->ent[--p->count];
+        dropped++;
+      } else {
+        j++;
+      }
+    }
+  }
+  spinlock_release(&exec_profile_lock);
+
+  for (uint32_t i = 0; i < dropped; i++)
+    vfs_close(node);
 }
 
 uint32_t vfs_cache_read(vfs_node_t *node, uint32_t offset, uint32_t size,

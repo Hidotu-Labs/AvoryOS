@@ -551,8 +551,12 @@ int ext3_journal_start(ext2_mount_t *mnt) {
       warned = true;
       ext3_report_stall(mnt, tid);
     }
-    if (!current) {
-      sched_yield(); /* early boot has no scheduler thread to park */
+    if (!current || current->is_idle || !hal_irq_enabled()) {
+      tlb_shootdown_poll();
+      vfs_rcu_poll();
+      hal_cpu_relax();
+      if (hal_irq_enabled())
+        sched_yield(); /* early boot or idle-thread teardown must never set THREAD_BLOCKED */
       continue;
     }
     /* Publish blocked state before registering, then recheck the grant and

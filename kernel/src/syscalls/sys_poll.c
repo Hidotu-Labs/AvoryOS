@@ -241,7 +241,8 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
     }
 
     ready = poll_check_fds(fds, nfds, t);
-    if (ready > 0) {
+    bool sig_pending = (ready == 0) && thread_has_pending_signal(t);
+    if (ready > 0 || sig_pending) {
       t->state = THREAD_RUNNING;
       t->wakeup_ticks = 0;
       hal_irq_restore(irq_flags);
@@ -250,6 +251,8 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
         if (wq_pinned[i])
           vfs_close(wq_nodes[i]);
       }
+      if (sig_pending && ready == 0)
+        ready = -4; // -EINTR
       break;
     }
 

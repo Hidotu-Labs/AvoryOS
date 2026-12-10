@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically synchronize the system clock
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=5min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

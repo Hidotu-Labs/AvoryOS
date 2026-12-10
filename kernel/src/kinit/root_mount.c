@@ -1,6 +1,7 @@
 #include "boot_prof.h"
 #include "kinit.h"
 
+#include "apic/lapic_timer.h"
 #include "console/klog.h"
 #include "drivers/storage/block.h"
 #include "fs/ext2.h"
@@ -33,9 +34,20 @@ static bool cmdline_extract_arg(const char *prefix, char *out, size_t out_cap) {
   return false;
 }
 
+static struct block_device *find_requested_root(const char *spec) {
+  if (strncmp(spec, "PARTUUID=", 9) == 0 ||
+      strncmp(spec, "partuuid:", 9) == 0)
+    return block_find_by_partuuid(spec + 9);
+  if (strncmp(spec, "PARTLABEL=", 10) == 0 ||
+      strncmp(spec, "partlabel:", 10) == 0)
+    return block_find_by_partlabel(spec + 10);
+  return block_get_by_name(spec);
+}
+
 bool kinit_mount_root(void) {
   bool waited_storage = false;
   bool waited_usb = false;
+  bool waited_root = false;
 
 retry_mount:
   ;
@@ -58,14 +70,15 @@ retry_mount:
 
   char root_spec[128];
   if (cmdline_extract_arg("root=", root_spec, sizeof(root_spec))) {
-    if (strncmp(root_spec, "PARTUUID=", 9) == 0 ||
-        strncmp(root_spec, "partuuid:", 9) == 0) {
-      boot_dev = block_find_by_partuuid(root_spec + 9);
-    } else if (strncmp(root_spec, "PARTLABEL=", 10) == 0 ||
-               strncmp(root_spec, "partlabel:", 10) == 0) {
-      boot_dev = block_find_by_partlabel(root_spec + 10);
-    } else {
-      boot_dev = block_get_by_name(root_spec);
+    boot_dev = find_requested_root(root_spec);
+    if (!boot_dev && !waited_root) {
+      /* USB mass storage publishes its partitions from a separate worker
+       * after controller discovery. Give an explicit root time to appear. */
+      waited_root = true;
+      for (unsigned attempt = 0; !boot_dev && attempt < 200; attempt++) {
+        lapic_timer_sleep(25);
+        boot_dev = find_requested_root(root_spec);
+      }
     }
     if (boot_dev) {
       kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET

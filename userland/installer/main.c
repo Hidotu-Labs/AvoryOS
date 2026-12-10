@@ -927,7 +927,7 @@ static void auto_fill_free_gap(installer_cfg_t *cfg, int idx) {
         has_esp ? "Root + /home + Swap (swap + / + /home)" : "Root + /home + Swap (ESP + swap + / + /home)",
     };
 
-    int sel = 3;
+    int sel = 1; /* Default to Root + Swap (/home shares root space, like standard Linux) */
     int w = g_term_cols - 4;
     if (w > 56) w = 56;
     int h = 10;
@@ -1296,9 +1296,9 @@ static void open_disk_partitions(installer_cfg_t *cfg, const disk_t *d, bool res
             return;
         }
         /* No partition table on disk yet: offer guided/custom layouts */
-        cfg->part_scheme = SCHEME_SINGLE_ROOT;
+        cfg->part_scheme = SCHEME_ROOT_SWAP;
         cfg->wipe_disk = true;
-        disks_init_preset(SCHEME_SINGLE_ROOT, d->size_bytes, cfg->parts, &cfg->part_count);
+        disks_init_preset(SCHEME_ROOT_SWAP, d->size_bytes, cfg->parts, &cfg->part_count);
         pick_partition_scheme(cfg, d, false);
         return;
     }

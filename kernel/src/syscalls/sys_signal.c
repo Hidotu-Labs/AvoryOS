@@ -597,18 +597,28 @@ static uint64_t sys_rt_sigsuspend(uint64_t unewset, uint64_t sigsetsize,
   current->signal_mask = newset;
 
   for (;;) {
-    if (current->pending_signals & ~current->signal_mask) {
+    if (__atomic_load_n(&current->pending_signals, __ATOMIC_SEQ_CST) &
+        ~current->signal_mask) {
       break;
     }
 
-    current->state = THREAD_BLOCKED;
+    /* Dekker pairing with the sender, which sets the pending bit and then
+     * reads our state (signal_notify_thread).  Without the full fence the
+     * x86 store buffer lets both sides miss each other: we see no bit, the
+     * sender sees RUNNING and skips the wakeup, and we sleep forever.
+     * Plain loads also let the compiler reuse the first check's value. */
     current->wakeup_ticks = 0;
-    if (current->pending_signals & ~current->signal_mask) {
-      current->state = THREAD_RUNNING;
+    __atomic_store_n(&current->state, THREAD_BLOCKED, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&current->pending_signals, __ATOMIC_SEQ_CST) &
+        ~current->signal_mask) {
+      current->wakeup_ticks = 0;
+      __atomic_store_n(&current->state, THREAD_RUNNING, __ATOMIC_SEQ_CST);
       break;
     }
     sched_yield();
-    current->state = THREAD_RUNNING;
+    current->wakeup_ticks = 0;
+    __atomic_store_n(&current->state, THREAD_RUNNING, __ATOMIC_SEQ_CST);
   }
 
   return (uint64_t)-4; // -EINTR
@@ -629,18 +639,28 @@ static uint64_t sys_pause(uint64_t a0, uint64_t a1, uint64_t a2,
     return (uint64_t)-1;
 
   for (;;) {
-    if (current->pending_signals & ~current->signal_mask) {
+    if (__atomic_load_n(&current->pending_signals, __ATOMIC_SEQ_CST) &
+        ~current->signal_mask) {
       break;
     }
 
-    current->state = THREAD_BLOCKED;
+    /* Dekker pairing with the sender, which sets the pending bit and then
+     * reads our state (signal_notify_thread).  Without the full fence the
+     * x86 store buffer lets both sides miss each other: we see no bit, the
+     * sender sees RUNNING and skips the wakeup, and we sleep forever.
+     * Plain loads also let the compiler reuse the first check's value. */
     current->wakeup_ticks = 0;
-    if (current->pending_signals & ~current->signal_mask) {
-      current->state = THREAD_RUNNING;
+    __atomic_store_n(&current->state, THREAD_BLOCKED, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&current->pending_signals, __ATOMIC_SEQ_CST) &
+        ~current->signal_mask) {
+      current->wakeup_ticks = 0;
+      __atomic_store_n(&current->state, THREAD_RUNNING, __ATOMIC_SEQ_CST);
       break;
     }
     sched_yield();
-    current->state = THREAD_RUNNING;
+    current->wakeup_ticks = 0;
+    __atomic_store_n(&current->state, THREAD_RUNNING, __ATOMIC_SEQ_CST);
   }
 
   return (uint64_t)-4; // -EINTR
@@ -782,12 +802,12 @@ static bool signal_dequeue_locked(struct thread *current, uint64_t bit,
       }
       link = &entry->next;
     }
-    current->pending_signals &= ~bit;
+    __atomic_and_fetch(&current->pending_signals, ~bit, __ATOMIC_SEQ_CST);
     current->thread_directed_signals &= ~bit;
     /* Real-time sends of the same signal remain pending in FIFO order. */
     for (struct queued_siginfo *e = current->queued_siginfo; e; e = e->next) {
       if (e->info.si_signo == (int)sig) {
-        current->pending_signals |= bit;
+        __atomic_or_fetch(&current->pending_signals, bit, __ATOMIC_SEQ_CST);
         current->thread_directed_signals |= bit;
         break;
       }
@@ -795,13 +815,13 @@ static bool signal_dequeue_locked(struct thread *current, uint64_t bit,
     return supplied;
   }
   if (current->mm && current->mm->ref_count <= 1) {
-    current->pending_signals &= ~bit;
+    __atomic_and_fetch(&current->pending_signals, ~bit, __ATOMIC_SEQ_CST);
     return false;
   }
   extern struct thread *global_thread_list;
   for (struct thread *t = global_thread_list; t; t = t->global_next) {
     if (t->tgid == current->tgid && !(t->thread_directed_signals & bit))
-      t->pending_signals &= ~bit;
+      __atomic_and_fetch(&t->pending_signals, ~bit, __ATOMIC_SEQ_CST);
   }
   return false;
 }
@@ -852,7 +872,7 @@ static void signal_deliver_frame(struct registers *regs, uint64_t syscall_number
   if (current->syscall_dispatch_sigsys || current->seccomp_sigsys) {
     /* Dispatch is synchronous and thread-directed, even if other ordinary
      * signals are pending or siblings also have SIGSYS queued. */
-    current->pending_signals &= ~bit;
+    __atomic_and_fetch(&current->pending_signals, ~bit, __ATOMIC_SEQ_CST);
     current->thread_directed_signals &= ~bit;
   } else {
     extern spinlock_t tid_lock;
@@ -1271,7 +1291,7 @@ static uint64_t sys_tgkill(uint64_t tgid, uint64_t tid, uint64_t sig,
     spinlock_release(&tid_lock); return 0;
   }
   bool resumed = jobctl_signal_prepare_locked(target, (int)sig);
-  target->pending_signals |= (1ULL << (sig - 1));
+  __atomic_or_fetch(&target->pending_signals, (1ULL << (sig - 1)), __ATOMIC_SEQ_CST);
   target->thread_directed_signals |= (1ULL << (sig - 1));
   target->signal_sender_pid[sig - 1] = sender_pid;
   target->signal_sender_code[sig - 1] = -6; /* SI_TKILL */
@@ -1379,7 +1399,7 @@ static uint64_t queue_siginfo(uint64_t tgid_arg, uint64_t tid_arg,
     return (uint64_t)-11;
   }
   *tail = entry;
-  target->pending_signals |= bit;
+  __atomic_or_fetch(&target->pending_signals, bit, __ATOMIC_SEQ_CST);
   if (!process_directed) target->thread_directed_signals |= bit;
   target->signal_sender_pid[sig - 1] = info._kill.si_pid;
   target->signal_sender_code[sig - 1] = info.si_code;
@@ -1531,7 +1551,7 @@ void signal_send(struct thread *t, int sig) {
     return;
   }
   bool resumed = jobctl_signal_prepare_locked(t, sig);
-  t->pending_signals |= (1ULL << (sig - 1));
+  __atomic_or_fetch(&t->pending_signals, (1ULL << (sig - 1)), __ATOMIC_SEQ_CST);
   t->thread_directed_signals |= (1ULL << (sig - 1));
   t->signal_sender_pid[sig - 1] = sender_pid;
   t->signal_sender_code[sig - 1] = 0; /* SI_USER */
@@ -1589,7 +1609,7 @@ static void signal_queue_parent_group(struct thread *parent, int sig,
     if (t->tgid != parent->tgid)
       continue;
     if (queue) {
-      t->pending_signals |= bit;
+      __atomic_or_fetch(&t->pending_signals, bit, __ATOMIC_SEQ_CST);
       /* Delivered as SI_USER-style info from the child, which is what a
        * SIGCHLD handler expects to see in si_pid. */
       t->signal_sender_pid[sig - 1] = child_pid;
@@ -1602,6 +1622,7 @@ static void signal_queue_parent_group(struct thread *parent, int sig,
   }
   spinlock_release(&tid_lock);
 
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
   for (uint32_t i = 0; i < notify_count; i++) {
     struct thread *t = notify[i];
     if (queue) {
@@ -1699,7 +1720,7 @@ static uint32_t signal_queue_tgid_locked(uint32_t tgid, int sig,
 
   struct thread *target = leader ? leader : fallback;
   if (target) {
-    target->pending_signals |= bit;
+    __atomic_or_fetch(&target->pending_signals, bit, __ATOMIC_SEQ_CST);
     target->signal_sender_pid[sig - 1] = sender_pid;
     target->signal_sender_code[sig - 1] = code;
     if (notify_count < capacity) {
@@ -1714,7 +1735,7 @@ static uint32_t signal_queue_tgid_locked(uint32_t tgid, int sig,
     if (t->tgid != tgid || t->state == THREAD_DEAD ||
         t->state == THREAD_ZOMBIE)
       continue;
-    t->pending_signals |= bit;
+    __atomic_or_fetch(&t->pending_signals, bit, __ATOMIC_SEQ_CST);
     t->signal_sender_pid[sig - 1] = sender_pid;
     t->signal_sender_code[sig - 1] = code;
     if (notify_count < capacity) {
@@ -1887,7 +1908,7 @@ static bool consume_signal_tgid(struct thread *curr, int sig, uint32_t *out_send
       if (curr->thread_directed_signals & bit) {
         *has_info = signal_dequeue_locked(curr, bit, queued_info);
       } else {
-        curr->pending_signals &= ~bit;
+        __atomic_and_fetch(&curr->pending_signals, ~bit, __ATOMIC_SEQ_CST);
         *has_info = false;
       }
       sender = curr->signal_sender_pid[sig - 1];
@@ -1914,7 +1935,7 @@ static bool consume_signal_tgid(struct thread *curr, int sig, uint32_t *out_send
   while (t) {
     if (t->tgid == curr->tgid &&
         (t->pending_signals & ~t->thread_directed_signals & bit)) {
-      t->pending_signals &= ~bit;
+      __atomic_and_fetch(&t->pending_signals, ~bit, __ATOMIC_SEQ_CST);
       if (!sender && t->signal_sender_pid[sig - 1]) {
         sender = t->signal_sender_pid[sig - 1];
         t->signal_sender_pid[sig - 1] = 0;
@@ -2067,6 +2088,11 @@ void signal_notify_thread(struct thread *t, int sig) {
   if (!t || sig <= 0 || sig > 64)
     return;
 
+  /* Pairs with the fence in rt_sigsuspend/pause: the caller's pending-bit
+   * store must be visible before we read the target's state, or a thread
+   * that just went BLOCKED after seeing no bit is never woken. */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
   // Wake up thread if it's sleeping/blocked (or closing a LinuxKPI wait race)
   extern void linuxkpi_wake_thread(void *thread) __attribute__((weak));
   if (linuxkpi_wake_thread &&
@@ -2209,7 +2235,7 @@ static uint64_t sys_tkill(uint64_t tid, uint64_t sig, uint64_t a2, uint64_t a3,
     spinlock_release(&tid_lock); return 0;
   }
   bool resumed = jobctl_signal_prepare_locked(target, (int)sig);
-  target->pending_signals |= (1ULL << (sig - 1));
+  __atomic_or_fetch(&target->pending_signals, (1ULL << (sig - 1)), __ATOMIC_SEQ_CST);
   target->thread_directed_signals |= (1ULL << (sig - 1));
   target->signal_sender_pid[sig - 1] = sender_pid;
   target->signal_sender_code[sig - 1] = -6; /* SI_TKILL */

@@ -174,7 +174,7 @@ void vfs_mount_changed(void) {
 
 /* Bounded 4-way dentry cache. Positive entries own a child reference;
  * positive and negative entries both own a parent reference. */
-#define VFS_DENTRY_CACHE_SIZE 16384
+#define VFS_DENTRY_CACHE_SIZE 8192
 #define VFS_DENTRY_WAYS 4
 #define VFS_DENTRY_BUCKETS (VFS_DENTRY_CACHE_SIZE / VFS_DENTRY_WAYS)
 /* Bucket counts are powers of two, so indexing uses a mask (one AND) instead
@@ -552,7 +552,7 @@ static void vfs_dentry_insert(vfs_node_t *parent, const char *name,
  * Directly bypasses string parsing, loops, and per-component lookup overhead
  * for high-frequency access to binaries, libs, JVM classes, and assets.
  */
-#define VFS_PATH_CACHE_SIZE 4096
+#define VFS_PATH_CACHE_SIZE 2048
 #define VFS_PATH_CACHE_WAYS 4
 #define VFS_PATH_CACHE_BUCKETS (VFS_PATH_CACHE_SIZE / VFS_PATH_CACHE_WAYS)
 #define VFS_PATH_CACHE_BUCKET_MASK (VFS_PATH_CACHE_BUCKETS - 1)
@@ -1151,6 +1151,8 @@ void vfs_dentry_invalidate(vfs_node_t *parent, const char *name) {
   }
 
   vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
 
   for (uint32_t b = 0; b < VFS_DENTRY_BUCKETS; b++) {
     vfs_node_t *released[VFS_DENTRY_WAYS];
@@ -1470,6 +1472,8 @@ void vfs_node_retire(vfs_node_t *node) {
     return;
 
   __atomic_or_fetch(&node->flags, FS_DELETED, __ATOMIC_RELEASE);
+  vfs_exec_profile_drop_node(node);
+  elf_meta_drop_node(node);
   if (__atomic_load_n(&node->refcount, __ATOMIC_ACQUIRE) != 0)
     return; /* the last vfs_close() finishes the teardown */
 
@@ -3017,6 +3021,8 @@ static void vfs_mock_release(vfs_node_t *root) {
     return;
   struct vfs_mock_node *mock = root->device;
   vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
   if (mock) {
     for (uint32_t i = 0; i < mock->count; i++) {
       vfs_dentry_invalidate(root, mock->children[i].name);
@@ -3063,6 +3069,8 @@ static bool vfs_prefix_resume_selftest(void) {
 
   /* Keep the prefix hot in the dentry cache, make the leaf cold. */
   vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
   vfs_dentry_invalidate(d2, "presume_leaf");
 
   struct vfs_walk_resume probe = {0};
@@ -3084,6 +3092,8 @@ static bool vfs_prefix_resume_selftest(void) {
     vfs_close(pc_hit);
 
   vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
   vfs_dentry_invalidate(d2, "presume_leaf");
   vfs_resolve_force_restart = true;
   vfs_node_t *restart_hit = vfs_resolve_path_at(base, cold_path);
@@ -3125,6 +3135,8 @@ static bool vfs_prefix_resume_selftest(void) {
     vfs_close(warm_link);
 
   vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
   struct vfs_walk_resume lprobe = {0};
   vfs_node_t *lpartial = vfs_lookup_cached_path(sbase, link_path, &lprobe);
   vfs_selftest_expect(lpartial == NULL && lprobe.node == s1 &&
@@ -3140,6 +3152,8 @@ static bool vfs_prefix_resume_selftest(void) {
     vfs_close(resumed_link);
 
   vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
   vfs_resolve_force_restart = true;
   vfs_node_t *restart_link = vfs_resolve_path_at(sbase, link_path);
   vfs_resolve_force_restart = false;
@@ -3530,6 +3544,8 @@ static void vfs_path_cache_bench(void) {
     kprintf("%s", ("[VFS-BENCH] path-cache A/B found no entries\n"));
 
   vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
   for (uint32_t i = 0; i < created; i++)
     vfs_close(pool[i]);
 }
@@ -3587,6 +3603,8 @@ static bool vfs_path_unlink_bench(void) {
     vfs_bench_report("create+unlink saved   ", iters, old_cycles - new_cycles);
 
   vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
   for (uint32_t i = 0; i < created; i++)
     vfs_close(pool[i]);
   vfs_close(dir);

@@ -794,8 +794,18 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
     }
   }
 
-  // Reap detached threads from a different scheduler context.
-  sched_process_reap_queue(prev);
+  /* An exiting thread publishes ZOMBIE/DEAD before it has notified its
+   * parent (SIGCHLD, parent wake, pidfd, cgroup events).  Switching it out
+   * there parked it forever, because ZOMBIE/DEAD is never re-queued, and the
+   * parent was never told: sudo's pty monitor then hung with a <defunct>
+   * command.  Keep it running until process_do_exit() clears the flag right
+   * before its final yield; the window is a few notifications long. */
+  if (__builtin_expect(__atomic_load_n(&prev->exit_finishing, __ATOMIC_ACQUIRE), 0) &&
+      (prev->state == THREAD_ZOMBIE || prev->state == THREAD_DEAD)) {
+    lapic_timer_arm_at(lapic_timer_get_ms() + LAPIC_SCHED_QUANTUM_MS);
+    hal_irq_restore(irq_flags);
+    return;
+  }
 
   spinlock_acquire(&cpu->queue_lock);
 
@@ -1355,7 +1365,7 @@ __attribute__((optimize("O3"))) void sched_tick(struct registers *regs) {
             if (t->it_real_next) {
               if (now >= t->it_real_next) {
                 uint64_t bit = 1ULL << (SIGALRM - 1);
-                t->pending_signals |= bit;
+                __atomic_or_fetch(&t->pending_signals, bit, __ATOMIC_SEQ_CST);
                 /* signal_send() records sender as current; in tick context
                  * there is no sender, keep any existing SI_USER info. */
                 if (itimer_notify_count < 64)

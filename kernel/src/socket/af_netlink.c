@@ -1,6 +1,7 @@
 #include "../sched/net_namespace.h"
 #include "../sched/capability.h"
 #include "af_netlink.h"
+#include "genl_bridge.h"
 #include "../console/klog.h"
 #include "../fs/sysfs.h"
 #include "../lib/string.h"
@@ -19,6 +20,51 @@
 static struct list_head netlink_sockets;
 static spinlock_t netlink_lock;
 static uint64_t uevent_seqnum;
+static genl_nl80211_rx_fn genl_nl80211_handler;
+static int route_queue(netlink_sock_t *nsk, const void *data, size_t len);
+
+void netlink_genl_register_nl80211(genl_nl80211_rx_fn handler) {
+  __atomic_store_n(&genl_nl80211_handler, handler, __ATOMIC_RELEASE);
+}
+
+int netlink_genl_unicast(void *nsk_ptr, const void *msg, size_t len) {
+  netlink_sock_t *nsk = (netlink_sock_t *)nsk_ptr;
+  if (!nsk || !msg || !len)
+    return -22;
+  int err = route_queue(nsk, msg, len);
+  if (err)
+    return err;
+  socket_wake(nsk->parent);
+  if (nsk->parent->node)
+    epoll_notify_event(nsk->parent->node, EPOLLIN);
+  return 0;
+}
+
+void netlink_genl_multicast(uint32_t group_id, const void *msg, size_t len) {
+  if (group_id < 1 || group_id > 32 || !msg || !len)
+    return;
+  uint32_t group_mask = 1u << (group_id - 1);
+  spinlock_acquire(&netlink_lock);
+  netlink_sock_t *receiver;
+  list_for_each_entry(receiver, &netlink_sockets, list) {
+    if (receiver->protocol != NETLINK_GENERIC)
+      continue;
+    if (!(receiver->groups & group_mask))
+      continue;
+    sk_buff_t *skb = alloc_skb(len);
+    if (!skb)
+      continue;
+    memcpy(skb->data, msg, len);
+    skb->len = len;
+    skb->nl_portid = 0;
+    skb->nl_groups = group_mask;
+    skb_queue_tail(&receiver->recv_queue, skb);
+    socket_wake(receiver->parent);
+    if (receiver->parent->node)
+      epoll_notify_event(receiver->parent->node, EPOLLIN);
+  }
+  spinlock_release(&netlink_lock);
+}
 uint64_t netlink_uevent_next_seqnum(void) {
   return __atomic_add_fetch(&uevent_seqnum, 1, __ATOMIC_RELAXED);
 }
@@ -69,6 +115,7 @@ struct nlmsghdr_min {
 #define RTA_PRIORITY 6
 #define RTA_PREFSRC 7
 #define RTA_TABLE 15
+#define RT_TABLE_MAIN 254
 #define IFF_UP 0x1
 #define IFF_BROADCAST 0x2
 #define IFF_LOOPBACK 0x8
@@ -285,12 +332,12 @@ static size_t route_build_default(uint8_t msg[128], uint16_t type, uint16_t flag
   h->nlmsg_type = type; h->nlmsg_flags = flags; h->nlmsg_seq = seq; h->nlmsg_pid = pid;
   r->rtm_family = 2; // AF_INET
   r->rtm_dst_len = 0; // Default route 0.0.0.0/0
-  r->rtm_table = 254; // RT_TABLE_MAIN
+  r->rtm_table = RT_TABLE_MAIN;
   r->rtm_protocol = 3; // RTPROT_BOOT
   r->rtm_scope = 0; // RT_SCOPE_UNIVERSE
   r->rtm_type = 1; // RTN_UNICAST
   uint32_t oif = 2;
-  uint32_t table = 254;
+  uint32_t table = RT_TABLE_MAIN;
   size_t pos = sizeof(*h) + sizeof(*r);
   pos = route_attr(msg, pos, 128, RTA_GATEWAY, gw, 4);
   pos = route_attr(msg, pos, 128, RTA_OIF, &oif, sizeof(oif));
@@ -721,8 +768,6 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
   }
 
   if (nsk->protocol == NETLINK_GENERIC) {
-    /* No Generic Netlink families are registered. Answer discovery requests
-     * promptly so clients can fall back when an optional family is missing. */
     struct {
       struct nlmsghdr_min header;
       uint8_t command, version;
@@ -738,6 +783,29 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
     }
     if (request.header.nlmsg_len < sizeof(request) || request.header.nlmsg_len > len)
       return -22;
+
+    genl_nl80211_rx_fn handler =
+        __atomic_load_n(&genl_nl80211_handler, __ATOMIC_ACQUIRE);
+    if (handler && len <= 8192) {
+      uint8_t *kbuf = kmalloc(len);
+      if (!kbuf)
+        return -12;
+      if (is_user_ptr((uint64_t)buf)) {
+        if (copy_from_user(kbuf, buf, len) != 0) {
+          kfree(kbuf);
+          return -14;
+        }
+      } else {
+        memcpy(kbuf, buf, len);
+      }
+      uint32_t reply_pid = nsk->portid ? (uint32_t)nsk->portid : request.header.nlmsg_pid;
+      int handled = handler(nsk, reply_pid, kbuf, len);
+      kfree(kbuf);
+      if (handled >= 0)
+        return (ssize_t)len;
+      int err = netlink_reply_error(nsk, &request.header, handled);
+      return err ? err : (ssize_t)len;
+    }
 
     int status = request.header.nlmsg_type == GENL_ID_CTRL &&
                  request.command == CTRL_CMD_GETFAMILY ? -2 : -95;
@@ -899,9 +967,11 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
                 ipv4_apply_config(&next);
                 ack.error = 0;
               } else if (request.nlmsg_type == RTM_DELADDR) {
-                next.address = 0;
-                next.netmask = 0;
-                ipv4_apply_config(&next);
+                if (address == next.address) {
+                  next.address = 0;
+                  next.netmask = 0;
+                  ipv4_apply_config(&next);
+                }
                 ack.error = 0;
               }
             }
@@ -912,23 +982,43 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
           memcpy(&rtm, payload + sizeof(request), sizeof(rtm));
           if (rtm.rtm_family == 2) {
             uint32_t gw = 0;
+            uint32_t table = rtm.rtm_table;
+            uint32_t oif = 0;
             bool invalid = false;
             for (size_t off = sizeof(request) + sizeof(rtm); off + 4 <= request.nlmsg_len;) {
               struct rtattr_min attr;
               memcpy(&attr, payload + off, sizeof(attr));
               if (attr.len < 4 || off + attr.len > request.nlmsg_len) { invalid = true; break; }
-              if (attr.type == RTA_GATEWAY && attr.len >= 8) {
-                const uint8_t *p = payload + off + 4;
-                gw = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-                     ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+              if (attr.type == RTA_GATEWAY || attr.type == RTA_TABLE ||
+                  attr.type == RTA_OIF) {
+                if (attr.len != sizeof(attr) + sizeof(uint32_t)) {
+                  invalid = true;
+                  break;
+                }
+                const uint8_t *value = payload + off + sizeof(attr);
+                if (attr.type == RTA_GATEWAY)
+                  gw = ((uint32_t)value[0] << 24) | ((uint32_t)value[1] << 16) |
+                       ((uint32_t)value[2] << 8) | (uint32_t)value[3];
+                else if (attr.type == RTA_TABLE)
+                  memcpy(&table, value, sizeof(table));
+                else
+                  memcpy(&oif, value, sizeof(oif));
               }
               off += NL_ALIGN(attr.len);
             }
             if (!invalid) {
-              if (rtm.rtm_dst_len == 0) {
+              /* The IPv4 stack holds only the default NIC's main route. */
+              if (rtm.rtm_dst_len == 0 && (table == 0 || table == RT_TABLE_MAIN) &&
+                  (oif == 0 || oif == 2) && have_dev) {
                 struct ipv4_config next = cfg ? *cfg : (struct ipv4_config){0};
-                next.gateway = (request.nlmsg_type == RTM_NEWROUTE) ? gw : 0;
-                ipv4_apply_config(&next);
+                if (request.nlmsg_type == RTM_NEWROUTE && gw) {
+                  next.gateway = gw;
+                  ipv4_apply_config(&next);
+                } else if (request.nlmsg_type == RTM_DELROUTE &&
+                           (!gw || next.gateway == gw)) {
+                  next.gateway = 0;
+                  ipv4_apply_config(&next);
+                }
               }
               ack.error = 0;
             }
@@ -971,13 +1061,18 @@ static ssize_t netlink_sendto(socket_t *sock, const void *buf, size_t len,
       return route_ret;
     }
 
-    struct nlmsghdr_min done;
-    memset(&done, 0, sizeof(done));
-    done.nlmsg_len = sizeof(done);
-    done.nlmsg_type = NLMSG_DONE;
-    done.nlmsg_flags = NLM_F_MULTI;
-    done.nlmsg_seq = request.nlmsg_seq;
-    done.nlmsg_pid = reply_pid;
+    struct {
+      struct nlmsghdr_min hdr;
+      int32_t status;
+    } done = {
+      .hdr = {
+        .nlmsg_len = sizeof(done),
+        .nlmsg_type = NLMSG_DONE,
+        .nlmsg_flags = NLM_F_MULTI,
+        .nlmsg_seq = request.nlmsg_seq,
+        .nlmsg_pid = reply_pid,
+      },
+    };
 
     if (route_queue(nsk, &done, sizeof(done)) != 0) {
       return -12; // ENOMEM

@@ -240,6 +240,86 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
     return bytes_read ? bytes_read : (error ? (uint32_t)-error : 0);
 }
 
+/* Read-modify-write source for a partial head or tail block, read before the
+ * journal is taken. The journal is a single owner: a disk read inside it made
+ * every other writer (and the commit) wait out the seek, which on a hard disk
+ * under boot-time readahead reached seconds ("JBD2 wait >5s" in phase
+ * write-data-read). The image is used only if, under the journal, the block
+ * maps to the same disk block and its write sequence has not moved. */
+struct ext4_rmw_prefetch {
+    uint32_t logical;
+    uint64_t disk_block;
+    uint64_t seq;
+    uint8_t *data;
+};
+
+static void ext4_prefetch_one(ext2_mount_t *mnt, ext2_inode_t *inode,
+                              uint32_t logical, struct ext4_rmw_prefetch *p) {
+    uint64_t disk_block = ext4_get_block_num(mnt, inode, logical);
+    if (!disk_block)
+        return; /* hole: the write allocates and zero-fills it */
+    uint8_t *data = kmalloc(mnt->block_size);
+    if (!data)
+        return;
+    uint64_t seq = EXT2_NO_SEQ;
+    if (ext2_read_block_data_seq(mnt, disk_block, data, &seq) != 0 ||
+        seq == EXT2_NO_SEQ) {
+        kfree(data);
+        return;
+    }
+    p->logical = logical;
+    p->disk_block = disk_block;
+    p->seq = seq;
+    p->data = data;
+}
+
+static void ext4_prefetch_partial(ext2_mount_t *mnt, uint32_t ino,
+                                  uint32_t offset, uint32_t size,
+                                  struct ext4_rmw_prefetch pre[2]) {
+    uint32_t bs = mnt->block_size;
+    uint32_t end = offset + size;
+    bool head = (offset % bs) != 0 || size < bs;
+    bool tail = (end % bs) != 0 && (end / bs) != (offset / bs);
+    if (!head && !tail)
+        return;
+    /* Lookup only: a stale snapshot just fails the match below. */
+    ext2_inode_t inode;
+    if (ext2_read_inode(mnt, ino, &inode) ||
+        (inode.i_mode & 0xF000) != EXT2_S_IFREG ||
+        !ext4_inode_has_extents(&inode))
+        return;
+    if (head && offset / bs < (inode.i_size + bs - 1) / bs)
+        ext4_prefetch_one(mnt, &inode, offset / bs, &pre[0]);
+    if (tail && end / bs < (inode.i_size + bs - 1) / bs)
+        ext4_prefetch_one(mnt, &inode, end / bs, &pre[1]);
+}
+
+/* Fill `out` from a prefetched image if it is still current. Caller holds the
+ * journal. A journal-staged image takes precedence, exactly as in
+ * ext2_read_block_data(). */
+static bool ext4_use_prefetch(ext2_mount_t *mnt, struct ext4_rmw_prefetch pre[2],
+                              uint32_t logical, uint64_t disk_block,
+                              uint8_t *out) {
+    for (int i = 0; i < 2; i++) {
+        struct ext4_rmw_prefetch *p = &pre[i];
+        if (!p->data || p->logical != logical || p->disk_block != disk_block)
+            continue;
+        if (ext3_journal_read_staged(mnt, disk_block, out))
+            return true;
+        if (!ext2_block_seq_unchanged(mnt, disk_block, p->seq))
+            return false;
+        memcpy(out, p->data, mnt->block_size);
+        return true;
+    }
+    return false;
+}
+
+static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
+                                         uint32_t size, uint8_t *buffer,
+                                         uint8_t *block_buf,
+                                         struct ext4_rmw_prefetch pre[2]);
+
+/* Owns block_buf from here: the locked half frees it on every path. */
 static uint32_t ext4_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
     ext2_mount_t *mnt = (ext2_mount_t *)node->device;
     if (!mnt || !buffer)
@@ -251,9 +331,23 @@ static uint32_t ext4_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t si
     if (size > UINT32_MAX - offset)
         return (uint32_t)-27;
 
-    ext2_inode_t inode;
     uint8_t *block_buf = kmalloc(mnt->block_size);
     if (!block_buf) return (uint32_t)-12;
+    struct ext4_rmw_prefetch pre[2] = {{0}};
+    ext4_prefetch_partial(mnt, node->inode, offset, size, pre);
+    uint32_t result = ext4_write_kernel_locked(node, offset, size, buffer,
+                                               block_buf, pre);
+    kfree(pre[0].data);
+    kfree(pre[1].data);
+    return result;
+}
+
+static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
+                                         uint32_t size, uint8_t *buffer,
+                                         uint8_t *block_buf,
+                                         struct ext4_rmw_prefetch pre[2]) {
+    ext2_mount_t *mnt = (ext2_mount_t *)node->device;
+    ext2_inode_t inode;
     if (ext3_journal_start(mnt) != 0) {
         kfree(block_buf);
         return (uint32_t)-5;
@@ -363,6 +457,9 @@ static uint32_t ext4_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t si
         } else if ((in_block || count < mnt->block_size) &&
                    logical >= fresh_first && logical < fresh_end) {
             memset(block_buf, 0, mnt->block_size);
+        } else if ((in_block || count < mnt->block_size) &&
+                   ext4_use_prefetch(mnt, pre, logical, disk_block, block_buf)) {
+            /* Read before the journal was taken; still current. */
         } else if (in_block || count < mnt->block_size) {
             mnt->journal.phase = "write-data-read";
             if (ext2_read_block_data(mnt, disk_block, block_buf) != 0) {

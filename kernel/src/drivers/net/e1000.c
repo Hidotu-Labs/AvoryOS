@@ -102,6 +102,7 @@ struct e1000 {
   bool bound, active, rx_discard, rx_poll_pending, quarantined;
   /* Only task context takes changing; IRQ/data paths take lock and check active. */
   bool changing, carrier, notify_link, test_configured, test_stall, restore_default;
+  wait_queue_t changing_wq;
   uint64_t tx_progress_ms;
   uint32_t last_cause;
 };
@@ -113,6 +114,7 @@ struct e1000 {
 static struct e1000 controllers[NET_DEVICE_MAX];
 static bool shutting_down, monitor_started, monitor_changing;
 static wait_queue_t monitor_wait;
+static wait_queue_t monitor_changing_wq;
 static wait_queue_entry_t monitor_entry;
 static void service_worker(void);
 static bool start(struct net_device *netdev);
@@ -158,18 +160,50 @@ static const struct net_device_ops ops = {
     .start = start, .stop = stop, .link_up = link_up, .transmit = transmit,
 };
 
-static void lifecycle_lock(struct e1000 *dev) {
-  while (__atomic_test_and_set(&dev->changing, __ATOMIC_ACQUIRE))
+static void wait_flag_lock(bool *flag, wait_queue_t *wq) {
+  while (__atomic_test_and_set(flag, __ATOMIC_ACQUIRE)) {
+    struct thread *self = sched_get_current();
+    hal_irq_state_t irq_flags = hal_irq_save();
+    hal_irq_restore(irq_flags);
+    if (!self || self->is_idle || !(irq_flags & SPINLOCK_RFLAGS_IF)) {
+      hal_cpu_relax();
+      continue;
+    }
+    wait_queue_entry_t wqe = {.thread = self};
+    hal_irq_state_t flags = hal_irq_save();
+    self->wakeup_ticks = lapic_timer_get_ticks() + 10;
+    self->state = THREAD_BLOCKED;
+    wait_queue_add_tail(wq, &wqe);
+    if (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
+      self->state = THREAD_RUNNING;
+      self->wakeup_ticks = 0;
+      hal_irq_restore(flags);
+      wait_queue_remove(wq, &wqe);
+      continue;
+    }
+    hal_irq_restore(flags);
     sched_yield();
+    self->wakeup_ticks = 0;
+    self->state = THREAD_RUNNING;
+    wait_queue_remove(wq, &wqe);
+  }
+}
+
+static void wait_flag_unlock(bool *flag, wait_queue_t *wq) {
+  __atomic_clear(flag, __ATOMIC_RELEASE);
+  wait_queue_wake_one(wq);
+}
+
+static void lifecycle_lock(struct e1000 *dev) {
+  wait_flag_lock(&dev->changing, &dev->changing_wq);
 }
 
 static void lifecycle_unlock(struct e1000 *dev) {
-  __atomic_clear(&dev->changing, __ATOMIC_RELEASE);
+  wait_flag_unlock(&dev->changing, &dev->changing_wq);
 }
 
 static bool ensure_worker(void) {
-  while (__atomic_test_and_set(&monitor_changing, __ATOMIC_ACQUIRE))
-    sched_yield();
+  wait_flag_lock(&monitor_changing, &monitor_changing_wq);
   if (!monitor_started) {
     wait_queue_init(&monitor_wait);
     struct thread *worker = sched_create_kernel_thread(service_worker, cpu_get_current(), false);
@@ -181,7 +215,7 @@ static bool ensure_worker(void) {
     }
   }
   bool ready = monitor_started;
-  __atomic_clear(&monitor_changing, __ATOMIC_RELEASE);
+  wait_flag_unlock(&monitor_changing, &monitor_changing_wq);
   return ready;
 }
 
@@ -213,6 +247,28 @@ static bool wait32(struct e1000 *dev, uint32_t reg, uint32_t mask,
 }
 
 static void delay_ms(struct e1000 *dev, unsigned ms) {
+  struct thread *self = sched_get_current();
+  hal_irq_state_t flags = hal_irq_save();
+  hal_irq_restore(flags);
+  if (ms && self && !self->is_idle && (flags & SPINLOCK_RFLAGS_IF)) {
+    uint64_t deadline = lapic_timer_get_ms() + ms;
+    while (lapic_timer_get_ms() < deadline) {
+      hal_irq_state_t iflags = hal_irq_save();
+      uint64_t now = lapic_timer_get_ms();
+      if (now >= deadline) {
+        hal_irq_restore(iflags);
+        break;
+      }
+      self->wakeup_ticks = lapic_timer_get_ticks() + (deadline - now);
+      self->state = THREAD_SLEEPING;
+      lapic_timer_rearm_if_earlier(deadline);
+      hal_irq_restore(iflags);
+      sched_yield();
+      self->wakeup_ticks = 0;
+      self->state = THREAD_RUNNING;
+    }
+    return;
+  }
   uint64_t start = hal_cpu_cycle_count();
   while (hal_cpu_cycle_count() - start < dev->cycles_per_ms * ms)
     hal_cpu_relax();

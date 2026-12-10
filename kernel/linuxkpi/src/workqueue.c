@@ -8,6 +8,7 @@
 #include <linux/spinlock.h>
 #include <linux/stdarg.h>
 #include <linux/string.h>
+#include <linux/tasklet.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -34,6 +35,7 @@ struct workqueue_struct {
   unsigned int active; /* queued + running */
   unsigned int gen;    /* bumped on every enqueue */
   int max_workers;
+  bool keep_worker;
   unsigned int nr_workers; /* live workers */
   struct task_struct *workers[KPI_WQ_MAX_WORKERS];
   /* A callback may free its containing object (TTM delayed BO deletion).
@@ -61,6 +63,7 @@ struct workqueue_struct *system_unbound_wq;
 struct workqueue_struct *system_highpri_wq;
 struct workqueue_struct *system_power_efficient_wq;
 struct workqueue_struct *system_freezable_wq;
+static struct workqueue_struct *tasklet_wq;
 
 /* Called with the queue lock held. Requeues on this queue must not execute
  * concurrently with the original invocation, even when pending was cleared. */
@@ -102,7 +105,7 @@ static int worker_fn(void *arg) {
       spin_lock_irqsave(&wq->lock, flags);
       idle = list_empty(&wq->pending) &&
              __atomic_load_n(&wq->gen, __ATOMIC_ACQUIRE) == gen &&
-             !(wq == system_wq && wq->nr_workers <= 1);
+             !(wq->keep_worker && wq->nr_workers <= 1);
       if (idle) {
         wq->workers[idx] = NULL;
         if (wq->nr_workers)
@@ -274,6 +277,10 @@ bool queue_work_on(int cpu, struct workqueue_struct *wq,
 
 bool schedule_work(struct work_struct *work) {
   return __queue_work(system_wq, work);
+}
+
+void linuxkpi_queue_tasklet_work(struct work_struct *work) {
+  __queue_work(tasklet_wq ? tasklet_wq : system_wq, work);
 }
 
 bool schedule_work_on(int cpu, struct work_struct *work) {
@@ -586,6 +593,16 @@ void linuxkpi_workqueue_init(void) {
   system_power_efficient_wq =
       alloc_workqueue("events_power_efficient", 0, 2);
   system_freezable_wq = alloc_workqueue("events_freezable", 0, 2);
-  if (system_wq)
+  if (system_wq) {
+    system_wq->keep_worker = true;
     wq_ensure_worker(system_wq);
+  }
+
+  /* Drivers can leave device interrupts masked until their tasklet runs.
+   * Reserve a worker so unrelated work cannot stall that processing. */
+  tasklet_wq = alloc_workqueue("tasklets", 0, 1);
+  if (tasklet_wq) {
+    tasklet_wq->keep_worker = true;
+    wq_ensure_worker(tasklet_wq);
+  }
 }

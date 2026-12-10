@@ -306,33 +306,19 @@ struct page *alloc_pages(gfp_t gfp_mask, unsigned int order) {
   else
     phys = (uint64_t)asc_pmm_alloc_pages(count);
 
-  if (!phys && (gfp_mask & __GFP_DIRECT_RECLAIM)) {
-    /* Pressure relief before failing the allocation. Pools that can hold
-     * pages a fresh allocation cannot see:
-     *   - native frames parked in the PCP/pre-zeroed pools, which LinuxKPI
-     *     allocations bypass (returning them lets free buddies merge into
-     *     the contiguous run a high-order request needs),
-     *   - shrinker-registered caches (TTM keeps freed GTT pages; the
-     *     Minecraft texture-churn case from the original shrinker change),
-     *   - clean file-cache pages: under a full desktop (Xorg+KDE+Firefox)
-     *     the PMM can be empty while megabytes of droppable cache remain.
-     * A failed allocation reaches userspace as -ENOMEM (amdgpu rejects the
-     * command submission and Mesa aborts the client), so run one bounded
-     * relief pass and retry once. The cheap frame drain runs even for
-     * __GFP_NORETRY callers: TTM's high-order pool refills set
-     * NORETRY|RETRY_MAYFAIL and walk down through lower orders, and merged
-     * parked frames are what makes those retries succeed. The sleeping
-     * shrinker/file-cache reclaim stays limited to callers that permit
-     * reclaim, and callers that forbid it outright (GFP_ATOMIC/GFP_NOWAIT
-     * clear __GFP_DIRECT_RECLAIM) get no relief at all. */
+  if (!phys) {
+    /* Non-sleeping drain of parked PCP/cached frames helps even GFP_ATOMIC
+     * callers (NIC RX/TX skbs, DMA32 buffers) under heavy page-cache load. */
     asc_pmm_drain_cached_frames();
-    if (!(gfp_mask & __GFP_NORETRY)) {
-      unsigned long target = count < 64 ? 64 : count;
-      if (target > 512)
-        target = 512;
-      linuxkpi_shrink_reclaim(gfp_mask, count);
-      if (asc_mm_file_cache_reclaim)
-        asc_mm_file_cache_reclaim(target);
+    if (gfp_mask & __GFP_DIRECT_RECLAIM) {
+      if (!(gfp_mask & __GFP_NORETRY)) {
+        unsigned long target = count < 64 ? 64 : count;
+        if (target > 512)
+          target = 512;
+        linuxkpi_shrink_reclaim(gfp_mask, count);
+        if (asc_mm_file_cache_reclaim)
+          asc_mm_file_cache_reclaim(target);
+      }
     }
     if (gfp_mask & __GFP_DMA32)
       phys = (uint64_t)asc_pmm_alloc_pages_range(count, 0, 0x100000000ULL);

@@ -184,6 +184,7 @@ void tcp_input_ipv4(uint32_t src, uint32_t dst, const uint8_t *, size_t);
 void tcp_input_ipv6(const uint8_t src[16], const uint8_t dst[16],
                     const uint8_t *, size_t);
 void tcp_timer_tick(uint64_t now);
+uint64_t tcp_next_timer_ms(void);
 const struct tcp_stats *tcp_get_stats(void);
 
 struct tcp_tcb *tcp_alloc(void);

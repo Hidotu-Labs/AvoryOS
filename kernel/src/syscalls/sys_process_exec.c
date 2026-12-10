@@ -273,12 +273,13 @@ static bool exec_save_absolute_path(char *out, size_t capacity,
   return true;
 }
 
-static uint64_t sys_execve(struct syscall_regs *regs) {
+static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
+                          const char *user_path, const char **user_argv,
+                          const char **user_envp, int flags) {
   bool compat32 = regs->user_cs == 0x23;
-  const char **user_argv = (const char **)regs->rsi;
-  const char **user_envp = (const char **)regs->rdx;
-  const char *user_path = (const char *)regs->rdi;
 
+  if (flags & ~(AT_EMPTY_PATH | 0x100 /* AT_SYMLINK_NOFOLLOW */))
+    return (uint64_t)-22; // EINVAL
   if (!user_path)
     return (uint64_t)-14; // EFAULT
 
@@ -301,6 +302,16 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
   /* Recording the alias itself as exe_path would make /proc/self/exe point
    * back to itself after exec, breaking the next Chromium service launch. */
   struct thread *exec_caller = sched_get_current();
+  if (!path[0] && !(flags & AT_EMPTY_PATH)) {
+    if (path != stack_path) kfree(path);
+    return (uint64_t)-2; // ENOENT
+  }
+  if (!path[0] && (flags & AT_EMPTY_PATH) && dirfd != AT_FDCWD) {
+    if (!FD_IN_RANGE(exec_caller, dirfd) || !exec_caller->fds[dirfd]) {
+      if (path != stack_path) kfree(path);
+      return (uint64_t)-9; // EBADF
+    }
+  }
   if (!strcmp(path, "/proc/self/exe") ||
       !strcmp(path, "/proc/thread-self/exe")) {
     if (!exec_caller || !exec_caller->exe_path[0]) {
@@ -350,15 +361,41 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
   char *uname_script = NULL;
 
   while (shebang_depth < 4) {
-    vfs_node_t *exec_base = (path[0] == '/') ? fs_root :
-        (exec_thread && exec_thread->cwd_node ? exec_thread->cwd_node : fs_root);
-    vfs_node_t *exec_node = vfs_resolve_path_at(exec_base, path);
+    vfs_node_t *exec_node = NULL;
     int exec_err = 0;
-    if (!exec_node) {
-      exec_err = 2; // ENOENT
-    } else if (!vfs_access(exec_node, 1) ||
-               (exec_node->flags & FS_TYPE_MASK) == FS_DIRECTORY) {
-      exec_err = 13; // EACCES, and Linux also refuses to exec a directory
+    if (shebang_depth == 0 && (flags & AT_EMPTY_PATH) && path[0] == '\0') {
+      if (dirfd == AT_FDCWD) {
+        exec_node = (exec_thread && exec_thread->cwd_node)
+                        ? exec_thread->cwd_node
+                        : fs_root;
+      } else if (FD_IN_RANGE(exec_thread, dirfd) && exec_thread->fds[dirfd]) {
+        exec_node = exec_thread->fds[dirfd];
+      } else {
+        exec_err = 9; // EBADF
+      }
+      if (exec_node)
+        vfs_open(exec_node);
+    } else if (shebang_depth == 0 && path[0] != '/' && dirfd != AT_FDCWD) {
+      if (!FD_IN_RANGE(exec_thread, dirfd) || !exec_thread->fds[dirfd]) {
+        exec_err = 9; // EBADF
+      } else if ((exec_thread->fds[dirfd]->flags & FS_TYPE_MASK) !=
+                 FS_DIRECTORY) {
+        exec_err = 20; // ENOTDIR
+      } else {
+        exec_node = vfs_resolve_path_at(exec_thread->fds[dirfd], path);
+      }
+    } else {
+      vfs_node_t *exec_base = (path[0] == '/') ? fs_root :
+          (exec_thread && exec_thread->cwd_node ? exec_thread->cwd_node : fs_root);
+      exec_node = vfs_resolve_path_at(exec_base, path);
+    }
+    if (!exec_err) {
+      if (!exec_node) {
+        exec_err = 2; // ENOENT
+      } else if (!vfs_access(exec_node, 1) ||
+                 (exec_node->flags & FS_TYPE_MASK) == FS_DIRECTORY) {
+        exec_err = 13; // EACCES, and Linux also refuses to exec a directory
+      }
     }
     if (exec_err) {
       if (exec_node) vfs_close(exec_node);
@@ -810,6 +847,18 @@ static uint64_t sys_execve(struct syscall_regs *regs) {
 }
 
 
+static uint64_t sys_execve(struct syscall_regs *regs) {
+  return do_execve(regs, AT_FDCWD, (const char *)regs->rdi,
+                   (const char **)regs->rsi, (const char **)regs->rdx, 0);
+}
+
+static uint64_t sys_execveat(struct syscall_regs *regs) {
+  return do_execve(regs, (int)regs->rdi, (const char *)regs->rsi,
+                   (const char **)regs->rdx, (const char **)regs->r10,
+                   (int)regs->r8);
+}
+
 void syscall_register_process_exec(void) {
   syscall_register_raw(SYS_EXECVE, sys_execve);
+  syscall_register_raw(SYS_EXECVEAT, sys_execveat);
 }

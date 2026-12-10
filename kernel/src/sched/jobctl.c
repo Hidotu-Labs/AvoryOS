@@ -64,7 +64,7 @@ bool jobctl_signal_prepare_locked(struct thread *t, int sig) {
   if (jobctl_is_stop_signal(sig)) {
     for (struct thread *g = global_thread_list; g; g = g->global_next) {
       if (g->tgid == t->tgid) {
-        g->pending_signals &= ~JOBCTL_CONT_BIT;
+        __atomic_and_fetch(&g->pending_signals, ~JOBCTL_CONT_BIT, __ATOMIC_SEQ_CST);
         g->thread_directed_signals &= ~JOBCTL_CONT_BIT;
       }
     }
@@ -78,7 +78,7 @@ bool jobctl_signal_prepare_locked(struct thread *t, int sig) {
   for (struct thread *g = global_thread_list; g; g = g->global_next) {
     if (g->tgid != t->tgid)
       continue;
-    g->pending_signals &= ~JOBCTL_STOP_MASK;
+    __atomic_and_fetch(&g->pending_signals, ~JOBCTL_STOP_MASK, __ATOMIC_SEQ_CST);
     g->thread_directed_signals &= ~JOBCTL_STOP_MASK;
     if (g->job_stop_signal) {
       g->job_stop_signal = 0;

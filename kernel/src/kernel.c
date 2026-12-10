@@ -107,6 +107,7 @@ uint64_t kernel_boot_image_size;
 /* Kernel command line, exposed to the LinuxKPI module-parameter parser via
  * linuxkpi_boot_cmdline() (kernel/src/linuxkpi/native.c). */
 const char *kernel_boot_cmdline = "";
+static char kernel_boot_cmdline_buf[4096];
 
 __attribute__((used, section(".limine_requests_end"))) static volatile uint64_t
     limine_requests_end_marker[2] = LIMINE_REQUESTS_END_MARKER;
@@ -337,7 +338,13 @@ __attribute__((no_stack_protector)) void kmain(void) {
 
   if (executable_cmdline_request.response &&
       executable_cmdline_request.response->cmdline) {
-    kernel_boot_cmdline = executable_cmdline_request.response->cmdline;
+    size_t cmdlen = strlen(executable_cmdline_request.response->cmdline);
+    if (cmdlen >= sizeof(kernel_boot_cmdline_buf))
+      cmdlen = sizeof(kernel_boot_cmdline_buf) - 1;
+    memcpy(kernel_boot_cmdline_buf, executable_cmdline_request.response->cmdline,
+           cmdlen);
+    kernel_boot_cmdline_buf[cmdlen] = '\0';
+    kernel_boot_cmdline = kernel_boot_cmdline_buf;
   }
   if (executable_file_request.response &&
       executable_file_request.response->executable_file) {
@@ -472,6 +479,10 @@ mount_fail:
                            " Failed to create init thread!\n"));
     halt();
   }
+  if (!sched_start_reaper()) {
+    kprintf("%s", ("[ FAIL ] Failed to create task reaper.\n"));
+    halt();
+  }
   kprintf("%s", ("[KERNEL] init thread queued\n"));
   boot_prof_mark("before_sched_yield");
 
@@ -497,7 +508,8 @@ mount_fail:
      * pace; the tick only drains while the BSP is busy.  A deferred console
      * frame is flushed here too: the frontbuffer copy is far too slow to run
      * in the timer ISR. */
-    console_tick();
+    if (console_has_pending_swap())
+      console_tick();
     sched_reap_orphaned_zombies();
     /* serial_flush_idle() early-outs on an empty ring, but check first so a
      * quiet desktop does not pay the lock attempt on every wake. The idle
@@ -523,7 +535,7 @@ mount_fail:
         (serial_pending_bytes() || defer_pending || zero_refill ||
          console_has_pending_swap())
             ? 1
-            : 16;
+            : 2000;
     lapic_timer_rearm_if_earlier(lapic_timer_get_ms() + idle_ms);
     hal_cpu_halt();
   }

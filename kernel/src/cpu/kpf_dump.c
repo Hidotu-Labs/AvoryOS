@@ -363,8 +363,7 @@ static void dump_code_at_rip(uint64_t rip) {
 // "How did we get here" - the kernel is built at -O2 without forced frame
 // pointers, so a stack scan is the unwind that actually works here.
 
-static void dump_stack_scan(uint64_t sp, const struct thread *t) {
-  uint64_t lo = sp & ~7ULL;
+static uint64_t stack_scan_end(uint64_t lo, const struct thread *t) {
   uint64_t hi = 0;
 
   /* Stop at the end of the stack we faulted on rather than wandering into
@@ -380,6 +379,12 @@ static void dump_stack_scan(uint64_t sp, const struct thread *t) {
   }
   if (hi < lo || hi > lo + STACK_SCAN_WORDS * 8)
     hi = lo + STACK_SCAN_WORDS * 8;
+  return hi;
+}
+
+static void dump_stack_scan(uint64_t sp, const struct thread *t) {
+  uint64_t lo = sp & ~7ULL;
+  uint64_t hi = stack_scan_end(lo, t);
 
   out_lit("[KPF] STACK SCAN from sp=");
   out_hex(lo);
@@ -887,4 +892,53 @@ void kpf_dump_panic_recursion(const char *reason, struct registers *regs) {
   }
   out_lit("\n[PANIC] reporting recursed; halting here - the [KPF] "
           "report above is the useful one\n");
+}
+
+bool kpf_peek_byte(uint64_t vaddr, uint8_t *out_byte) {
+  void *p = xlate(vaddr);
+  if (!p || !out_byte)
+    return false;
+  *out_byte = *(volatile uint8_t *)p;
+  return true;
+}
+
+/* A stack word is shown on the panic screen only if it points into the kernel
+ * image right after a call instruction. The serial scan lists every image
+ * value; the screen has room for a handful, so it keeps the likely frames. */
+static bool follows_call(uint64_t ret) {
+  uint8_t b[7];
+  for (int i = 0; i < 7; i++) {
+    if (!kpf_peek_byte(ret - 7 + (uint64_t)i, &b[i]))
+      return false;
+  }
+  if (b[2] == 0xE8)                       /* call rel32 */
+    return true;
+  if (b[5] == 0xFF && (b[6] & 0x38) == 0x10) /* call *%reg */
+    return true;
+  if (b[4] == 0xFF && (b[5] & 0x38) == 0x10) /* call *disp8(%reg) */
+    return true;
+  if (b[3] == 0xFF && (b[4] & 0x38) == 0x10) /* call *disp8(%reg,%idx) */
+    return true;
+  if (b[1] == 0xFF && (b[2] & 0x38) == 0x10) /* call *disp32(...) */
+    return true;
+  if (b[0] == 0xFF && (b[1] & 0x38) == 0x10)
+    return true;
+  return false;
+}
+
+size_t kpf_collect_return_addresses(uint64_t sp, uint64_t *out, size_t max) {
+  if (!out || !max)
+    return 0;
+  uint64_t lo = sp & ~7ULL;
+  uint64_t hi = stack_scan_end(lo, readable_current_thread());
+  size_t n = 0;
+  for (uint64_t addr = lo; addr < hi && n < max; addr += 8) {
+    uint64_t value;
+    if (!read_word(addr, &value) || value < KERNEL_IMAGE_BASE)
+      continue;
+    if (!follows_call(value))
+      continue;
+    out[n++] = value;
+  }
+  return n;
 }

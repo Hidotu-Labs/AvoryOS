@@ -26,6 +26,8 @@
 #define ATA_CMD_IDENTIFY 0xEC
 #define ATA_CMD_FLUSH_CACHE 0xE7
 #define ATA_CMD_FLUSH_CACHE_EXT 0xEA
+#define ATA_CMD_SET_FEATURES 0xEF
+#define ATA_SETFEAT_ENABLE_APM 0x05
 
 // Private structures
 
@@ -36,8 +38,18 @@ struct ahci_drive {
   char model[41];
   bool failed; /* Fail-stop after an uncertain command; never risk a later write. */
   bool port_busy;
+  /* A reservation only. The recipient has not issued a command yet. */
+  const struct thread *port_grant;
+  bool has_writes;
   bool supports_flush_ext;
   bool supports_flush;
+  /* IDENTIFY words 83/86/91 (APM), 82/85 (write cache), 217 (rotation). */
+  bool apm_supported;
+  bool apm_enabled;
+  uint8_t apm_level;
+  bool wcache_supported;
+  bool wcache_enabled;
+  uint16_t rotation_rate; /* 0 unreported, 1 non-rotational, else RPM */
   uint32_t num_slots;
   struct block_device blkdev;
   spinlock_t lock; // Serializes slot ownership, issue and IRQ completion
@@ -86,8 +98,15 @@ struct ahci_drive {
 #define AHCI_CMD_ASP (1u << 27)
 #define AHCI_SCTL_IPM_NONE 0x0300u       /* disallow Partial and Slumber states */
 #define AHCI_MAX_SECTORS_PER_CMD 8192u /* per command: 4 MiB */
-#define AHCI_IO_TIMEOUT_MS 30000u      /* 30s, matching Linux libata */
+/* A laptop hard disk leaving standby spins up for 5-10 s before it answers a
+ * single read or write. A shorter timeout turns that into a COMRESET, which
+ * restarts the spin-up, and repeated recoveries end with the port failed.
+ * Keep Linux libata's 30 s command timeout. */
+#define AHCI_IO_TIMEOUT_MS 30000u
 #define AHCI_IO_MAX_RETRIES 5
+#define AHCI_FLUSH_TIMEOUT_MS 30000u
+/* After COMRESET a spinning disk stays BSY until it is up to speed. */
+#define AHCI_RESET_READY_MS 15000u
 
 /* Wait results. */
 #define AHCI_WAIT_OK 0
@@ -149,7 +168,7 @@ static int find_cmdslot(ahci_port_t *port, uint32_t num_slots) {
 
 static bool ahci_can_block(void) {
   struct thread *self = sched_get_current();
-  if (!self)
+  if (!self || self->is_idle)
     return false;
   hal_irq_state_t iflags = hal_irq_save();
   hal_irq_restore(iflags);
@@ -450,71 +469,124 @@ static int ahci_alloc_slot(struct ahci_drive *drive) {
   return -1;
 }
 
+/* Release hands the still-busy port to the oldest queued waiter instead of
+ * clearing port_busy and waking it to race for the port. Under a stream of
+ * page-cache reads a woken waiter otherwise loses to whoever runs first and
+ * goes back to the tail; with a hard disk at ~10 ms per command the journal
+ * owner could wait seconds for one write while every other writer waits on
+ * the journal behind it. Runs under drive->lock and the port_wq lock. */
+static void ahci_publish_port_grant(struct thread *next, void *arg) {
+  ((struct ahci_drive *)arg)->port_grant = next;
+}
+
+/* Caller holds drive->lock. Keep the port busy while handing it to a waiter. */
+static void ahci_port_handoff(struct ahci_drive *drive) {
+  drive->port_grant = NULL;
+  drive->port_busy = !drive->failed &&
+      wait_queue_handoff(&drive->port_wq, ahci_publish_port_grant, drive);
+}
+
+void ahci_release_thread_grants(const struct thread *thread) {
+  for (int i = 0; i < ahci_drive_count; i++) {
+    struct ahci_drive *drive = &ahci_drives[i];
+    hal_irq_state_t flags = hal_irq_save();
+    spinlock_acquire(&drive->lock);
+    /* Reaping a waiter can happen between the handoff and its first run.
+     * A reservation can be passed on without changing any DMA state. */
+    if (drive->port_grant == thread)
+      ahci_port_handoff(drive);
+    spinlock_release(&drive->lock);
+    hal_irq_restore(flags);
+  }
+}
+
 /* Acquire exclusive port ownership for non-NCQ commands and recovery. */
 static bool ahci_port_acquire(struct ahci_drive *drive) {
   bool can_block = ahci_can_block();
   struct thread *self = can_block ? sched_get_current() : NULL;
-  uint64_t spin_deadline = can_block ? 0 : (lapic_timer_get_ms() + 30000);
 
-  for (;;) {
-    spinlock_acquire(&drive->lock);
-    if (drive->failed) {
+  if (!can_block || !self) {
+    uint64_t spin_deadline = lapic_timer_get_ms() + 30000;
+    for (;;) {
+      hal_irq_state_t flags = hal_irq_save();
+      spinlock_acquire(&drive->lock);
+      bool failed = drive->failed;
+      bool got = !failed && !drive->port_busy;
+      if (got)
+        drive->port_busy = true;
       spinlock_release(&drive->lock);
-      return false;
-    }
-    if (!drive->port_busy) {
-      drive->port_busy = true;
-      spinlock_release(&drive->lock);
-      /* The port stays owned across sleeps. Keep its owner runnable at the
-       * kernel priority ceiling while filesystem transactions wait on it. */
-      sched_critical_enter();
-      return true;
-    }
-    spinlock_release(&drive->lock);
-
-    if (!can_block || !self) {
+      hal_irq_restore(flags);
+      if (failed)
+        return false;
+      if (got) {
+        sched_critical_enter();
+        return true;
+      }
       if (lapic_timer_get_ms() >= spin_deadline)
         return false;
       tlb_shootdown_poll();
       vfs_rcu_poll();
       hal_cpu_relax();
-      continue;
     }
+  }
 
-    wait_queue_entry_t wqe = { .thread = self, .next = NULL };
+  /* Queue once and keep the place across the 5-tick safety wakes, so a
+   * spurious wake never sends this waiter back to the tail. Raise priority
+   * before queuing: a reserved port also blocks the next journal writer. */
+  sched_critical_enter();
+  wait_queue_entry_t wqe = { .thread = self, .next = NULL };
+  bool linked = false;
+  bool got = false;
+  for (;;) {
+    bool decided = true;
     hal_irq_state_t flags = hal_irq_save();
-    self->wakeup_ticks = lapic_timer_get_ticks() + 5;
-    self->state = THREAD_BLOCKED;
-    wait_queue_add_tail(&drive->port_wq, &wqe);
-    hal_irq_restore(flags);
-
     spinlock_acquire(&drive->lock);
-    bool ready = !drive->port_busy || drive->failed;
-    spinlock_release(&drive->lock);
-    if (ready) {
-      self->wakeup_ticks = 0;
-      self->state = THREAD_RUNNING;
-      wait_queue_remove(&drive->port_wq, &wqe);
-      continue;
+    if (drive->port_grant == self) {
+      /* Handed over by release with port_busy still set. Taken even if the
+       * drive failed meanwhile: the caller notices and releases it. */
+      drive->port_grant = NULL;
+      got = true;
+    } else if (drive->failed) {
+      got = false;
+    } else if (!drive->port_busy) {
+      drive->port_busy = true;
+      got = true;
+    } else {
+      decided = false;
+      /* Release unlinks under drive->lock when it grants, and a failed
+       * drive's wake_all is handled above, so wq == NULL means re-queue. */
+      if (!linked || !wqe.wq) {
+        wait_queue_add_tail(&drive->port_wq, &wqe);
+        linked = true;
+      }
+      self->wakeup_ticks = lapic_timer_get_ticks() + 5;
+      self->state = THREAD_BLOCKED;
     }
-
+    spinlock_release(&drive->lock);
+    hal_irq_restore(flags);
+    if (decided)
+      break;
     sched_yield();
     self->wakeup_ticks = 0;
     self->state = THREAD_RUNNING;
-    wait_queue_remove(&drive->port_wq, &wqe);
   }
+  if (linked)
+    wait_queue_remove(&drive->port_wq, &wqe);
+  if (!got)
+    sched_critical_exit();
+  return got;
 }
 
 static void ahci_port_release(struct ahci_drive *drive) {
+  hal_irq_state_t flags = hal_irq_save();
   spinlock_acquire(&drive->lock);
-  drive->port_busy = false;
   bool failed = drive->failed;
+  ahci_port_handoff(drive);
   spinlock_release(&drive->lock);
+  hal_irq_restore(flags);
 
   if (failed)
     wait_queue_wake_all(&drive->port_wq);
-  else
-    wait_queue_wake_one(&drive->port_wq);
   sched_critical_exit();
 }
 
@@ -608,7 +680,7 @@ static bool ahci_port_recover(struct ahci_drive *drive) {
 
     port->serr = port->serr;
 
-    deadline = lapic_timer_get_ms() + 10000;
+    deadline = lapic_timer_get_ms() + AHCI_RESET_READY_MS;
     while (port->tfd & (AHCI_TFD_BSY | AHCI_TFD_DRQ)) {
       if (lapic_timer_get_ms() >= deadline) {
         kprintf("[AHCI] port %d stuck busy after COMRESET (tfd=%08x)\n",
@@ -705,7 +777,7 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
    * of the very completion IRQ we are waiting for, so those callers poll. */
   hal_irq_state_t iflags = hal_irq_save();
   hal_irq_restore(iflags);
-  bool can_block = self && ahci_irq_active && (iflags & (1ULL << 9));
+  bool can_block = self && !self->is_idle && ahci_irq_active && (iflags & (1ULL << 9));
 
   /* Adaptive spin: cheap fast path for quick completions. */
   uint64_t spin_until = rdtsc() + 100000;
@@ -864,7 +936,7 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
     for (int attempt = 0; attempt < AHCI_IO_MAX_RETRIES; attempt++) {
       if (attempt > 0)
         ahci_delay_ms(50);
-      if (!ahci_wait_tfd_ready(drive, 5000)) {
+      if (!ahci_wait_tfd_ready(drive, AHCI_IO_TIMEOUT_MS)) {
         rc = AHCI_WAIT_ERROR;
         break;
       }
@@ -904,6 +976,8 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
       header->prdtl = entries;
 
       sectors = covered / 512u;
+      if (is_write)
+        __atomic_store_n(&drive->has_writes, true, __ATOMIC_RELEASE);
       ahci_start_slot(port, slot,
                       is_write ? ATA_CMD_WRITE_DMA_EX : ATA_CMD_READ_DMA_EX,
                       is_write, lba, sectors);
@@ -976,7 +1050,7 @@ static int ahci_io_bounce(struct ahci_drive *drive, uint64_t lba,
     for (int attempt = 0; attempt < AHCI_IO_MAX_RETRIES; attempt++) {
       if (attempt > 0)
         ahci_delay_ms(50);
-      if (!ahci_wait_tfd_ready(drive, 5000)) {
+      if (!ahci_wait_tfd_ready(drive, AHCI_IO_TIMEOUT_MS)) {
         rc = AHCI_WAIT_ERROR;
         break;
       }
@@ -1003,6 +1077,8 @@ static int ahci_io_bounce(struct ahci_drive *drive, uint64_t lba,
       table->prdt_entry[0].i = 1;                      // Interrupt on completion
       header->prdtl = 1;
 
+      if (is_write)
+        __atomic_store_n(&drive->has_writes, true, __ATOMIC_RELEASE);
       ahci_start_slot(port, slot,
                       is_write ? ATA_CMD_WRITE_DMA_EX : ATA_CMD_READ_DMA_EX,
                       is_write, lba, chunk);
@@ -1091,10 +1167,13 @@ static int ahci_write(struct block_device *dev, uint64_t lba, uint32_t count,
   return ret;
 }
 
-static int ahci_issue_flush(struct ahci_drive *drive, uint8_t cmd) {
+/* Non-data command: cache flush, or SET FEATURES with `feature`/`count`. */
+static int ahci_issue_nodata(struct ahci_drive *drive, uint8_t cmd,
+                             uint8_t feature, uint8_t count,
+                             uint32_t timeout_ms) {
   if (!ahci_port_acquire(drive))
     return AHCI_WAIT_ERROR;
-  if (!ahci_wait_tfd_ready(drive, 5000)) {
+  if (!ahci_wait_tfd_ready(drive, AHCI_IO_TIMEOUT_MS)) {
     ahci_port_release(drive);
     return AHCI_WAIT_ERROR;
   }
@@ -1116,13 +1195,46 @@ static int ahci_issue_flush(struct ahci_drive *drive, uint8_t cmd) {
   ahci_command_table_t *table = ahci_command_table(header);
   memset(table, 0, sizeof(*table));
   header->prdtl = 0;
+  ((fis_reg_h2d_t *)(&table->cfis))->featurel = feature;
 
-  ahci_start_slot(port, slot, cmd, 0, 0, 0);
+  ahci_start_slot(port, slot, cmd, 0, 0, count);
   spinlock_release(&drive->lock);
 
-  int rc = ahci_wait_slot(drive, slot, 30000);
+  int rc = ahci_wait_slot(drive, slot, timeout_ms);
   ahci_port_release(drive);
   return rc;
+}
+
+static int ahci_issue_flush(struct ahci_drive *drive, uint8_t cmd) {
+  return ahci_issue_nodata(drive, cmd, 0, 0, AHCI_FLUSH_TIMEOUT_MS);
+}
+
+/* Laptop disks ship with an aggressive APM level: they park and spin down
+ * after a few idle seconds, and the next access waits for a multi-second
+ * spin-up while the journal owner holds every other writer. Ask for the
+ * highest APM level that still permits power management (254, what
+ * `hdparm -B 254` sets), which disables standby. SSDs are left alone. */
+static void ahci_tune_power(struct ahci_drive *drive, struct block_device *blk) {
+  bool rotational = drive->rotation_rate != 1;
+  kprintf("[AHCI] %s: rotation=%u apm=%s level=%u wcache=%s\n", blk->name,
+          (unsigned)drive->rotation_rate,
+          !drive->apm_supported ? "unsupported"
+                                : (drive->apm_enabled ? "on" : "off"),
+          (unsigned)drive->apm_level,
+          !drive->wcache_supported ? "unsupported"
+                                   : (drive->wcache_enabled ? "on" : "off"));
+  if (!rotational || !drive->apm_supported ||
+      (drive->apm_enabled && drive->apm_level >= 0xFE))
+    return;
+  int rc = ahci_issue_nodata(drive, ATA_CMD_SET_FEATURES,
+                             ATA_SETFEAT_ENABLE_APM, 0xFE, 10000);
+  if (rc == AHCI_WAIT_OK) {
+    drive->apm_enabled = true;
+    drive->apm_level = 0xFE;
+    kprintf("[AHCI] %s: APM level set to 254 (no spin-down)\n", blk->name);
+  } else {
+    kprintf("[AHCI] %s: SET FEATURES APM failed rc=%d\n", blk->name, rc);
+  }
 }
 
 static int ahci_flush(struct block_device *dev) {
@@ -1142,6 +1254,16 @@ static int ahci_flush(struct block_device *dev) {
     rc = ahci_issue_flush(drive, ATA_CMD_FLUSH_CACHE);
   }
   return rc == AHCI_WAIT_OK ? 0 : -1;
+}
+
+void ahci_shutdown(void) {
+  for (int i = 0; i < ahci_drive_count; i++) {
+    struct ahci_drive *drive = &ahci_drives[i];
+    if (__atomic_load_n(&drive->has_writes, __ATOMIC_ACQUIRE) &&
+        ahci_flush(&drive->blkdev) != 0)
+      kprintf("[AHCI] %s: cache flush failed during shutdown\n",
+              drive->blkdev.name);
+  }
 }
 
 // Identify & Setup
@@ -1234,6 +1356,17 @@ static bool ahci_identify(ahci_port_t *port, struct ahci_drive *drive) {
     drive->supports_flush = true;
     drive->supports_flush_ext = (lba48_sectors != 0);
   }
+  bool w86_valid = (identify_data[87] & 0xC000u) == 0x4000u;
+  drive->apm_supported = w83_valid && (identify_data[83] & (1u << 3)) != 0;
+  drive->apm_enabled = drive->apm_supported && w86_valid &&
+                       (identify_data[86] & (1u << 3)) != 0;
+  drive->apm_level = (uint8_t)(identify_data[91] & 0xFFu);
+  bool w82_valid = (identify_data[83] & 0xC000u) == 0x4000u &&
+                   identify_data[82] != 0xFFFFu;
+  drive->wcache_supported = w82_valid && (identify_data[82] & (1u << 5)) != 0;
+  drive->wcache_enabled = drive->wcache_supported &&
+                          (identify_data[85] & (1u << 5)) != 0;
+  drive->rotation_rate = identify_data[217];
 
   for (int i = 0; i < 20; i++) {
     drive->model[i * 2] = (char)(identify_data[27 + i] >> 8);
@@ -1285,6 +1418,8 @@ static void probe_port(ahci_port_t *port, int portno) {
     drive->port_index = portno;
     drive->failed = false;
     drive->port_busy = false;
+    drive->port_grant = NULL;
+    drive->has_writes = false;
     drive->num_slots = ahci_hba_num_slots();
     drive->lock = (spinlock_t)SPINLOCK_INIT;
     wait_queue_init(&drive->port_wq);
@@ -1330,6 +1465,7 @@ static void probe_port(ahci_port_t *port, int portno) {
       /* Command completions wake waiters instead of being polled. */
       port->is = port->is;
       port->ie = AHCI_PORT_IRQ_ENABLE;
+      ahci_tune_power(drive, blk);
     }
   }
 }

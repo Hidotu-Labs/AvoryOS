@@ -247,6 +247,17 @@ static vfs_node_t *elf_open_path(const char *path) {
  * (users > 0) is never evicted. */
 #define ELF_META_SLOTS 32
 #define ELF_META_PHDR_BYTES (32 * sizeof(Elf64_Phdr))
+#define ELF_META_MAX_SEGS 16
+
+struct elf_meta_seg {
+  uint64_t start_page;
+  uint64_t end_page;
+  uint64_t vma_offset;
+  uint64_t vma_file_size;
+  uint64_t seg_end;
+  uint64_t prot;
+  bool has_file;
+};
 
 struct elf_meta_entry {
   vfs_node_t *node;
@@ -258,10 +269,20 @@ struct elf_meta_entry {
   bool complete;      /* filler stored the header and the phdr table */
   bool compat32;
   bool interp_known;  /* interp[] holds the PT_INTERP name ("" if none) */
+  bool layout_valid;  /* pre-validated PT_LOAD segment table is valid */
+  bool layout_is_interp;
   uint32_t phdr_bytes;
+  uint16_t layout_seg_count;
+  uint64_t layout_requested_base;
+  uint64_t layout_load_base;
+  uint64_t layout_phdr_vaddr;
+  uint64_t layout_dyn_vaddr;
+  uint64_t layout_dyn_memsz;
+  uint64_t layout_brk_end;
   Elf64_Ehdr ehdr;
   char interp[256];
   uint8_t phdrs[ELF_META_PHDR_BYTES];
+  struct elf_meta_seg layout_segs[ELF_META_MAX_SEGS];
 };
 
 static struct elf_meta_entry elf_meta[ELF_META_SLOTS];
@@ -326,6 +347,7 @@ static struct elf_meta_entry *elf_meta_open(vfs_node_t *file, bool *hit) {
   pick->valid = false;
   pick->complete = false;
   pick->interp_known = false;
+  pick->layout_valid = false;
   spinlock_release(&elf_meta_lock);
 
   if (evicted)
@@ -340,6 +362,51 @@ static void elf_meta_close(struct elf_meta_entry *e) {
   e->valid = e->complete;
   e->users--;
   spinlock_release(&elf_meta_lock);
+}
+
+void elf_meta_invalidate(void) {
+  vfs_node_t *nodes[ELF_META_SLOTS];
+  int n = 0;
+
+  spinlock_acquire(&elf_meta_lock);
+  for (int i = 0; i < ELF_META_SLOTS; i++) {
+    struct elf_meta_entry *e = &elf_meta[i];
+    if (!e->users && e->node) {
+      nodes[n++] = e->node;
+      e->node = NULL;
+      e->valid = false;
+      e->complete = false;
+      e->interp_known = false;
+      e->layout_valid = false;
+    }
+  }
+  spinlock_release(&elf_meta_lock);
+
+  for (int i = 0; i < n; i++)
+    vfs_close(nodes[i]);
+}
+
+void elf_meta_drop_node(vfs_node_t *node) {
+  if (!node)
+    return;
+  int dropped = 0;
+
+  spinlock_acquire(&elf_meta_lock);
+  for (int i = 0; i < ELF_META_SLOTS; i++) {
+    struct elf_meta_entry *e = &elf_meta[i];
+    if (!e->users && e->node == node) {
+      e->node = NULL;
+      e->valid = false;
+      e->complete = false;
+      e->interp_known = false;
+      e->layout_valid = false;
+      dropped++;
+    }
+  }
+  spinlock_release(&elf_meta_lock);
+
+  for (int i = 0; i < dropped; i++)
+    vfs_close(node);
 }
 
 /* Consumes the caller's reference to `file`: it is closed on every return path
@@ -490,6 +557,49 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
     interp_path[n] = '\0';
   }
 
+  /* Fast path: reuse pre-validated PT_LOAD layout on cache hit, skipping
+   * the PT_INTERP scan, phdr decoding, and segment validation loop. */
+  if (meta_hit && meta->layout_valid && meta->layout_is_interp == is_interp &&
+      meta->layout_requested_base == requested_base) {
+    TSC_BEGIN(elf_segments);
+    if (!is_interp && current_thread && current_thread->mm &&
+        meta->layout_brk_end > current_thread->mm->brk_base) {
+      current_thread->mm->brk_base = meta->layout_brk_end;
+      current_thread->mm->brk_current = meta->layout_brk_end;
+    }
+    if (current_thread && current_thread->mm) {
+      for (uint16_t si = 0; si < meta->layout_seg_count; si++) {
+        const struct elf_meta_seg *s = &meta->layout_segs[si];
+        if (vma_add(&current_thread->mm->vmas, s->start_page, s->end_page,
+                    s->prot, MAP_PRIVATE | MAP_ELF_LOAD, -1,
+                    s->has_file ? s->vma_offset : 0,
+                    s->has_file ? file : NULL, s->vma_file_size) < 0) {
+          TSC_END(elf_segments);
+          vfs_close(file);
+          return false;
+        }
+      }
+    }
+    TSC_END(elf_segments);
+    if (out_info) {
+      out_info->compat32 = compat32;
+      if (is_interp) {
+        out_info->interp_base = meta->layout_load_base;
+        out_info->interp_entry = meta->layout_load_base + ehdr.e_entry;
+      } else {
+        out_info->entry = meta->layout_load_base + ehdr.e_entry;
+        out_info->load_base = meta->layout_load_base;
+        out_info->phdr = meta->layout_phdr_vaddr;
+        out_info->phentsize = ehdr.e_phentsize;
+        out_info->phnum = ehdr.e_phnum;
+        out_info->dyn_vaddr = meta->layout_dyn_vaddr;
+        out_info->dyn_memsz = meta->layout_dyn_memsz;
+      }
+    }
+    vfs_close(file);
+    return true;
+  }
+
   uint64_t load_base = requested_base;
   if (!is_interp && ehdr.e_type == ET_DYN && load_base == 0) {
     /* ET_DYN without PT_INTERP is a self-loading executable (e.g. Wine's
@@ -498,16 +608,20 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
      * Decide before mapping any PT_LOAD, since PT_INTERP can appear later
      * in the program header table. */
     bool has_interp = false;
-    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-      Elf64_Phdr phdr;
-      if (!elf_read_phdr(file, &ehdr, compat32, phdr_tab, i, &phdr)) {
-        if (phdr_tab_owned) kfree(phdr_tab);
-        vfs_close(file);
-        return false;
-      }
-      if (phdr.p_type == PT_INTERP) {
-        has_interp = true;
-        break;
+    if (meta_hit && meta->interp_known) {
+      has_interp = (meta->interp[0] != '\0');
+    } else {
+      for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        Elf64_Phdr phdr;
+        if (!elf_read_phdr(file, &ehdr, compat32, phdr_tab, i, &phdr)) {
+          if (phdr_tab_owned) kfree(phdr_tab);
+          vfs_close(file);
+          return false;
+        }
+        if (phdr.p_type == PT_INTERP) {
+          has_interp = true;
+          break;
+        }
       }
     }
     load_base = has_interp ? ELF_PIE_BASE :
@@ -519,6 +633,9 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
   TSC_BEGIN(elf_segments);
   uint64_t phdr_vaddr = 0;
   uint64_t dyn_vaddr = 0, dyn_memsz = 0;
+  uint64_t max_seg_end = 0;
+  uint16_t cached_segs = 0;
+  bool can_cache_layout = (meta && !meta_hit && meta->complete);
   for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
     Elf64_Phdr phdr;
     if (!elf_read_phdr(file, &ehdr, compat32, phdr_tab, i, &phdr)) {
@@ -624,16 +741,16 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
       uint64_t vma_file_size = (vaddr - start_page) + filesz;
 #endif
 
+      uint64_t prot = 0;
+      if (phdr.p_flags & PF_R)
+        prot |= 0x1;
+      if (phdr.p_flags & PF_W)
+        prot |= 0x2;
+      if (phdr.p_flags & PF_X)
+        prot |= 0x4;
+
       // Register segment in VMA list for lazy demand paging via page fault.
       if (current_thread && current_thread->mm) {
-        uint64_t prot = 0;
-        if (phdr.p_flags & PF_R)
-          prot |= 0x1;
-        if (phdr.p_flags & PF_W)
-          prot |= 0x2;
-        if (phdr.p_flags & PF_X)
-          prot |= 0x4;
-
         if (vma_add(&current_thread->mm->vmas, start_page, end_page, prot,
                     MAP_PRIVATE | MAP_ELF_LOAD, -1, filesz ? vma_offset : 0,
                     filesz ? file : NULL, vma_file_size) < 0) {
@@ -641,13 +758,47 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
           vfs_close(file);
           return false;
         }
-
+      }
+      uint64_t cur_seg_end =
+#ifdef USE_RUST_ELF
+          load_layout.seg_end;
+#else
+          vaddr + memsz;
+#endif
+      if (cur_seg_end > max_seg_end)
+        max_seg_end = cur_seg_end;
+      if (can_cache_layout) {
+        if (cached_segs < ELF_META_MAX_SEGS) {
+          meta->layout_segs[cached_segs++] = (struct elf_meta_seg){
+              .start_page = start_page,
+              .end_page = end_page,
+              .vma_offset = vma_offset,
+              .vma_file_size = vma_file_size,
+              .seg_end = cur_seg_end,
+              .prot = prot,
+              .has_file = filesz != 0,
+          };
+        } else {
+          can_cache_layout = false;
+        }
       }
     }
   }
   if (phdr_tab_owned)
     kfree(phdr_tab);
   TSC_END(elf_segments);
+
+  if (can_cache_layout) {
+    meta->layout_is_interp = is_interp;
+    meta->layout_requested_base = requested_base;
+    meta->layout_load_base = load_base;
+    meta->layout_phdr_vaddr = phdr_vaddr;
+    meta->layout_dyn_vaddr = dyn_vaddr;
+    meta->layout_dyn_memsz = dyn_memsz;
+    meta->layout_brk_end = max_seg_end;
+    meta->layout_seg_count = cached_segs;
+    meta->layout_valid = true;
+  }
 
   if (out_info) {
     out_info->compat32 = compat32;

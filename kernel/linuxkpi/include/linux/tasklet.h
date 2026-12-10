@@ -3,9 +3,8 @@
 
 /* Minimal Linux <linux/tasklet.h> overlay.
  *
- * AvoryOS has no softirq layer; tasklets are emulated by scheduling a work
- * item on system_wq.  A disabled tasklet (count != 0) is dropped when it runs,
- * matching Linux's "schedule is lost while disabled" semantics.
+ * AvoryOS has no softirq layer; tasklets run on a dedicated workqueue.
+ * A disabled tasklet (count != 0) is dropped when its work item runs.
  * Implementation: linuxkpi/src/tasklet.c. */
 
 #include <linux/container_of.h>
@@ -43,6 +42,7 @@ static inline void __kpi_tasklet_entry(struct work_struct *work) {
 
 void tasklet_init(struct tasklet_struct *t, void (*func)(unsigned long),
                   unsigned long data);
+void linuxkpi_queue_tasklet_work(struct work_struct *work);
 void tasklet_schedule(struct tasklet_struct *t);
 void tasklet_hi_schedule(struct tasklet_struct *t);
 void tasklet_disable(struct tasklet_struct *t);

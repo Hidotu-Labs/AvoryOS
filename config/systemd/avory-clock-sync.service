@@ -1,0 +1,9 @@
+[Unit]
+Description=Synchronize the system clock
+After=network.target
+ConditionCapability=CAP_SYS_TIME
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/busybox ntpd -n -q -p time.cloudflare.com
+TimeoutStartSec=60s

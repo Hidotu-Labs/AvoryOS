@@ -1,6 +1,7 @@
 #include "devfs.h"
 #include "fuse.h"
 #include <ascension/drivers/ntsync/ntsync.h>
+#include "../drivers/timer/rtc.h"
 #include "../console/klog.h"
 #include "../fs/ramfs.h"
 #include "../fs/mount_namespace.h"
@@ -255,6 +256,7 @@ void devfs_init(void) {
   devfs_setup_chardev(dev_dir, "kmsg", kmsg_read, kmsg_write, NULL, NULL,
                       NULL, NULL, NULL, NULL, 0, 0);
   ntsync_init(dev_dir);
+  rtc_devfs_init(dev_dir);
 
   vfs_close(dev_dir);
   fuse_init();

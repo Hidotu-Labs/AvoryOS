@@ -14,4 +14,6 @@ enum irqreturn {
 
 typedef enum irqreturn irqreturn_t;
 
+#define IRQ_RETVAL(x) ((x) ? IRQ_HANDLED : IRQ_NONE)
+
 #endif /* __AVORY_LINUXKPI_IRQRETURN_H */

@@ -18,8 +18,11 @@
 #include <linux/netdev_features.h>
 #include <linux/spinlock.h>
 #include <linux/skbuff.h>
+#include <linux/hrtimer.h>
+#include <net/net_namespace.h>
 #include <linux/types.h>
 
+#define NET_NAME_UNKNOWN 0
 #define NET_NAME_ENUM 1
 #define NAPI_POLL_WEIGHT 64
 #define NETDEV_ALIGN 32
@@ -34,6 +37,7 @@ int net_ratelimit(void);
 #define IFF_LIVE_ADDR_CHANGE (1UL << 15)
 #define IFF_ALLMULTI (1U << 9)
 #define PACKET_MULTICAST 2
+#define PACKET_OTHERHOST 3
 #define NET_ADDR_RANDOM 1
 #define NETDEV_PCPU_STAT_TSTATS 1
 #define __LINK_STATE_START 1
@@ -45,6 +49,7 @@ typedef enum gro_result gro_result_t;
 
 struct sk_buff;
 struct net_device;
+struct wireless_dev;
 struct napi_struct;
 struct rtnl_link_stats64;
 struct ethtool_ops;
@@ -75,6 +80,8 @@ struct net_device_ops {
   int (*ndo_change_mtu)(struct net_device *, int);
   int (*ndo_set_mac_address)(struct net_device *, void *);
   int (*ndo_eth_ioctl)(struct net_device *, struct ifreq *, int);
+  int (*ndo_do_ioctl)(struct net_device *, struct ifreq *, int);
+  struct net_device_stats *(*ndo_get_stats)(struct net_device *);
   void (*ndo_set_rx_mode)(struct net_device *);
   void (*ndo_tx_timeout)(struct net_device *, unsigned int);
 };
@@ -105,6 +112,7 @@ struct pcpu_sw_netstats { u64 rx_packets, rx_bytes, tx_packets, tx_bytes; };
 struct net_device {
   struct device dev;
   char name[IFNAMSIZ];
+  int ifindex;
   const struct net_device_ops *netdev_ops;
   unsigned int mtu;
   unsigned int max_mtu;
@@ -131,8 +139,11 @@ struct net_device {
   unsigned char addr_len;
   unsigned short type;
   unsigned int flags;
+  unsigned long base_addr;
+  unsigned int irq;
   unsigned long state;
   void *priv;
+  struct wireless_dev *ieee80211_ptr;
   struct mutex lock;
   struct netdev_queue *_tx;
   struct list_head mc_list;
@@ -329,6 +340,19 @@ static inline gro_result_t napi_gro_receive(struct napi_struct *napi,
                                             struct sk_buff *skb) {
   return gro_receive_skb(&napi->gro, skb);
 }
+
+struct net_device *alloc_netdev_mqs(int sizeof_priv, const char *name,
+                                    unsigned char name_assign_type,
+                                    void (*setup)(struct net_device *),
+                                    unsigned int txqs, unsigned int rxqs);
+#define alloc_netdev(sizeof_priv, name, name_assign_type, setup) \
+  alloc_netdev_mqs((sizeof_priv), (name), (name_assign_type), (setup), 1, 1)
+
+static inline bool netif_device_present(const struct net_device *dev) {
+  return dev && (dev->state & (1UL << __LINK_STATE_PRESENT));
+}
+
+struct net_device *linuxkpi_netdev_by_ifindex(int ifindex);
 
 #else
 #include_next <linux/netdevice.h>

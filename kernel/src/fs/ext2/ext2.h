@@ -336,6 +336,11 @@ int ext2_mount_root(struct block_device *dev);
 int ext2_statfs_impl(vfs_node_t *node, struct statfs_buf *buf);
 int ext2_read_block(ext2_mount_t *mnt, uint64_t block_num, void *buffer);
 int ext2_read_block_data(ext2_mount_t *mnt, uint64_t block_num, void *buffer);
+#define EXT2_NO_SEQ UINT64_MAX
+int ext2_read_block_data_seq(ext2_mount_t *mnt, uint64_t block_num,
+                             void *buffer, uint64_t *seq);
+bool ext2_block_seq_unchanged(ext2_mount_t *mnt, uint64_t block_num,
+                              uint64_t seq);
 int ext2_write_block_nocache(ext2_mount_t *mnt, uint64_t block_num,
                              const void *buffer, const char **phase,
                              const char *const stages[4]);

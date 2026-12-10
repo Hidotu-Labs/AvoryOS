@@ -352,7 +352,7 @@ void ptrace_fork_event(struct syscall_regs *regs, struct thread *child,
   child->ptrace_options = parent->ptrace_options;
   child->ptrace_seized = parent->ptrace_seized;
   child->ptrace_exit_waited = false;
-  child->pending_signals |= 1ULL << (SIGSTOP_NUM - 1);
+  __atomic_or_fetch(&child->pending_signals, 1ULL << (SIGSTOP_NUM - 1), __ATOMIC_SEQ_CST);
   child->thread_directed_signals |= 1ULL << (SIGSTOP_NUM - 1);
   struct thread *tracer = find_thread_by_tid_locked(tracer_tid);
   child->signal_sender_pid[SIGSTOP_NUM - 1] =
@@ -376,7 +376,7 @@ void ptrace_exec_event(struct syscall_regs *regs) {
   if (event_stop) {
     task->ptrace_message = 0;
   } else {
-    task->pending_signals |= 1ULL << (SIGTRAP_NUM - 1);
+    __atomic_or_fetch(&task->pending_signals, 1ULL << (SIGTRAP_NUM - 1), __ATOMIC_SEQ_CST);
     task->thread_directed_signals |= 1ULL << (SIGTRAP_NUM - 1);
     task->signal_sender_pid[SIGTRAP_NUM - 1] = 0;
     task->signal_sender_code[SIGTRAP_NUM - 1] = SI_KERNEL_CODE;
@@ -426,7 +426,7 @@ void ptrace_tracer_exit(struct thread *tracer) {
         t->ptrace_resume_pid = tracer->tgid ? tracer->tgid : tracer->tid;
         if (t->ptrace_resume_signal && !t->ptrace_signal_delivery) {
           unsigned sig = (unsigned)t->ptrace_resume_signal;
-          t->pending_signals |= 1ULL << (sig - 1);
+          __atomic_or_fetch(&t->pending_signals, 1ULL << (sig - 1), __ATOMIC_SEQ_CST);
           t->thread_directed_signals |= 1ULL << (sig - 1);
           t->signal_sender_pid[sig - 1] = tracer->tgid ? tracer->tgid : tracer->tid;
           t->signal_sender_code[sig - 1] = SI_USER_CODE;
@@ -434,7 +434,7 @@ void ptrace_tracer_exit(struct thread *tracer) {
         t->ptrace_stopped = false;
         wake = true;
       } else if (exit_kill) {
-        t->pending_signals |= 1ULL << (SIGKILL_NUM - 1);
+        __atomic_or_fetch(&t->pending_signals, 1ULL << (SIGKILL_NUM - 1), __ATOMIC_SEQ_CST);
         t->thread_directed_signals |= 1ULL << (SIGKILL_NUM - 1);
         t->signal_sender_pid[SIGKILL_NUM - 1] = tracer->tgid ? tracer->tgid : tracer->tid;
         t->signal_sender_code[SIGKILL_NUM - 1] = SI_USER_CODE;
@@ -442,7 +442,7 @@ void ptrace_tracer_exit(struct thread *tracer) {
       }
       if (t->signal_sender_pid[SIGSTOP_NUM - 1] ==
           (tracer->tgid ? tracer->tgid : tracer->tid)) {
-        t->pending_signals &= ~(1ULL << (SIGSTOP_NUM - 1));
+        __atomic_and_fetch(&t->pending_signals, ~(1ULL << (SIGSTOP_NUM - 1)), __ATOMIC_SEQ_CST);
         t->thread_directed_signals &= ~(1ULL << (SIGSTOP_NUM - 1));
       }
       t->tracer_tid = 0;
@@ -859,7 +859,7 @@ static uint64_t ptrace_request(uint64_t request, uint64_t pid_val,
     target->ptrace_options = request == PTRACE_SEIZE ? data : 0;
     target->ptrace_syscall_trace = false;
     if (request == PTRACE_ATTACH) {
-      target->pending_signals |= 1ULL << (SIGSTOP_NUM - 1);
+      __atomic_or_fetch(&target->pending_signals, 1ULL << (SIGSTOP_NUM - 1), __ATOMIC_SEQ_CST);
       target->thread_directed_signals |= 1ULL << (SIGSTOP_NUM - 1);
       target->signal_sender_pid[SIGSTOP_NUM - 1] = caller->tgid ? caller->tgid : caller->tid;
       target->signal_sender_code[SIGSTOP_NUM - 1] = SI_USER_CODE;
@@ -900,7 +900,7 @@ static uint64_t ptrace_request(uint64_t request, uint64_t pid_val,
   }
   bool stopped = target->ptrace_stopped;
   if (request == PTRACE_KILL && !stopped) {
-    target->pending_signals |= 1ULL << (SIGKILL_NUM - 1);
+    __atomic_or_fetch(&target->pending_signals, 1ULL << (SIGKILL_NUM - 1), __ATOMIC_SEQ_CST);
     target->thread_directed_signals |= 1ULL << (SIGKILL_NUM - 1);
     spinlock_release(&tid_lock);
     sched_wakeup(target);
@@ -937,7 +937,7 @@ static uint64_t ptrace_request(uint64_t request, uint64_t pid_val,
       user_regs_to_isr(target->ptrace_regs, target->ptrace_live_regs, target);
     bool queue_signal = data && !target->ptrace_signal_delivery;
     if (queue_signal) {
-      target->pending_signals |= 1ULL << (data - 1);
+      __atomic_or_fetch(&target->pending_signals, 1ULL << (data - 1), __ATOMIC_SEQ_CST);
       target->thread_directed_signals |= 1ULL << (data - 1);
       target->signal_sender_pid[data - 1] = target->ptrace_resume_pid;
       target->signal_sender_code[data - 1] = SI_USER_CODE;

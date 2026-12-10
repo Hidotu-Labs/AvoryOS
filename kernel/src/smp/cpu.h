@@ -11,7 +11,7 @@
 struct thread;
 
 // Limits
-#define MAX_CPUS 64
+#define MAX_CPUS 16
 #define CPU_STACK_SIZE (65536) // 64 KiB kernel/interrupt stack per CPU
 
 // CPU Status

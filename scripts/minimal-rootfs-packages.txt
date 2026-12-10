@@ -15,12 +15,14 @@ xorg-xmodmap
 xorg-xrdb
 xorg-xkbcomp
 xorg-xrandr
+xorg-xsetroot
 xkeyboard-config
 xorg-fonts-misc
 ttf-dejavu
 sddm
 cinnamon
 cinnamon-translations
+gnome-keyring
 gnome-terminal
 adwaita-icon-theme
 libdrm
@@ -40,6 +42,8 @@ curl
 libarchive
 ca-certificates
 openssl-3
+networkmanager
+wpa_supplicant
 pacman
 archlinux-keyring
 xorg-setxkbmap

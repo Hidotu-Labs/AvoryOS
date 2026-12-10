@@ -154,8 +154,12 @@ void *linuxkpi_kthread_create(void (*fn)(void *), void *arg, const char *name) {
     t->comm[sizeof(t->comm) - 1] = '\0';
   }
 
-  sched_enqueue_thread(t, NULL);
   return t;
+}
+
+void linuxkpi_kthread_enqueue(void *thread) {
+  if (thread)
+    sched_enqueue_thread((struct thread *)thread, NULL);
 }
 
 void linuxkpi_kthread_cancel_create(void *thread) {

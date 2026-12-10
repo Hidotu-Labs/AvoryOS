@@ -343,7 +343,7 @@ static uint64_t sys_pidfd_send_signal(uint64_t pidfd, uint64_t sig,
   }
   uint32_t sender_pid = current->tgid ? current->tgid : current->tid;
   bool resumed = jobctl_signal_prepare_locked(target, (int)sig);
-  target->pending_signals |= (1ULL << (sig - 1));
+  __atomic_or_fetch(&target->pending_signals, (1ULL << (sig - 1)), __ATOMIC_SEQ_CST);
   target->signal_sender_pid[sig - 1] = sender_pid;
   target->signal_sender_code[sig - 1] = 0; /* SI_USER */
   spinlock_release(&tid_lock);

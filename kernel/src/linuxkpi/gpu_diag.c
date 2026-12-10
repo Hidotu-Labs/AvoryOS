@@ -24,7 +24,7 @@ static struct gpu_diag_entry resource_checks[1024];
 static unsigned int resource_left;
 static uint64_t resource_count;
 static spinlock_t diag_lock = {0};
-static unsigned int level = 1, samples;
+static unsigned int level = 0, samples;
 static unsigned int prime_error_lines;
 static uint64_t sequence, seen[GPU_DIAG_MAX + 1], changed, mismatch;
 static uint64_t cache_bad, anomaly_count;

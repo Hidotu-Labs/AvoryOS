@@ -25,7 +25,7 @@
 // inotify globals (shared via sys_io_shared.h extern declarations)
 // ---------------------------------------------------------------------------
 
-inotify_instance_t inotify_instances[MAX_INOTIFY_INSTANCES];
+inotify_instance_t *inotify_instances[MAX_INOTIFY_INSTANCES];
 static spinlock_t inotify_pool_lock = SPINLOCK_INIT;
 uint32_t next_instance_id = 1;
 uint32_t next_watch_id    = 1;
@@ -781,7 +781,7 @@ static int32_t pipe_write_chunk(pipe_ctx_t *ctx, uint32_t size,
     if (!ctx->reader_open) {
         spinlock_release(&ctx->lock);
         struct thread *t = sched_get_current();
-        if (t) t->pending_signals |= (1ULL << (SIGPIPE - 1));
+        if (t) __atomic_or_fetch(&t->pending_signals, (1ULL << (SIGPIPE - 1)), __ATOMIC_SEQ_CST);
         return (uint32_t)-32;
     }
 
@@ -805,7 +805,7 @@ static int32_t pipe_write_chunk(pipe_ctx_t *ctx, uint32_t size,
         }
         if (!ctx->reader_open) {
             spinlock_release(&ctx->lock);
-            if (t) t->pending_signals |= (1ULL << (SIGPIPE - 1));
+            if (t) __atomic_or_fetch(&t->pending_signals, (1ULL << (SIGPIPE - 1)), __ATOMIC_SEQ_CST);
             return (uint32_t)-32;
         }
         if (t && (t->pending_signals & ~t->signal_mask)) {
@@ -1272,12 +1272,12 @@ uint32_t inotify_move_cookie(void) {
 void inotify_notify(vfs_node_t *target, uint32_t mask, const char *name, uint32_t cookie) {
     if (!target) return;
     for (unsigned i = 0; i < MAX_INOTIFY_INSTANCES; i++) {
-        if (!__atomic_load_n(&inotify_instances[i].instance_id, __ATOMIC_ACQUIRE)) continue;
+        if (!__atomic_load_n(&inotify_instances[i], __ATOMIC_ACQUIRE)) continue;
         vfs_node_t *release[MAX_INOTIFY_WATCHES];
         unsigned nr_release = 0;
         spinlock_acquire(&inotify_pool_lock);
-        inotify_instance_t *instance = &inotify_instances[i];
-        if (!instance->instance_id) { spinlock_release(&inotify_pool_lock); continue; }
+        inotify_instance_t *instance = inotify_instances[i];
+        if (!instance || !instance->instance_id) { spinlock_release(&inotify_pool_lock); continue; }
         spinlock_acquire(&instance->lock);
         bool queued = false;
         for (unsigned w = 0; w < instance->num_watches;) {
@@ -1314,6 +1314,12 @@ static void inotify_close(vfs_node_t *node) {
     unsigned count = instance->num_watches;
     for (unsigned i = 0; i < count; i++) release[i] = instance->watches[i].target;
     __atomic_store_n(&instance->instance_id, 0, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < MAX_INOTIFY_INSTANCES; i++) {
+        if (inotify_instances[i] == instance) {
+            __atomic_store_n(&inotify_instances[i], NULL, __ATOMIC_RELEASE);
+            break;
+        }
+    }
     instance->num_watches = instance->queue_head = instance->queue_tail = 0;
     instance->node = NULL;
     node->device = NULL;
@@ -1321,6 +1327,7 @@ static void inotify_close(vfs_node_t *node) {
     spinlock_release(&inotify_pool_lock);
     wait_queue_wake_all(&instance->wq);
     for (unsigned i = 0; i < count; i++) vfs_close(release[i]);
+    kfree(instance);
 }
 
 static int inotify_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg) {
@@ -1425,26 +1432,36 @@ static uint64_t inotify_create(uint64_t flags) {
         fd_release_reserved(t, fd);
         return (uint64_t)-12;
     }
-    inotify_instance_t *instance = NULL;
+    inotify_instance_t *instance = kmalloc(sizeof(inotify_instance_t));
+    if (!instance) {
+        kfree(node);
+        fd_release_reserved(t, fd);
+        return (uint64_t)-12;
+    }
+    memset(instance, 0, sizeof(*instance));
+    spinlock_init(&instance->lock);
+    wait_queue_init(&instance->wq);
+
+    int slot = -1;
     spinlock_acquire(&inotify_pool_lock);
     for (int i = 0; i < MAX_INOTIFY_INSTANCES; i++) {
-        if (inotify_instances[i].instance_id == 0) {
-            instance = &inotify_instances[i]; break;
+        if (inotify_instances[i] == NULL) {
+            slot = i;
+            break;
         }
     }
-    if (!instance) {
+    if (slot < 0) {
         spinlock_release(&inotify_pool_lock);
+        kfree(instance);
         kfree(node);
         fd_release_reserved(t, fd);
         return (uint64_t)-23;
     }
-    memset(instance, 0, sizeof(*instance));
     /* Zero is the free-slot marker, including after ID wraparound. */
     if (!next_instance_id) next_instance_id = 1;
     uint32_t id = next_instance_id++;
-    spinlock_init(&instance->lock);
-    wait_queue_init(&instance->wq);
     __atomic_store_n(&instance->instance_id, id, __ATOMIC_RELEASE);
+    __atomic_store_n(&inotify_instances[slot], instance, __ATOMIC_RELEASE);
     spinlock_release(&inotify_pool_lock);
 
     vfs_node_init(node);

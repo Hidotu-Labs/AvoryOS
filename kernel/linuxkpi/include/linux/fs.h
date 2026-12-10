@@ -261,4 +261,32 @@ struct file *file_clone_open(struct file *file);
  * that publish it. */
 loff_t default_llseek(struct file *file, loff_t offset, int whence);
 
+static inline loff_t generic_file_llseek(struct file *file, loff_t offset,
+                                         int whence) {
+  return default_llseek(file, offset, whence);
+}
+
+static inline struct file *filp_open(const char *filename, int flags,
+                                     umode_t mode) {
+  (void)filename;
+  (void)flags;
+  (void)mode;
+  return ERR_PTR(-ENOENT);
+}
+
+static inline int filp_close(struct file *filp, fl_owner_t id) {
+  (void)filp;
+  (void)id;
+  return 0;
+}
+
+static inline ssize_t kernel_read(struct file *file, void *buf, size_t count,
+                                  loff_t *pos) {
+  (void)file;
+  (void)buf;
+  (void)count;
+  (void)pos;
+  return -EINVAL;
+}
+
 #endif /* __AVORY_LINUXKPI_FS_H */

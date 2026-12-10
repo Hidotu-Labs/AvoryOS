@@ -1241,6 +1241,11 @@ int scnprintf(char *buf, size_t size, const char *fmt, ...) {
     return ret;
 }
 
+int vsprintf(char *buf, const char *fmt, va_list ap) {
+    /* Unbounded write — caller must ensure buf is large enough. */
+    return vsnprintf(buf, (size_t)-1, fmt, ap);
+}
+
 int sprintf(char *buf, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

@@ -262,11 +262,16 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
             lnode ? "yes" : "NONE", ep_watchers);
 
       /* Once per boot: the full thread/lock report, which shows what
-       * kwin_wayland and Xwayland are actually doing. It takes socket locks,
+       * the listener and connector are actually doing. It takes socket locks,
        * so drop ours first and re-check the queue afterwards. */
       if (__atomic_exchange_n(&unix_stall_dumped, 1, __ATOMIC_RELAXED) == 0) {
+        char reason[128];
+        snprintf(reason, sizeof(reason),
+                 "AF_UNIX connect >15s: %s'%s' pid=%u q=%d/%d ep=%u",
+                 dusk->addr.sun_path[0] ? "" : "@", name, dusk->owner_pid,
+                 dusk->accept_queue_len, dusk->backlog, ep_watchers);
         spinlock_release(&listener_sock->lock);
-        lockdiag_dump_all("AF_UNIX connect blocked >15s on a full accept queue");
+        lockdiag_dump_all(reason);
         spinlock_acquire(&listener_sock->lock);
         continue;
       }

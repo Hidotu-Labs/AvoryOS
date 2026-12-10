@@ -3,6 +3,7 @@
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
 #include "../../cpu/isr.h"
+#include "../../sched/sched.h"
 #include "../../drivers/manager/device.h"
 #include <ascension/io/io.h>
 #include "../../lib/string.h"
@@ -206,8 +207,59 @@ static bool xhci_wait32(volatile void *base, uint32_t offset, uint32_t mask,
    io_wait() is much shorter on physical machines than it is under emulation. */
 static void xhci_delay_ms(uint32_t ms) {
   uint64_t deadline = lapic_timer_get_ms() + ms;
+  struct thread *self = sched_get_current();
+  hal_irq_state_t flags = hal_irq_save();
+  hal_irq_restore(flags);
+  if (ms && self && !self->is_idle && (flags & SPINLOCK_RFLAGS_IF)) {
+    while (lapic_timer_get_ms() < deadline) {
+      hal_irq_state_t iflags = hal_irq_save();
+      uint64_t now = lapic_timer_get_ms();
+      if (now >= deadline) {
+        hal_irq_restore(iflags);
+        break;
+      }
+      uint64_t rem = deadline - now;
+      self->wakeup_ticks = lapic_timer_get_ticks() + rem;
+      self->state = THREAD_SLEEPING;
+      lapic_timer_rearm_if_earlier(deadline);
+      hal_irq_restore(iflags);
+      sched_yield();
+      self->wakeup_ticks = 0;
+      self->state = THREAD_RUNNING;
+    }
+    return;
+  }
   while (lapic_timer_get_ms() < deadline)
     hal_cpu_relax();
+}
+
+static void xhci_wait_event_or_relax(struct xhci_controller *hc,
+                                     uint64_t seen_seq) {
+  struct thread *self = sched_get_current();
+  hal_irq_state_t flags = hal_irq_save();
+  hal_irq_restore(flags);
+  if (!hc || !hc->probed || hc->irq_vector == 0xFF || !self ||
+      self->is_idle || !(flags & SPINLOCK_RFLAGS_IF)) {
+    hal_cpu_relax();
+    return;
+  }
+  wait_queue_entry_t wqe = {.thread = self};
+  hal_irq_state_t iflags = hal_irq_save();
+  self->wakeup_ticks = lapic_timer_get_ticks() + 10;
+  self->state = THREAD_BLOCKED;
+  wait_queue_add_tail(&hc->event_wq, &wqe);
+  if (__atomic_load_n(&hc->events_seen, __ATOMIC_ACQUIRE) != seen_seq) {
+    self->state = THREAD_RUNNING;
+    self->wakeup_ticks = 0;
+    hal_irq_restore(iflags);
+    wait_queue_remove(&hc->event_wq, &wqe);
+    return;
+  }
+  hal_irq_restore(iflags);
+  sched_yield();
+  self->wakeup_ticks = 0;
+  self->state = THREAD_RUNNING;
+  wait_queue_remove(&hc->event_wq, &wqe);
 }
 
 static void xhci_legacy_handoff(struct xhci_controller *hc,
@@ -531,6 +583,7 @@ static void xhci_event_advance(struct xhci_controller *hc) {
 static uint32_t xhci_drain_events(struct xhci_controller *hc,
                                   uint64_t awaited_command) {
   uint32_t completion = 0;
+  bool any_event = false;
   for (;;) {
     /* Copy one event out under the lock, advance the ring, then process the
      * copy.  Processing (and especially logging) outside the lock keeps the
@@ -547,7 +600,8 @@ static uint32_t xhci_drain_events(struct xhci_controller *hc,
     __atomic_add_fetch(&hc->event_dispatching, 1, __ATOMIC_ACQ_REL);
     spinlock_release(&hc->event_lock);
 
-    hc->events_seen++;
+    __atomic_add_fetch(&hc->events_seen, 1, __ATOMIC_RELEASE);
+    any_event = true;
     if (XHCI_TRB_TYPE_GET(event.control) == XHCI_TRB_COMMAND_COMPLETION) {
       hc->commands_completed++;
       if ((event.parameter & ~0xFULL) == awaited_command)
@@ -690,6 +744,8 @@ static uint32_t xhci_drain_events(struct xhci_controller *hc,
     }
     __atomic_sub_fetch(&hc->event_dispatching, 1, __ATOMIC_ACQ_REL);
   }
+  if (any_event)
+    wait_queue_wake_all(&hc->event_wq);
   return completion;
 }
 
@@ -728,6 +784,7 @@ static bool xhci_submit_command(struct xhci_controller *hc, uint64_t parameter,
   hc->doorbells[0] = 0;
   uint64_t command_deadline = lapic_timer_get_ms() + (2 * XHCI_WAIT_MS);
   while (lapic_timer_get_ms() < command_deadline) {
+    uint64_t seq = __atomic_load_n(&hc->events_seen, __ATOMIC_ACQUIRE);
     uint32_t cc = xhci_drain_events(hc, phys);
     if (!cc && hc->last_command_trb == phys)
       cc = hc->last_completion_code;
@@ -748,7 +805,7 @@ static bool xhci_submit_command(struct xhci_controller *hc, uint64_t parameter,
       xhci_wait_unlock(&hc->command_busy);
       return ok;
     }
-    hal_cpu_relax();
+    xhci_wait_event_or_relax(hc, seq);
   }
   hc->timeouts++;
   hc->debug_stage = "command timeout";
@@ -1160,6 +1217,7 @@ retry:
   hc->doorbells[slot->id] = 1;
   uint64_t transfer_deadline = lapic_timer_get_ms() + XHCI_WAIT_MS;
   while (lapic_timer_get_ms() < transfer_deadline) {
+    uint64_t seq = __atomic_load_n(&hc->events_seen, __ATOMIC_ACQUIRE);
     xhci_drain_events(hc, 0);
     /* An error is reported against the Setup or Data TRB, not necessarily the
        IOC Status TRB. Waiting only for status turns a prompt transaction error
@@ -1231,7 +1289,7 @@ retry:
       hc->debug_stage = "EP0 completed";
       return 0;
     }
-    hal_cpu_relax();
+    xhci_wait_event_or_relax(hc, seq);
   }
   hc->timeouts++;
   hc->debug_stage = "EP0 timeout";
@@ -1764,6 +1822,7 @@ static int xhci_bulk_transfer(struct usb_hcd *hcd, struct usb_bulk_pipe *pipe,
   uint64_t deadline = lapic_timer_get_ms() + timeout_ms;
   bool gone = false;
   for (;;) {
+    uint64_t seq = __atomic_load_n(&hc->events_seen, __ATOMIC_ACQUIRE);
     xhci_drain_events(hc, 0);
     if (__atomic_load_n(&st->done, __ATOMIC_ACQUIRE))
       break;
@@ -1773,7 +1832,7 @@ static int xhci_bulk_transfer(struct usb_hcd *hcd, struct usb_bulk_pipe *pipe,
     }
     if (lapic_timer_get_ms() >= deadline)
       break;
-    hal_cpu_relax();
+    xhci_wait_event_or_relax(hc, seq);
   }
   bool completed = __atomic_load_n(&st->done, __ATOMIC_ACQUIRE);
   __atomic_store_n(&st->waiting, false, __ATOMIC_RELEASE);

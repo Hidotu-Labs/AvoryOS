@@ -36,7 +36,7 @@ static const char *const xorg_pkgs[] = {
     "xf86-input-libinput", "xf86-input-evdev", "mesa", "mesa-utils",
     "vulkan-radeon", "vulkan-nouveau", "libdrm",
     "xorg-fonts-misc", "ttf-dejavu", "noto-fonts", "xdg-utils",
-    "xdg-user-dirs", "sddm",
+    "xdg-user-dirs", "gnome-keyring", "sddm",
     NULL
 };
 

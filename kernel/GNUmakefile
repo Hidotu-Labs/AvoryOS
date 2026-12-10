@@ -304,6 +304,10 @@ ifneq ($(linux-obj-y),)
     KPI_R8169 ?= 1
     KPI_RTW89 ?= 0
     KPI_RTW88 ?= 0
+    KPI_BROADCOM_WL_DIR ?= $(or $(firstword $(wildcard linux/vendor/broadcom-wl-dkms ../vendor/broadcom-wl-dkms ../build/broadcom-wl-dkms)),linux/vendor/broadcom-wl-dkms)
+    KPI_BROADCOM_WL_SRC ?= $(KPI_BROADCOM_WL_DIR)/usr/src/broadcom-wl-6.30.223.271
+    KPI_BROADCOM_WL_OBJ ?= $(KPI_BROADCOM_WL_DIR)/usr/lib/broadcom-wl-dkms/wlc_hybrid.o_shipped
+    KPI_BROADCOM_WL ?= $(if $(and $(wildcard $(KPI_BROADCOM_WL_SRC)/src/wl/sys/wl_linux.c),$(wildcard $(KPI_BROADCOM_WL_OBJ))),1,0)
     ifneq ($(KPI_R8169),0)
     ifneq ($(KPI_R8169),1)
     $(error KPI_R8169 must be exactly 0 or 1)
@@ -317,6 +321,11 @@ ifneq ($(linux-obj-y),)
     ifneq ($(KPI_RTW88),0)
     ifneq ($(KPI_RTW88),1)
     $(error KPI_RTW88 must be exactly 0 or 1)
+    endif
+    endif
+    ifneq ($(KPI_BROADCOM_WL),0)
+    ifneq ($(KPI_BROADCOM_WL),1)
+    $(error KPI_BROADCOM_WL must be exactly 0 or 1)
     endif
     endif
     # Keep parameter namespaces distinct even in a single static kernel.
@@ -346,6 +355,33 @@ ifneq ($(linux-obj-y),)
 
     override LINUX_OBJ := \
         $(addprefix obj-$(ARCH)/linux/,$(linux-obj-y:.c=.c.o))
+    LINUX_EXTRA_OBJS :=
+
+    ifeq ($(KPI_BROADCOM_WL),1)
+    ifeq ($(wildcard $(KPI_BROADCOM_WL_SRC)/src/wl/sys/wl_linux.c),)
+    $(error KPI_BROADCOM_WL=1 but $(KPI_BROADCOM_WL_SRC)/src/wl/sys/wl_linux.c is missing; set KPI_BROADCOM_WL_DIR to an extracted broadcom-wl-dkms package)
+    endif
+    ifeq ($(wildcard $(KPI_BROADCOM_WL_OBJ)),)
+    $(error KPI_BROADCOM_WL=1 but $(KPI_BROADCOM_WL_OBJ) is missing; set KPI_BROADCOM_WL_DIR to an extracted broadcom-wl-dkms package)
+    endif
+    WL_WRAPPER_SRCS := \
+        src/shared/linux_osl.c \
+        src/wl/sys/wl_linux.c \
+        src/wl/sys/wl_cfg80211_hybrid.c
+    WL_WRAPPER_OBJS := $(addprefix obj-$(ARCH)/broadcom-wl/,$(WL_WRAPPER_SRCS:.c=.c.o))
+    override LINUX_OBJ += $(WL_WRAPPER_OBJS)
+    override LINUX_EXTRA_OBJS += $(KPI_BROADCOM_WL_OBJ)
+    $(WL_WRAPPER_OBJS): override LINUX_CPPFLAGS += \
+        -DLINUXKPI_NET_FRONTEND \
+        -DAVORY_WL_DMA32 \
+        -DUSE_CFG80211 \
+        -UKBUILD_MODNAME -DKBUILD_MODNAME='"wl"' \
+        -I$(KPI_BROADCOM_WL_SRC)/src/include \
+        -I$(KPI_BROADCOM_WL_SRC)/src/common/include \
+        -I$(KPI_BROADCOM_WL_SRC)/src/wl/sys \
+        -I$(KPI_BROADCOM_WL_SRC)/src/shared/bcmwifi/include
+    $(WL_WRAPPER_OBJS): override LINUX_CFLAGS += -Wno-date-time
+    endif
 
     # AvoryOS-authored LinuxKPI implementations and Linux-API boot tests.
     # Both are compiled only when the Linux tree exists, because they include
@@ -395,6 +431,7 @@ ifneq ($(linux-obj-y),)
         -Ilinux/drivers/gpu/drm/amd/display/amdgpu_dm
     endif
     obj-$(ARCH)/linuxkpi/src/net_frontend.c.o: override LINUX_CPPFLAGS += -DLINUXKPI_NET_FRONTEND
+    obj-$(ARCH)/linuxkpi/src/cfg80211.c.o: override LINUX_CPPFLAGS += -DLINUXKPI_NET_FRONTEND
     obj-$(ARCH)/linuxkpi/src/phy_link_modes.c.o: override LINUX_CPPFLAGS += -DLINUXKPI_NET_FRONTEND
     obj-$(ARCH)/src/tests/linuxkpi/linux/test_r2_net_bridge.c.o: override LINUX_CPPFLAGS += -DLINUXKPI_NET_FRONTEND
     LINUX_TEST_SRCFILES := $(shell find -L src/tests/linuxkpi/linux -type f -name '*.c' 2>/dev/null | LC_ALL=C sort)
@@ -504,7 +541,7 @@ LINUX_IMPORT_ID := $(shell sed -n '/^tag=/p;/^commit=/p' linux/.pin 2>/dev/null)
 .PHONY: linux-profile-force
 $(LINUX_PROFILE_STAMP): linux-profile-force
 	@mkdir -p "$(dir $@)"
-	@printf '%s\n' '$(LINUX_IMPORT_ID) KPI_AMDGPU=$(KPI_AMDGPU) KPI_NOUVEAU=$(KPI_NOUVEAU) KPI_R8169=$(KPI_R8169) KPI_RTW89=$(KPI_RTW89) KPI_RTW88=$(KPI_RTW88) LINUX_IMPORTED=$(if $(linux-obj-y),1,0)' > $@.tmp
+	@printf '%s\n' '$(LINUX_IMPORT_ID) KPI_AMDGPU=$(KPI_AMDGPU) KPI_NOUVEAU=$(KPI_NOUVEAU) KPI_R8169=$(KPI_R8169) KPI_RTW89=$(KPI_RTW89) KPI_RTW88=$(KPI_RTW88) KPI_BROADCOM_WL=$(KPI_BROADCOM_WL) LINUX_IMPORTED=$(if $(linux-obj-y),1,0)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm $@.tmp; fi
 $(OBJ) $(LINUX_OBJ): $(LINUX_PROFILE_STAMP)
 
@@ -557,7 +594,7 @@ rust-test:
 BUILD_ID_SRC := obj-$(ARCH)/build_id.c
 BUILD_ID_OBJ := obj-$(ARCH)/build_id.c.o
 
-bin-$(ARCH)/$(OUTPUT): GNUmakefile linker-scripts/$(ARCH).lds $(OBJ) $(LINUX_OBJ) $(RUST_LIB)
+bin-$(ARCH)/$(OUTPUT): GNUmakefile linker-scripts/$(ARCH).lds $(OBJ) $(LINUX_OBJ) $(LINUX_EXTRA_OBJS) $(RUST_LIB)
 	mkdir -p "$(dir $@)"
 	@id='$(BUILD_ID)'; \
 	if [ -z "$$id" ]; then \
@@ -568,11 +605,17 @@ bin-$(ARCH)/$(OUTPUT): GNUmakefile linker-scripts/$(ARCH).lds $(OBJ) $(LINUX_OBJ
 	printf 'const char avory_build_id[] = "%s";\n' "$$id" > $(BUILD_ID_SRC); \
 	echo "  BUILD ID $$id"
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $(BUILD_ID_SRC) -o $(BUILD_ID_OBJ)
-	$(LD) $(LDFLAGS) $(OBJ) $(BUILD_ID_OBJ) $(LINUX_OBJ) $(RUST_LIB) -o $@
+	$(LD) $(LDFLAGS) $(OBJ) $(BUILD_ID_OBJ) $(LINUX_OBJ) $(LINUX_EXTRA_OBJS) $(RUST_LIB) -o $@
 
 obj-$(ARCH)/%.c.o: %.c GNUmakefile
 	mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+ifeq ($(KPI_BROADCOM_WL),1)
+obj-$(ARCH)/broadcom-wl/%.c.o: $(KPI_BROADCOM_WL_SRC)/%.c GNUmakefile
+	mkdir -p "$(dir $@)"
+	$(CC) $(filter-out $(LINUX_REMOVE_CFLAGS),$(CFLAGS)) $(LINUX_CPPFLAGS) $(filter-out $(LINUX_REMOVE_CFLAGS),$(LINUX_CFLAGS)) -c $< -o $@
+endif
 
 # Imported Linux sources.  This pattern is more specific than the generic one
 # above, so make prefers it for obj-$(ARCH)/linux/... targets.

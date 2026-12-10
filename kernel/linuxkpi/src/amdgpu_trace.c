@@ -39,7 +39,7 @@ extern int linuxkpi_original_amdgpu_vcn_dec_ring_test_ring(struct amdgpu_ring *)
 /* Only observe the existing Raphael PF startup path. In particular, do not
  * sample new media MMIO registers while their accessibility is uncertain. */
 static bool vcn_startup_trace_device(struct amdgpu_device *adev) {
-  return adev && adev->pdev && !adev->no_hw_access &&
+  return gpu_diag_level() && adev && adev->pdev && !adev->no_hw_access &&
          adev->pdev->vendor == 0x1002 && adev->pdev->device == 0x164e &&
          (adev->flags & AMD_IS_APU) && amdgpu_passthrough(adev) &&
          !amdgpu_sriov_vf(adev);
@@ -232,7 +232,8 @@ int dma_fence_signal(struct dma_fence *fence) {
   u64 context = trace ? fence->context : 0, seqno = trace ? fence->seqno : 0;
   if (trace)
     gpu_diag_record(GPU_DIAG_FENCE_SIGNAL, fence, context, seqno, 0, 0, 0);
-  if (fence && __atomic_load_n(&vcn_dec_emit_ctx, __ATOMIC_RELAXED) &&
+  if (gpu_diag_level() && fence &&
+      __atomic_load_n(&vcn_dec_emit_ctx, __ATOMIC_RELAXED) &&
       fence->context == __atomic_load_n(&vcn_dec_emit_ctx, __ATOMIC_RELAXED)) {
     unsigned long long now = linuxkpi_monotonic_ms();
     unsigned long long lat =

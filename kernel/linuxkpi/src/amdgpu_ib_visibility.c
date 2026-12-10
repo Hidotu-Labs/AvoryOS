@@ -7,7 +7,7 @@
 #include <linux/moduleparam.h>
 #include <linuxkpi/log.h>
 
-static bool kpi_amdgpu_ib_mem_sync = true;
+static bool kpi_amdgpu_ib_mem_sync = false;
 module_param(kpi_amdgpu_ib_mem_sync, bool, 0);
 MODULE_PARM_DESC(kpi_amdgpu_ib_mem_sync,
                 "Request full GPU cache synchronization for Raphael GPUVM submissions");

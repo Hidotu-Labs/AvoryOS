@@ -1,5 +1,6 @@
 #include <linux/etherdevice.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/gfp.h>
 #include <linux/completion.h>
 #include <linux/kthread.h>
@@ -7,12 +8,16 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/tasklet.h>
 
 #include <linuxkpi/frontend_net.h>
 #include <linuxkpi/log.h>
+#include <net/cfg80211.h>
 
 struct r2_net_fixture {
   struct net_device *dev;
+  struct device dma_parent;
+  struct wireless_dev wdev;
   struct napi_struct napi;
   volatile unsigned rx_pending;
   volatile unsigned poll_calls;
@@ -70,6 +75,10 @@ static netdev_tx_t r2_xmit(struct sk_buff *skb, struct net_device *dev) {
   struct r2_net_fixture *fixture = active_fixture;
   __atomic_add_fetch(&fixture->tx_calls, 1, __ATOMIC_RELAXED);
   if (skb->len != sizeof(fixture->expected_tx) ||
+      skb_headroom(skb) < NET_SKB_PAD ||
+      skb_mac_header(skb) != skb->data ||
+      skb_network_header(skb) != skb->data + ETH_HLEN ||
+      !skb->dma32_head ||
       memcmp(skb->data, fixture->expected_tx,
              sizeof(fixture->expected_tx)) != 0)
     __atomic_store_n(&fixture->tx_bytes_match, 0, __ATOMIC_RELEASE);
@@ -114,9 +123,13 @@ static int r2_poll(struct napi_struct *napi, int budget) {
 
   int done = 0;
   while (done < budget && __atomic_load_n(&fixture->rx_pending, __ATOMIC_RELAXED)) {
-    struct sk_buff *skb = alloc_skb(64, GFP_ATOMIC);
+    struct sk_buff *skb = dev_alloc_skb(64);
     if (!skb)
       break;
+    if (skb_headroom(skb) < NET_SKB_PAD) {
+      kfree_skb(skb);
+      break;
+    }
     unsigned char *frame = skb_put(skb, 64);
     if (!frame) {
       kfree_skb(skb);
@@ -214,6 +227,11 @@ static bool fixture_cycle(unsigned cycle, bool full) {
   memcpy(fixture.dev->perm_addr, mac, sizeof(mac));
   fixture.dev->dev_addr = fixture.dev->perm_addr;
   fixture.dev->netdev_ops = &r2_netdev_ops;
+  if (full) {
+    fixture.dma_parent.dma_mask = DMA_BIT_MASK(32);
+    fixture.dev->dev.parent = &fixture.dma_parent;
+    fixture.dev->ieee80211_ptr = &fixture.wdev;
+  }
   netif_napi_add_weight(fixture.dev, &fixture.napi, r2_poll, 8);
   int reg = register_netdev(fixture.dev);
   r2_check(reg == 0, cycle ? "repeat register" : "register + automatic open");
@@ -326,9 +344,72 @@ registered_device_drained:
   return true;
 }
 
+static struct completion tasklet_workers_release;
+static struct completion tasklet_ran;
+static unsigned tasklet_workers_started;
+
+static void tasklet_block_worker(struct work_struct *work) {
+  (void)work;
+  __atomic_add_fetch(&tasklet_workers_started, 1, __ATOMIC_RELEASE);
+  wait_for_completion(&tasklet_workers_release);
+}
+
+static void tasklet_signal(unsigned long data) {
+  complete((struct completion *)data);
+}
+
+static void test_tasklet_with_busy_workers(void) {
+  struct work_struct first, second;
+  struct tasklet_struct tasklet;
+  init_completion(&tasklet_workers_release);
+  init_completion(&tasklet_ran);
+  __atomic_store_n(&tasklet_workers_started, 0, __ATOMIC_RELAXED);
+  INIT_WORK(&first, tasklet_block_worker);
+  INIT_WORK(&second, tasklet_block_worker);
+  tasklet_init(&tasklet, tasklet_signal, (unsigned long)&tasklet_ran);
+  schedule_work(&first);
+  schedule_work(&second);
+
+  bool busy = wait_at_least(&tasklet_workers_started, 2);
+  if (busy)
+    tasklet_schedule(&tasklet);
+  bool ran = busy && wait_for_completion_timeout(&tasklet_ran, 1000) != 0;
+  tasklet_kill(&tasklet);
+  complete_all(&tasklet_workers_release);
+  flush_work(&first);
+  flush_work(&second);
+  r2_check(ran, "driver tasklet runs while both system workers are busy");
+}
+
 void linuxkpi_test_r2_net_bridge(void) {
   r2_failures = 0;
   kprintf("%s", ("[R2 NET] starting isolated LinuxKPI bridge fixture\n"));
+  test_tasklet_with_busy_workers();
+  struct device dma32 = {.dma_mask = DMA_BIT_MASK(32)};
+  struct sk_buff *rx = __dev_alloc_skb(2048, GFP_ATOMIC | GFP_DMA32);
+  struct sk_buff *clone = NULL;
+  bool dma_ok = false;
+  if (rx && skb_put(rx, 2048)) {
+    memset(rx->data, 0x5a, rx->len);
+    clone = skb_clone(rx, GFP_ATOMIC);
+    dma_addr_t rx_dma = dma_map_single(&dma32, rx->data, rx->len, DMA_FROM_DEVICE);
+    dma_ok = !dma_mapping_error(&dma32, rx_dma);
+    if (dma_ok)
+      dma_unmap_single(&dma32, rx_dma, rx->len, DMA_FROM_DEVICE);
+    if (clone) {
+      dma_addr_t tx_dma =
+          dma_map_single(&dma32, clone->data, clone->len, DMA_TO_DEVICE);
+      bool mapped = !dma_mapping_error(&dma32, tx_dma);
+      if (mapped)
+        dma_unmap_single(&dma32, tx_dma, clone->len, DMA_TO_DEVICE);
+      dma_ok = dma_ok && mapped && clone->dma32_head &&
+               !memcmp(rx->data, clone->data, rx->len);
+    }
+  }
+  r2_check(dma_ok && clone && rx->dma32_head,
+           "wireless buffers and copies map inside the 32-bit DMA window");
+  kfree_skb(clone);
+  kfree_skb(rx);
   bool first = fixture_cycle(0, true);
   bool second = fixture_cycle(1, false);
   if (!first || !second)

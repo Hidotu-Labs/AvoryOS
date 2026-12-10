@@ -1815,7 +1815,9 @@ static uint32_t procfs_pid_status_read(vfs_node_t *node, uint32_t offset,
       "VmRSS:\t%llu kB\n"
       "KHeapAlloc:\t%llu B\n"
       "PmmAlloc:\t%llu B\n"
+      "SigPnd:\t%016llx\n"
       "SigBlk:\t%016llx\n"
+      "SigIgn:\t%016llx\n"
       "SigCgt:\t%016llx\n"
       "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\n"
       "CapBnd:\t%016llx\nCapAmb:\t%016llx\n"
@@ -1835,7 +1837,9 @@ static uint32_t procfs_pid_status_read(vfs_node_t *node, uint32_t offset,
       (unsigned long long)rss_kb,
       (unsigned long long)t.kheap_alloc_bytes,
       (unsigned long long)t.pmm_alloc_bytes,
+      (unsigned long long)t.pending_signals,
       (unsigned long long)t.blocked_signals,
+      (unsigned long long)t.ignored_signals,
       (unsigned long long)t.caught_signals,
       (unsigned long long)t.cap_inheritable, (unsigned long long)t.cap_permitted,
       (unsigned long long)t.cap_effective, (unsigned long long)t.cap_bounding,
@@ -3895,9 +3899,10 @@ void procfs_init(void) {
     const char *diag_option = kernel_boot_cmdline;
     while (diag_option && *diag_option) {
       if ((diag_option == kernel_boot_cmdline || diag_option[-1] == ' ') &&
-          !strncmp(diag_option, "gpu_diag=0", 10) &&
+          !strncmp(diag_option, "gpu_diag=", 9) &&
+          diag_option[9] >= '0' && diag_option[9] <= '4' &&
           (!diag_option[10] || diag_option[10] == ' ')) {
-        gpu_diag_control(1, (const unsigned char *)"0");
+        gpu_diag_control(1, (const unsigned char *)&diag_option[9]);
         break;
       }
       diag_option++;
@@ -4911,7 +4916,7 @@ static uint32_t procfs_sys_uname_linux_write(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_osrelease_read(vfs_node_t *node, uint32_t offset,
                                           uint32_t size, uint8_t *buffer) {
     (void)node;
-    const char *val = "2.5.0-beta\n";
+    const char *val = "3.0.0-beta\n";
     uint32_t len = 11;
     if (offset >= len) return 0;
     if (offset + size > len) size = len - offset;

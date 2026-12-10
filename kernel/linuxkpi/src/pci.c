@@ -126,12 +126,15 @@ static bool kpi_nouveau_probe_allowed(const struct pci_dev *pdev) {
 static bool kpi_r8169 = true;
 static bool kpi_rtw89_8852be;
 static bool kpi_rtw88_8822ce;
+static bool kpi_broadcom_wl = true;
 static char kpi_r8169_bdf[16];
 static char kpi_rtw89_8852be_bdf[16];
 static char kpi_rtw88_8822ce_bdf[16];
+static char kpi_broadcom_wl_bdf[16];
 module_param(kpi_r8169, bool, 0);
 module_param(kpi_rtw89_8852be, bool, 0);
 module_param(kpi_rtw88_8822ce, bool, 0);
+module_param(kpi_broadcom_wl, bool, 0);
 module_param_string(kpi_r8169_bdf, kpi_r8169_bdf,
                     sizeof(kpi_r8169_bdf), 0);
 /* R3 hardware test: fail the selected r8169's first probe at register_netdev,
@@ -143,12 +146,15 @@ module_param_string(kpi_rtw89_8852be_bdf, kpi_rtw89_8852be_bdf,
                     sizeof(kpi_rtw89_8852be_bdf), 0);
 module_param_string(kpi_rtw88_8822ce_bdf, kpi_rtw88_8822ce_bdf,
                     sizeof(kpi_rtw88_8822ce_bdf), 0);
+module_param_string(kpi_broadcom_wl_bdf, kpi_broadcom_wl_bdf,
+                    sizeof(kpi_broadcom_wl_bdf), 0);
 
 static bool kpi_realtek_driver(const struct pci_driver *drv) {
   return drv && drv->name &&
       (!strcmp(drv->name, "r8169") ||
        !strcmp(drv->name, "rtw89_8852be") ||
-       !strcmp(drv->name, "rtw88_8822ce"));
+       !strcmp(drv->name, "rtw88_8822ce") ||
+       !strcmp(drv->name, "wl"));
 }
 
 static bool kpi_realtek_probe_allowed(const struct pci_driver *drv,
@@ -169,6 +175,23 @@ static bool kpi_realtek_probe_allowed(const struct pci_driver *drv,
   } else if (!strcmp(drv->name, "rtw88_8822ce")) {
     enabled = &kpi_rtw88_8822ce;
     selected_bdf = kpi_rtw88_8822ce_bdf;
+  } else if (!strcmp(drv->name, "wl")) {
+    enabled = &kpi_broadcom_wl;
+    selected_bdf = kpi_broadcom_wl_bdf;
+    if (!*enabled || pdev->vendor != 0x14e4 || pdev->device != 0x4365 ||
+        (pdev->class >> 16) != 0x02)
+      return false;
+    if (!selected_bdf[0])
+      return true;
+    linuxkpi_pci_native_snapshot(pdev->sysdata, &info);
+    snprintf(bdf, sizeof(bdf), "0000:%02x:%02x.%u", info.bus, info.slot,
+             info.func);
+    if (strcmp(selected_bdf, bdf) != 0) {
+      kprintf("[KERNEL] LinuxKPI: wl skipped 14e4:4365 at %s (selected %s)\n",
+              bdf, selected_bdf);
+      return false;
+    }
+    return true;
   } else {
     return true;
   }
@@ -1034,6 +1057,9 @@ static bool kpi_pci_has_flag(const struct pci_dev *dev, unsigned long flag) {
   return false;
 }
 
+static void kpi_pci_setup_legacy_intx(struct pci_dev *dev);
+static void kpi_pci_teardown_legacy_intx(struct pci_dev *dev);
+
 static int kpi_pci_do_enable(struct pci_dev *dev, bool want_io, bool want_mem) {
   u16 set = 0, clear = 0;
 
@@ -1052,8 +1078,10 @@ static int kpi_pci_do_enable(struct pci_dev *dev, bool want_io, bool want_mem) {
   else
     clear |= PCI_COMMAND_MEMORY;
 
-  if (atomic_read(&dev->enable_cnt) == 0)
+  if (atomic_read(&dev->enable_cnt) == 0) {
     linuxkpi_pci_command_update(dev->sysdata, set, clear);
+    kpi_pci_setup_legacy_intx(dev);
+  }
 
   atomic_inc(&dev->enable_cnt);
   return 0;
@@ -1139,6 +1167,7 @@ void pci_disable_device(struct pci_dev *dev) {
      * DRM/NVKM device; that destructor still needs MMIO register access. */
     linuxkpi_pci_set_bus_mastering(dev->sysdata, 0);
     dev->is_busmaster = 0;
+    kpi_pci_teardown_legacy_intx(dev);
   }
 }
 
@@ -1554,6 +1583,7 @@ struct kpi_pci_irq_vec {
 
 struct kpi_pci_irq_state {
   bool legacy_msi;
+  bool auto_intx;
   unsigned int old_irq;
   bool used;
   void *native;
@@ -1630,8 +1660,12 @@ int pci_alloc_irq_vectors_affinity(struct pci_dev *dev, unsigned int min_vecs,
       idx >= (int)(sizeof(kpi_pci_irqs) / sizeof(kpi_pci_irqs[0])))
     return -EINVAL;
   st = &kpi_pci_irqs[idx];
-  if (st->used)
-    return -EBUSY;
+  if (st->used) {
+    if (st->auto_intx)
+      pci_free_irq_vectors(dev);
+    else
+      return -EBUSY;
+  }
 
   modes = kpi_pci_flags_to_modes(flags);
   if (!modes)
@@ -1719,11 +1753,59 @@ void pci_free_irq_vectors(struct pci_dev *dev) {
   for (i = 0; i < st->count; i++)
     linuxkpi_irq_unregister_mask(st->irq[i]);
   linuxkpi_native_pci_irq_release(st->native);
-  if (st->legacy_msi) {
+  if (st->legacy_msi || st->auto_intx) {
     dev->irq = st->old_irq;
-    dev->msi_enabled = 0;
+    if (st->legacy_msi)
+      dev->msi_enabled = 0;
   }
   memset(st, 0, sizeof(*st));
+}
+
+static void kpi_pci_setup_legacy_intx(struct pci_dev *dev) {
+  struct kpi_pci_irq_state *st;
+  unsigned int modes = LINUXKPI_IRQ_MODE_MSI;
+  int idx, vec;
+
+  if (!dev || !dev->sysdata)
+    return;
+  if (dev->pin != 0 && dev->irq > 0 && dev->irq < 224)
+    modes |= LINUXKPI_IRQ_MODE_INTX;
+  idx = kpi_pci_index_of(dev);
+  if (idx < 0 ||
+      idx >= (int)(sizeof(kpi_pci_irqs) / sizeof(kpi_pci_irqs[0])))
+    return;
+  st = &kpi_pci_irqs[idx];
+  if (st->used)
+    return;
+
+  st->native = linuxkpi_native_pci_irq_request(dev->sysdata, 1, modes);
+  if (!st->native)
+    return;
+  vec = linuxkpi_native_pci_irq_vector(st->native, 0);
+  if (vec < 0) {
+    linuxkpi_native_pci_irq_release(st->native);
+    st->native = NULL;
+    return;
+  }
+  st->used = true;
+  st->auto_intx = true;
+  st->old_irq = dev->irq;
+  st->count = 1;
+  st->irq[0] = (unsigned int)vec;
+  dev->irq = st->irq[0];
+}
+
+static void kpi_pci_teardown_legacy_intx(struct pci_dev *dev) {
+  int idx;
+
+  if (!dev)
+    return;
+  idx = kpi_pci_index_of(dev);
+  if (idx < 0 ||
+      idx >= (int)(sizeof(kpi_pci_irqs) / sizeof(kpi_pci_irqs[0])))
+    return;
+  if (kpi_pci_irqs[idx].used && kpi_pci_irqs[idx].auto_intx)
+    pci_free_irq_vectors(dev);
 }
 
 /* Legacy MSI callers use pdev->irq, unlike pci_irq_vector users. */

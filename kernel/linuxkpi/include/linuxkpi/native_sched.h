@@ -10,9 +10,11 @@
 /* The calling thread's native `struct thread *`, as an opaque handle. */
 void *linuxkpi_current_thread(void);
 
-/* Create and enqueue a kernel thread with an argument.  Returns the opaque
+/* Create a suspended kernel thread with an argument.  Returns the opaque
  * thread handle, or 0 on failure.  `name` is truncated to 15 characters. */
 void *linuxkpi_kthread_create(void (*fn)(void *), void *arg, const char *name);
+/* Enqueue a thread returned by linuxkpi_kthread_create() after shadow setup. */
+void linuxkpi_kthread_enqueue(void *thread);
 /* Dispose a suspended creation that could not allocate its Linux shadow. */
 void linuxkpi_kthread_cancel_create(void *thread);
 

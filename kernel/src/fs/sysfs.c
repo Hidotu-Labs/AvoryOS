@@ -856,9 +856,23 @@ static void sysfs_populate_net(vfs_node_t *net_class_dir) {
     return;
   }
 
-  char uevent[96];
-  snprintf(uevent, sizeof(uevent), "INTERFACE=%s\nIFINDEX=2\nSUBSYSTEM=net\n", dev->name);
+  bool is_wlan = (dev->pci && dev->pci->class_code == 0x02 &&
+                  dev->pci->subclass == 0x80) ||
+                 strncmp(dev->name, "wlan", 4) == 0;
+  char uevent[128];
+  snprintf(uevent, sizeof(uevent),
+           is_wlan ? "INTERFACE=%s\nIFINDEX=2\nSUBSYSTEM=net\nDEVTYPE=wlan\n"
+                   : "INTERFACE=%s\nIFINDEX=2\nSUBSYSTEM=net\n",
+           dev->name);
   sysfs_mkfile(ndir, "uevent", uevent);
+  if (is_wlan) {
+    sysfs_mkdir(ndir, "wireless");
+    vfs_node_t *phy = sysfs_mkdir(ndir, "phy80211");
+    if (phy) {
+      sysfs_mkfile(phy, "name", "phy0\n");
+      sysfs_mkfile(phy, "index", "0\n");
+    }
+  }
   append_dec_line(ndir, "ifindex", 2);
   append_dec_line(ndir, "iflink", 2);
   sysfs_mkfile(ndir, "addr_assign_type", "0\n");

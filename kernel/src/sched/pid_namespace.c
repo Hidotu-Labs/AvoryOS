@@ -134,7 +134,7 @@ void pid_namespace_exit(struct thread *task) {
       if (t == task || !pid_namespace_tid(task, t) ||
           t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE ||
           (t->pending_signals & (1ULL << (9 - 1)))) continue;
-      t->pending_signals |= 1ULL << (9 - 1);
+      __atomic_or_fetch(&t->pending_signals, 1ULL << (9 - 1), __ATOMIC_SEQ_CST);
       __atomic_add_fetch(&t->futex_wake_claims, 1, __ATOMIC_ACQ_REL);
       victim = t; break;
     }
