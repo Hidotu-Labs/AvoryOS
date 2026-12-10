@@ -4,6 +4,32 @@ Status: the SVM constants are not yet checked against the AMD APM text. The
 boot probes exercise most of the paths, so the values below are confirmed
 where a probe runs them.
 
+## Unsupported host handling
+
+VM creation returns `ENODEV` unless either the SVM or VMX backend was enabled
+on the boot CPU. The SVM enable path rechecks support on each CPU before
+writing SVM-specific MSRs; the VMX path similarly validates its prerequisites
+before entering VMX operation. The regression probe is
+`scripts/tests/test_avm_unsupported_boot.py`; it boots with TCG and verifies
+that a host without a hardware backend gets a clean `ENODEV`.
+
+## Intel VMX backend
+
+The VMX backend validates CPUID.VMX, locked `IA32_FEATURE_CONTROL`, VMX fixed
+bits, the VMCS region, EPT, unrestricted guest, required primary controls
+(including I/O and MSR bitmaps), four-level WB EPT, and single-context INVEPT.
+It enables VMX per CPU, owns a VMCS and XSAVE area per vCPU, and maintains one
+EPT root per VM. EPT is initialized when the VM is created, before memslots
+can be added, so mappings remain available regardless of vCPU creation order.
+The VM-exit path dispatches CPUID, HLT, I/O, MSR, and EPT exits through AVM.
+
+The nested-KVM probe in `scripts/tests/test_avm_vmx_boot.py` covers XSAVE state,
+multiple vCPUs, a memslot registered before vCPU creation, I/O exits, CPUID,
+HLT, reset real-mode entry with an unusable virtual TR, and preservation of the
+guest R10 register across VM exits. VMX applies required CR fixed bits and
+provides a hardware-valid TR while preserving the virtual unusable state. The
+operator still needs to validate a full TinyCore/QEMU boot.
+
 ## Attempts
 
 - AMD64 APM Vol 2 (publication 24593): fetch timed out several times, so the

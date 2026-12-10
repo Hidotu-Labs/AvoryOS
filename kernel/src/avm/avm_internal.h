@@ -214,6 +214,21 @@ struct avm_vcpu {
   uint64_t vmcb_pa;   /* 4 KB VMCB: control area and state save area */
   uint64_t iopm_pa;   /* 12 KB I/O permission map, physically contiguous */
   uint64_t msrpm_pa;  /* 8 KB MSR permission map, physically contiguous */
+  uint64_t vmcs_pa;   /* 4 KB VMCS region for the VMX backend */
+  uint64_t vmx_msr_bitmap_pa;
+  uint64_t vmx_io_bitmap_a_pa;
+  uint64_t vmx_io_bitmap_b_pa;
+  uint64_t vmx_efer;
+  uint64_t vmx_pat;
+  uint64_t vmx_star;
+  uint64_t vmx_lstar;
+  uint64_t vmx_cstar;
+  uint64_t vmx_sfmask;
+  uint64_t vmx_kernel_gs_base;
+  uint64_t vmx_sysenter_cs;
+  uint64_t vmx_sysenter_esp;
+  uint64_t vmx_sysenter_eip;
+  bool vmx_launched;
   uint64_t run_pa;    /* shared kvm_run page, mapped into the VMM by mmap */
   struct kvm_run *run;
 };
@@ -245,15 +260,24 @@ static inline void avm_step_done(struct avm_vcpu *vcpu) {
     vcpu->step_exit = true;
 }
 
+enum avm_backend {
+  AVM_BACKEND_NONE = 0,
+  AVM_BACKEND_SVM,
+  AVM_BACKEND_VMX,
+};
+
 struct avm_vm {
   /* One reference per open fd (the VM fd and each vCPU fd). */
   uint32_t refs;
+  enum avm_backend backend;
   spinlock_t lock;
   /* Set while a memslot is being pinned.  Pinning can fault and sleep, so it
    * runs with the lock dropped; this flag keeps other memslot ops out. */
   bool slot_busy;
   /* Host-physical address of the nested PML4 (NPT root). */
   uint64_t npt_root;
+  /* Optional host-physical EPT PML4; allocated only for a VMX-backed VM. */
+  uint64_t ept_root;
   /* Set by KVM_CREATE_IRQCHIP.  Without it, APIC MSRs raise #GP. */
   bool irqchip;
   /* Address space ID for this VM's guest TLB entries. */
@@ -276,6 +300,8 @@ struct avm_vm {
 /* avm_mem.c */
 int avm_mem_vm_init(struct avm_vm *vm);
 void avm_mem_vm_destroy(struct avm_vm *vm);
+int avm_mem_ept_init(struct avm_vm *vm);
+uint64_t avm_mem_eptp(const struct avm_vm *vm);
 int avm_mem_map_slot(struct avm_vm *vm, const struct avm_slot *slot);
 int avm_mem_unmap_slot(struct avm_vm *vm, const struct avm_slot *slot);
 

@@ -15,8 +15,10 @@
 #include "avm_msr.h"
 #include "avm_smp.h"
 #include "svm.h"
+#include "vmx.h"
 
 #include "../console/klog.h"
+#include "../cpu/features.h"
 #include "../fs/devfs.h"
 #include "../fs/vfs.h"
 #include "../include/arch/uaccess.h"
@@ -31,6 +33,8 @@
 #include "../syscalls/sys_io_shared.h"
 
 static vfs_node_t g_avm_node;
+static bool g_svm_backend_ready;
+static enum avm_backend g_avm_backend;
 
 static int avm_vcpu_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg);
 
@@ -80,7 +84,10 @@ static void avm_vm_put(struct avm_vm *vm) {
     struct avm_vcpu *vcpu = vm->vcpus[i];
     if (!vcpu)
       continue;
-    svm_vcpu_destroy(vcpu);
+    if (vm->backend == AVM_BACKEND_VMX)
+      vmx_vcpu_destroy(vcpu);
+    else
+      svm_vcpu_destroy(vcpu);
     pmm_decref((void *)vcpu->run_pa);
     kfree(vcpu);
   }
@@ -155,7 +162,9 @@ static int avm_create_vcpu(struct avm_vm *vm, uint64_t id) {
   vcpu->run_pa = run_pa;
   vcpu->run = (struct kvm_run *)(run_pa + pmm_get_hhdm_offset());
 
-  int err = svm_vcpu_init(vcpu);
+  int err = vm->backend == AVM_BACKEND_VMX
+                ? vmx_vcpu_init(vcpu)
+                : svm_vcpu_init(vcpu);
   if (err) {
     pmm_decref((void *)run_pa);
     kfree(vcpu);
@@ -166,7 +175,10 @@ static int avm_create_vcpu(struct avm_vm *vm, uint64_t id) {
   if (vm->vcpus[id]) {
     /* Another thread created this id while we were allocating. */
     spinlock_release(&vm->lock);
-    svm_vcpu_destroy(vcpu);
+    if (vm->backend == AVM_BACKEND_VMX)
+      vmx_vcpu_destroy(vcpu);
+    else
+      svm_vcpu_destroy(vcpu);
     pmm_decref((void *)run_pa);
     kfree(vcpu);
     return -EEXIST;
@@ -183,7 +195,10 @@ static int avm_create_vcpu(struct avm_vm *vm, uint64_t id) {
     vm->vcpus[id] = NULL;
     vm->refs--;
     spinlock_release(&vm->lock);
-    svm_vcpu_destroy(vcpu);
+    if (vm->backend == AVM_BACKEND_VMX)
+      vmx_vcpu_destroy(vcpu);
+    else
+      svm_vcpu_destroy(vcpu);
     pmm_decref((void *)run_pa);
     kfree(vcpu);
     return -ENOMEM;
@@ -467,7 +482,11 @@ static int avm_vcpu_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg) {
     vcpu->state_dirty = true;
     return 0;
   case KVM_RUN:
-    return svm_vcpu_run(vcpu);
+    if (g_avm_backend == AVM_BACKEND_NONE)
+      return -ENODEV;
+    return vcpu->vm->backend == AVM_BACKEND_VMX
+               ? vmx_vcpu_run(vcpu)
+               : svm_vcpu_run(vcpu);
   default:
     return avm_vcpu_state_ioctl(vcpu, request, arg);
   }
@@ -496,13 +515,14 @@ static int avm_check_extension(uint64_t cap) {
   case KVM_CAP_ADJUST_CLOCK:
   case KVM_CAP_VCPU_EVENTS:
   case KVM_CAP_DEBUGREGS:
-  case KVM_CAP_XSAVE:
-  case KVM_CAP_XCRS:
   case KVM_CAP_GET_TSC_KHZ:
   case KVM_CAP_SIGNAL_MSI:
   case KVM_CAP_IMMEDIATE_EXIT:
   case KVM_CAP_PIT2:
     return 1;
+  case KVM_CAP_XSAVE:
+  case KVM_CAP_XCRS:
+    return cpu_has_xsave_flag ? 1 : 0;
   case KVM_CAP_NR_VCPUS:
   case KVM_CAP_MAX_VCPUS:
     return AVM_MAX_VCPUS;
@@ -602,12 +622,15 @@ static int avm_dev_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg) {
     /* One page holds the kvm_run header and the exit payload. */
     return (int)AVM_PAGE_SIZE;
   case KVM_CREATE_VM: {
+    if (g_avm_backend == AVM_BACKEND_NONE)
+      return -ENODEV;
     if (!capability_has_init_ns(sched_get_current(), CAP_SYS_ADMIN))
       return -EPERM;
     struct avm_vm *vm = kmalloc(sizeof(*vm));
     if (!vm)
       return -ENOMEM;
     memset(vm, 0, sizeof(*vm));
+    vm->backend = g_avm_backend;
     spinlock_init(&vm->lock);
     avm_irq_vm_init(vm);
     vm->refs = 1;
@@ -616,7 +639,10 @@ static int avm_dev_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg) {
     kprintf("%llu", (unsigned long long)(vm->asid));
     kprintf("%s", ("\n"));
     int err = avm_mem_vm_init(vm);
+    if (!err && vm->backend == AVM_BACKEND_VMX)
+      err = avm_mem_ept_init(vm);
     if (err) {
+      avm_mem_vm_destroy(vm);
       kfree(vm);
       return err;
     }
@@ -652,8 +678,20 @@ void avm_init(void) {
     vfs_close(dev_dir);
   }
 
-  if (svm_supported() && svm_cpu_enable() == 0)
+  bool svm_available = svm_supported();
+  bool vmx_prerequisites = false;
+  if (!svm_available)
+    vmx_prerequisites = vmx_prerequisites_supported();
+
+  g_svm_backend_ready = svm_available && svm_cpu_enable() == 0;
+  if (g_svm_backend_ready) {
+    g_avm_backend = AVM_BACKEND_SVM;
     kprintf("%s", ("[AVM] /dev/avm ready; AMD SVM enabled on the boot CPU\n"));
-  else
+  } else if (vmx_prerequisites && vmx_cpu_enable() == 0) {
+    g_avm_backend = AVM_BACKEND_VMX;
+    kprintf("%s", ("[AVM] /dev/avm ready; Intel VMX enabled on the boot CPU\n"));
+  } else {
+    g_avm_backend = AVM_BACKEND_NONE;
     kprintf("%s", ("[AVM] /dev/avm registered; SVM not usable on this CPU\n"));
+  }
 }

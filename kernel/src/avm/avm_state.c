@@ -1,9 +1,9 @@
 /* vCPU state ioctls.  The VMM reads and writes a vCPU's state through these.
  *
  * A guest's general registers are in vcpu->regs, which every exit updates.
- * Its special registers are read from the VMCB (svm_sregs_out) unless a
- * KVM_SET_SREGS is still waiting to be written there.  The FPU, SSE and XSAVE
- * state is in the vCPU's XSAVE area, and its legacy part has the FXSAVE layout. */
+ * VMX special registers are snapshotted on exit; SVM reads them from its VMCB.
+ * The FPU, SSE, and XSAVE state is in the vCPU's XSAVE area, whose legacy part
+ * has the FXSAVE layout. */
 
 #include "avm_state.h"
 
@@ -51,9 +51,8 @@ static int get_regs(struct avm_vcpu *vcpu, uint64_t arg) {
 
 static int get_sregs(struct avm_vcpu *vcpu, uint64_t arg) {
   struct kvm_sregs s;
-  /* Before the first entry, or while a SET is still pending, the VMCB does
-   * not hold the guest's state yet, so the VMM's last value is returned. */
-  if (vcpu->state_dirty || !vcpu->entered)
+  if (vcpu->vm->backend == AVM_BACKEND_VMX ||
+      vcpu->state_dirty || !vcpu->entered)
     s = vcpu->sregs;
   else
     svm_sregs_out(vcpu, &s);

@@ -16,6 +16,7 @@
 /assets/game.unx
 /assets/assets
 /userland/quake2
+/userland/kria-lang
 *.d
 !/config/systemd/logind.conf.d/
 !/config/systemd/seatd.service.d/

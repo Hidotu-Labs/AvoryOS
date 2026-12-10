@@ -424,6 +424,7 @@ ifeq ($(ARCH),x86_64)
         -mcmodel=kernel
     ifeq ($(CC_IS_CLANG),0)
         override CFLAGS += \
+            -fcf-protection=none \
             -mindirect-branch=thunk-inline \
             -mindirect-branch-register
     endif

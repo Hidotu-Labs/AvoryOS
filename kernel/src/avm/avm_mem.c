@@ -1,4 +1,4 @@
-/* Guest memory: pins a memslot's host pages and maps them into the NPT.
+/* Guest memory: pins a memslot's host pages and maps them into the NPT or EPT.
  *
  * A memslot's pages are the VMM's own anonymous pages.  Each one is made
  * private and resident through the normal fault path, then gets a frame
@@ -11,6 +11,7 @@
 
 #include "avm_internal.h"
 #include "avm_smp.h"
+#include "vmx.h"
 
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
@@ -29,6 +30,14 @@
 #define NPT_LEVELS 4
 #define NPT_ENTRIES 512
 #define PROT_WRITE_BIT 0x2ull
+
+#define EPT_READ (1ull << 0)
+#define EPT_WRITE (1ull << 1)
+#define EPT_EXECUTE (1ull << 2)
+#define EPT_TABLE_PERMS (EPT_READ | EPT_WRITE | EPT_EXECUTE)
+#define EPT_MEMTYPE_WB (6ull << 3)
+#define EPTP_WALK_LENGTH_4 (3ull << 3)
+#define EPTP_MEMTYPE_WB 6ull
 
 static uint64_t *npt_table(uint64_t pa) {
   return (uint64_t *)(pa + pmm_get_hhdm_offset());
@@ -54,6 +63,30 @@ static uint64_t *npt_leaf(uint64_t root, uint64_t gpa, bool alloc) {
   return &table[(gpa >> 12) & (NPT_ENTRIES - 1)];
 }
 
+static uint64_t *ept_table(uint64_t pa) {
+  return (uint64_t *)(pa + pmm_get_hhdm_offset());
+}
+
+/* Returns the EPT leaf for gpa. Missing tables are created when alloc is set. */
+static uint64_t *ept_leaf(uint64_t root, uint64_t gpa, bool alloc) {
+  uint64_t *table = ept_table(root);
+  for (int level = NPT_LEVELS; level > 1; level--) {
+    uint64_t *entry =
+        &table[(gpa >> (12 + 9 * (level - 1))) & (NPT_ENTRIES - 1)];
+    if (!(*entry & EPT_READ)) {
+      if (!alloc)
+        return NULL;
+      uint64_t pa = (uint64_t)pmm_alloc();
+      if (!pa)
+        return NULL;
+      memset(ept_table(pa), 0, AVM_PAGE_SIZE);
+      *entry = pa | EPT_TABLE_PERMS;
+    }
+    table = ept_table(*entry & PAGE_MASK);
+  }
+  return &table[(gpa >> 12) & (NPT_ENTRIES - 1)];
+}
+
 /* Frees the tables under table_pa and drops the reference on every mapped
  * frame.  level 1 holds leaves; their frames belong to the pinned pages. */
 static void npt_free_level(uint64_t table_pa, int level) {
@@ -71,6 +104,19 @@ static void npt_free_level(uint64_t table_pa, int level) {
   pmm_free((void *)table_pa);
 }
 
+/* EPT leaves refer to frames owned by the NPT mapping and must not drop them. */
+static void ept_free_level(uint64_t table_pa, int level) {
+  uint64_t *table = ept_table(table_pa);
+  for (int i = 0; i < NPT_ENTRIES; i++) {
+    uint64_t e = table[i];
+    if (!(e & EPT_READ))
+      continue;
+    if (level > 1)
+      ept_free_level(e & PAGE_MASK, level - 1);
+  }
+  pmm_free((void *)table_pa);
+}
+
 int avm_mem_vm_init(struct avm_vm *vm) {
   uint64_t root = (uint64_t)pmm_alloc();
   if (!root)
@@ -80,7 +126,28 @@ int avm_mem_vm_init(struct avm_vm *vm) {
   return 0;
 }
 
+int avm_mem_ept_init(struct avm_vm *vm) {
+  if (vm->ept_root)
+    return -EEXIST;
+  uint64_t root = (uint64_t)pmm_alloc();
+  if (!root)
+    return -ENOMEM;
+  memset(ept_table(root), 0, AVM_PAGE_SIZE);
+  vm->ept_root = root;
+  return 0;
+}
+
+uint64_t avm_mem_eptp(const struct avm_vm *vm) {
+  if (!vm->ept_root)
+    return 0;
+  return vm->ept_root | EPTP_MEMTYPE_WB | EPTP_WALK_LENGTH_4;
+}
+
 void avm_mem_vm_destroy(struct avm_vm *vm) {
+  if (vm->ept_root) {
+    ept_free_level(vm->ept_root, NPT_LEVELS);
+    vm->ept_root = 0;
+  }
   if (vm->npt_root) {
     npt_free_level(vm->npt_root, NPT_LEVELS);
     vm->npt_root = 0;
@@ -130,14 +197,19 @@ static int avm_pin_page(struct thread *t, uint64_t va, uint64_t *pa_out) {
   return -EFAULT;
 }
 
-/* Clears the NPT leaves for the first count pages of a slot and drops their
- * references.  Used to unwind a failed memslot. */
-static void avm_unmap_pages(uint64_t root, uint64_t gpa, uint64_t count) {
+/* Clears partial NPT/EPT mappings and drops the pinned-frame references. */
+static void avm_unmap_pages(struct avm_vm *vm, uint64_t gpa, uint64_t count) {
   for (uint64_t i = 0; i < count; i++) {
-    uint64_t *leaf = npt_leaf(root, gpa + i * AVM_PAGE_SIZE, false);
+    uint64_t *leaf =
+        npt_leaf(vm->npt_root, gpa + i * AVM_PAGE_SIZE, false);
     if (leaf && (*leaf & 1)) {
       pmm_decref((void *)(*leaf & PAGE_MASK));
       *leaf = 0;
+    }
+    if (vm->ept_root) {
+      uint64_t *ept = ept_leaf(vm->ept_root, gpa + i * AVM_PAGE_SIZE, false);
+      if (ept)
+        *ept = 0;
     }
   }
 }
@@ -152,17 +224,32 @@ int avm_mem_map_slot(struct avm_vm *vm, const struct avm_slot *slot) {
     uint64_t pa;
     int err = avm_pin_page(t, slot->hva + i * AVM_PAGE_SIZE, &pa);
     if (err) {
-      avm_unmap_pages(vm->npt_root, slot->gpa, i);
+      avm_unmap_pages(vm, slot->gpa, i);
       return err;
     }
 
     uint64_t *leaf = npt_leaf(vm->npt_root, slot->gpa + i * AVM_PAGE_SIZE, true);
     if (!leaf) {
       pmm_decref((void *)pa);
-      avm_unmap_pages(vm->npt_root, slot->gpa, i);
+      avm_unmap_pages(vm, slot->gpa, i);
+      return -ENOMEM;
+    }
+    uint64_t *ept = vm->ept_root
+                        ? ept_leaf(vm->ept_root,
+                                   slot->gpa + i * AVM_PAGE_SIZE, true)
+                        : NULL;
+    if (vm->ept_root && !ept) {
+      pmm_decref((void *)pa);
+      avm_unmap_pages(vm, slot->gpa, i);
       return -ENOMEM;
     }
     *leaf = pa | (slot->readonly ? NPT_PRESENT_RO : NPT_PRESENT);
+    if (ept) {
+      uint64_t perms = EPT_READ | EPT_EXECUTE;
+      if (!slot->readonly)
+        perms |= EPT_WRITE;
+      *ept = pa | EPT_MEMTYPE_WB | perms;
+    }
   }
 
   /* Check every translation against the VMM's own page tables before the
@@ -181,21 +268,20 @@ int avm_mem_map_slot(struct avm_vm *vm, const struct avm_slot *slot) {
       kprintf("%s", (" host="));
       kprintf("0x%016llX", (unsigned long long)(host_pa));
       kprintf("%s", ("\n"));
-      avm_unmap_pages(vm->npt_root, slot->gpa, pages);
+      avm_unmap_pages(vm, slot->gpa, pages);
       return -EFAULT;
     }
   }
 
-  /* A vCPU running now may have the old NPT cached.  Kicking it out makes it
-   * re-enter, and each entry flushes the guest TLB. */
+  /* A running vCPU may cache the old nested translation.  Kicking it makes
+   * it leave and observe the updated tables on a subsequent entry. */
   avm_smp_kick_all(vm);
   return 0;
 }
 
 /* Waits until no vCPU of the VM is inside VMRUN.  Each one still inside is
- * kicked out.  Once a vCPU has been seen outside, it cannot use NPT entries
- * cleared before this call, because every later entry walks the NPT again.  A
- * halted vCPU is not in VMRUN, so it does not hold this up. */
+ * kicked out.  Once a vCPU exits, later VMX entries invalidate local EPT
+ * translations before using the updated mappings. */
 static void avm_wait_no_vmrun(struct avm_vm *vm) {
   for (uint32_t i = 0; i < AVM_MAX_VCPUS; i++) {
     struct avm_vcpu *v = vm->vcpus[i];
@@ -213,14 +299,18 @@ int avm_mem_unmap_slot(struct avm_vm *vm, const struct avm_slot *slot) {
   uint64_t *pml4 = (t && t->cr3) ? (uint64_t *)t->cr3 : vmm_get_active_pml4();
   uint64_t pages = slot->size / AVM_PAGE_SIZE;
 
-  /* The NPT entries go first, so no vCPU can reach the pages through them
-   * again.  Then every vCPU must leave VMRUN, since one inside it may still be
-   * using them.  Only after that are the references dropped.  Dropping them
-   * earlier let a running guest write into a page the kernel had freed. */
+  /* Clear the nested mappings and stop every vCPU before dropping references.
+   * The VMX run path invalidates local EPT translations before each entry. */
   for (uint64_t i = 0; i < pages; i++) {
     uint64_t *leaf = npt_leaf(vm->npt_root, slot->gpa + i * AVM_PAGE_SIZE, false);
     if (leaf && (*leaf & 1))
       *leaf = 0;
+    if (vm->ept_root) {
+      uint64_t *ept = ept_leaf(vm->ept_root, slot->gpa + i * AVM_PAGE_SIZE,
+                               false);
+      if (ept)
+        *ept = 0;
+    }
   }
   avm_smp_kick_all(vm);
   avm_wait_no_vmrun(vm);

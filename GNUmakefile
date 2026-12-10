@@ -1235,7 +1235,7 @@ FORCE:
 build/kernel_cmdline.stamp: FORCE
 	@mkdir -p build
 	@printf '%s' '$(KERNEL_CMDLINE)' > $@.tmp
-	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
 
 # Building the boot medium must not modify the installed desktop disk.
 # Firmware provisioning belongs to `all` or its explicit target; `run` also

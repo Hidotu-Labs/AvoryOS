@@ -64,8 +64,6 @@ static uint64_t host_vmcb_pa[MAX_CPUS];
 static uint8_t host_xsave_area[MAX_CPUS][4096] __attribute__((aligned(4096)));
 static bool cpu_ready[MAX_CPUS];
 
-static uint32_t xsave_pages_needed(void);
-
 static uint8_t *hhdm(uint64_t pa) {
   return (uint8_t *)(pa + pmm_get_hhdm_offset());
 }
@@ -104,9 +102,14 @@ bool svm_supported(void) {
 }
 
 int svm_cpu_enable(void) {
+  if (!svm_supported())
+    return -EOPNOTSUPP;
+
   uint32_t id = cpu_get_current()->cpu_id;
   if (id >= MAX_CPUS)
     return -EINVAL;
+  if (cpu_ready[id])
+    return 0;
 
   /* Each CPU owns its host save page and its VMSAVE/VMLOAD page. */
   if (!host_save_pa[id]) {
@@ -124,7 +127,7 @@ int svm_cpu_enable(void) {
     host_vmcb_pa[id] = pa;
   }
   /* The static area holds one page, which is enough for the XSAVE state. */
-  if (xsave_pages_needed() > 1)
+  if (avm_xsave_pages_needed() > 1)
     return -EINVAL;
 
   wrmsr(MSR_VM_HSAVE_PA, host_save_pa[id]);
@@ -134,6 +137,9 @@ int svm_cpu_enable(void) {
 }
 
 int svm_vcpu_init(struct avm_vcpu *vcpu) {
+  if (!svm_supported())
+    return -EOPNOTSUPP;
+
   uint64_t vmcb = (uint64_t)pmm_alloc();
   uint64_t iopm = (uint64_t)pmm_alloc_pages(IOPM_PAGES);
   uint64_t msrpm = (uint64_t)pmm_alloc_pages(MSRPM_PAGES);
@@ -166,7 +172,7 @@ int svm_vcpu_init(struct avm_vcpu *vcpu) {
   /* The guest's PAT starts at the reset value. */
   VQ(v, VMCB_SAVE_G_PAT) = 0x0007040600070406ull;
 
-  uint32_t xpages = xsave_pages_needed();
+  uint32_t xpages = avm_xsave_pages_needed();
   uint64_t xsave = 0;
   if (xpages) {
     xsave = (uint64_t)pmm_alloc_pages(xpages);
@@ -197,7 +203,7 @@ void svm_vcpu_destroy(struct avm_vcpu *vcpu) {
   if (vcpu->msrpm_pa)
     pmm_free_pages((void *)vcpu->msrpm_pa, MSRPM_PAGES);
   if (vcpu->xsave_pa)
-    pmm_free_pages((void *)vcpu->xsave_pa, xsave_pages_needed());
+    pmm_free_pages((void *)vcpu->xsave_pa, avm_xsave_pages_needed());
   vcpu->vmcb_pa = vcpu->iopm_pa = vcpu->msrpm_pa = vcpu->xsave_pa = 0;
 }
 
@@ -771,7 +777,7 @@ static void handle_msr(struct avm_vcpu *vcpu, uint8_t *v) {
 
 /* XSAVE area size in pages, for the state the CPU currently enables.  Zero
  * when the CPU has no XSAVE, and the state is then not switched. */
-static uint32_t xsave_pages_needed(void) {
+uint32_t avm_xsave_pages_needed(void) {
   if (!cpu_has_xsave_flag)
     return 0;
   uint32_t a, b, c, d;
@@ -838,7 +844,7 @@ static void xsave_check(uint8_t *area, uint64_t pa, const char *where) {
   area[25] = 0x1F;
 }
 
-static void fpu_guest_enter(struct avm_vcpu *vcpu, uint32_t cpu) {
+void fpu_guest_enter(struct avm_vcpu *vcpu, uint32_t cpu) {
   if (!vcpu->xsave_pa)
     return;
   xsave_to(host_xsave_area[cpu], cpu_xsave_mask);
@@ -846,7 +852,7 @@ static void fpu_guest_enter(struct avm_vcpu *vcpu, uint32_t cpu) {
   xrstor_from(hhdm(vcpu->xsave_pa), cpu_xsave_mask);
 }
 
-static void fpu_guest_exit(struct avm_vcpu *vcpu, uint32_t cpu) {
+void fpu_guest_exit(struct avm_vcpu *vcpu, uint32_t cpu) {
   if (!vcpu->xsave_pa)
     return;
   xsave_to(hhdm(vcpu->xsave_pa), cpu_xsave_mask);
@@ -963,6 +969,9 @@ static void report_invalid_entry(struct avm_vcpu *vcpu, uint8_t *v) {
 }
 
 int svm_vcpu_run(struct avm_vcpu *vcpu) {
+  if (!svm_supported())
+    return -EOPNOTSUPP;
+
   uint8_t *v = hhdm(vcpu->vmcb_pa);
   struct kvm_run *run = vcpu->run;
 

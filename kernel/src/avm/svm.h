@@ -189,4 +189,10 @@ void svm_vcpu_destroy(struct avm_vcpu *vcpu);
  * handled here and do not return. */
 int svm_vcpu_run(struct avm_vcpu *vcpu);
 
+uint32_t avm_xsave_pages_needed(void);
+
+/* Switches the host and guest XSAVE images around both SVM and VMX entries. */
+void fpu_guest_enter(struct avm_vcpu *vcpu, uint32_t cpu);
+void fpu_guest_exit(struct avm_vcpu *vcpu, uint32_t cpu);
+
 #endif /* AVM_SVM_H */

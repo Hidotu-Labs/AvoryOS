@@ -9,6 +9,7 @@
 #include "avm_lapic.h"
 #include "avm_irq.h"
 #include "svm.h"
+#include "vmx.h"
 
 #include "../include/linux/errno.h"
 
@@ -84,7 +85,9 @@ int avm_msr_get(struct avm_vcpu *vcpu, uint32_t msr, uint64_t *val) {
     avm_irq_unlock(vcpu->vm);
     return err ? -EINVAL : 0;
   }
-  if (svm_msr_in_vmcb(msr))
+  if (vcpu->vm->backend == AVM_BACKEND_VMX && vmx_msr_in_vmcb(msr))
+    return vmx_msr_get(vcpu, msr, val);
+  if (vcpu->vm->backend == AVM_BACKEND_SVM && svm_msr_in_vmcb(msr))
     return svm_msr_get(vcpu, msr, val);
   /* Read-only: the fixed-range bit (0x100), write-combining (0x400), and the
    * variable-range count.  Writes fall through to EINVAL, as for any MSR with
@@ -110,7 +113,9 @@ int avm_msr_set(struct avm_vcpu *vcpu, uint32_t msr, uint64_t val) {
     avm_irq_unlock(vcpu->vm);
     return err ? -EINVAL : 0;
   }
-  if (svm_msr_in_vmcb(msr))
+  if (vcpu->vm->backend == AVM_BACKEND_VMX && vmx_msr_in_vmcb(msr))
+    return vmx_msr_set(vcpu, msr, val);
+  if (vcpu->vm->backend == AVM_BACKEND_SVM && svm_msr_in_vmcb(msr))
     return svm_msr_set(vcpu, msr, val);
 
   slot = vmm_msr_slot(vcpu, msr);

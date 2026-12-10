@@ -40,7 +40,7 @@ awk -F: -v shell="${DEFAULT_SHELL}" 'BEGIN { OFS = ":" }
     { print }
     END { if (!root) print "root", "x", 0, 0, "root", "/", shell }
 ' "${ROOTFS_DIR}/etc/passwd" > "${ROOTFS_DIR}/etc/passwd.avory-new"
-mv "${ROOTFS_DIR}/etc/passwd.avory-new" "${ROOTFS_DIR}/etc/passwd"
+mv -f "${ROOTFS_DIR}/etc/passwd.avory-new" "${ROOTFS_DIR}/etc/passwd"
 rm -f "${ROOTFS_DIR}/etc/shadow" "${ROOTFS_DIR}/etc/shadow-" \
       "${ROOTFS_DIR}/etc/gshadow" "${ROOTFS_DIR}/etc/gshadow-"
 
@@ -235,7 +235,7 @@ fi
 # transparently launches dbus-run-session, sets up XDG environment, and connects properly.
 if [ -f "${ROOTFS_DIR}/usr/bin/startplasma-x11" ]; then
     if file "${ROOTFS_DIR}/usr/bin/startplasma-x11" | grep -q "ELF"; then
-        mv "${ROOTFS_DIR}/usr/bin/startplasma-x11" "${ROOTFS_DIR}/usr/bin/startplasma-x11-bin"
+        mv -f "${ROOTFS_DIR}/usr/bin/startplasma-x11" "${ROOTFS_DIR}/usr/bin/startplasma-x11-bin"
     fi
     cat > "${ROOTFS_DIR}/usr/bin/startplasma-x11" << 'WRAPPER_EOF'
 #!/bin/sh
@@ -535,7 +535,7 @@ case "$ROOT_PASSWORD_HASH" in '$6$'*) ;; *) echo "Could not create the root pass
 # advertises Avory's passwordless account to Breeze's Log In button.
 awk -F: 'BEGIN { OFS = ":" } $1 == "root" { $2 = "x" } $1 == "avory" { $2 = "" } { print }' \
     "${ROOTFS_DIR}/etc/passwd" > "${ROOTFS_DIR}/etc/passwd.avory-new"
-mv "${ROOTFS_DIR}/etc/passwd.avory-new" "${ROOTFS_DIR}/etc/passwd"
+mv -f "${ROOTFS_DIR}/etc/passwd.avory-new" "${ROOTFS_DIR}/etc/passwd"
 PASSWORD_SET_DAY=$(($(date +%s) / 86400))
 (umask 077
  printf 'root:%s:%s::::::\navory::%s::::::\n' \
@@ -559,7 +559,7 @@ if [ -f "${ROOTFS_DIR}/etc/sudoers" ]; then
         for (i = 1; i <= n; i++) if (members[i] == "avory") present = 1
         if (!present) $4 = ($4 == "" ? "avory" : $4 ",avory")
     } { print }' "${ROOTFS_DIR}/etc/group" > "${ROOTFS_DIR}/etc/group.avory-new"
-    mv "${ROOTFS_DIR}/etc/group.avory-new" "${ROOTFS_DIR}/etc/group"
+    mv -f "${ROOTFS_DIR}/etc/group.avory-new" "${ROOTFS_DIR}/etc/group"
     # The package ships sudoers read-only (0440). This is a build-time edit
     # inside the staged rootfs, so make it writable briefly and restore the
     # secure mode before the image is populated.
