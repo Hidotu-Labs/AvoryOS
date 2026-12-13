@@ -196,7 +196,11 @@ struct nvme_controller {
   unsigned ns_count;
 };
 
-static struct nvme_controller controllers[NVME_MAX_CONTROLLERS];
+/* Heap-allocated on probe: one controller is ~97 KiB (64 CIDs x queues of
+ * wait queues and PRP pools), so a static array of 8 cost ~780 KiB of .bss on
+ * machines with one NVMe drive or none.  Slots are kept once allocated and
+ * reused by a later probe. */
+static struct nvme_controller *controllers[NVME_MAX_CONTROLLERS];
 static unsigned nvme_count;
 /* Set once nvme_init() completes.  Before that the driver is used from the
  * boot thread while storage is still being brought up, where blocking on a
@@ -1440,7 +1444,7 @@ static int nvme_pm_resume(struct device *dev) {
 
 void nvme_s4_pre_snapshot(void) {
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     ctrl->pm_was_started = ctrl->started && ctrl->io_ready;
     ctrl->pm_saved_pci_command = pci_config_read16(
         ctrl->pdev->bus, ctrl->pdev->slot, ctrl->pdev->func, 0x04);
@@ -1450,7 +1454,7 @@ void nvme_s4_pre_snapshot(void) {
 
 void nvme_s4_post_snapshot_quiesce(void) {
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (ctrl->pm_was_started)
       (void)nvme_controller_shutdown(ctrl);
     else
@@ -1462,7 +1466,7 @@ void nvme_s4_post_snapshot_quiesce(void) {
 
 void nvme_shutdown(void) {
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     uint32_t cc = nvme_read32(ctrl, NVME_REG_CC);
     if (!(cc & NVME_CC_EN))
       continue;
@@ -1616,7 +1620,7 @@ static void nvme_drain_cq(struct nvme_controller *ctrl, struct nvme_iovq *vq,
 static void nvme_irq_handler(struct registers *regs) {
   uint8_t vector = (uint8_t)regs->int_no;
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (!ctrl->irq_active || !ctrl->io_ready)
       continue;
 
@@ -1865,6 +1869,19 @@ static bool nvme_recover(struct nvme_controller *ctrl) {
  * error and -2 on a transport failure (timeout, controller reset/fatal).  Only
  * -2 may be retried by the recovery path.
  */
+/* CSTS is an MMIO register: on a VM every read is an exit into the device
+ * model, which on QEMU serializes with the completion it is waiting for.
+ * Check the fatal-status bit at most once per millisecond while a command is
+ * outstanding instead of on every poll iteration. Completions are found in
+ * CQ memory; the deadline below still bounds a controller that stops posting. */
+static inline bool nvme_csts_check_due(uint64_t *next, uint64_t mhz) {
+  uint64_t now = rdtsc();
+  if (now < *next)
+    return false;
+  *next = now + (mhz ? mhz * 1000 : 4000000);
+  return true;
+}
+
 static int nvme_io_wait(struct nvme_controller *ctrl, struct nvme_iovq *vq,
                         uint32_t cid, uint32_t generation) {
   struct thread *self = sched_get_current();
@@ -1877,7 +1894,8 @@ static int nvme_io_wait(struct nvme_controller *ctrl, struct nvme_iovq *vq,
    * Keep IRQs enabled and never restart the budget after a wakeup. */
   uint64_t poll_start = rdtsc();
   uint64_t mhz = tsc_get_mhz();
-  uint64_t poll_cycles = mhz ? mhz * 250 : 1000000;
+  uint64_t poll_cycles = mhz ? mhz * 20 : 80000;
+  uint64_t next_csts = poll_start + (mhz ? mhz * 250 : 1000000);
 
   for (;;) {
     /* A reset discarded every outstanding command; this CID's verdict will
@@ -1889,15 +1907,26 @@ static int nvme_io_wait(struct nvme_controller *ctrl, struct nvme_iovq *vq,
     if (verdict)
       return verdict > 0 ? 0 : -1;
 
-    nvme_drain_cq(ctrl, vq, true);
-    verdict = nvme_take_verdict(vq, cid);
-    if (verdict)
-      return verdict > 0 ? 0 : -1;
+    if (!ctrl->irq_active || !can_block) {
+      nvme_drain_cq(ctrl, vq, true);
+      verdict = nvme_take_verdict(vq, cid);
+      if (verdict)
+        return verdict > 0 ? 0 : -1;
+    } else if (vq->q.valid && ctrl->io_ready) {
+      volatile nvme_completion_t *cqe = &vq->q.cq[vq->q.head];
+      if ((cqe->status & NVME_CQE_PHASE) == vq->q.phase) {
+        nvme_drain_cq(ctrl, vq, true);
+        verdict = nvme_take_verdict(vq, cid);
+        if (verdict)
+          return verdict > 0 ? 0 : -1;
+      }
+    }
 
     if (ctrl->failed)
       return -2;
 
-    if (nvme_read32(ctrl, NVME_REG_CSTS) & NVME_CSTS_CFS) {
+    if (nvme_csts_check_due(&next_csts, mhz) &&
+        (nvme_read32(ctrl, NVME_REG_CSTS) & NVME_CSTS_CFS)) {
       nvme_fail_stop(ctrl, "I/O CSTS.CFS");
       return -2;
     }
@@ -1913,6 +1942,11 @@ static int nvme_io_wait(struct nvme_controller *ctrl, struct nvme_iovq *vq,
       hal_cpu_relax();
       continue;
     }
+
+    nvme_drain_cq(ctrl, vq, true);
+    verdict = nvme_take_verdict(vq, cid);
+    if (verdict)
+      return verdict > 0 ? 0 : -1;
 
     /* Publish the deadline and wake entry without letting a local timer
      * park us halfway through registration. Recheck after linking to catch
@@ -1982,7 +2016,8 @@ static int nvme_io_wait_many(struct nvme_controller *ctrl, struct nvme_iovq *vq,
    * device completes promptly returns without a scheduler handoff. */
   uint64_t poll_start = rdtsc();
   uint64_t mhz = tsc_get_mhz();
-  uint64_t poll_cycles = mhz ? mhz * 250 : 1000000;
+  uint64_t poll_cycles = mhz ? mhz * 20 : 80000;
+  uint64_t next_csts = poll_start + (mhz ? mhz * 250 : 1000000);
   unsigned remaining = n;
   bool status_error = false;
 
@@ -1996,15 +2031,26 @@ static int nvme_io_wait_many(struct nvme_controller *ctrl, struct nvme_iovq *vq,
     if (remaining == 0)
       return status_error ? -1 : 0;
 
-    nvme_drain_cq(ctrl, vq, true);
-    nvme_reap_ready(vq, cids, verdicts, n, &remaining, &status_error);
-    if (remaining == 0)
-      return status_error ? -1 : 0;
+    if (!ctrl->irq_active || !can_block) {
+      nvme_drain_cq(ctrl, vq, true);
+      nvme_reap_ready(vq, cids, verdicts, n, &remaining, &status_error);
+      if (remaining == 0)
+        return status_error ? -1 : 0;
+    } else if (vq->q.valid && ctrl->io_ready) {
+      volatile nvme_completion_t *cqe = &vq->q.cq[vq->q.head];
+      if ((cqe->status & NVME_CQE_PHASE) == vq->q.phase) {
+        nvme_drain_cq(ctrl, vq, true);
+        nvme_reap_ready(vq, cids, verdicts, n, &remaining, &status_error);
+        if (remaining == 0)
+          return status_error ? -1 : 0;
+      }
+    }
 
     if (ctrl->failed)
       return -2;
 
-    if (nvme_read32(ctrl, NVME_REG_CSTS) & NVME_CSTS_CFS) {
+    if (nvme_csts_check_due(&next_csts, mhz) &&
+        (nvme_read32(ctrl, NVME_REG_CSTS) & NVME_CSTS_CFS)) {
       nvme_fail_stop(ctrl, "I/O CSTS.CFS");
       return -2;
     }
@@ -2020,6 +2066,11 @@ static int nvme_io_wait_many(struct nvme_controller *ctrl, struct nvme_iovq *vq,
       hal_cpu_relax();
       continue;
     }
+
+    nvme_drain_cq(ctrl, vq, true);
+    nvme_reap_ready(vq, cids, verdicts, n, &remaining, &status_error);
+    if (remaining == 0)
+      return status_error ? -1 : 0;
 
     /* Same publish/recheck discipline as the single-command wait: park on the
      * queue's batch wait queue and treat a verdict that landed while linking
@@ -2998,7 +3049,14 @@ static int nvme_probe(struct device *dev) {
     return -1;
   }
 
-  struct nvme_controller *ctrl = &controllers[nvme_count];
+  if (!controllers[nvme_count]) {
+    controllers[nvme_count] = kmalloc(sizeof(struct nvme_controller));
+    if (!controllers[nvme_count]) {
+      kprintf("[NVMe] out of memory for controller %s\n", dev->name);
+      return -1;
+    }
+  }
+  struct nvme_controller *ctrl = controllers[nvme_count];
   memset(ctrl, 0, sizeof(*ctrl));
   ctrl->pdev = pci;
   ctrl->bar_phys = bar_phys;
@@ -3125,7 +3183,7 @@ unsigned nvme_controller_count(void) { return nvme_count; }
 unsigned nvme_namespace_count(void) {
   unsigned total = 0;
   for (unsigned c = 0; c < nvme_count; c++)
-    total += controllers[c].ns_count;
+    total += controllers[c]->ns_count;
   return total;
 }
 
@@ -3244,7 +3302,7 @@ int nvme_test_admin_cycles(unsigned cycles, unsigned identify_ops) {
 
   for (unsigned cycle = 0; cycle < cycles; cycle++) {
     for (unsigned c = 0; c < nvme_count; c++) {
-      struct nvme_controller *ctrl = &controllers[c];
+      struct nvme_controller *ctrl = controllers[c];
       nvme_controller_stop(ctrl);
       if (nvme_controller_start(ctrl) != 0) {
         kprintf("[NVMe] %s restart failed at cycle %u\n", ctrl->name, cycle);
@@ -3262,7 +3320,7 @@ int nvme_test_admin_cycles(unsigned cycles, unsigned identify_ops) {
 
   if (identify_ops) {
     for (unsigned c = 0; c < nvme_count; c++) {
-      struct nvme_controller *ctrl = &controllers[c];
+      struct nvme_controller *ctrl = controllers[c];
       if (!ctrl->started && nvme_controller_start(ctrl) != 0) {
         failures++;
         continue;
@@ -3276,7 +3334,7 @@ int nvme_test_admin_cycles(unsigned cycles, unsigned identify_ops) {
     if (NVME_SELFTEST_FAULT_INDEX != ~0u &&
         c != (unsigned)NVME_SELFTEST_FAULT_INDEX)
       continue;
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (!ctrl->started && nvme_controller_start(ctrl) != 0) {
       failures++;
       continue;
@@ -3288,7 +3346,7 @@ int nvme_test_admin_cycles(unsigned cycles, unsigned identify_ops) {
     for (unsigned j = 0; j < nvme_count; j++) {
       if (j == c)
         continue;
-      struct nvme_controller *peer = &controllers[j];
+      struct nvme_controller *peer = controllers[j];
       if (!peer->started || !peer->io_ready || peer->failed) {
         kprintf("[NVMe] fault isolation: %s disturbed by %s fail-stop\n",
               peer->name, ctrl->name);
@@ -3301,7 +3359,7 @@ int nvme_test_admin_cycles(unsigned cycles, unsigned identify_ops) {
   /* Make sure the controllers are operational for the root mount that
    * follows the self-test. */
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (!ctrl->started && nvme_controller_start(ctrl) != 0)
       failures++;
   }
@@ -3419,7 +3477,7 @@ int nvme_test_prp_chain(void) {
   int failures = 0;
   unsigned ran = 0;
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (!ctrl->started && nvme_controller_start(ctrl) != 0) {
       failures++;
       continue;
@@ -3440,7 +3498,7 @@ int nvme_test_shutdown_cycle(void) {
 
   int failures = 0;
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (!ctrl->started && nvme_controller_start(ctrl) != 0) {
       failures++;
       continue;
@@ -3561,7 +3619,7 @@ int nvme_test_4kn(void) {
   int failures = 0;
   unsigned ran = 0;
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (!ctrl->started && nvme_controller_start(ctrl) != 0)
       continue;
     for (unsigned i = 0; i < NVME_MAX_NAMESPACES; i++) {
@@ -3588,8 +3646,8 @@ int nvme_test_multi_ns(void) {
   unsigned count = 0;
   for (unsigned c = 0; c < nvme_count; c++)
     for (unsigned i = 0; i < NVME_MAX_NAMESPACES; i++)
-      if (controllers[c].namespaces[i].present &&
-          controllers[c].namespaces[i].blkdev.read_sectors)
+      if (controllers[c]->namespaces[i].present &&
+          controllers[c]->namespaces[i].blkdev.read_sectors)
         count++;
   if (count < 2)
     return -1;
@@ -3600,7 +3658,7 @@ int nvme_test_multi_ns(void) {
   if (!buf)
     return 1;
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     for (unsigned i = 0; i < NVME_MAX_NAMESPACES; i++) {
       struct nvme_namespace *ns = &ctrl->namespaces[i];
       if (!ns->present || !ns->blkdev.read_sectors)
@@ -3615,7 +3673,7 @@ int nvme_test_multi_ns(void) {
   }
   idx = 0;
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     for (unsigned i = 0; i < NVME_MAX_NAMESPACES; i++) {
       struct nvme_namespace *ns = &ctrl->namespaces[i];
       if (!ns->present || !ns->blkdev.read_sectors)
@@ -3650,7 +3708,7 @@ int nvme_test_recovery(void) {
     return 1;
 
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (!ctrl->started && nvme_controller_start(ctrl) != 0)
       continue;
     struct nvme_namespace *ns = NULL;
@@ -3871,7 +3929,7 @@ int nvme_test_audit(void) {
   int failures = 0;
   unsigned ran = 0;
   for (unsigned c = 0; c < nvme_count; c++) {
-    struct nvme_controller *ctrl = &controllers[c];
+    struct nvme_controller *ctrl = controllers[c];
     if (!ctrl->started && nvme_controller_start(ctrl) != 0) {
       failures++;
       continue;

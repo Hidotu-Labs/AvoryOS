@@ -20,6 +20,11 @@ int ext2_write_block_traced(ext2_mount_t *mnt, uint64_t block_num,
                             const void *buffer, const char **phase,
                             const char *const stages[4]);
 
+/* Try a contiguous read ending in a partial data block. The caller
+ * supplies room for count whole blocks and copies only requested bytes. */
+bool ext2_try_read_tail(ext2_mount_t *mnt, uint64_t first, uint32_t count,
+                        uint8_t *scratch);
+
 /* Data runs only; metadata keeps the single-block journal path. */
 int ext2_write_blocks(ext2_mount_t *mnt, uint64_t first, uint32_t count,
                       const void *buffer);
@@ -101,6 +106,8 @@ int              ext2_replace_dir_entry(ext2_mount_t *mnt, uint32_t dir_inode_nu
 bool             ext2_dir_is_empty(ext2_mount_t *mnt, uint32_t inode_num);
 
 struct dirent   *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie);
+int ext2_readdir_batch_impl(vfs_node_t *node, uint64_t cookie,
+                            readdir_emit_t emit, void *ctx);
 vfs_node_t      *ext2_finddir_impl(vfs_node_t *node, char *name);
 vfs_node_t      *ext2_finddir_vfs(vfs_node_t *node, char *name);
 int              ext2_create_impl(vfs_node_t *node, char *name, uint16_t permission);

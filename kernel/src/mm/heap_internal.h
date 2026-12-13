@@ -35,14 +35,16 @@ struct slab_cache {
   struct slab *free;
 };
 
-#define CACHE_COUNT 6
+#define CACHE_COUNT 13
+#define HEAP_SLAB_MAX_SIZE 1984
 
 struct big_alloc {
   uint64_t magic;
   size_t pages;
   struct big_alloc *next;
   struct big_alloc *prev;
-  uint64_t padding[4];
+  uintptr_t caller;
+  uint64_t padding[3];
 } __attribute__((aligned(64)));
 
 extern bool heap_initialized;
@@ -50,7 +52,7 @@ extern spinlock_t heap_vmem_lock;
 extern struct slab_cache heap_caches[CACHE_COUNT];
 extern struct big_alloc *heap_big_alloc_head;
 
-#define HEAP_PCPU_CLASSES  4  /* 32, 64, 128, 256 bytes */
+#define HEAP_PCPU_CLASSES  5  /* 32, 56, 64, 128, 256 bytes */
 #define HEAP_PCPU_CAPACITY 8  /* Objects per per-CPU magazine */
 #define HEAP_PCPU_BATCH    4  /* Objects moved to/from slab on refill/drain */
 
@@ -95,7 +97,7 @@ void heap_oom_reclaim(void);
 
 /* Big allocator subsystem */
 void heap_big_init(void);
-void *heap_big_alloc(size_t size);
+void *heap_big_alloc(size_t size, void *caller);
 bool heap_big_free(void *ptr, uint64_t page_base);
 size_t heap_big_ksize(const void *ptr, uint64_t page_base);
 void heap_big_get_info(char *buf);

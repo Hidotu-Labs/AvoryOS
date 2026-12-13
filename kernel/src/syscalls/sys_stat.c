@@ -528,9 +528,70 @@ struct linux_dirent {
     char     d_name[];
 };
 
-static uint64_t sys_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
-                                uint64_t a3, uint64_t a4, uint64_t a5) {
-    (void)a3; (void)a4; (void)a5;
+/* getdents fills a kernel bounce buffer through the batched readdir walk and
+ * copies it out once: one backend walk and one user copy per call instead of
+ * one of each per entry. */
+#define GETDENTS_BOUNCE_MAX (64u * 1024u)
+
+enum getdents_abi { GETDENTS_64, GETDENTS_LEGACY, GETDENTS_LEGACY_COMPAT };
+
+struct getdents_ctx {
+    uint8_t *kbuf;
+    size_t cap;
+    size_t written;
+    uint64_t cookie;
+    enum getdents_abi abi;
+};
+
+static int getdents_emit(void *opaque, const struct dirent *de) {
+    struct getdents_ctx *c = opaque;
+    size_t name_len = strlen(de->name);
+    size_t entry_size;
+    switch (c->abi) {
+    case GETDENTS_64:
+        entry_size = (sizeof(struct linux_dirent64) + name_len + 1 + 7) & ~(size_t)7;
+        break;
+    case GETDENTS_LEGACY:
+        entry_size = (8 + 8 + 2 + name_len + 2 + 7) & ~(size_t)7;
+        break;
+    default: /* i386 getdents (141) uses 32-bit d_ino/d_off and 4-byte records. */
+        entry_size = (4 + 4 + 2 + name_len + 2 + 3) & ~(size_t)3;
+        break;
+    }
+    if (c->written + entry_size > c->cap)
+        return 1;
+    uint8_t *e = c->kbuf + c->written;
+    memset(e, 0, entry_size);
+    if (c->abi == GETDENTS_64) {
+        struct linux_dirent64 *d = (struct linux_dirent64 *)e;
+        d->d_ino    = de->ino;
+        d->d_off    = de->d_off;
+        d->d_reclen = (uint16_t)entry_size;
+        /* The backend already classified the entry; asking the VFS to resolve
+         * every name again was the quadratic part of a directory listing. */
+        d->d_type   = de->d_type;
+        memcpy(d->d_name, de->name, name_len + 1);
+    } else if (c->abi == GETDENTS_LEGACY) {
+        struct linux_dirent *d = (struct linux_dirent *)e;
+        d->d_ino    = de->ino;
+        d->d_off    = de->d_off;
+        d->d_reclen = (uint16_t)entry_size;
+        memcpy(d->d_name, de->name, name_len + 1);
+    } else {
+        uint32_t ino32 = (uint32_t)de->ino, off32 = (uint32_t)de->d_off;
+        uint16_t reclen = (uint16_t)entry_size;
+        memcpy(e, &ino32, 4);
+        memcpy(e + 4, &off32, 4);
+        memcpy(e + 8, &reclen, 2);
+        memcpy(e + 10, de->name, name_len + 1);
+    }
+    c->written += entry_size;
+    c->cookie = de->d_off;
+    return 0;
+}
+
+static uint64_t getdents_common(uint64_t fd, uint64_t dirp, uint64_t count,
+                                enum getdents_abi abi) {
     struct thread *t = sched_get_current();
     if (!FD_IN_RANGE(t, fd) || !t->fds[fd]) return (uint64_t)-9;
 
@@ -541,99 +602,39 @@ static uint64_t sys_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
     uint8_t *buf = (uint8_t *)dirp;
     if (!buf || !is_user_range(buf, count)) return (uint64_t)-14;
 
-    size_t   written = 0;
-    uint64_t cookie  = fd_offset_get(t, fd);
+    struct getdents_ctx c = {
+        .cap = count < GETDENTS_BOUNCE_MAX ? count : GETDENTS_BOUNCE_MAX,
+        .cookie = fd_offset_get(t, fd),
+        .abi = abi,
+    };
+    if (!c.cap) return 0;
+    c.kbuf = kmalloc(c.cap);
+    if (!c.kbuf) return (uint64_t)-12;
 
-    while (1) {
-        struct dirent *de = vfs_readdir(node, cookie);
-        if (!de) break;
+    vfs_readdir_batch(node, c.cookie, getdents_emit, &c);
 
-        size_t name_len   = strlen(de->name);
-        size_t entry_size = sizeof(struct linux_dirent64) + name_len + 1;
-        entry_size = (entry_size + 7) & ~7;
-        if (written + entry_size > count) break;
-
-        uint8_t stack_entry[512];
-        uint8_t *kbuf = entry_size <= sizeof(stack_entry)
-                            ? stack_entry
-                            : (uint8_t *)kmalloc(entry_size);
-        if (!kbuf) return written ? written : (uint64_t)-12;
-        memset(kbuf, 0, entry_size);
-        struct linux_dirent64 *entry = (struct linux_dirent64 *)kbuf;
-        entry->d_ino    = de->ino;
-        entry->d_off    = de->d_off;
-        entry->d_reclen = (uint16_t)entry_size;
-        /* The backend already classified the entry; asking the VFS to resolve
-         * every name again was the quadratic part of a directory listing. */
-        entry->d_type   = de->d_type;
-
-        strcpy(entry->d_name, de->name);
-        int copy_err = copy_to_user(buf + written, kbuf, entry_size) != 0;
-        if (kbuf != stack_entry) kfree(kbuf);
-        if (copy_err) return written ? written : (uint64_t)-14;
-        written += entry_size;
-        cookie = de->d_off;
+    if (c.written && copy_to_user(buf, c.kbuf, c.written) != 0) {
+        kfree(c.kbuf);
+        return (uint64_t)-14;
     }
+    kfree(c.kbuf);
+    fd_offset_set(t, fd, c.cookie);
+    return c.written;
+}
 
-    fd_offset_set(t, fd, cookie);
-    return written;
+static uint64_t sys_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
+                                uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a3; (void)a4; (void)a5;
+    return getdents_common(fd, dirp, count, GETDENTS_64);
 }
 
 static uint64_t sys_getdents(uint64_t fd, uint64_t dirp, uint64_t count,
                               uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a3; (void)a4; (void)a5;
     struct thread *t = sched_get_current();
-    if (!FD_IN_RANGE(t, fd) || !t->fds[fd]) return (uint64_t)-9;
-
-    vfs_node_t *node = t->fds[fd];
-    if (t->fd_flags[fd] & O_PATH) return (uint64_t)-9; // EBADF: O_PATH fds are not readable
-    if ((node->flags & FS_TYPE_MASK) != FS_DIRECTORY) return (uint64_t)-20;
-
-    uint8_t *buf = (uint8_t *)dirp;
-    if (!buf || !is_user_range(buf, count)) return (uint64_t)-14;
-
-    size_t   written = 0;
-    uint64_t cookie  = fd_offset_get(t, fd);
-
-    while (1) {
-        struct dirent *de = vfs_readdir(node, cookie);
-        if (!de) break;
-        /* i386 getdents (141) uses 32-bit d_ino/d_off and 4-byte records. */
-        bool compat = t->seccomp_compat_dispatch;
-        size_t name_len   = strlen(de->name);
-        size_t entry_size = (compat ? 4 + 4 : 8 + 8) + 2 + name_len + 2;
-        entry_size = compat ? (entry_size + 3) & ~3 : (entry_size + 7) & ~7;
-        if (written + entry_size > count) break;
-
-        uint8_t stack_entry[512];
-        uint8_t *kbuf = entry_size <= sizeof(stack_entry)
-                            ? stack_entry
-                            : (uint8_t *)kmalloc(entry_size);
-        if (!kbuf) return written ? written : (uint64_t)-12;
-        memset(kbuf, 0, entry_size);
-        if (compat) {
-            uint32_t ino32 = (uint32_t)de->ino, off32 = (uint32_t)de->d_off;
-            uint16_t reclen = (uint16_t)entry_size;
-            memcpy(kbuf, &ino32, 4);
-            memcpy(kbuf + 4, &off32, 4);
-            memcpy(kbuf + 8, &reclen, 2);
-            memcpy(kbuf + 10, de->name, name_len + 1);
-        } else {
-            struct linux_dirent *entry = (struct linux_dirent *)kbuf;
-            entry->d_ino    = de->ino;
-            entry->d_off    = de->d_off;
-            entry->d_reclen = (uint16_t)entry_size;
-            strcpy(entry->d_name, de->name);
-        }
-        int copy_err = copy_to_user(buf + written, kbuf, entry_size) != 0;
-        if (kbuf != stack_entry) kfree(kbuf);
-        if (copy_err) return written ? written : (uint64_t)-14;
-        written += entry_size;
-        cookie = de->d_off;
-    }
-
-    fd_offset_set(t, fd, cookie);
-    return written;
+    return getdents_common(fd, dirp, count,
+                           t && t->seccomp_compat_dispatch
+                               ? GETDENTS_LEGACY_COMPAT : GETDENTS_LEGACY);
 }
 
 // ---------------------------------------------------------------------------

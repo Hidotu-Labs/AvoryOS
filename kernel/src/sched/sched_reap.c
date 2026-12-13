@@ -89,7 +89,27 @@ void sched_queue_reap_and_wait(struct thread *t) {
 
   uintptr_t key = (uintptr_t)t;
   struct thread *self = sched_get_current();
-  sched_queue_reap(t);
+
+  /* Fast path: the waiter reaps the zombie itself. Handing every child to
+   * the single reaper thread cost a wake-up on another CPU and a wake-up
+   * back per wait4() (~75 us), serialized across the parent's children and
+   * across every exiting process in the system. sched_prepare_thread_reap()
+   * makes the same off-CPU check the reaper relies on, under the child's
+   * runqueue lock, so this is safe from any blocking-capable context. Claim
+   * the thread first so neither the reaper nor another path queues it. */
+  spinlock_acquire(&reap_queue_lock);
+  bool claimed = !__atomic_load_n(&t->reap_queued, __ATOMIC_RELAXED);
+  if (claimed)
+    __atomic_store_n(&t->reap_queued, true, __ATOMIC_RELAXED);
+  spinlock_release(&reap_queue_lock);
+  if (claimed) {
+    if (sched_prepare_thread_reap(t) && sched_reap_thread(t))
+      return; /* t is freed */
+    /* Still crossing stacks (or pinned): let the reaper retry it. */
+    spinlock_acquire(&reap_queue_lock);
+    sched_reap_append_locked(t);
+    spinlock_release(&reap_queue_lock);
+  }
   sched_kick_reaper();
 
   for (;;) {
@@ -369,7 +389,9 @@ bool sched_terminate_thread(uint32_t tid) {
   if (!t || t->is_idle || t->state == THREAD_DEAD ||
       t->state == THREAD_ZOMBIE)
     return false;
+  __atomic_store_n(&t->killed, true, __ATOMIC_RELEASE);
   __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->need_resched, true, __ATOMIC_RELEASE);
   struct cpu_info *cpu = cpu_get_info(t->cpu_index);
   if (cpu && cpu->status != CPU_STATUS_OFFLINE &&
       __atomic_load_n(&cpu->current_thread, __ATOMIC_ACQUIRE) == t)
@@ -404,7 +426,9 @@ uint32_t sched_exec_kill_siblings(struct thread *current) {
       continue;
 
     t->reap_remove_runqueue = true;
+    __atomic_store_n(&t->killed, true, __ATOMIC_RELEASE);
     __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->need_resched, true, __ATOMIC_RELEASE);
 
     struct cpu_info *cpu = cpu_get_info(t->cpu_index);
     if (cpu && cpu->status != CPU_STATUS_OFFLINE &&
@@ -483,7 +507,9 @@ void sched_terminate_thread_group(struct thread *current) {
      * them visible to the asynchronous reaper. The reaper waits until a
      * running sibling is off-CPU before touching any of its resources. */
     t->reap_remove_runqueue = true;
+    __atomic_store_n(&t->killed, true, __ATOMIC_RELEASE);
     __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->need_resched, true, __ATOMIC_RELEASE);
 
     struct cpu_info *cpu = cpu_get_info(t->cpu_index);
     if (cpu && cpu->status != CPU_STATUS_OFFLINE &&
@@ -519,7 +545,9 @@ void sched_terminate_thread_group(struct thread *current) {
     }
 
     if (auto_reap) {
+      __atomic_store_n(&leader->killed, true, __ATOMIC_RELEASE);
       __atomic_store_n(&leader->state, THREAD_DEAD, __ATOMIC_RELEASE);
+      __atomic_store_n(&leader->need_resched, true, __ATOMIC_RELEASE);
       if (parent) {
         if (parent->children == leader) {
           parent->children = leader->sibling_next;
@@ -545,7 +573,9 @@ void sched_terminate_thread_group(struct thread *current) {
       killed++;
       spinlock_release(&tid_lock);
     } else {
+      __atomic_store_n(&leader->killed, true, __ATOMIC_RELEASE);
       __atomic_store_n(&leader->state, THREAD_ZOMBIE, __ATOMIC_RELEASE);
+      __atomic_store_n(&leader->need_resched, true, __ATOMIC_RELEASE);
       struct cpu_info *leader_cpu = cpu_get_info(leader->cpu_index);
       if (leader_cpu && leader_cpu->status != CPU_STATUS_OFFLINE &&
           (__atomic_load_n(&leader_cpu->current_thread, __ATOMIC_ACQUIRE) ==

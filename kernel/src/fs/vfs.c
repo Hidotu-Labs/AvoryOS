@@ -460,11 +460,13 @@ static inline vfs_node_t *vfs_dentry_lookup(vfs_node_t *parent, const char *name
   return vfs_dentry_lookup_fast(parent, name, len, hash, comp_hash, name_prefix, negative);
 }
 
-static void vfs_dentry_insert_fast(vfs_node_t *parent, const char *name,
+/* Returns the node already cached for (parent, name) with a reference, when
+ * another lookup inserted a different positive node first; NULL otherwise. */
+static vfs_node_t *vfs_dentry_insert_fast(vfs_node_t *parent, const char *name,
                                    uint16_t len, uint32_t hash, uint32_t comp_hash,
                                    uint64_t name_prefix, vfs_node_t *child) {
   if (!parent || !name || len >= 128 || (parent->flags & FS_DENTRY_NOCACHE))
-    return;
+    return NULL;
 
   uint32_t slot = hash & VFS_DENTRY_BUCKET_MASK;
   vfs_dentry_cache_bucket_t *bucket = &vfs_dentry_cache[slot];
@@ -487,9 +489,14 @@ static void vfs_dentry_insert_fast(vfs_node_t *parent, const char *name,
                           candidate->parent_device == parent->device);
         }
         if (parent_match && (len <= 8 || memcmp(candidate->name + 8, name + 8, len - 8) == 0)) {
+          vfs_node_t *winner = NULL;
+          if (child && candidate->child && candidate->child != child) {
+            winner = candidate->child;
+            vfs_node_ref(winner);
+          }
           candidate->last_used = ++bucket->lru_seq;
           spinlock_release(&bucket->lock);
-          return;
+          return winner;
         }
       }
       if (candidate->last_used < oldest_seq) {
@@ -534,6 +541,7 @@ static void vfs_dentry_insert_fast(vfs_node_t *parent, const char *name,
     vfs_close(evicted);
   if (evicted_parent)
     vfs_close(evicted_parent);
+  return NULL;
 }
 
 static void vfs_dentry_insert(vfs_node_t *parent, const char *name,
@@ -544,7 +552,10 @@ static void vfs_dentry_insert(vfs_node_t *parent, const char *name,
   uint64_t name_prefix = 0;
   uint32_t comp_hash = vfs_component_hash(name, &len, &name_prefix);
   uint32_t hash = vfs_dentry_hash_combine(parent, comp_hash);
-  vfs_dentry_insert_fast(parent, name, len, hash, comp_hash, name_prefix, child);
+  vfs_node_t *winner =
+      vfs_dentry_insert_fast(parent, name, len, hash, comp_hash, name_prefix, child);
+  if (winner)
+    vfs_close(winner);
 }
 
 /* Fast-Path Full Path Resolution Cache (Path Dcache)
@@ -1216,6 +1227,105 @@ void vfs_dentry_invalidate(vfs_node_t *parent, const char *name) {
  * rename) keep the conservative full invalidation: a removed name really can
  * invalidate resolutions anchored at any of its ancestor directories.
  */
+static bool vfs_dentry_node_matches(const vfs_node_t *n,
+                                    const vfs_node_t *target) {
+  return n && target &&
+         (n == target ||
+          (target->inode && n->inode == target->inode &&
+           n->device == target->device && n->mount_id == target->mount_id));
+}
+
+/*
+ * Mount/unmount-scoped dentry invalidation.
+ *
+ * Wiping the entire dentry cache on every mount/unmount drops the cache's
+ * references to unrelated rootfs binaries and shared libraries, forcing
+ * last-close page-cache drops when processes exit and hundreds of redundant
+ * disk reads when the next process starts.  The path cache, exec profile, and
+ * ELF metadata cache are still invalidated globally because multi-component
+ * path strings can cross the affected mountpoint without naming it directly.
+ */
+static void vfs_dentry_invalidate_mount(vfs_node_t *mountpoint,
+                                        vfs_node_t *old_target,
+                                        vfs_node_t *root, uint64_t mount_id,
+                                        const vfs_node_t *saved) {
+  if ((!mountpoint && !root && !mount_id) || mountpoint == fs_root ||
+      root == fs_root) {
+    vfs_dentry_invalidate(NULL, NULL);
+    return;
+  }
+
+  vfs_path_cache_invalidate();
+  vfs_exec_profile_invalidate();
+  elf_meta_invalidate();
+
+  for (uint32_t b = 0; b < VFS_DENTRY_BUCKETS; b++) {
+    vfs_node_t *released[VFS_DENTRY_WAYS];
+    vfs_node_t *released_parents[VFS_DENTRY_WAYS];
+    uint32_t released_count = 0;
+    vfs_dentry_cache_bucket_t *bucket = &vfs_dentry_cache[b];
+
+    spinlock_acquire(&bucket->lock);
+    __atomic_add_fetch(&bucket->seq, 1, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < VFS_DENTRY_WAYS; i++) {
+      vfs_dentry_cache_entry_t *entry = &bucket->entries[i];
+      if (!entry->valid)
+        continue;
+      bool match = false;
+      if (mountpoint) {
+        if (vfs_dentry_node_matches(entry->parent, mountpoint) ||
+            vfs_dentry_node_matches(entry->child, mountpoint) ||
+            (mountpoint->inode && entry->parent_inode == mountpoint->inode &&
+             entry->parent_device == mountpoint->device))
+          match = true;
+      }
+      if (!match && old_target) {
+        if (vfs_dentry_node_matches(entry->parent, old_target) ||
+            vfs_dentry_node_matches(entry->child, old_target))
+          match = true;
+      }
+      if (!match && root) {
+        if (vfs_dentry_node_matches(entry->parent, root) ||
+            vfs_dentry_node_matches(entry->child, root))
+          match = true;
+      }
+      if (!match && mount_id) {
+        if ((entry->parent && entry->parent->mount_id == mount_id) ||
+            (entry->child && entry->child->mount_id == mount_id))
+          match = true;
+      }
+      if (!match && saved) {
+        if (vfs_dentry_node_matches(entry->parent, saved) ||
+            vfs_dentry_node_matches(entry->child, saved))
+          match = true;
+      }
+      if (match) {
+        released[released_count] = entry->child;
+        released_parents[released_count++] = entry->parent;
+        entry->valid = false;
+        entry->parent = NULL;
+        entry->parent_inode = 0;
+        entry->parent_device = NULL;
+        entry->child = NULL;
+        entry->hash = 0;
+        entry->comp_hash = 0;
+        entry->name_prefix = 0;
+        entry->name_len = 0;
+        entry->last_used = 0;
+        entry->name[0] = '\0';
+      }
+    }
+    __atomic_add_fetch(&bucket->seq, 1, __ATOMIC_RELEASE);
+    spinlock_release(&bucket->lock);
+
+    for (uint32_t i = 0; i < released_count; i++) {
+      if (released[i])
+        vfs_close(released[i]);
+      vfs_close(released_parents[i]);
+    }
+  }
+}
+
 void vfs_dentry_invalidate_created(vfs_node_t *parent, const char *name) {
   if (!parent || !name) {
     vfs_dentry_invalidate(parent, name);
@@ -1515,6 +1625,21 @@ struct dirent *vfs_readdir(vfs_node_t *node, uint64_t cookie) {
   return 0;
 }
 
+int vfs_readdir_batch(vfs_node_t *node, uint64_t cookie, readdir_emit_t emit,
+                      void *ctx) {
+  if ((node->flags & FS_TYPE_MASK) != FS_DIRECTORY)
+    return 0;
+  if (node->readdir_batch)
+    return node->readdir_batch(node, cookie, emit, ctx);
+  struct dirent *de;
+  while ((de = vfs_readdir(node, cookie)) != NULL) {
+    if (emit(ctx, de))
+      break;
+    cookie = de->d_off;
+  }
+  return 0;
+}
+
 /* Character devices registered by drivers (tty1, kmsg, dri/...) are attached
  * as children of the root filesystem's /dev directory node, but ext4 hands
  * out directory nodes per lookup, so a later /dev node does not carry them.
@@ -1595,7 +1720,21 @@ vfs_node_t *vfs_finddir_fast(vfs_node_t *node, const char *name, uint16_t len,
     }
     if (__builtin_expect(!(len <= 2 && name[0] == '.'), 1))
       vfs_node_set_parent(res, node);
-    vfs_dentry_insert_fast(node, name, len, hash, comp_hash, name_prefix, res);
+    /* Concurrent first lookups of one name all miss and each get a fresh
+     * backend node (ext2/ext4 build one per lookup). Hand every loser the
+     * node that won the insert: a private duplicate has its own page cache,
+     * so eight processes starting together read each library from disk
+     * eight times over and never share the cached pages. */
+    vfs_node_t *winner =
+        vfs_dentry_insert_fast(node, name, len, hash, comp_hash, name_prefix, res);
+    if (winner) {
+      vfs_close(res);
+      res = winner;
+      if (!res->mount_id)
+        res->mount_id = node->mount_id ? node->mount_id : 1;
+      if (__builtin_expect(!(len <= 2 && name[0] == '.'), 1))
+        vfs_node_set_parent(res, node);
+    }
     return res;
   }
   return 0;
@@ -2493,13 +2632,14 @@ int vfs_mount_ex(vfs_node_t *mountpoint, vfs_node_t *target,
 
   target->flags |= FS_PERSISTENT;
 
+  vfs_node_t *old_target = mountpoint ? mountpoint->ptr : NULL;
   if (mountpoint) {
     mountpoint->flags |= FS_MOUNTPOINT | FS_PERSISTENT;
     mountpoint->ptr = target;
   }
   vfs_mount_mask_recompute();
   spinlock_release(&vfs_mount_lock);
-  vfs_dentry_invalidate(NULL, NULL);
+  vfs_dentry_invalidate_mount(mountpoint, old_target, NULL, 0, NULL);
   vfs_mount_changed();
   return 0;
 }
@@ -2530,7 +2670,15 @@ int vfs_initial_mounts_copy(struct mount_namespace *ns) {
 int vfs_initial_unmount(vfs_node_t *root, unsigned flags) {
   if (flags & ~(2u | 8u)) return -22;
   if (vfs_namespace_active()) return -95;
-  vfs_dentry_invalidate(NULL, NULL);
+  spinlock_acquire(&vfs_mount_lock);
+  vfs_mount_entry_t *probe = vfs_mount_list;
+  while (probe && probe->target != root) probe = probe->next;
+  if (!probe) { spinlock_release(&vfs_mount_lock); return -22; }
+  vfs_node_t *mountpoint = probe->mountpoint;
+  uint64_t mount_id = probe->mount_id;
+  spinlock_release(&vfs_mount_lock);
+
+  vfs_dentry_invalidate_mount(mountpoint, NULL, root, mount_id, NULL);
   spinlock_acquire(&vfs_mount_lock);
   vfs_mount_entry_t **p = &vfs_mount_list;
   while (*p && (*p)->target != root) p = &(*p)->next;
@@ -2548,7 +2696,7 @@ int vfs_initial_unmount(vfs_node_t *root, unsigned flags) {
   root->flags &= ~FS_PERSISTENT;
   vfs_mount_mask_recompute();
   spinlock_release(&vfs_mount_lock);
-  vfs_dentry_invalidate(NULL, NULL);
+  vfs_dentry_invalidate_mount(mountpoint, NULL, root, mount_id, NULL);
   if (m->mountpoint != root)
     vfs_close(m->mountpoint);
   vfs_close(root);
@@ -2636,7 +2784,7 @@ int vfs_inplace_unmount(vfs_node_t *point, unsigned flags) {
   if (!override) {
     /* Cached dentries hold child and parent references that look like pins;
      * drop them before judging the mount. */
-    vfs_dentry_invalidate(NULL, NULL);
+    vfs_dentry_invalidate_mount(root, NULL, root, mount_id, saved);
     if ((fs_busy && fs_busy(root) > 0) ||
         vfs_inplace_thread_pins(root, mount_id, saved) ||
         __atomic_load_n(&root->refcount, __ATOMIC_ACQUIRE) > base_refs)
@@ -2653,7 +2801,7 @@ int vfs_inplace_unmount(vfs_node_t *point, unsigned flags) {
   /* The mounted root's cached pages and readdir state describe the FAT
    * directory; drop them so the restored node lists its own contents. */
   vfs_cache_invalidate_range(root, 0, 0xFFFFFFFFu);
-  vfs_dentry_invalidate(NULL, NULL);
+  vfs_dentry_invalidate_mount(root, NULL, root, mount_id, saved);
   spinlock_acquire(&vfs_mount_lock);
   vfs_mount_entry_t **p = &vfs_mount_list;
   while (*p && *p != m) p = &(*p)->next;
@@ -2712,7 +2860,7 @@ int vfs_inplace_unmount(vfs_node_t *point, unsigned flags) {
   root->rcu = live.rcu;
   spinlock_release(&vfs_mount_lock);
 
-  vfs_dentry_invalidate(NULL, NULL);
+  vfs_dentry_invalidate_mount(root, NULL, root, mount_id, saved);
   vfs_close(root);  /* the reference the mount entry held */
   kprintf("[VFS] unmounted %s (mount %llu)\n", m->path, (unsigned long long)m->mount_id);
   block_put(m->dev);

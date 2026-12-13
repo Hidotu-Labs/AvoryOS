@@ -21,6 +21,7 @@
  * loader killed mid-read (or a tree leaf whose slab chunk was recycled) turns
  * the wait inside vfs_cache_get_or_create() into a permanent spin. */
 #define VFS_PAGE_LOAD_TIMEOUT_MS 2000
+#define VFS_PAGE_LOAD_RECHECK_MS 50
 /* A timeout above lets us recover from a single abandoned fill, but retries
  * must share a deadline: a succession of new stuck fills must not keep a
  * demand read spinning forever. */
@@ -39,38 +40,6 @@ static bool vfs_should_log_failure(uint32_t count) {
 static bool vfs_readahead_force_scratch;
 
 static uint64_t vfs_cached_pages;
-
-/* Access stamps used for reclaim ordering.  A single global atomic meant every
- * cache hit wrote the same cache line, so cores bounced it between themselves;
- * reclaim only needs a rough recency order, so each CPU owns a private counter
- * and the CPU id is folded into the low bits.  The counters are not globally
- * ordered and a lost increment under preemption is harmless: the stamp feeds a
- * heuristic, never correctness. */
-struct vfs_cache_stamp_slot {
-  uint64_t counter;
-} __attribute__((aligned(64)));
-
-static struct vfs_cache_stamp_slot vfs_cache_stamps[MAX_CPUS];
-
-/* Logical CPU index read straight out of the per-CPU struct through GS.
- * cpu_get_current() goes through rdmsr(MSR_GS_BASE) - a VM exit under KVM -
- * and this runs on every cache hit.  Valid from the moment cpu_init() has
- * installed the GS base, which is long before any VFS traffic. */
-static inline uint32_t cache_cpu_id(void) {
-  uint32_t id;
-  __asm__ volatile("movl %%gs:%c1, %0"
-                   : "=r"(id)
-                   : "i"(offsetof(struct cpu_info, cpu_id)));
-  return id;
-}
-
-static uint64_t cache_stamp(void) {
-  uint32_t id = cache_cpu_id();
-  if (id >= MAX_CPUS)
-    id = 0;
-  uint64_t tick = ++vfs_cache_stamps[id].counter;
-  return (tick << 6) | id;
-}
 
 static uint64_t cache_key(uint32_t offset) { return (uint64_t)(offset >> 12); }
 
@@ -304,7 +273,6 @@ static vfs_page_t *vfs_cache_lookup_locked(vfs_node_t *node, uint32_t offset) {
   }
   if (page) {
     vfs_page_get(page);
-    page->last_used = cache_stamp();
   }
   spinlock_release(&node->pages_lock);
   return page;
@@ -354,8 +322,6 @@ vfs_page_t *vfs_cache_lookup(vfs_node_t *node, uint32_t offset) {
       return NULL; /* stable miss */
     if (!live)
       return vfs_cache_lookup_locked(node, offset); /* invalid or evicted */
-    /* We hold a reference now, so the stamp is safe outside the section. */
-    page->last_used = cache_stamp();
     return page;
   }
   return vfs_cache_lookup_locked(node, offset);
@@ -393,7 +359,6 @@ vfs_page_t *vfs_cache_insert(vfs_node_t *node, uint32_t offset,
   new_page->frame_phys = frame;
   new_page->uptodate = true;
   new_page->refs = 1;
-  new_page->last_used = cache_stamp();
 
   spinlock_acquire(&node->pages_lock);
   vfs_page_t *page = asc_radix_tree_lookup(&node->pages, cache_key(offset));
@@ -431,29 +396,51 @@ static inline void vfs_page_load_wake(const vfs_page_t *page) {
   wait_queue_wake_all(vfs_page_load_wq_for(page));
 }
 
+static void vfs_cache_invalidate_fill(vfs_node_t *node, vfs_page_t *page,
+                                      uint32_t offset);
+
 /* Wait for another thread's in-flight fill of `page` to finish.
  * Returns 0 when `page` is uptodate, 1 to retry lookup, -1 on hard timeout. */
 static int vfs_wait_page_load(vfs_node_t *node, vfs_page_t *page,
                               uint32_t offset, uint64_t request_wait_start) {
   uint64_t wait_start = lapic_timer_get_ms();
+  uint64_t next_owner_check_ms = 0;
   wait_queue_t *wq = vfs_page_load_wq_for(page);
   for (;;) {
     spinlock_acquire(&node->pages_lock);
     bool loading = page->loading;
     bool uptodate = page->uptodate;
+    bool evicted = vfs_page_is_evicted(page);
     spinlock_release(&node->pages_lock);
+    if (evicted) {
+      vfs_cache_put(node, page);
+      return 1;
+    }
     if (!loading) {
       if (uptodate)
         return 0;
       /* A page whose fill failed can sit in the tree until its owner
        * invalidates it.  Drop it and refill instead of reporting a
        * short read to the caller. */
+      vfs_cache_invalidate_fill(node, page, offset);
       vfs_cache_put(node, page);
-      vfs_cache_invalidate(node, offset);
       return 1;
     }
-    if (lapic_timer_get_ms() - wait_start >= VFS_PAGE_LOAD_TIMEOUT_MS) {
-      uint64_t total_wait = lapic_timer_get_ms() - request_wait_start;
+    uint64_t now = lapic_timer_get_ms();
+    uint64_t elapsed = now - wait_start;
+    /* The owner may have already exited before the first lookup. Check
+     * before parking and rate-limit later checks if a bucket wake is shared
+     * with unrelated fills. Keep the loader's I/O reference on retirement. */
+    if (elapsed >= next_owner_check_ms && page->fill_tid && hal_irq_enabled()) {
+      next_owner_check_ms = elapsed + VFS_PAGE_LOAD_RECHECK_MS;
+      if (!sched_get_thread_by_tid(page->fill_tid)) {
+        vfs_cache_invalidate_fill(node, page, offset);
+        vfs_cache_put(node, page);
+        return 1;
+      }
+    }
+    if (elapsed >= VFS_PAGE_LOAD_TIMEOUT_MS) {
+      uint64_t total_wait = now - request_wait_start;
       if (total_wait >= VFS_PAGE_LOAD_MAX_WAIT_MS) {
         static uint32_t wait_timeouts;
         uint32_t count = __atomic_add_fetch(&wait_timeouts, 1,
@@ -469,15 +456,15 @@ static int vfs_wait_page_load(vfs_node_t *node, vfs_page_t *page,
                 (current && current->comm[0]) ? current->comm : "?",
                 current ? current->tid : 0);
         }
+        vfs_cache_invalidate_fill(node, page, offset);
         vfs_cache_put(node, page);
-        vfs_cache_invalidate(node, offset);
         return -1;
       }
       /* The owner never finished: a thread killed mid-fill, a blocked
        * reader that will never be woken, or a recycled tree leaf.  Retire
        * the entry so a fresh fill can make progress. */
+      vfs_cache_invalidate_fill(node, page, offset);
       vfs_cache_put(node, page);
-      vfs_cache_invalidate(node, offset);
       return 1;
     }
 
@@ -491,11 +478,11 @@ static int vfs_wait_page_load(vfs_node_t *node, vfs_page_t *page,
 
     wait_queue_entry_t wqe = {.thread = self};
     flags = hal_irq_save();
-    self->wakeup_ticks = lapic_timer_get_ticks() + 50;
+    self->wakeup_ticks = lapic_timer_get_ticks() + VFS_PAGE_LOAD_RECHECK_MS;
     self->state = THREAD_BLOCKED;
     wait_queue_add_tail(wq, &wqe);
     spinlock_acquire(&node->pages_lock);
-    bool still_loading = page->loading;
+    bool still_loading = page->loading && !vfs_page_is_evicted(page);
     spinlock_release(&node->pages_lock);
     if (!still_loading) {
       self->state = THREAD_RUNNING;
@@ -529,7 +516,6 @@ retry:
             (current && current->comm[0]) ? current->comm : "?",
             current ? current->tid : 0);
     }
-    vfs_cache_invalidate(node, offset);
     return NULL;
   }
   page = vfs_cache_lookup(node, offset);
@@ -580,7 +566,8 @@ retry:
   candidate->frame_phys = (uint64_t)frame;
   candidate->loading = true;
   candidate->refs = 1;
-  candidate->last_used = cache_stamp();
+  const struct thread *loader = sched_get_current();
+  candidate->fill_tid = loader ? loader->tid : 0;
 
   bool creator = false;
   spinlock_acquire(&node->pages_lock);
@@ -643,7 +630,6 @@ retry:
      * is a race, not an I/O error: drop it and look the offset up again.
      * Failing here SIGBUSed whoever faulted (winedevice.exe on libgcc_s),
      * killing Wine's mountmgr mid-registry-save. */
-    vfs_cache_invalidate(node, offset);
     vfs_cache_put(node, page);
     goto retry;
   }
@@ -662,15 +648,15 @@ retry:
             (current && current->comm[0]) ? current->comm : "?",
             current ? current->tid : 0);
     }
-    vfs_cache_invalidate(node, offset);
+    vfs_cache_invalidate_fill(node, page, offset);
     vfs_cache_put(node, page);
     return NULL;
   }
   return page;
 }
 
-#define MAX_READAHEAD_PAGES 64u
-#define READAHEAD_SCRATCH_CHUNK 32u
+#define MAX_READAHEAD_PAGES 128u
+#define READAHEAD_SCRATCH_CHUNK 128u
 
 /*
  * Fill `count` consecutive cache frames starting at file offset `offset`.
@@ -871,6 +857,8 @@ uint32_t vfs_cache_readahead(vfs_node_t *node, uint32_t offset, uint32_t max_byt
   void *frames[MAX_READAHEAD_PAGES] = {0};
   vfs_page_t *candidates[MAX_READAHEAD_PAGES] = {0};
   uint32_t allocated = 0;
+  const struct thread *loader = sched_get_current();
+  uint32_t fill_tid = loader ? loader->tid : 0;
 
   /* Take frames as contiguous PMM runs whenever possible so the fill below
    * can DMA/read straight into them; fall back to single pages when the
@@ -913,7 +901,7 @@ uint32_t vfs_cache_readahead(vfs_node_t *node, uint32_t offset, uint32_t max_byt
       candidate->frame_phys = (uint64_t)frame;
       candidate->loading = true;
       candidate->refs = 1;
-      candidate->last_used = cache_stamp();
+      candidate->fill_tid = fill_tid;
       frames[allocated + j] = frame;
       candidates[allocated + j] = candidate;
       got++;
@@ -967,7 +955,7 @@ uint32_t vfs_cache_readahead(vfs_node_t *node, uint32_t offset, uint32_t max_byt
   /* Pages that could not be read must not stay in the tree as valid zeros;
    * drop them so a later attempt can retry instead of poisoning the file. */
   for (uint32_t i = filled; i < inserted; i++) {
-    vfs_cache_invalidate(node, candidates[i]->offset);
+    vfs_cache_invalidate_fill(node, candidates[i], candidates[i]->offset);
   }
 
   for (uint32_t i = 0; i < inserted; i++) {
@@ -1076,10 +1064,18 @@ static void vfs_prefetch_start(void) {
     return;
 
   wait_queue_init(&vfs_prefetch_wait);
+  /* One worker kept the device at queue depth one: every async window
+   * waited behind the previous one while demand faults queued behind both.
+   * A second worker overlaps two windows; pages are inserted as loading, so
+   * workers and demand readers never fill the same page twice. */
   struct thread *worker =
       sched_create_kernel_thread(vfs_prefetch_worker, NULL, true);
   if (worker) {
     strcpy(worker->comm, "vfs-prefetch");
+    struct thread *second =
+        sched_create_kernel_thread(vfs_prefetch_worker, NULL, true);
+    if (second)
+      strcpy(second->comm, "vfs-prefetch");
     __atomic_store_n(&vfs_prefetch_up, 1, __ATOMIC_RELEASE);
   } else {
     __atomic_store_n(&vfs_prefetch_starting, 0, __ATOMIC_RELEASE);
@@ -1111,8 +1107,33 @@ void vfs_cache_prefetch_async(vfs_node_t *node, uint32_t offset,
   job->next = NULL;
 
   bool queued = false;
+  bool merged = false;
+  uint32_t new_end = offset + length;
+  if (new_end < offset)
+    new_end = UINT32_MAX;
   spinlock_acquire(&vfs_prefetch_lock);
-  if (vfs_prefetch_depth < VFS_PREFETCH_QUEUE_MAX) {
+  for (struct vfs_prefetch_job *it = vfs_prefetch_head; it; it = it->next) {
+    if (it->node != node)
+      continue;
+    uint32_t it_end = it->offset + it->length;
+    if (it_end < it->offset)
+      it_end = UINT32_MAX;
+    if (offset >= it->offset && new_end <= it_end) {
+      merged = true;
+      break;
+    }
+    if (offset <= it_end && new_end >= it->offset) {
+      uint32_t lo = offset < it->offset ? offset : it->offset;
+      uint32_t hi = new_end > it_end ? new_end : it_end;
+      if (hi - lo <= 1024u * 1024u) {
+        it->offset = lo;
+        it->length = hi - lo;
+        merged = true;
+        break;
+      }
+    }
+  }
+  if (!merged && vfs_prefetch_depth < VFS_PREFETCH_QUEUE_MAX) {
     if (vfs_prefetch_tail)
       vfs_prefetch_tail->next = job;
     else
@@ -1124,8 +1145,7 @@ void vfs_cache_prefetch_async(vfs_node_t *node, uint32_t offset,
   spinlock_release(&vfs_prefetch_lock);
 
   if (!queued) {
-    /* Queue full: leave the pages to demand paging rather than blocking the
-     * caller. */
+    /* Merged into an existing job, or queue full: release our extra ref. */
     vfs_close(node);
     kfree(job);
     return;
@@ -1139,26 +1159,38 @@ void vfs_cache_prefetch_async(vfs_node_t *node, uint32_t offset,
  * The faulting process waits only for a 128 KB synchronous window; the next
  * window goes to the vfs-prefetch worker so the disk stays busy while the
  * process runs.  Each further cold fault on the same file doubles that async
- * window (256 KB .. 2 MB, like Linux's ramp-up), so a large library is read
+ * window (256 KB .. 1 MB), so a large library is read
  * in a handful of big requests instead of one blocking 128 KB read per fault.
  */
 #define FAULT_RA_SYNC_BYTES (128u * 1024u)
 #define FAULT_RA_ASYNC_MIN (256u * 1024u)
-#define FAULT_RA_ASYNC_MAX (2u * 1024u * 1024u)
+/* Bound one speculative job to four 256 KiB runs so sparse library
+ * faults do not monopolize the prefetch worker. */
+#define FAULT_RA_ASYNC_MAX (1024u * 1024u)
 #define FAULT_RA_ASYNC_FILE_MAX (256u * 1024u * 1024u)
 
 void vfs_cache_fault_readahead(vfs_node_t *node, uint32_t offset) {
   if (!node || !node->read || (node->flags & FS_TYPE_MASK) != FS_FILE)
     return;
   offset &= ~(PAGE_SIZE - 1);
-  (void)vfs_cache_readahead(node, offset, FAULT_RA_SYNC_BYTES);
+  uint32_t win_off = offset & ~(FAULT_RA_SYNC_BYTES - 1);
+  (void)vfs_cache_readahead(node, win_off, FAULT_RA_SYNC_BYTES);
+  if (win_off < offset) {
+    vfs_page_t *p = vfs_cache_lookup(node, offset);
+    if (p)
+      vfs_cache_put(node, p);
+    else
+      (void)vfs_cache_readahead(node, offset, FAULT_RA_SYNC_BYTES);
+  }
 
   /* Huge mappings (databases, VM images) are usually accessed randomly; a
-   * 2 MB read per fault there would waste I/O and memory.  Binaries and
+   * 1 MB read per fault there would waste I/O and memory.  Binaries and
    * shared libraries are well below this. */
   if (node->length > FAULT_RA_ASYNC_FILE_MAX)
     return;
-  uint32_t async_off = offset + FAULT_RA_SYNC_BYTES;
+  uint32_t async_off = win_off + FAULT_RA_SYNC_BYTES;
+  if (async_off <= offset)
+    async_off = offset + FAULT_RA_SYNC_BYTES;
   if (async_off <= offset || async_off >= node->length)
     return;
 
@@ -1331,10 +1363,18 @@ uint32_t vfs_cache_read(vfs_node_t *node, uint32_t offset, uint32_t size,
         (offset == 0 && node->length > PAGE_SIZE)) {
       /* Sequential access (or cold read from offset 0): scale up readahead */
       node->ra_seq_hits++;
-      if (node->ra_window == 0)
-        node->ra_window = 16 * 1024; /* initial 16 KB (4 pages) */
-      else if (node->ra_seq_hits >= 2 && node->ra_window < 128 * 1024)
-        node->ra_window *= 2;        /* expand up to 128 KB */
+      if (node->ra_window == 0) {
+        if (node->length <= 256 * 1024) {
+          uint32_t aligned = (node->length + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+          node->ra_window = aligned ? aligned : PAGE_SIZE;
+        } else {
+          node->ra_window = 64 * 1024; /* initial 64 KB */
+        }
+      } else if (node->ra_seq_hits >= 2 && node->ra_window < 256 * 1024) {
+        node->ra_window *= 2;        /* expand up to 256 KB */
+        if (node->ra_window > 256 * 1024)
+          node->ra_window = 256 * 1024;
+      }
     } else {
       /* Random seek: collapse window */
       node->ra_seq_hits = 0;
@@ -1448,6 +1488,23 @@ static vfs_page_t *cache_delete_locked(vfs_node_t *node, uint64_t key,
   *releasable = vfs_page_evict(page);
   __atomic_sub_fetch(&vfs_cached_pages, 1, __ATOMIC_RELAXED);
   return page;
+}
+
+/* The waiter holds a page reference. It may retire only that fill, since an
+ * earlier waiter could have replaced it before this one regained the CPU. */
+static void vfs_cache_invalidate_fill(vfs_node_t *node, vfs_page_t *page,
+                                      uint32_t offset) {
+  uint64_t key = cache_key(offset);
+  bool removed = false;
+  bool releasable = false;
+  spinlock_acquire(&node->pages_lock);
+  if (asc_radix_tree_lookup(&node->pages, key) == page &&
+      (page->loading || !page->uptodate)) {
+    removed = cache_delete_locked(node, key, &releasable) != NULL;
+  }
+  spinlock_release(&node->pages_lock);
+  if (removed)
+    vfs_page_load_wake(page);
 }
 
 void vfs_cache_invalidate(vfs_node_t *node, uint32_t offset) {
@@ -1576,7 +1633,6 @@ void vfs_cache_update_or_invalidate(vfs_node_t *node, uint32_t offset,
         void *page_virt = PHYS_TO_VIRT(page->frame_phys);
         if (source)
           memcpy((uint8_t *)page_virt + page_offset, source, to_copy);
-        page->last_used = cache_stamp();
       } else {
         cache_remove_range(node, cache_key(cur_offset), cache_key(cur_offset), false);
       }
@@ -2043,7 +2099,6 @@ void vfs_cache_mark_dirty(vfs_node_t *node, uint32_t offset) {
   if (page && page->uptodate && !vfs_page_is_evicted(page)) {
     page->dirty = true;
     page->dirty_seq++;
-    page->last_used = cache_stamp();
   }
   spinlock_release(&node->pages_lock);
 }
@@ -2566,8 +2621,7 @@ bool vfs_cache_phase5_stress_test(void) {
  * The selftest pins the packed-reference arbitration: a held reference keeps an
  * evicted page alive until its final put, eviction with no users frees right
  * away, and a failed load leaves nothing behind.  The benchmark contrasts the
- * lock-free put against the old lock+IRQ-mask form, and the per-CPU stamp
- * against the global atomic it replaced - same working set, back to back.
+ * lock-free put against the old lock+IRQ-mask form.
  * Entry points and gating live in vfs.c. */
 
 static uint32_t vfs_ref_selftest_read(vfs_node_t *node, uint32_t offset,
@@ -2576,6 +2630,25 @@ static uint32_t vfs_ref_selftest_read(vfs_node_t *node, uint32_t offset,
   for (uint32_t i = 0; i < size; i++)
     buffer[i] = (uint8_t)(offset + i + 1);
   return size;
+}
+
+/* Model a replacement becoming ready while the original I/O is in flight. */
+static uint32_t vfs_ref_selftest_replace(vfs_node_t *node, uint32_t offset,
+                                         uint32_t size, uint8_t *buffer) {
+  node->read = vfs_ref_selftest_read;
+  void *frame = pmm_alloc_page();
+  if (!frame)
+    return 0;
+
+  vfs_cache_invalidate(node, offset);
+  memset(PHYS_TO_VIRT((uint64_t)frame), 0xa5, PAGE_SIZE);
+  vfs_page_t *replacement = vfs_cache_insert(node, offset, (uint64_t)frame);
+  if (!replacement) {
+    pmm_free_page(frame);
+    return 0;
+  }
+  vfs_cache_put(node, replacement);
+  return vfs_ref_selftest_read(node, offset, size, buffer);
 }
 
 bool vfs_cache_ref_selftest(void) {
@@ -2674,6 +2747,18 @@ bool vfs_cache_ref_selftest(void) {
       }
       node.read = NULL;
     }
+  }
+
+  /* 5. A late fill must leave the replacement in the cache. */
+  node.read = vfs_ref_selftest_replace;
+  vfs_page_t *replacement = vfs_cache_get_or_create(&node, 0);
+  if (!replacement) {
+    pass = false;
+  } else {
+    const uint8_t *data = PHYS_TO_VIRT(replacement->frame_phys);
+    if (data[0] != 0xa5)
+      pass = false;
+    vfs_cache_put(&node, replacement);
   }
 
   vfs_cache_clear(&node);
@@ -3239,18 +3324,6 @@ void vfs_cache_bench(void) {
   vfs_cache_lookup_force_locked = false;
   vfs_cache_bench_report("lookup+put locked  ", ops, locked_cycles);
   uint64_t single_locked_cycles = ops ? locked_cycles / ops : 0;
-
-  /* Stamp pair: one global atomic cache line vs the per-CPU counter. */
-  uint64_t global_clock = 0;
-  t0 = rdtsc_fence();
-  for (uint64_t i = 0; i < iters; i++)
-    __atomic_add_fetch(&global_clock, 1, __ATOMIC_RELAXED);
-  vfs_cache_bench_report("stamp global-atomic", iters, rdtsc_fence() - t0);
-
-  t0 = rdtsc_fence();
-  for (uint64_t i = 0; i < iters; i++)
-    cache_stamp();
-  vfs_cache_bench_report("stamp per-cpu      ", iters, rdtsc_fence() - t0);
 
   vfs_cache_readahead_bench();
 

@@ -122,8 +122,13 @@ static inline size_t pmm_get_order(size_t count) {
 void buddy_zone_init(struct buddy_zone *zone);
 void buddy_zone_seed_block(struct buddy_zone *zone, uint64_t phys, size_t order);
 void buddy_free_internal(struct buddy_zone *zone, uint64_t phys, size_t order);
+void buddy_free_internal_nopublish(struct buddy_zone *zone, uint64_t phys,
+                                   size_t order);
+void buddy_zone_publish_free_pages(struct buddy_zone *zone);
 void *buddy_alloc_internal(struct buddy_zone *zone, size_t order);
 void *buddy_alloc_page_locked(struct buddy_zone *zone);
+uint32_t buddy_alloc_batch_locked(struct buddy_zone *zone, void **out,
+                                  uint32_t max_count);
 void *buddy_alloc_pages_range(struct buddy_zone *zone, size_t count,
                              uint64_t min_phys_addr, uint64_t max_phys_addr);
 size_t buddy_zone_free_pages(struct buddy_zone *zone);
@@ -133,6 +138,7 @@ void buddy_report_corruption(const char *what, size_t order,
 
 /* Per-CPU Allocator API */
 void *pmm_pcp_alloc_page(void);
+uint32_t pmm_pcp_alloc_batch(void **out, uint32_t max_count);
 bool pmm_pcp_free_page(void *ptr);
 size_t pmm_pcp_total_cached(void);
 void pmm_pcp_drain_local(void);

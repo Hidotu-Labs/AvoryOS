@@ -233,6 +233,15 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
      * the post-registration readiness check so a timer tick cannot preempt
      * the thread while THREAD_BLOCKED is already set. */
     hal_irq_state_t irq_flags = hal_irq_save();
+    if (sched_thread_killed(t)) {
+      hal_irq_restore(irq_flags);
+      for (size_t i = 0; i < wq_count; i++) {
+        if (wq_pinned[i])
+          vfs_close(wq_nodes[i]);
+      }
+      ready = -4; // -EINTR
+      break;
+    }
     uint64_t safety_at = lapic_timer_get_ticks() + POLL_SAFETY_NET_MS;
     t->wakeup_ticks = deadline < safety_at ? deadline : safety_at;
     t->state = THREAD_BLOCKED;
@@ -241,9 +250,11 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
     }
 
     ready = poll_check_fds(fds, nfds, t);
-    bool sig_pending = (ready == 0) && thread_has_pending_signal(t);
+    bool sig_pending = (ready == 0) &&
+                       (thread_has_pending_signal(t) || sched_thread_killed(t));
     if (ready > 0 || sig_pending) {
-      t->state = THREAD_RUNNING;
+      if (!sched_thread_killed(t))
+        t->state = THREAD_RUNNING;
       t->wakeup_ticks = 0;
       hal_irq_restore(irq_flags);
       for (size_t i = 0; i < wq_count; i++) {
@@ -260,7 +271,8 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
 
     sched_yield();
 
-    t->state = THREAD_RUNNING;
+    if (!sched_thread_killed(t))
+      t->state = THREAD_RUNNING;
     t->wakeup_ticks = 0;
 
     for (size_t i = 0; i < wq_count; i++) {
@@ -269,7 +281,7 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
         vfs_close(wq_nodes[i]);
     }
 
-    if (thread_has_pending_signal(t)) {
+    if (thread_has_pending_signal(t) || sched_thread_killed(t)) {
       ready = -4; // -EINTR
       break;
     }

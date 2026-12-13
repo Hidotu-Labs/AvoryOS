@@ -259,6 +259,7 @@ typedef struct ext2_bc_entry {
   uint8_t *data;
   struct ext2_bc_entry *hnext;
   struct ext2_bc_entry *lru_prev, *lru_next;
+  bool data_is_frame;
 } ext2_bc_entry_t;
 #define EXT2_DIRTY_BGD_MAX 64
 #define EXT2_ICACHE_SLOTS 256
@@ -335,6 +336,11 @@ int ext2_unmount(vfs_node_t *root);
 int ext2_mount_root(struct block_device *dev);
 int ext2_statfs_impl(vfs_node_t *node, struct statfs_buf *buf);
 int ext2_read_block(ext2_mount_t *mnt, uint64_t block_num, void *buffer);
+int ext2_read_block_clustered(ext2_mount_t *mnt, uint64_t block_num,
+                              void *buffer, uint64_t lo, uint64_t hi);
+bool ext2_block_is_cached(ext2_mount_t *mnt, uint64_t block_num);
+void ext2_prefetch_blocks(ext2_mount_t *mnt, const uint64_t *blocks,
+                          uint32_t count);
 int ext2_read_block_data(ext2_mount_t *mnt, uint64_t block_num, void *buffer);
 #define EXT2_NO_SEQ UINT64_MAX
 int ext2_read_block_data_seq(ext2_mount_t *mnt, uint64_t block_num,

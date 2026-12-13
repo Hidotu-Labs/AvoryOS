@@ -890,6 +890,50 @@ unlock:
  * free all happen once per batch in the caller — this removes one
  * vmm_lock round-trip, one 512-entry PT scan and one drain attempt per
  * page versus vmm_unmap_page(). */
+static inline uint64_t vmm_span_next(uint64_t va, unsigned shift,
+                                      uint64_t end) {
+  uint64_t next = ((va >> shift) + 1) << shift;
+  return (next <= va || next > end) ? end : next;
+}
+
+uint64_t vmm_next_populated_locked(uint64_t *pml4, uint64_t va, uint64_t end) {
+  bool user_only =
+      (uint64_t)(uintptr_t)pml4 != (uint64_t)(uintptr_t)vmm_get_kernel_pml4();
+  uint64_t *pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
+  while (va < end) {
+    size_t pml4_index = (va >> 39) & 0x1FF;
+    if (pml4_index >= 256 && user_only)
+      return end; /* vmm_unmap_page_locked() treats all of it as a hole */
+    uint64_t e4 = pml4_virt[pml4_index];
+    if (!(e4 & PAGE_FLAG_PRESENT)) {
+      va = vmm_span_next(va, 39, end);
+      continue;
+    }
+    uint64_t *pdpt_virt = (uint64_t *)PHYS_TO_VIRT(e4 & PAGE_MASK);
+    uint64_t e3 = pdpt_virt[(va >> 30) & 0x1FF];
+    if (!(e3 & PAGE_FLAG_PRESENT) || (e3 & PAGE_FLAG_PS)) {
+      va = vmm_span_next(va, 30, end);
+      continue;
+    }
+    uint64_t *pd_virt = (uint64_t *)PHYS_TO_VIRT(e3 & PAGE_MASK);
+    uint64_t e2 = pd_virt[(va >> 21) & 0x1FF];
+    if (!(e2 & PAGE_FLAG_PRESENT)) {
+      va = vmm_span_next(va, 21, end);
+      continue;
+    }
+    if (e2 & PAGE_FLAG_PS)
+      return va;
+    uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(e2 & PAGE_MASK);
+    uint64_t table_end = vmm_span_next(va, 21, end);
+    for (; va < table_end; va += PAGE_SIZE) {
+      uint64_t pte = pt_virt[(va >> 12) & 0x1FF];
+      if ((pte & PAGE_FLAG_PRESENT) || zram_pte_slot(pte))
+        return va;
+    }
+  }
+  return end;
+}
+
 vmm_unmap_kind_t vmm_unmap_page_locked(uint64_t *pml4, uint64_t virtual_addr,
                                        uint64_t *frame_out) {
   size_t pml4_index = (virtual_addr >> 39) & 0x1FF;

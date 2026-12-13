@@ -23,6 +23,8 @@
 
 #define ATA_CMD_READ_DMA_EX 0x25
 #define ATA_CMD_WRITE_DMA_EX 0x35
+#define ATA_CMD_READ_FPDMA_QUEUED 0x60
+#define ATA_CMD_WRITE_FPDMA_QUEUED 0x61
 #define ATA_CMD_IDENTIFY 0xEC
 #define ATA_CMD_FLUSH_CACHE 0xE7
 #define ATA_CMD_FLUSH_CACHE_EXT 0xEA
@@ -40,6 +42,8 @@ struct ahci_drive {
   bool port_busy;
   /* A reservation only. The recipient has not issued a command yet. */
   const struct thread *port_grant;
+  const struct thread *port_owner;
+  int port_owner_slot;
   bool has_writes;
   bool supports_flush_ext;
   bool supports_flush;
@@ -51,12 +55,22 @@ struct ahci_drive {
   bool wcache_enabled;
   uint16_t rotation_rate; /* 0 unreported, 1 non-rotational, else RPM */
   uint32_t num_slots;
+  bool ncq_supported;
+  uint32_t ncq_depth;
+  uint32_t ncq_inflight;
+  uint32_t non_ncq_waiters;
+  ahci_command_header_t *cmdheaders;
+  ahci_command_table_t *cmdtables[32];
   struct block_device blkdev;
   spinlock_t lock; // Serializes slot ownership, issue and IRQ completion
   int port_index;
   /* Slot ownership (FREE/BUSY), changed only under drive->lock.  The thread
    * that issued the command is the only one that ever frees its slot. */
   volatile uint32_t slot_state[32];
+  uint32_t slot_issued_mask;
+  bool slot_issued[32];
+  bool slot_ncq[32];
+  const struct thread *slot_owner[32];
   /* Per-command verdict: 0 pending, 1 done, -1 error.  Recorded exactly once
    * with a compare-exchange so a late IRQ cannot overwrite the result a waiter
    * already observed. */
@@ -64,6 +78,8 @@ struct ahci_drive {
   volatile uint32_t slot_err_is[32];
   wait_queue_t slot_wq[32]; /* per-slot completion waiters */
   wait_queue_t port_wq;     /* serializes non-NCQ port access */
+  wait_queue_t ncq_slot_wq; /* waiters for a free NCQ slot */
+  wait_queue_t ncq_drain_wq;/* non-NCQ waiters draining ncq_inflight */
 };
 
 #define AHCI_SLOT_FREE 0u
@@ -114,11 +130,12 @@ struct ahci_drive {
 #define AHCI_WAIT_TIMEOUT (-2)     /* command wedged, port quiesced */
 #define AHCI_WAIT_UNQUIESCED (-3)  /* HBA may still own the buffer */
 
-_Static_assert(sizeof(ahci_command_table_t) == 256,
-               "AHCI command table must fit the 256-byte command slot");
+_Static_assert(sizeof(ahci_command_table_t) == 4096,
+               "AHCI command table must fit one 4096-byte page");
 
 static ahci_hba_mem_t *hba;
 static struct ahci_drive ahci_drives[32];
+static struct ahci_drive *ahci_port_drives[32];
 static int ahci_drive_count = 0;
 static bool ahci_irq_active = false;
 static struct pci_irq ahci_pci_irq;
@@ -238,21 +255,25 @@ static bool port_rebase(ahci_port_t *port) {
   port->fb = (uint32_t)phys_fb;
   port->fbu = (uint32_t)(phys_fb >> 32);
 
-  // Command table offset: 256 bytes per command table, 32 commands
-  // We need 256 * 32 = 8K per port. Alloc 2 pages.
-  void *phys_ctba_base = pmm_alloc_blocks(2);
-  if (!phys_ctba_base) {
-    pmm_free(phys_clb);
-    return false;
+  // Command table offset: 4096 bytes per command table, 32 commands
+  void *phys_ctba_pages[32];
+  for (int i = 0; i < 32; i++) {
+    phys_ctba_pages[i] = pmm_alloc();
+    if (!phys_ctba_pages[i]) {
+      for (int j = 0; j < i; j++)
+        pmm_free(phys_ctba_pages[j]);
+      pmm_free(phys_clb);
+      return false;
+    }
+    memset((void *)((uint64_t)phys_ctba_pages[i] + pmm_get_hhdm_offset()), 0,
+           4096);
   }
-  memset((void *)((uint64_t)phys_ctba_base + pmm_get_hhdm_offset()), 0, 8192);
 
   ahci_command_header_t *cmdheader =
       (ahci_command_header_t *)((uint64_t)phys_clb + pmm_get_hhdm_offset());
   for (int i = 0; i < 32; i++) {
-    cmdheader[i].prdtl =
-        8; // Max 8 PRDT entries per command slot for our static struct size
-    uint64_t phys_ctba = (uint64_t)phys_ctba_base + (256 * i);
+    cmdheader[i].prdtl = AHCI_PRDT_MAX_ENTRIES;
+    uint64_t phys_ctba = (uint64_t)phys_ctba_pages[i];
     cmdheader[i].ctba = (uint32_t)phys_ctba;
     cmdheader[i].ctbau = (uint32_t)(phys_ctba >> 32);
   }
@@ -268,7 +289,8 @@ static bool port_rebase(ahci_port_t *port) {
       port->cmd &= ~AHCI_CMD_FRE;
       if (!(port->cmd & AHCI_CMD_FR)) {
         pmm_free(phys_clb);
-        pmm_free_blocks(phys_ctba_base, 2);
+        for (int i = 0; i < 32; i++)
+          pmm_free(phys_ctba_pages[i]);
       }
       return false;
     }
@@ -288,6 +310,20 @@ static ahci_command_header_t *ahci_command_header(ahci_port_t *port, int slot) {
 static ahci_command_table_t *ahci_command_table(ahci_command_header_t *header) {
   uint64_t ctba_addr = ((uint64_t)header->ctbau << 32) | header->ctba;
   return (ahci_command_table_t *)(ctba_addr + pmm_get_hhdm_offset());
+}
+
+static inline ahci_command_header_t *
+ahci_drive_header(struct ahci_drive *drive, int slot) {
+  if (drive->cmdheaders)
+    return &drive->cmdheaders[slot];
+  return ahci_command_header(drive->port, slot);
+}
+
+static inline ahci_command_table_t *
+ahci_drive_table(struct ahci_drive *drive, int slot) {
+  if (drive->cmdtables[slot])
+    return drive->cmdtables[slot];
+  return ahci_command_table(ahci_drive_header(drive, slot));
 }
 
 /*
@@ -383,13 +419,7 @@ static void ahci_irq_handler(struct registers *regs) {
 
       ahci_port_t *port = &hba->ports[i];
 
-      struct ahci_drive *drive = NULL;
-      for (int d = 0; d < ahci_drive_count; d++) {
-        if (ahci_drives[d].port_index == i) {
-          drive = &ahci_drives[d];
-          break;
-        }
-      }
+      struct ahci_drive *drive = ahci_port_drives[i];
       if (!drive) {
         port->is = port->is;
         continue;
@@ -413,23 +443,26 @@ static void ahci_irq_handler(struct registers *regs) {
 
       bool error = (is & AHCI_PXIS_FATAL_ERRORS) || (port->tfd & 0x01u);
       uint32_t ci = port->ci;
-      uint32_t ncs = drive->num_slots ? drive->num_slots : 32u;
-      if (ncs > 32u)
-        ncs = 32u;
+      uint32_t sact = port->sact;
+      uint32_t active = drive->ncq_supported ? (sact | ci) : ci;
+      uint32_t check = error ? drive->slot_issued_mask
+                             : (drive->slot_issued_mask & ~active);
 
       uint32_t wake_mask = 0;
-      for (uint32_t s = 0; s < ncs; s++) {
-        if (__atomic_load_n(&drive->slot_state[s], __ATOMIC_ACQUIRE) !=
-            AHCI_SLOT_BUSY)
-          continue;
-        if (!error && (ci & (1u << s)))
-          continue; /* hardware still owns this slot */
+      while (check) {
+        uint32_t s = (uint32_t)__builtin_ctz(check);
+        check &= check - 1;
+        if (!error) {
+          uint32_t slot_active = drive->slot_ncq[s] ? (sact | ci) : ci;
+          if (slot_active & (1u << s))
+            continue;
+        }
 
         if (error)
           drive->slot_err_is[s] = is;
 
         /* Record the verdict exactly once; the waiter may already have polled
-         * CI and set it itself. */
+         * CI/SACT and set it itself. */
         int expected = 0;
         __atomic_compare_exchange_n(&drive->slot_result[s], &expected,
                                     error ? -1 : 1, false, __ATOMIC_ACQ_REL,
@@ -439,9 +472,10 @@ static void ahci_irq_handler(struct registers *regs) {
 
       spinlock_release(&drive->lock);
 
-      for (uint32_t s = 0; s < ncs; s++) {
-        if (wake_mask & (1u << s))
-          wait_queue_wake_all(&drive->slot_wq[s]);
+      while (wake_mask) {
+        uint32_t s = (uint32_t)__builtin_ctz(wake_mask);
+        wake_mask &= wake_mask - 1;
+        wait_queue_wake_all(&drive->slot_wq[s]);
       }
     }
 
@@ -451,16 +485,16 @@ static void ahci_irq_handler(struct registers *regs) {
 
 /* Pick a free command slot.  Caller holds drive->lock. */
 static int ahci_alloc_slot(struct ahci_drive *drive) {
-  ahci_port_t *port = drive->port;
-  uint32_t hw_busy = port->sact | port->ci;
   uint32_t ncs = drive->num_slots ? drive->num_slots : 32u;
   if (ncs > 32u)
     ncs = 32u;
   for (uint32_t i = 0; i < ncs; i++) {
-    if ((__atomic_load_n(&drive->slot_state[i], __ATOMIC_ACQUIRE) ==
-         AHCI_SLOT_BUSY) ||
-        (hw_busy & (1u << i)))
+    if (__atomic_load_n(&drive->slot_state[i], __ATOMIC_ACQUIRE) ==
+        AHCI_SLOT_BUSY)
       continue;
+    drive->slot_issued[i] = false;
+    drive->slot_issued_mask &= ~(1u << i);
+    drive->slot_ncq[i] = false;
     __atomic_store_n(&drive->slot_result[i], 0, __ATOMIC_RELEASE);
     drive->slot_err_is[i] = 0;
     __atomic_store_n(&drive->slot_state[i], AHCI_SLOT_BUSY, __ATOMIC_RELEASE);
@@ -486,15 +520,103 @@ static void ahci_port_handoff(struct ahci_drive *drive) {
       wait_queue_handoff(&drive->port_wq, ahci_publish_port_grant, drive);
 }
 
+static bool ahci_wait_tfd_ready(struct ahci_drive *drive, uint32_t timeout_ms);
+
 void ahci_release_thread_grants(const struct thread *thread) {
   for (int i = 0; i < ahci_drive_count; i++) {
     struct ahci_drive *drive = &ahci_drives[i];
+    if (__atomic_load_n(&drive->port_grant, __ATOMIC_RELAXED) != thread &&
+        __atomic_load_n(&drive->port_owner, __ATOMIC_RELAXED) != thread &&
+        __atomic_load_n(&drive->ncq_inflight, __ATOMIC_RELAXED) == 0)
+      continue;
     hal_irq_state_t flags = hal_irq_save();
     spinlock_acquire(&drive->lock);
     /* Reaping a waiter can happen between the handoff and its first run.
      * A reservation can be passed on without changing any DMA state. */
-    if (drive->port_grant == thread)
+    if (drive->port_grant == thread) {
       ahci_port_handoff(drive);
+    } else if (drive->port_busy && drive->port_owner == thread) {
+      /* Forced exit_group can reap a sibling thread while it owns the port
+       * (e.g. blocked in ahci_wait_slot). Quiesce any in-flight DMA before
+       * releasing the slot and handing off port ownership. */
+      drive->port_owner = sched_get_current();
+      int slot = drive->port_owner_slot;
+      spinlock_release(&drive->lock);
+      hal_irq_restore(flags);
+
+      ahci_wait_tfd_ready(drive, AHCI_IO_TIMEOUT_MS);
+
+      flags = hal_irq_save();
+      spinlock_acquire(&drive->lock);
+      if (slot >= 0 && slot < 32) {
+        drive->slot_issued[slot] = false;
+        drive->slot_issued_mask &= ~(1u << slot);
+        drive->slot_ncq[slot] = false;
+        drive->slot_owner[slot] = NULL;
+        drive->slot_err_is[slot] = 0;
+        __atomic_store_n(&drive->slot_result[slot], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&drive->slot_state[slot], AHCI_SLOT_FREE,
+                         __ATOMIC_RELEASE);
+      }
+      drive->port_owner = NULL;
+      drive->port_owner_slot = -1;
+      bool failed = drive->failed;
+      ahci_port_handoff(drive);
+      bool wake_ncq = !drive->port_busy && drive->non_ncq_waiters == 0;
+      spinlock_release(&drive->lock);
+      hal_irq_restore(flags);
+      if (failed)
+        wait_queue_wake_all(&drive->port_wq);
+      if (wake_ncq)
+        wait_queue_wake_all(&drive->ncq_slot_wq);
+      continue;
+    }
+    /* Reap any NCQ slots owned by a forcibly exited thread. */
+    for (int s = 0; s < 32; s++) {
+      if (__atomic_load_n(&drive->slot_state[s], __ATOMIC_ACQUIRE) ==
+              AHCI_SLOT_BUSY &&
+          drive->slot_ncq[s] && drive->slot_owner[s] == thread) {
+        drive->slot_owner[s] = sched_get_current();
+        bool issued = drive->slot_issued[s];
+        spinlock_release(&drive->lock);
+        hal_irq_restore(flags);
+
+        if (issued) {
+          ahci_port_t *port = drive->port;
+          uint32_t bit = 1u << s;
+          uint64_t deadline = lapic_timer_get_ms() + AHCI_IO_TIMEOUT_MS;
+          while (((port->sact | port->ci) & bit) &&
+                 !__atomic_load_n(&drive->failed, __ATOMIC_ACQUIRE) &&
+                 lapic_timer_get_ms() < deadline) {
+            ahci_pause(ahci_can_block());
+          }
+        }
+
+        flags = hal_irq_save();
+        spinlock_acquire(&drive->lock);
+        drive->slot_issued[s] = false;
+        drive->slot_issued_mask &= ~(1u << s);
+        drive->slot_ncq[s] = false;
+        drive->slot_owner[s] = NULL;
+        drive->slot_err_is[s] = 0;
+        __atomic_store_n(&drive->slot_result[s], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&drive->slot_state[s], AHCI_SLOT_FREE,
+                         __ATOMIC_RELEASE);
+        if (drive->ncq_inflight > 0)
+          drive->ncq_inflight--;
+        bool wake_drain =
+            (drive->ncq_inflight == 0 && drive->non_ncq_waiters > 0);
+        bool wake_ncq = !drive->port_busy && drive->non_ncq_waiters == 0;
+        spinlock_release(&drive->lock);
+        hal_irq_restore(flags);
+        if (wake_drain)
+          wait_queue_wake_all(&drive->ncq_drain_wq);
+        if (wake_ncq)
+          wait_queue_wake_all(&drive->ncq_slot_wq);
+        flags = hal_irq_save();
+        spinlock_acquire(&drive->lock);
+      }
+    }
     spinlock_release(&drive->lock);
     hal_irq_restore(flags);
   }
@@ -507,23 +629,49 @@ static bool ahci_port_acquire(struct ahci_drive *drive) {
 
   if (!can_block || !self) {
     uint64_t spin_deadline = lapic_timer_get_ms() + 30000;
+    hal_irq_state_t flags = hal_irq_save();
+    spinlock_acquire(&drive->lock);
+    drive->non_ncq_waiters++;
+    spinlock_release(&drive->lock);
+    hal_irq_restore(flags);
+
     for (;;) {
-      hal_irq_state_t flags = hal_irq_save();
+      flags = hal_irq_save();
       spinlock_acquire(&drive->lock);
       bool failed = drive->failed;
-      bool got = !failed && !drive->port_busy;
-      if (got)
+      bool got = !failed && !drive->port_busy && drive->ncq_inflight == 0;
+      if (got) {
         drive->port_busy = true;
+        drive->port_owner = sched_get_current();
+        drive->port_owner_slot = -1;
+        drive->non_ncq_waiters--;
+      } else if (failed) {
+        drive->non_ncq_waiters--;
+      }
+      bool wake_ncq =
+          failed && !drive->port_busy && drive->non_ncq_waiters == 0;
       spinlock_release(&drive->lock);
       hal_irq_restore(flags);
+      if (wake_ncq)
+        wait_queue_wake_all(&drive->ncq_slot_wq);
       if (failed)
         return false;
       if (got) {
         sched_critical_enter();
         return true;
       }
-      if (lapic_timer_get_ms() >= spin_deadline)
+      if (lapic_timer_get_ms() >= spin_deadline) {
+        flags = hal_irq_save();
+        spinlock_acquire(&drive->lock);
+        if (drive->non_ncq_waiters > 0)
+          drive->non_ncq_waiters--;
+        wake_ncq = !drive->port_busy && drive->non_ncq_waiters == 0;
+        spinlock_release(&drive->lock);
+        hal_irq_restore(flags);
+        if (wake_ncq)
+          wait_queue_wake_all(&drive->ncq_slot_wq);
         return false;
+      }
       tlb_shootdown_poll();
       vfs_rcu_poll();
       hal_cpu_relax();
@@ -535,28 +683,197 @@ static bool ahci_port_acquire(struct ahci_drive *drive) {
    * before queuing: a reserved port also blocks the next journal writer. */
   sched_critical_enter();
   wait_queue_entry_t wqe = { .thread = self, .next = NULL };
+  wait_queue_entry_t drain_wqe = { .thread = self, .next = NULL };
   bool linked = false;
+  bool drain_linked = false;
   bool got = false;
+  bool accounted = false;
   for (;;) {
     bool decided = true;
     hal_irq_state_t flags = hal_irq_save();
     spinlock_acquire(&drive->lock);
-    if (drive->port_grant == self) {
+    if (!accounted) {
+      drive->non_ncq_waiters++;
+      accounted = true;
+    }
+    if (drive->port_grant == self && drive->ncq_inflight == 0) {
       /* Handed over by release with port_busy still set. Taken even if the
        * drive failed meanwhile: the caller notices and releases it. */
       drive->port_grant = NULL;
+      drive->port_owner = self;
+      drive->port_owner_slot = -1;
+      drive->non_ncq_waiters--;
       got = true;
     } else if (drive->failed) {
+      drive->non_ncq_waiters--;
       got = false;
-    } else if (!drive->port_busy) {
+    } else if (!drive->port_busy && drive->ncq_inflight == 0) {
       drive->port_busy = true;
+      drive->port_owner = self;
+      drive->port_owner_slot = -1;
+      drive->non_ncq_waiters--;
       got = true;
     } else {
       decided = false;
-      /* Release unlinks under drive->lock when it grants, and a failed
-       * drive's wake_all is handled above, so wq == NULL means re-queue. */
+      if (!drive->port_busy && drive->ncq_inflight > 0) {
+        if (!drain_linked || !drain_wqe.wq) {
+          wait_queue_add_tail(&drive->ncq_drain_wq, &drain_wqe);
+          drain_linked = true;
+        }
+      } else {
+        if (!linked || !wqe.wq) {
+          wait_queue_add_tail(&drive->port_wq, &wqe);
+          linked = true;
+        }
+      }
+      self->wakeup_ticks = lapic_timer_get_ticks() + 5;
+      self->state = THREAD_BLOCKED;
+    }
+    bool wake_ncq = decided && !got && !drive->port_busy &&
+                    drive->non_ncq_waiters == 0;
+    spinlock_release(&drive->lock);
+    hal_irq_restore(flags);
+    if (wake_ncq)
+      wait_queue_wake_all(&drive->ncq_slot_wq);
+    if (decided)
+      break;
+    sched_yield();
+    self->wakeup_ticks = 0;
+    self->state = THREAD_RUNNING;
+  }
+  if (linked)
+    wait_queue_remove(&drive->port_wq, &wqe);
+  if (drain_linked)
+    wait_queue_remove(&drive->ncq_drain_wq, &drain_wqe);
+  if (!got)
+    sched_critical_exit();
+  return got;
+}
+
+static void ahci_port_release(struct ahci_drive *drive) {
+  hal_irq_state_t flags = hal_irq_save();
+  spinlock_acquire(&drive->lock);
+  bool failed = drive->failed;
+  drive->port_owner = NULL;
+  drive->port_owner_slot = -1;
+  ahci_port_handoff(drive);
+  bool wake_ncq = !drive->port_busy && drive->non_ncq_waiters == 0;
+  spinlock_release(&drive->lock);
+  hal_irq_restore(flags);
+
+  if (failed)
+    wait_queue_wake_all(&drive->port_wq);
+  if (wake_ncq)
+    wait_queue_wake_all(&drive->ncq_slot_wq);
+  sched_critical_exit();
+}
+
+static int ahci_ncq_try_acquire_slot(struct ahci_drive *drive) {
+  struct thread *self = sched_get_current();
+  hal_irq_state_t flags = hal_irq_save();
+  spinlock_acquire(&drive->lock);
+  int got = -1;
+  if (!drive->failed && !drive->port_busy && drive->non_ncq_waiters == 0 &&
+      drive->ncq_inflight < drive->ncq_depth) {
+    uint32_t n = drive->ncq_depth;
+    for (uint32_t s = 0; s < n; s++) {
+      if (__atomic_load_n(&drive->slot_state[s], __ATOMIC_ACQUIRE) ==
+          AHCI_SLOT_FREE) {
+        drive->slot_issued[s] = false;
+        drive->slot_issued_mask &= ~(1u << s);
+        drive->slot_ncq[s] = true;
+        drive->slot_owner[s] = self;
+        drive->slot_err_is[s] = 0;
+        __atomic_store_n(&drive->slot_result[s], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&drive->slot_state[s], AHCI_SLOT_BUSY,
+                         __ATOMIC_RELEASE);
+        drive->ncq_inflight++;
+        got = (int)s;
+        break;
+      }
+    }
+  }
+  spinlock_release(&drive->lock);
+  hal_irq_restore(flags);
+  return got;
+}
+
+static int ahci_ncq_acquire_slot(struct ahci_drive *drive) {
+  bool can_block = ahci_can_block();
+  struct thread *self = can_block ? sched_get_current() : NULL;
+
+  if (!can_block || !self) {
+    uint64_t spin_deadline = lapic_timer_get_ms() + 30000;
+    for (;;) {
+      hal_irq_state_t flags = hal_irq_save();
+      spinlock_acquire(&drive->lock);
+      if (drive->failed) {
+        spinlock_release(&drive->lock);
+        hal_irq_restore(flags);
+        return -1;
+      }
+      if (!drive->port_busy && drive->non_ncq_waiters == 0 &&
+          drive->ncq_inflight < drive->ncq_depth) {
+        uint32_t n = drive->ncq_depth;
+        for (uint32_t s = 0; s < n; s++) {
+          if (__atomic_load_n(&drive->slot_state[s], __ATOMIC_ACQUIRE) ==
+              AHCI_SLOT_FREE) {
+            drive->slot_issued[s] = false;
+            drive->slot_ncq[s] = true;
+            drive->slot_owner[s] = sched_get_current();
+            drive->slot_err_is[s] = 0;
+            __atomic_store_n(&drive->slot_result[s], 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&drive->slot_state[s], AHCI_SLOT_BUSY,
+                             __ATOMIC_RELEASE);
+            drive->ncq_inflight++;
+            spinlock_release(&drive->lock);
+            hal_irq_restore(flags);
+            return (int)s;
+          }
+        }
+      }
+      spinlock_release(&drive->lock);
+      hal_irq_restore(flags);
+      if (lapic_timer_get_ms() >= spin_deadline)
+        return -1;
+      tlb_shootdown_poll();
+      vfs_rcu_poll();
+      hal_cpu_relax();
+    }
+  }
+
+  wait_queue_entry_t wqe = { .thread = self, .next = NULL };
+  bool linked = false;
+  int got_slot = -1;
+  for (;;) {
+    bool decided = false;
+    hal_irq_state_t flags = hal_irq_save();
+    spinlock_acquire(&drive->lock);
+    if (drive->failed) {
+      decided = true;
+    } else if (!drive->port_busy && drive->non_ncq_waiters == 0 &&
+               drive->ncq_inflight < drive->ncq_depth) {
+      uint32_t n = drive->ncq_depth;
+      for (uint32_t s = 0; s < n; s++) {
+        if (__atomic_load_n(&drive->slot_state[s], __ATOMIC_ACQUIRE) ==
+            AHCI_SLOT_FREE) {
+          drive->slot_issued[s] = false;
+          drive->slot_ncq[s] = true;
+          drive->slot_owner[s] = self;
+          drive->slot_err_is[s] = 0;
+          __atomic_store_n(&drive->slot_result[s], 0, __ATOMIC_RELEASE);
+          __atomic_store_n(&drive->slot_state[s], AHCI_SLOT_BUSY,
+                           __ATOMIC_RELEASE);
+          drive->ncq_inflight++;
+          got_slot = (int)s;
+          decided = true;
+          break;
+        }
+      }
+    }
+    if (!decided) {
       if (!linked || !wqe.wq) {
-        wait_queue_add_tail(&drive->port_wq, &wqe);
+        wait_queue_add_tail(&drive->ncq_slot_wq, &wqe);
         linked = true;
       }
       self->wakeup_ticks = lapic_timer_get_ticks() + 5;
@@ -571,32 +888,40 @@ static bool ahci_port_acquire(struct ahci_drive *drive) {
     self->state = THREAD_RUNNING;
   }
   if (linked)
-    wait_queue_remove(&drive->port_wq, &wqe);
-  if (!got)
-    sched_critical_exit();
-  return got;
+    wait_queue_remove(&drive->ncq_slot_wq, &wqe);
+  return got_slot;
 }
 
-static void ahci_port_release(struct ahci_drive *drive) {
+static void ahci_ncq_release_slot(struct ahci_drive *drive, int slot) {
   hal_irq_state_t flags = hal_irq_save();
   spinlock_acquire(&drive->lock);
-  bool failed = drive->failed;
-  ahci_port_handoff(drive);
+  drive->slot_issued[slot] = false;
+  drive->slot_issued_mask &= ~(1u << slot);
+  drive->slot_ncq[slot] = false;
+  drive->slot_owner[slot] = NULL;
+  drive->slot_err_is[slot] = 0;
+  __atomic_store_n(&drive->slot_result[slot], 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&drive->slot_state[slot], AHCI_SLOT_FREE, __ATOMIC_RELEASE);
+  if (drive->ncq_inflight > 0)
+    drive->ncq_inflight--;
+  bool wake_drain = (drive->ncq_inflight == 0 && drive->non_ncq_waiters > 0);
+  bool wake_ncq = !drive->port_busy && drive->non_ncq_waiters == 0;
   spinlock_release(&drive->lock);
   hal_irq_restore(flags);
 
-  if (failed)
-    wait_queue_wake_all(&drive->port_wq);
-  sched_critical_exit();
+  if (wake_drain)
+    wait_queue_wake_all(&drive->ncq_drain_wq);
+  if (wake_ncq)
+    wait_queue_wake_one(&drive->ncq_slot_wq);
 }
 
-/* Program the command header and FIS for a slot, then hand it to the HBA.
- * The caller must have set header->prdtl and filled the PRDT already.
+/* Program the command header and FIS for a slot without ringing SACT/CI yet.
  * Caller holds drive->lock. */
-static void ahci_start_slot(ahci_port_t *port, int slot, uint8_t command,
-                            int is_write, uint64_t lba, uint32_t sectors) {
-  ahci_command_header_t *header = ahci_command_header(port, slot);
-  ahci_command_table_t *table = ahci_command_table(header);
+static void ahci_program_slot_common(struct ahci_drive *drive, int slot,
+                                     uint8_t command, int is_write, uint64_t lba,
+                                     uint32_t sectors, bool is_ncq) {
+  ahci_command_header_t *header = ahci_drive_header(drive, slot);
+  ahci_command_table_t *table = ahci_drive_table(drive, slot);
 
   header->a = 0;
   header->p = 0;
@@ -625,15 +950,40 @@ static void ahci_start_slot(ahci_port_t *port, int slot, uint8_t command,
   cmdfis->lba4 = (uint8_t)((lba >> 32) & 0xFF);
   cmdfis->lba5 = (uint8_t)((lba >> 40) & 0xFF);
 
-  cmdfis->countl = sectors & 0xFF;
-  cmdfis->counth = (sectors >> 8) & 0xFF;
+  if (is_ncq) {
+    cmdfis->featurel = (uint8_t)(sectors & 0xFF);
+    cmdfis->featureh = (uint8_t)((sectors >> 8) & 0xFF);
+    cmdfis->countl = (uint8_t)(slot << 3);
+    cmdfis->counth = 0;
+  } else {
+    cmdfis->countl = sectors & 0xFF;
+    cmdfis->counth = (sectors >> 8) & 0xFF;
+  }
+
+  drive->slot_issued[slot] = true;
+  drive->slot_issued_mask |= (1u << slot);
+}
+
+/* Program the command header and FIS for a slot, then hand it to the HBA.
+ * The caller must have set header->prdtl and filled the PRDT already.
+ * Caller holds drive->lock. */
+static void ahci_start_slot_common(struct ahci_drive *drive, int slot,
+                                   uint8_t command, int is_write, uint64_t lba,
+                                   uint32_t sectors, bool is_ncq) {
+  ahci_port_t *port = drive->port;
+  ahci_program_slot_common(drive, slot, command, is_write, lba, sectors, is_ncq);
 
   /* PxIS is intentionally NOT cleared here: status bits are consumed by the
-   * IRQ handler (under drive->lock) or by the waiter's CI poll.  Clearing them
-   * at issue time can discard another in-flight command's error status and
-   * make a failed transfer look successful. */
+   * IRQ handler (under drive->lock) or by the waiter's CI/SACT poll. */
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (is_ncq)
+    port->sact = 1u << slot;
   port->ci = 1u << slot;
+}
+
+static void ahci_start_slot(struct ahci_drive *drive, int slot, uint8_t command,
+                            int is_write, uint64_t lba, uint32_t sectors) {
+  ahci_start_slot_common(drive, slot, command, is_write, lba, sectors, false);
 }
 
 /* AHCI 1.3.1 §6.2.2.1 port error recovery. Caller holds drive->port_busy. */
@@ -771,6 +1121,7 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
   uint64_t deadline = lapic_timer_get_ms() + timeout_ms;
   int result = AHCI_WAIT_ERROR;
   bool slept = false;
+  bool is_ncq = drive->slot_ncq[slot];
 
   /* Blocking is only safe with interrupts enabled.  A caller that already
    * holds a spinlock runs with IF=0, and sleeping there would stall delivery
@@ -779,14 +1130,15 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
   hal_irq_restore(iflags);
   bool can_block = self && !self->is_idle && ahci_irq_active && (iflags & (1ULL << 9));
 
-  /* Adaptive spin: cheap fast path for quick completions. */
-  uint64_t spin_until = rdtsc() + 100000;
-  while (rdtsc() < spin_until) {
-    if (__atomic_load_n(&drive->slot_result[slot], __ATOMIC_ACQUIRE) != 0)
-      break;
-    if (!(port->ci & bit) || (port->is & AHCI_PXIS_FATAL_ERRORS))
-      break; /* resolved by the loop below */
-    hal_cpu_relax();
+  /* Adaptive spin: cheap fast path in RAM when IRQs are active (no MMIO
+   * VM-exit storm while QEMU's AHCI thread completes DMA). */
+  if (can_block) {
+    uint64_t spin_until = rdtsc() + 16000;
+    while (rdtsc() < spin_until) {
+      if (__atomic_load_n(&drive->slot_result[slot], __ATOMIC_ACQUIRE) != 0)
+        break;
+      hal_cpu_relax();
+    }
   }
 
   for (;;) {
@@ -796,47 +1148,63 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
       break;
     }
 
-    /* CI polling also covers a missing/misrouted interrupt and fatal errors
-     * where AHCI leaves PxCI bit set until PxCMD.ST is cleared. */
-    if (!(port->ci & bit) || (port->is & AHCI_PXIS_FATAL_ERRORS)) {
-      if (slept && ahci_irq_active &&
-          __atomic_load_n(&ahci_irq_count, __ATOMIC_RELAXED) == 0 &&
-          __atomic_add_fetch(&ahci_missed_irq_warned, 1, __ATOMIC_RELAXED) ==
-              16) {
-        kprintf("[WARN] AHCI: completion IRQ not arriving (mode=%u); using 1ms "
-              "polled fallback\n",
-              (unsigned)ahci_pci_irq.mode);
+    /* Only touch MMIO CI/SACT/IS when polling (!can_block) or after a
+     * wakeup_ticks fallback, to avoid MMIO exits on normal IRQ completions. */
+    if (!can_block || slept) {
+      uint32_t active = is_ncq ? (port->sact | port->ci) : port->ci;
+      if (!(active & bit) || (port->is & AHCI_PXIS_FATAL_ERRORS)) {
+        if (slept && ahci_irq_active &&
+            __atomic_load_n(&ahci_irq_count, __ATOMIC_RELAXED) == 0 &&
+            __atomic_add_fetch(&ahci_missed_irq_warned, 1, __ATOMIC_RELAXED) ==
+                16) {
+          kprintf("[WARN] AHCI: completion IRQ not arriving (mode=%u); using 1ms "
+                "polled fallback\n",
+                (unsigned)ahci_pci_irq.mode);
+        }
+        spinlock_acquire(&drive->lock);
+        if (__atomic_load_n(&drive->slot_result[slot], __ATOMIC_ACQUIRE) == 0) {
+          uint32_t is = port->is;
+          if (is)
+            port->is = is;
+          if (is & (AHCI_PXIS_FATAL_ERRORS | AHCI_PXIS_INFS | AHCI_PXIS_PCS |
+                    AHCI_PXIS_PRCS))
+            port->serr = port->serr;
+          if (hba)
+            hba->is = (1u << drive->port_index);
+          bool err = (is & AHCI_PXIS_FATAL_ERRORS) || (port->tfd & 0x01u);
+          if (err)
+            drive->slot_err_is[slot] = is;
+          int expected = 0;
+          __atomic_compare_exchange_n(&drive->slot_result[slot], &expected,
+                                      err ? -1 : 1, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED);
+        }
+        spinlock_release(&drive->lock);
+        continue;
       }
-      spinlock_acquire(&drive->lock);
-      if (__atomic_load_n(&drive->slot_result[slot], __ATOMIC_ACQUIRE) == 0) {
-        uint32_t is = port->is;
-        if (is)
-          port->is = is;
-        if (is & (AHCI_PXIS_FATAL_ERRORS | AHCI_PXIS_INFS | AHCI_PXIS_PCS |
-                  AHCI_PXIS_PRCS))
-          port->serr = port->serr;
-        if (hba)
-          hba->is = (1u << drive->port_index);
-        bool err = (is & AHCI_PXIS_FATAL_ERRORS) || (port->tfd & 0x01u);
-        if (err)
-          drive->slot_err_is[slot] = is;
-        int expected = 0;
-        __atomic_compare_exchange_n(&drive->slot_result[slot], &expected,
-                                    err ? -1 : 1, false, __ATOMIC_ACQ_REL,
-                                    __ATOMIC_RELAXED);
-      }
-      spinlock_release(&drive->lock);
-      continue;
     }
 
     if (lapic_timer_get_ms() >= deadline) {
       uint32_t ci = port->ci;
+      uint32_t sact = port->sact;
       uint32_t is = port->is;
       uint32_t tfd = port->tfd;
       uint32_t serr = port->serr;
-      kprintf("[AHCI] command timeout slot=%d ci=%08x is=%08x tfd=%08x serr=%08x\n",
-            slot, ci, is, tfd, serr);
+      kprintf("[AHCI] command timeout slot=%d ncq=%d ci=%08x sact=%08x is=%08x tfd=%08x serr=%08x\n",
+            slot, is_ncq ? 1 : 0, ci, sact, is, tfd, serr);
+      if (is_ncq) {
+        ahci_ncq_release_slot(drive, slot);
+        if (!ahci_port_acquire(drive))
+          return AHCI_WAIT_UNQUIESCED;
+        bool ok = ahci_port_recover(drive);
+        ahci_port_release(drive);
+        return ok ? AHCI_WAIT_TIMEOUT : AHCI_WAIT_UNQUIESCED;
+      }
       spinlock_acquire(&drive->lock);
+      drive->slot_issued[slot] = false;
+      drive->slot_issued_mask &= ~(1u << slot);
+      drive->slot_ncq[slot] = false;
+      drive->slot_owner[slot] = NULL;
       __atomic_store_n(&drive->slot_result[slot], 0, __ATOMIC_RELEASE);
       __atomic_store_n(&drive->slot_state[slot], AHCI_SLOT_FREE,
                        __ATOMIC_RELEASE);
@@ -858,12 +1226,11 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
     /* Block first, then link: a wake that lands between linking and the
      * state store must not be overwritten by a later THREAD_BLOCKED store. */
     hal_irq_state_t flags = hal_irq_save();
-    self->wakeup_ticks = lapic_timer_get_ticks() + 1;
+    self->wakeup_ticks = lapic_timer_get_ticks() + 2;
     self->state = THREAD_BLOCKED;
     wait_queue_add(&drive->slot_wq[slot], &wqe);
     hal_irq_restore(flags);
-    if (__atomic_load_n(&drive->slot_result[slot], __ATOMIC_ACQUIRE) != 0 ||
-        !(port->ci & bit) || (port->is & AHCI_PXIS_FATAL_ERRORS)) {
+    if (__atomic_load_n(&drive->slot_result[slot], __ATOMIC_ACQUIRE) != 0) {
       self->wakeup_ticks = 0;
       self->state = THREAD_RUNNING;
       wait_queue_remove(&drive->slot_wq[slot], &wqe);
@@ -879,20 +1246,46 @@ static int ahci_wait_slot(struct ahci_drive *drive, int slot,
   /* Consume the verdict and release ownership atomically against alloc. */
   spinlock_acquire(&drive->lock);
   uint32_t err_is = drive->slot_err_is[slot];
+  drive->slot_issued[slot] = false;
+  drive->slot_issued_mask &= ~(1u << slot);
+  drive->slot_ncq[slot] = false;
+  drive->slot_owner[slot] = NULL;
   drive->slot_err_is[slot] = 0;
   __atomic_store_n(&drive->slot_result[slot], 0, __ATOMIC_RELEASE);
   __atomic_store_n(&drive->slot_state[slot], AHCI_SLOT_FREE, __ATOMIC_RELEASE);
+  if (drive->port_owner_slot == slot)
+    drive->port_owner_slot = -1;
+  bool wake_drain = false;
+  bool wake_ncq = false;
+  if (is_ncq) {
+    if (drive->ncq_inflight > 0)
+      drive->ncq_inflight--;
+    wake_drain = (drive->ncq_inflight == 0 && drive->non_ncq_waiters > 0);
+    wake_ncq = !drive->port_busy && drive->non_ncq_waiters == 0;
+  }
   spinlock_release(&drive->lock);
+
+  if (wake_drain)
+    wait_queue_wake_all(&drive->ncq_drain_wq);
+  if (wake_ncq)
+    wait_queue_wake_one(&drive->ncq_slot_wq);
 
   if (result == AHCI_WAIT_ERROR) {
     uint32_t cur_is = port->is | err_is;
     uint32_t tfd = port->tfd;
     uint32_t serr = port->serr;
-    kprintf("[AHCI] command error slot=%d ci=%08x is=%08x tfd=%08x serr=%08x\n",
-          slot, port->ci, cur_is, tfd, serr);
+    kprintf("[AHCI] command error slot=%d ncq=%d ci=%08x sact=%08x is=%08x tfd=%08x serr=%08x\n",
+          slot, is_ncq ? 1 : 0, port->ci, port->sact, cur_is, tfd, serr);
     if ((tfd & (AHCI_TFD_BSY | AHCI_TFD_DRQ | 0x01u)) ||
         (cur_is & AHCI_PXIS_FATAL_ERRORS)) {
-      ahci_port_recover(drive);
+      if (is_ncq) {
+        if (ahci_port_acquire(drive)) {
+          ahci_port_recover(drive);
+          ahci_port_release(drive);
+        }
+      } else {
+        ahci_port_recover(drive);
+      }
     }
   }
 
@@ -919,7 +1312,6 @@ static void ahci_free_bounce(void *phys, uint64_t pages) {
  * `buf` must be word aligned. */
 static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
                           uint32_t count, void *buf, int is_write) {
-  ahci_port_t *port = drive->port;
   uint64_t cr3;
   __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
 
@@ -929,6 +1321,69 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
     uint32_t covered = 0;
     uint32_t sectors = 0;
     int rc = AHCI_WAIT_ERROR;
+
+    if (drive->ncq_supported && ahci_irq_active) {
+      for (int attempt = 0; attempt < AHCI_IO_MAX_RETRIES; attempt++) {
+        if (attempt > 0)
+          ahci_delay_ms(50);
+        int slot = ahci_ncq_acquire_slot(drive);
+        if (slot < 0) {
+          rc = AHCI_WAIT_ERROR;
+          break;
+        }
+        ahci_command_header_t *header = ahci_drive_header(drive, slot);
+        ahci_command_table_t *table = ahci_drive_table(drive, slot);
+        memset(table, 0, 128);
+
+        uint32_t entries = 0;
+        covered =
+            ahci_build_prdt(table, cr3, (uint64_t)buf, chunk * 512u, &entries);
+        if (!covered || (covered & 511u)) {
+          ahci_ncq_release_slot(drive, slot);
+          static uint32_t prdt_fail;
+          if (__atomic_add_fetch(&prdt_fail, 1, __ATOMIC_RELAXED) <= 8)
+            kprintf("[AHCI] PRDT build failed: va=%llx bytes=%u covered=%u entries=%u\n",
+                  (unsigned long long)(uintptr_t)buf, chunk * 512u, covered,
+                  entries);
+          return -1;
+        }
+        header->prdtl = entries;
+        sectors = covered / 512u;
+
+        hal_irq_state_t flags = hal_irq_save();
+        spinlock_acquire(&drive->lock);
+        if (drive->failed) {
+          spinlock_release(&drive->lock);
+          hal_irq_restore(flags);
+          ahci_ncq_release_slot(drive, slot);
+          rc = AHCI_WAIT_ERROR;
+          break;
+        }
+        if (is_write)
+          __atomic_store_n(&drive->has_writes, true, __ATOMIC_RELEASE);
+        ahci_start_slot_common(
+            drive, slot,
+            is_write ? ATA_CMD_WRITE_FPDMA_QUEUED : ATA_CMD_READ_FPDMA_QUEUED,
+            is_write, lba, sectors, true);
+        spinlock_release(&drive->lock);
+        hal_irq_restore(flags);
+
+        rc = ahci_wait_slot(drive, slot, AHCI_IO_TIMEOUT_MS);
+        if (rc == AHCI_WAIT_OK)
+          break;
+        if ((rc != AHCI_WAIT_ERROR && rc != AHCI_WAIT_TIMEOUT) ||
+            __atomic_load_n(&drive->failed, __ATOMIC_ACQUIRE))
+          break;
+      }
+
+      if (rc != AHCI_WAIT_OK)
+        return -1;
+
+      lba += sectors;
+      buf = (uint8_t *)buf + covered;
+      count -= sectors;
+      continue;
+    }
 
     if (!ahci_port_acquire(drive))
       return -1;
@@ -952,17 +1407,22 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
         rc = AHCI_WAIT_ERROR;
         break;
       }
+      drive->port_owner_slot = slot;
 
-      ahci_command_header_t *header = ahci_command_header(port, slot);
-      ahci_command_table_t *table = ahci_command_table(header);
-      memset(table, 0, sizeof(*table));
+      ahci_command_header_t *header = ahci_drive_header(drive, slot);
+      ahci_command_table_t *table = ahci_drive_table(drive, slot);
+      memset(table, 0, 128);
 
       uint32_t entries = 0;
       covered =
           ahci_build_prdt(table, cr3, (uint64_t)buf, chunk * 512u, &entries);
       if (!covered || (covered & 511u)) {
+        drive->slot_issued[slot] = false;
+        drive->slot_issued_mask &= ~(1u << slot);
         __atomic_store_n(&drive->slot_state[slot], AHCI_SLOT_FREE,
                          __ATOMIC_RELEASE);
+        if (drive->port_owner_slot == slot)
+          drive->port_owner_slot = -1;
         spinlock_release(&drive->lock);
         static uint32_t prdt_fail;
         if (__atomic_add_fetch(&prdt_fail, 1, __ATOMIC_RELAXED) <= 8)
@@ -978,7 +1438,7 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
       sectors = covered / 512u;
       if (is_write)
         __atomic_store_n(&drive->has_writes, true, __ATOMIC_RELEASE);
-      ahci_start_slot(port, slot,
+      ahci_start_slot(drive, slot,
                       is_write ? ATA_CMD_WRITE_DMA_EX : ATA_CMD_READ_DMA_EX,
                       is_write, lba, sectors);
       spinlock_release(&drive->lock);
@@ -1008,7 +1468,6 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
  * Word-aligned kernel heap buffers use the scatter-gather path directly. */
 static int ahci_io_bounce(struct ahci_drive *drive, uint64_t lba,
                           uint32_t count, void *buf, int is_write) {
-  ahci_port_t *port = drive->port;
   bool user_buf = is_user_ptr((uint64_t)buf);
 
   while (count > 0) {
@@ -1041,58 +1500,105 @@ static int ahci_io_bounce(struct ahci_drive *drive, uint64_t lba,
       }
     }
 
-    if (!ahci_port_acquire(drive)) {
-      ahci_free_bounce(bounce_phys, pages);
-      return -1;
-    }
-
     int rc = AHCI_WAIT_ERROR;
-    for (int attempt = 0; attempt < AHCI_IO_MAX_RETRIES; attempt++) {
-      if (attempt > 0)
-        ahci_delay_ms(50);
-      if (!ahci_wait_tfd_ready(drive, AHCI_IO_TIMEOUT_MS)) {
-        rc = AHCI_WAIT_ERROR;
-        break;
-      }
-      spinlock_acquire(&drive->lock);
-      if (drive->failed) {
+    if (drive->ncq_supported && ahci_irq_active) {
+      for (int attempt = 0; attempt < AHCI_IO_MAX_RETRIES; attempt++) {
+        if (attempt > 0)
+          ahci_delay_ms(50);
+        int slot = ahci_ncq_acquire_slot(drive);
+        if (slot < 0) {
+          rc = AHCI_WAIT_ERROR;
+          break;
+        }
+        ahci_command_header_t *header = ahci_drive_header(drive, slot);
+        ahci_command_table_t *table = ahci_drive_table(drive, slot);
+        memset(table, 0, 128);
+
+        table->prdt_entry[0].dba = (uint32_t)(uint64_t)bounce_phys;
+        table->prdt_entry[0].dbau = (uint32_t)((uint64_t)bounce_phys >> 32);
+        table->prdt_entry[0].dbc = (uint32_t)(bytes - 1);
+        table->prdt_entry[0].i = 1;
+        header->prdtl = 1;
+
+        hal_irq_state_t flags = hal_irq_save();
+        spinlock_acquire(&drive->lock);
+        if (drive->failed) {
+          spinlock_release(&drive->lock);
+          hal_irq_restore(flags);
+          ahci_ncq_release_slot(drive, slot);
+          rc = AHCI_WAIT_ERROR;
+          break;
+        }
+        if (is_write)
+          __atomic_store_n(&drive->has_writes, true, __ATOMIC_RELEASE);
+        ahci_start_slot_common(
+            drive, slot,
+            is_write ? ATA_CMD_WRITE_FPDMA_QUEUED : ATA_CMD_READ_FPDMA_QUEUED,
+            is_write, lba, chunk, true);
         spinlock_release(&drive->lock);
-        rc = AHCI_WAIT_ERROR;
-        break;
+        hal_irq_restore(flags);
+
+        rc = ahci_wait_slot(drive, slot, AHCI_IO_TIMEOUT_MS);
+        if (rc == AHCI_WAIT_OK)
+          break;
+        if ((rc != AHCI_WAIT_ERROR && rc != AHCI_WAIT_TIMEOUT) ||
+            __atomic_load_n(&drive->failed, __ATOMIC_ACQUIRE))
+          break;
       }
-      int slot = ahci_alloc_slot(drive);
-      if (slot == -1) {
+    } else {
+      if (!ahci_port_acquire(drive)) {
+        ahci_free_bounce(bounce_phys, pages);
+        return -1;
+      }
+
+      for (int attempt = 0; attempt < AHCI_IO_MAX_RETRIES; attempt++) {
+        if (attempt > 0)
+          ahci_delay_ms(50);
+        if (!ahci_wait_tfd_ready(drive, AHCI_IO_TIMEOUT_MS)) {
+          rc = AHCI_WAIT_ERROR;
+          break;
+        }
+        spinlock_acquire(&drive->lock);
+        if (drive->failed) {
+          spinlock_release(&drive->lock);
+          rc = AHCI_WAIT_ERROR;
+          break;
+        }
+        int slot = ahci_alloc_slot(drive);
+        if (slot == -1) {
+          spinlock_release(&drive->lock);
+          rc = AHCI_WAIT_ERROR;
+          break;
+        }
+        drive->port_owner_slot = slot;
+
+        ahci_command_header_t *header = ahci_drive_header(drive, slot);
+        ahci_command_table_t *table = ahci_drive_table(drive, slot);
+        memset(table, 0, 128);
+
+        table->prdt_entry[0].dba = (uint32_t)(uint64_t)bounce_phys;
+        table->prdt_entry[0].dbau = (uint32_t)((uint64_t)bounce_phys >> 32);
+        table->prdt_entry[0].dbc = (uint32_t)(bytes - 1); // Byte count - 1
+        table->prdt_entry[0].i = 1;                      // Interrupt on completion
+        header->prdtl = 1;
+
+        if (is_write)
+          __atomic_store_n(&drive->has_writes, true, __ATOMIC_RELEASE);
+        ahci_start_slot(drive, slot,
+                        is_write ? ATA_CMD_WRITE_DMA_EX : ATA_CMD_READ_DMA_EX,
+                        is_write, lba, chunk);
         spinlock_release(&drive->lock);
-        rc = AHCI_WAIT_ERROR;
-        break;
+
+        rc = ahci_wait_slot(drive, slot, AHCI_IO_TIMEOUT_MS);
+        if (rc == AHCI_WAIT_OK)
+          break;
+        if ((rc != AHCI_WAIT_ERROR && rc != AHCI_WAIT_TIMEOUT) ||
+            __atomic_load_n(&drive->failed, __ATOMIC_ACQUIRE))
+          break;
       }
 
-      ahci_command_header_t *header = ahci_command_header(port, slot);
-      ahci_command_table_t *table = ahci_command_table(header);
-      memset(table, 0, sizeof(*table));
-
-      table->prdt_entry[0].dba = (uint32_t)(uint64_t)bounce_phys;
-      table->prdt_entry[0].dbau = (uint32_t)((uint64_t)bounce_phys >> 32);
-      table->prdt_entry[0].dbc = (uint32_t)(bytes - 1); // Byte count - 1
-      table->prdt_entry[0].i = 1;                      // Interrupt on completion
-      header->prdtl = 1;
-
-      if (is_write)
-        __atomic_store_n(&drive->has_writes, true, __ATOMIC_RELEASE);
-      ahci_start_slot(port, slot,
-                      is_write ? ATA_CMD_WRITE_DMA_EX : ATA_CMD_READ_DMA_EX,
-                      is_write, lba, chunk);
-      spinlock_release(&drive->lock);
-
-      rc = ahci_wait_slot(drive, slot, AHCI_IO_TIMEOUT_MS);
-      if (rc == AHCI_WAIT_OK)
-        break;
-      if ((rc != AHCI_WAIT_ERROR && rc != AHCI_WAIT_TIMEOUT) ||
-          __atomic_load_n(&drive->failed, __ATOMIC_ACQUIRE))
-        break;
+      ahci_port_release(drive);
     }
-
-    ahci_port_release(drive);
 
     if (rc == AHCI_WAIT_OK && !is_write) {
       if (user_buf) {
@@ -1118,17 +1624,8 @@ static int ahci_io_bounce(struct ahci_drive *drive, uint64_t lba,
   return 0;
 }
 
-static int ahci_io(ahci_port_t *port, uint64_t lba, uint32_t count, void *buf,
-                   int is_write) {
-  // Find the drive associated with this port
-  struct ahci_drive *drive = NULL;
-  for (int i = 0; i < 32; i++) {
-    if (ahci_drives[i].port == port) {
-      drive = &ahci_drives[i];
-      break;
-    }
-  }
-
+static int ahci_io_drive(struct ahci_drive *drive, uint64_t lba, uint32_t count,
+                         void *buf, int is_write) {
   if (!drive || !buf || count == 0 || lba >= drive->total_sectors ||
       (uint64_t)count > drive->total_sectors - lba ||
       lba > 0x0000FFFFFFFFFFFFULL) {
@@ -1151,7 +1648,7 @@ static int ahci_io(ahci_port_t *port, uint64_t lba, uint32_t count, void *buf,
 static int ahci_read(struct block_device *dev, uint64_t lba, uint32_t count,
                      void *buf) {
   struct ahci_drive *drive = (struct ahci_drive *)dev->driver_data;
-  int ret = ahci_io(drive->port, lba, count, buf, 0);
+  int ret = ahci_io_drive(drive, lba, count, buf, 0);
   if (ret == 0)
     block_stat_read(dev, count);
   return ret;
@@ -1161,10 +1658,351 @@ static int ahci_write(struct block_device *dev, uint64_t lba, uint32_t count,
                       const void *buf) {
   struct ahci_drive *drive = (struct ahci_drive *)dev->driver_data;
   // Cast away const for our naive physical address calculation
-  int ret = ahci_io(drive->port, lba, count, (void *)buf, 1);
+  int ret = ahci_io_drive(drive, lba, count, (void *)buf, 1);
   if (ret == 0)
     block_stat_write(dev, count);
   return ret;
+}
+
+/* Wait for `nslots` NCQ slots submitted together, then release all of them. */
+static void ahci_wait_slots_batch(struct ahci_drive *drive, const int *slots,
+                                  int nslots, int *slot_rc,
+                                  uint32_t timeout_ms) {
+  ahci_port_t *port = drive->port;
+  struct thread *self = sched_get_current();
+  wait_queue_entry_t wqe = { .thread = self, .next = NULL };
+  uint64_t deadline = lapic_timer_get_ms() + timeout_ms;
+  bool slept = false;
+  int remaining = nslots;
+  for (int j = 0; j < nslots; j++)
+    slot_rc[j] = 1; /* >0 = pending; AHCI_WAIT_OK is 0, errors are <0 */
+
+  hal_irq_state_t iflags = hal_irq_save();
+  hal_irq_restore(iflags);
+  bool can_block = self && !self->is_idle && ahci_irq_active && (iflags & (1ULL << 9));
+
+  if (can_block) {
+    uint64_t spin_until = rdtsc() + 16000;
+    while (rdtsc() < spin_until) {
+      bool all_done = true;
+      for (int j = 0; j < nslots; j++) {
+        if (__atomic_load_n(&drive->slot_result[slots[j]], __ATOMIC_ACQUIRE) == 0) {
+          all_done = false;
+          break;
+        }
+      }
+      if (all_done)
+        break;
+      hal_cpu_relax();
+    }
+  }
+
+  for (;;) {
+    int first_pending = -1;
+    for (int j = 0; j < nslots; j++) {
+      if (slot_rc[j] <= 0)
+        continue;
+      int done = __atomic_load_n(&drive->slot_result[slots[j]], __ATOMIC_ACQUIRE);
+      if (done != 0) {
+        slot_rc[j] = done > 0 ? AHCI_WAIT_OK : AHCI_WAIT_ERROR;
+        remaining--;
+      } else if (first_pending < 0) {
+        first_pending = slots[j];
+      }
+    }
+    if (remaining == 0)
+      break;
+
+    if (!can_block || slept) {
+      uint32_t active = port->sact | port->ci;
+      uint32_t is_now = port->is;
+      bool fatal = (is_now & AHCI_PXIS_FATAL_ERRORS) != 0;
+      bool any_ready = fatal;
+      if (!any_ready) {
+        for (int j = 0; j < nslots; j++) {
+          if (slot_rc[j] > 0 && !(active & (1u << slots[j]))) {
+            any_ready = true;
+            break;
+          }
+        }
+      }
+      if (any_ready) {
+        spinlock_acquire(&drive->lock);
+        uint32_t is = port->is;
+        if (is)
+          port->is = is;
+        if (is & (AHCI_PXIS_FATAL_ERRORS | AHCI_PXIS_INFS | AHCI_PXIS_PCS |
+                  AHCI_PXIS_PRCS))
+          port->serr = port->serr;
+        if (hba)
+          hba->is = (1u << drive->port_index);
+        bool err = (is & AHCI_PXIS_FATAL_ERRORS) || (port->tfd & 0x01u);
+        uint32_t hw_active = port->sact | port->ci;
+        for (int j = 0; j < nslots; j++) {
+          if (slot_rc[j] <= 0)
+            continue;
+          int s = slots[j];
+          if (!err && (hw_active & (1u << s)))
+            continue;
+          if (err)
+            drive->slot_err_is[s] = is;
+          int expected = 0;
+          __atomic_compare_exchange_n(&drive->slot_result[s], &expected,
+                                      err ? -1 : 1, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED);
+        }
+        spinlock_release(&drive->lock);
+        continue;
+      }
+    }
+
+    if (lapic_timer_get_ms() >= deadline) {
+      kprintf("[AHCI] batch command timeout remaining=%d ci=%08x sact=%08x is=%08x\n",
+              remaining, port->ci, port->sact, port->is);
+      for (int j = 0; j < nslots; j++) {
+        if (slot_rc[j] > 0)
+          slot_rc[j] = AHCI_WAIT_TIMEOUT;
+      }
+      break;
+    }
+
+    if (!can_block) {
+      tlb_shootdown_poll();
+      vfs_rcu_poll();
+      hal_cpu_relax();
+      continue;
+    }
+
+    if (sched_thread_killed(self)) {
+      for (int j = 0; j < nslots; j++) {
+        if (slot_rc[j] == 0)
+          slot_rc[j] = AHCI_WAIT_ERROR;
+      }
+      break;
+    }
+
+    hal_irq_state_t flags = hal_irq_save();
+    if (!sched_thread_killed(self)) {
+      self->wakeup_ticks = lapic_timer_get_ticks() + 2;
+      self->state = THREAD_BLOCKED;
+    }
+    wait_queue_add(&drive->slot_wq[first_pending], &wqe);
+    hal_irq_restore(flags);
+    if (sched_thread_killed(self) ||
+        __atomic_load_n(&drive->slot_result[first_pending], __ATOMIC_ACQUIRE) != 0) {
+      self->wakeup_ticks = 0;
+      if (!sched_thread_killed(self))
+        self->state = THREAD_RUNNING;
+      wait_queue_remove(&drive->slot_wq[first_pending], &wqe);
+      continue;
+    }
+    slept = true;
+    sched_yield();
+    self->wakeup_ticks = 0;
+    if (!sched_thread_killed(self))
+      self->state = THREAD_RUNNING;
+    wait_queue_remove(&drive->slot_wq[first_pending], &wqe);
+  }
+
+  bool any_err = false;
+  hal_irq_state_t flags = hal_irq_save();
+  spinlock_acquire(&drive->lock);
+  for (int j = 0; j < nslots; j++) {
+    int s = slots[j];
+    if (slot_rc[j] != AHCI_WAIT_OK)
+      any_err = true;
+    drive->slot_issued[s] = false;
+    drive->slot_issued_mask &= ~(1u << s);
+    drive->slot_ncq[s] = false;
+    drive->slot_owner[s] = NULL;
+    drive->slot_err_is[s] = 0;
+    __atomic_store_n(&drive->slot_result[s], 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&drive->slot_state[s], AHCI_SLOT_FREE, __ATOMIC_RELEASE);
+    if (drive->ncq_inflight > 0)
+      drive->ncq_inflight--;
+  }
+  bool wake_drain = (drive->ncq_inflight == 0 && drive->non_ncq_waiters > 0);
+  bool wake_ncq = !drive->port_busy && drive->non_ncq_waiters == 0;
+  spinlock_release(&drive->lock);
+  hal_irq_restore(flags);
+
+  if (wake_drain)
+    wait_queue_wake_all(&drive->ncq_drain_wq);
+  if (wake_ncq)
+    wait_queue_wake_all(&drive->ncq_slot_wq);
+
+  if (any_err) {
+    uint32_t tfd = port->tfd;
+    uint32_t cur_is = port->is;
+    if ((tfd & (AHCI_TFD_BSY | AHCI_TFD_DRQ | 0x01u)) ||
+        (cur_is & AHCI_PXIS_FATAL_ERRORS)) {
+      if (ahci_port_acquire(drive)) {
+        ahci_port_recover(drive);
+        ahci_port_release(drive);
+      }
+    }
+  }
+}
+
+static int ahci_read_batch(struct block_device *dev, struct block_io_req *reqs,
+                           unsigned n) {
+  if (!dev || !reqs || n == 0)
+    return -1;
+  struct ahci_drive *drive = (struct ahci_drive *)dev->driver_data;
+  if (!drive || drive->failed) {
+    for (unsigned i = 0; i < n; i++)
+      reqs[i].result = -1;
+    return -1;
+  }
+
+  if (!drive->ncq_supported || !ahci_irq_active || n == 1) {
+    int overall = 0;
+    for (unsigned i = 0; i < n; i++) {
+      int rc = ahci_io_drive(drive, reqs[i].lba, reqs[i].count, reqs[i].buf, 0);
+      reqs[i].result = rc;
+      if (rc == 0)
+        block_stat_read(dev, reqs[i].count);
+      else
+        overall = -1;
+    }
+    return overall;
+  }
+
+  uint64_t cr3;
+  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+  int overall = 0;
+  unsigned idx = 0;
+
+  while (idx < n) {
+    struct block_io_req *r0 = &reqs[idx];
+    if (!r0->buf || r0->count == 0 || r0->lba >= drive->total_sectors ||
+        (uint64_t)r0->count > drive->total_sectors - r0->lba ||
+        r0->lba > 0x0000FFFFFFFFFFFFULL) {
+      r0->result = -1;
+      overall = -1;
+      idx++;
+      continue;
+    }
+    if (is_user_ptr((uint64_t)r0->buf) || ((uint64_t)r0->buf & 1u) ||
+        r0->count > AHCI_MAX_SECTORS_PER_CMD) {
+      int rc = ahci_io_drive(drive, r0->lba, r0->count, r0->buf, 0);
+      r0->result = rc;
+      if (rc == 0)
+        block_stat_read(dev, r0->count);
+      else
+        overall = -1;
+      idx++;
+      continue;
+    }
+
+    int slots[32];
+    unsigned req_idx[32];
+    int slot_rc[32];
+    int k = 0;
+
+    int s0 = ahci_ncq_acquire_slot(drive);
+    if (s0 < 0) {
+      for (; idx < n; idx++)
+        reqs[idx].result = -1;
+      return -1;
+    }
+
+    ahci_command_table_t *tbl0 = ahci_drive_table(drive, s0);
+    memset(tbl0, 0, 128);
+    uint32_t entries0 = 0;
+    uint32_t cov0 = ahci_build_prdt(tbl0, cr3, (uint64_t)r0->buf,
+                                    r0->count * 512u, &entries0);
+    if (cov0 != r0->count * 512u) {
+      ahci_ncq_release_slot(drive, s0);
+      int rc = ahci_io_drive(drive, r0->lba, r0->count, r0->buf, 0);
+      r0->result = rc;
+      if (rc == 0)
+        block_stat_read(dev, r0->count);
+      else
+        overall = -1;
+      idx++;
+      continue;
+    }
+    ahci_drive_header(drive, s0)->prdtl = entries0;
+    slots[k] = s0;
+    req_idx[k] = idx;
+    k++;
+    idx++;
+
+    while (idx < n && k < (int)drive->ncq_depth && k < 32) {
+      struct block_io_req *rj = &reqs[idx];
+      if (!rj->buf || rj->count == 0 || rj->lba >= drive->total_sectors ||
+          (uint64_t)rj->count > drive->total_sectors - rj->lba ||
+          rj->lba > 0x0000FFFFFFFFFFFFULL ||
+          is_user_ptr((uint64_t)rj->buf) || ((uint64_t)rj->buf & 1u) ||
+          rj->count > AHCI_MAX_SECTORS_PER_CMD)
+        break;
+
+      int sj = ahci_ncq_try_acquire_slot(drive);
+      if (sj < 0)
+        break;
+      ahci_command_table_t *tbl = ahci_drive_table(drive, sj);
+      memset(tbl, 0, 128);
+      uint32_t entries = 0;
+      uint32_t cov = ahci_build_prdt(tbl, cr3, (uint64_t)rj->buf,
+                                     rj->count * 512u, &entries);
+      if (cov != rj->count * 512u) {
+        ahci_ncq_release_slot(drive, sj);
+        break;
+      }
+      ahci_drive_header(drive, sj)->prdtl = entries;
+      slots[k] = sj;
+      req_idx[k] = idx;
+      k++;
+      idx++;
+    }
+
+    hal_irq_state_t flags = hal_irq_save();
+    spinlock_acquire(&drive->lock);
+    if (drive->failed) {
+      spinlock_release(&drive->lock);
+      hal_irq_restore(flags);
+      for (int j = 0; j < k; j++) {
+        ahci_ncq_release_slot(drive, slots[j]);
+        reqs[req_idx[j]].result = -1;
+      }
+      for (; idx < n; idx++)
+        reqs[idx].result = -1;
+      return -1;
+    }
+
+    uint32_t mask = 0;
+    for (int j = 0; j < k; j++) {
+      struct block_io_req *rj = &reqs[req_idx[j]];
+      ahci_program_slot_common(drive, slots[j], ATA_CMD_READ_FPDMA_QUEUED, 0,
+                               rj->lba, rj->count, true);
+      mask |= (1u << slots[j]);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    drive->port->sact = mask;
+    drive->port->ci = mask;
+    spinlock_release(&drive->lock);
+    hal_irq_restore(flags);
+
+    ahci_wait_slots_batch(drive, slots, k, slot_rc, AHCI_IO_TIMEOUT_MS);
+
+    for (int j = 0; j < k; j++) {
+      struct block_io_req *rj = &reqs[req_idx[j]];
+      if (slot_rc[j] == AHCI_WAIT_OK) {
+        rj->result = 0;
+        block_stat_read(dev, rj->count);
+      } else {
+        int rc = ahci_io_drive(drive, rj->lba, rj->count, rj->buf, 0);
+        rj->result = rc;
+        if (rc == 0)
+          block_stat_read(dev, rj->count);
+        else
+          overall = -1;
+      }
+    }
+  }
+
+  return overall;
 }
 
 /* Non-data command: cache flush, or SET FEATURES with `feature`/`count`. */
@@ -1189,15 +2027,15 @@ static int ahci_issue_nodata(struct ahci_drive *drive, uint8_t cmd,
     ahci_port_release(drive);
     return AHCI_WAIT_ERROR;
   }
+  drive->port_owner_slot = slot;
 
-  ahci_port_t *port = drive->port;
-  ahci_command_header_t *header = ahci_command_header(port, slot);
-  ahci_command_table_t *table = ahci_command_table(header);
-  memset(table, 0, sizeof(*table));
+  ahci_command_header_t *header = ahci_drive_header(drive, slot);
+  ahci_command_table_t *table = ahci_drive_table(drive, slot);
+  memset(table, 0, 128);
   header->prdtl = 0;
   ((fis_reg_h2d_t *)(&table->cfis))->featurel = feature;
 
-  ahci_start_slot(port, slot, cmd, 0, 0, count);
+  ahci_start_slot(drive, slot, cmd, 0, 0, count);
   spinlock_release(&drive->lock);
 
   int rc = ahci_wait_slot(drive, slot, timeout_ms);
@@ -1367,6 +2205,14 @@ static bool ahci_identify(ahci_port_t *port, struct ahci_drive *drive) {
   drive->wcache_enabled = drive->wcache_supported &&
                           (identify_data[85] & (1u << 5)) != 0;
   drive->rotation_rate = identify_data[217];
+  bool hba_ncq = hba && ((hba->cap & (1u << 30)) != 0);
+  bool dev_ncq = (identify_data[76] != 0xFFFFu) &&
+                 ((identify_data[76] & (1u << 8)) != 0);
+  uint32_t dev_qdepth = (uint32_t)(identify_data[75] & 0x1Fu) + 1u;
+  drive->ncq_supported = hba_ncq && dev_ncq && dev_qdepth > 1u && drive->num_slots > 1u;
+  drive->ncq_depth = drive->ncq_supported
+                         ? (dev_qdepth < drive->num_slots ? dev_qdepth : drive->num_slots)
+                         : 1u;
 
   for (int i = 0; i < 20; i++) {
     drive->model[i * 2] = (char)(identify_data[27 + i] >> 8);
@@ -1419,21 +2265,40 @@ static void probe_port(ahci_port_t *port, int portno) {
     drive->failed = false;
     drive->port_busy = false;
     drive->port_grant = NULL;
+    drive->port_owner = NULL;
+    drive->port_owner_slot = -1;
     drive->has_writes = false;
     drive->num_slots = ahci_hba_num_slots();
+    drive->ncq_supported = false;
+    drive->ncq_depth = 1;
+    drive->ncq_inflight = 0;
+    drive->non_ncq_waiters = 0;
+    drive->cmdheaders = ahci_command_header(port, 0);
+    for (int s = 0; s < 32; s++)
+      drive->cmdtables[s] = ahci_command_table(&drive->cmdheaders[s]);
     drive->lock = (spinlock_t)SPINLOCK_INIT;
+    drive->slot_issued_mask = 0;
     wait_queue_init(&drive->port_wq);
+    wait_queue_init(&drive->ncq_slot_wq);
+    wait_queue_init(&drive->ncq_drain_wq);
     for (int s = 0; s < 32; s++) {
       __atomic_store_n(&drive->slot_state[s], AHCI_SLOT_FREE,
                        __ATOMIC_RELEASE);
+      drive->slot_issued[s] = false;
+      drive->slot_ncq[s] = false;
+      drive->slot_owner[s] = NULL;
       __atomic_store_n(&drive->slot_result[s], 0, __ATOMIC_RELEASE);
       drive->slot_err_is[s] = 0;
       wait_queue_init(&drive->slot_wq[s]);
     }
 
     if (ahci_identify(port, drive)) {
-      kprintf("[AHCI] port %d ready in %llu ms\n", portno,
-            (unsigned long long)(lapic_timer_get_ms() - started_ms));
+      kprintf("[AHCI] port %d ready in %llu ms (slots=%u ncq=%s depth=%u)\n",
+            portno,
+            (unsigned long long)(lapic_timer_get_ms() - started_ms),
+            (unsigned)drive->num_slots,
+            drive->ncq_supported ? "on" : "off",
+            (unsigned)drive->ncq_depth);
       struct block_device *blk = &drive->blkdev;
       if (!block_pick_sd_name(blk->name)) {
         kprintf("[AHCI] port %d: no free sdX name, skipping\n", portno);
@@ -1456,9 +2321,11 @@ static void probe_port(ahci_port_t *port, int portno) {
       blk->total_sectors = drive->total_sectors;
       blk->read_sectors = ahci_read;
       blk->write_sectors = ahci_write;
+      blk->read_batch = ahci_read_batch;
       blk->flush = ahci_flush;
       blk->driver_data = drive;
 
+      ahci_port_drives[portno] = drive;
       block_register(blk);
       ahci_drive_count++;
 

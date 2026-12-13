@@ -11,6 +11,28 @@ struct mount_namespace;
 
 /* Shared process syscall implementation details. These interfaces connect
  * lifecycle modules without exposing their handlers outside syscalls/. */
+struct rusage {
+  struct { int64_t tv_sec; int64_t tv_usec; } ru_utime;
+  struct { int64_t tv_sec; int64_t tv_usec; } ru_stime;
+  int64_t ru_maxrss;
+  int64_t ru_ixrss;
+  int64_t ru_idrss;
+  int64_t ru_isrss;
+  int64_t ru_minflt;
+  int64_t ru_majflt;
+  int64_t ru_nswap;
+  int64_t ru_inblock;
+  int64_t ru_oublock;
+  int64_t ru_msgsnd;
+  int64_t ru_msgrcv;
+  int64_t ru_nsignals;
+  int64_t ru_nvcsw;
+  int64_t ru_nivcsw;
+};
+
+void process_fill_thread_rusage(struct thread *t, struct rusage *ru,
+                                bool take_mm_lock);
+
 void syscall_register_process_clone(void);
 void syscall_register_process_exec(void);
 void syscall_register_process_exit(void);

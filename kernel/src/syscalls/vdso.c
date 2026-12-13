@@ -39,6 +39,8 @@ struct vdso_data {
     uint64_t mult_rem_us;
     uint64_t getcpu_mode; /* 0 = syscall fallback, 1 = rdtscp, 2 = rdpid */
     uint64_t boot_mono_ns;
+    uint64_t boot_mono_sec;
+    uint64_t boot_mono_nsec;
 };
 
 static inline const struct vdso_data *get_vdso_data(void) {
@@ -66,11 +68,14 @@ static inline void vdso_elapsed_time(const struct vdso_data *data,
     uint64_t sec_tsc = sec * data->tsc_hz;
     uint64_t rem_tsc = delta > sec_tsc ? delta - sec_tsc : 0;
     uint64_t nsec = (uint64_t)(((__uint128_t)rem_tsc * data->mult_rem_ns) >> 32);
-    uint64_t base_sec = data->boot_mono_ns / 1000000000ULL;
-    uint64_t base_nsec = data->boot_mono_ns % 1000000000ULL;
-    uint64_t total_nsec = base_nsec + nsec;
-    *sec_out = base_sec + sec + total_nsec / 1000000000ULL;
-    *nsec_out = total_nsec % 1000000000ULL;
+    uint64_t total_nsec = data->boot_mono_nsec + nsec;
+    sec += data->boot_mono_sec;
+    while (total_nsec >= 1000000000ULL) {
+        total_nsec -= 1000000000ULL;
+        sec++;
+    }
+    *sec_out = sec;
+    *nsec_out = total_nsec;
 }
 
 static inline uint32_t read_tsc_aux_rdtscp(void) {

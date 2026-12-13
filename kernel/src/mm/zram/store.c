@@ -18,12 +18,22 @@ struct packed_page {
 static struct packed_page *partial[PACKED_CLASSES];
 #define PACKED_CHARGE (4096 + 64)      /* frame plus descriptor slab object */
 struct slot {
-  void *data;
-  struct packed_page *pool;
-  uint64_t same;
-  uint32_t refs, next;
-  uint16_t length, charge;
+  /* Compressed data lives inside one pool frame, so a byte offset is
+   * enough to locate it. A zero length instead selects the repeated word. */
+  union {
+    struct packed_page *pool;
+    uint64_t same;
+  };
+  uint32_t refs;
+  union {
+    uint32_t next;
+    struct {
+      uint16_t length;
+      uint16_t offset;
+    };
+  };
 };
+_Static_assert(sizeof(struct slot) == 16, "zram slot footprint");
 static struct slot *slots;
 static uint32_t count, free_head;
 static spinlock_t lock = SPINLOCK_INIT;
@@ -334,9 +344,13 @@ uint32_t zram_store_page(const void *page) {
   if (n)
     memcpy(data, compressed, n);
   spinlock_acquire(&lock);
-  slots[id].data = data;
-  slots[id].pool = pool;
-  slots[id].same = pattern;
+  if (same)
+    slots[id].same = pattern;
+  else {
+    slots[id].pool = pool;
+    slots[id].offset =
+        (uintptr_t)data - ((uintptr_t)pool->phys + pmm_get_hhdm_offset());
+  }
   slots[id].length = n;
   /* Publish only initialized data: the release pairs with the acquire in
    * zram_slot_get() and zram_slot_read(). */
@@ -411,11 +425,9 @@ void zram_slot_put(uint32_t id) {
   struct packed_page *release = NULL;
   spinlock_acquire(&lock);
   struct slot *s = &slots[id];
-  struct packed_page *p = s->pool;
+  struct packed_page *p = s->length ? s->pool : NULL;
   if (p) {
-    unsigned i =
-        ((uint64_t)s->data - (uint64_t)p->phys - pmm_get_hhdm_offset()) /
-        p->size;
+    unsigned i = s->offset / p->size;
     bool full = !p->free_mask;
     p->free_mask |= 1ull << i;
     if (full)
@@ -458,14 +470,15 @@ int zram_slot_read(uint32_t id, void *page) {
   struct slot *s = &slots[id];
   if (!__atomic_load_n(&s->refs, __ATOMIC_ACQUIRE))
     return -1;
-  uint64_t same = s->same;
-  uint16_t length = s->length;
-  void *data = s->data;
+  uint32_t length = s->length;
   if (!length) {
+    uint64_t same = s->same;
     for (unsigned i = 0; i < 4096; i += 8)
       memcpy((uint8_t *)page + i, &same, 8);
     return 0;
   }
+  const void *data =
+      (const void *)((uintptr_t)s->pool->phys + pmm_get_hhdm_offset() + s->offset);
   return zram_lz4_decompress(data, length, page, 4096);
 }
 void zram_store_stats(struct zram_stats *out) {

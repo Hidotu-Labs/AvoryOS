@@ -6,11 +6,18 @@
 
 struct slab_cache heap_caches[CACHE_COUNT] = {
     {32,   SPINLOCK_INIT, NULL, NULL, NULL},
+    {56,   SPINLOCK_INIT, NULL, NULL, NULL},
     {64,   SPINLOCK_INIT, NULL, NULL, NULL},
     {128,  SPINLOCK_INIT, NULL, NULL, NULL},
     {256,  SPINLOCK_INIT, NULL, NULL, NULL},
     {512,  SPINLOCK_INIT, NULL, NULL, NULL},
+    {576,  SPINLOCK_INIT, NULL, NULL, NULL},
+    {768,  SPINLOCK_INIT, NULL, NULL, NULL},
+    {800,  SPINLOCK_INIT, NULL, NULL, NULL},
+    {960,  SPINLOCK_INIT, NULL, NULL, NULL},
     {1024, SPINLOCK_INIT, NULL, NULL, NULL},
+    {1344, SPINLOCK_INIT, NULL, NULL, NULL},
+    {HEAP_SLAB_MAX_SIZE, SPINLOCK_INIT, NULL, NULL, NULL},
 };
 
 struct heap_pcpu_cache heap_pcpu_caches[MAX_CPUS][HEAP_PCPU_CLASSES];
@@ -27,7 +34,8 @@ static struct heap_site_entry heap_sites[HEAP_SITE_SLOTS];
 static spinlock_t heap_site_lock = SPINLOCK_INIT;
 
 static void heap_site_record(int cache_idx, void *caller_ptr) {
-  if ((cache_idx != 1 && cache_idx != 5) || !caller_ptr)
+  if ((heap_caches[cache_idx].obj_size != 64 &&
+       heap_caches[cache_idx].obj_size != 1024) || !caller_ptr)
     return;
   uint64_t caller = (uint64_t)(uintptr_t)caller_ptr;
   size_t idx = (size_t)((caller >> 4) ^ (caller >> 16)) & (HEAP_SITE_SLOTS - 1);
@@ -37,7 +45,7 @@ static void heap_site_record(int cache_idx, void *caller_ptr) {
     struct heap_site_entry *e = &heap_sites[(idx + probe) & (HEAP_SITE_SLOTS - 1)];
     if (e->caller == caller || e->caller == 0) {
       e->caller = caller;
-      if (cache_idx == 1)
+      if (cache_idx == 2)
         e->count64++;
       else
         e->count1024++;
@@ -60,20 +68,49 @@ static void heap_u64_to_hex(uint64_t val, char *buf) {
 
 void heap_pcpu_flush_all(void);
 
-/* O(1) size class lookup: caches are 32, 64, 128, 256, 512, 1024 bytes (powers of 2).
- * 31 - clz(size - 1) gives the highest bit index.
- * For size <= 32: index 0.
- * For size 33..64: highest bit is 5 -> 5 - 4 = 1.
- * For size 65..128: highest bit is 6 -> 6 - 4 = 2.
- * For size 129..256: highest bit is 7 -> 7 - 4 = 3.
- * For size 257..512: highest bit is 8 -> 8 - 4 = 4.
- * For size 513..1024: highest bit is 9 -> 9 - 4 = 5. */
+/* The 800-byte class fits five VFS nodes after the slab header.
+ * Its stride gives 32-byte alignment, like the smallest heap class. */
 static inline int heap_cache_index(size_t size) {
   if (__builtin_expect(size <= 32, 0))
     return 0;
-  if (__builtin_expect(size > 1024, 0))
+  if (__builtin_expect(size > HEAP_SLAB_MAX_SIZE, 0))
     return -1;
-  return (31 - __builtin_clz((uint32_t)(size - 1))) - 4;
+  /* Exact size only, so other requests keep their original alignment. */
+  if (size == 56)
+    return 1;
+  if (size <= 512)
+    return (31 - __builtin_clz((uint32_t)(size - 1))) - 3;
+  if (size <= 576)
+    return 6;
+  if (size <= 768)
+    return 7;
+  if (size <= 800)
+    return 8;
+  if (size <= 960)
+    return 9;
+  if (size <= 1024)
+    return 10;
+  if (size <= 1344)
+    return 11;
+  return 12;
+}
+
+static inline bool slab_slot_aligned(uint64_t offset, size_t size) {
+  if (size == 56)
+    return offset % 56 == 0;
+  if (size == 576)
+    return offset % 576 == 0;
+  if (size == 768)
+    return offset % 768 == 0;
+  if (size == 800)
+    return offset % 800 == 0;
+  if (size == 960)
+    return offset % 960 == 0;
+  if (size == 1344)
+    return offset % 1344 == 0;
+  if (size == HEAP_SLAB_MAX_SIZE)
+    return offset % HEAP_SLAB_MAX_SIZE == 0;
+  return (offset & (size - 1)) == 0;
 }
 
 void heap_slab_init(void) {
@@ -88,10 +125,12 @@ void heap_slab_init(void) {
   for (size_t i = 0; i < CACHE_COUNT; i++) {
     spinlock_init(&heap_caches[i].lock);
   }
-  for (size_t s = 1; s <= 1024; s++) {
+  for (size_t s = 1; s <= HEAP_SLAB_MAX_SIZE; s++) {
     int idx = heap_cache_index(s);
+    bool skip_exact_class = idx == 2 && s != 56;
     if (idx < 0 || (size_t)idx >= CACHE_COUNT || s > heap_caches[idx].obj_size ||
-        (idx > 0 && s <= heap_caches[idx - 1].obj_size)) {
+        (s == 56 && idx != 1) ||
+        (idx > 0 && s <= heap_caches[idx - (skip_exact_class ? 2 : 1)].obj_size)) {
       kprintf("[FATAL] heap_cache_index error for size %zu: got %d\n", s, idx);
     }
   }
@@ -340,7 +379,7 @@ static void slab_free_to_cache_locked(struct slab_cache *c, struct slab *s, void
     return;
   }
   uint64_t offset = (uint64_t)ptr - object_base;
-  if ((offset & (c->obj_size - 1)) != 0) {
+  if (!slab_slot_aligned(offset, c->obj_size)) {
     kprintf("[WARN] kfree: pointer is not slab-object aligned ptr=0x%016llX\n",
           (unsigned long long)(uintptr_t)ptr);
     return;
@@ -516,7 +555,7 @@ bool heap_slab_free(void *ptr, uint64_t page_base) {
       return false;
     }
     uint64_t offset = (uint64_t)ptr - object_base;
-    if (__builtin_expect((offset & (c->obj_size - 1)) != 0, 0)) {
+    if (__builtin_expect(!slab_slot_aligned(offset, c->obj_size), 0)) {
       kprintf("[WARN] kfree: pointer is not slab-object aligned ptr=0x%016llX\n",
             (unsigned long long)(uintptr_t)ptr);
       return false;
@@ -601,7 +640,7 @@ size_t heap_slab_ksize(const void *ptr, uint64_t page_base) {
   if ((uint64_t)ptr < object_base)
     return 0;
   uint64_t offset = (uint64_t)ptr - object_base;
-  if ((offset & (s->cache->obj_size - 1)) != 0)
+  if (!slab_slot_aligned(offset, s->cache->obj_size))
     return 0;
   uint32_t idx = offset / s->cache->obj_size;
   if (idx >= s->total_count)

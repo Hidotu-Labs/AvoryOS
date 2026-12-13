@@ -6,14 +6,16 @@ ARCH := x86_64
 
 # Release identity is supplied by the repository's top-level make invocation.
 BUILD_NAME ?= Ascension
-BUILD_VERSION ?= 3.0.1
+BUILD_VERSION ?= 3.0.3
 BUILD_TAG ?= dev
-override CPPFLAGS += -DAVORY_BUILD_NAME='"$(BUILD_NAME)"' \
+
+BUILD_ID_CPPFLAGS := -DAVORY_BUILD_NAME='"$(BUILD_NAME)"' \
 	-DAVORY_BUILD_VERSION='"$(BUILD_VERSION)"' \
 	-DAVORY_BUILD_TAG='"$(BUILD_TAG)"'
 
 
 ifeq ($(ARCH),aarch64)
+override CPPFLAGS += $(BUILD_ID_CPPFLAGS)
 include src/arch/aarch64/GNUmakefile
 else
 PREFIX := /usr/local
@@ -43,7 +45,28 @@ ifeq ($(TOOLCHAIN),llvm)
     LD := ld.lld
 endif
 
+# Reuse compiler outputs across incremental and repeated builds. Set CCACHE=
+# to disable it, or CCACHE=/path/to/ccache to select a specific executable.
+CCACHE ?= $(shell command -v ccache 2>/dev/null)
+ifneq ($(strip $(CCACHE)),)
+    override CC := $(CCACHE) $(CC)
+endif
+
 CFLAGS := -g -O2 -pipe
+
+# Keep normal builds readable; use make V=1 to print full compiler commands.
+V ?= 0
+ifeq ($(V),1)
+Q :=
+CARGO_QUIET :=
+WARNING_FLAGS :=
+RUST_WARNING_FLAGS :=
+else
+Q := @
+CARGO_QUIET := --quiet
+WARNING_FLAGS := -w
+RUST_WARNING_FLAGS := -Awarnings
+endif
 
 # Syscall tracing.
 #
@@ -545,17 +568,18 @@ $(LINUX_PROFILE_STAMP): linux-profile-force
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm $@.tmp; fi
 $(OBJ) $(LINUX_OBJ): $(LINUX_PROFILE_STAMP)
 
-# Only these translation units embed the public build identity macros. Keep
-# their dependencies narrow so source edits rebuild changed objects and their
-# header dependents without recompiling the whole kernel.
+# Keep release identity flags and stamp dependencies on only the translation
+# units that embed them, preserving cache entries for unrelated objects.
 BUILD_ID_STAMP := obj-$(ARCH)/.build-identity
 .PHONY: build-id-force
 $(BUILD_ID_STAMP): build-id-force
 	@mkdir -p "$(dir $@)"
 	@printf '%s\n' 'BUILD_NAME=$(BUILD_NAME) BUILD_VERSION=$(BUILD_VERSION) BUILD_TAG=$(BUILD_TAG)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
-obj-$(ARCH)/src/kernel.c.o obj-$(ARCH)/src/syscalls/sys_process.c.o \
-	obj-$(ARCH)/src/fs/procfs.c.o: $(BUILD_ID_STAMP)
+obj-$(ARCH)/src/cpu/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
+    obj-$(ARCH)/src/syscalls/sys_process.c.o obj-$(ARCH)/src/fs/procfs.c.o: override CPPFLAGS += $(BUILD_ID_CPPFLAGS)
+obj-$(ARCH)/src/cpu/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
+    obj-$(ARCH)/src/syscalls/sys_process.c.o obj-$(ARCH)/src/fs/procfs.c.o: $(BUILD_ID_STAMP)
 
 # NVME_BATCH_IO changes only the NVMe driver's registered block operations.
 # Track it separately so enabling or disabling the path rebuilds that object
@@ -571,15 +595,18 @@ obj-$(ARCH)/src/drivers/storage/nvme.c.o: $(NVME_BATCH_STAMP)
 -include $(HEADER_DEPS)
 
 src/syscalls/vdso.so: src/syscalls/vdso.c src/syscalls/vdso.lds src/syscalls/vdso.version
-	gcc -shared -nostdlib -fPIC -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -O2 -s -Wl,-T,src/syscalls/vdso.lds -Wl,-soname=linux-vdso.so.1 -Wl,--version-script=src/syscalls/vdso.version -Wl,--hash-style=both -Wl,-Bsymbolic -Wl,-z,max-page-size=4096 -o $@ $<
+	@$(if $(filter 1,$(V)),:,printf '  LD      %s\n' '$@')
+	$(Q)gcc $(WARNING_FLAGS) -shared -nostdlib -fPIC -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -O2 -s -Wl,-T,src/syscalls/vdso.lds -Wl,-soname=linux-vdso.so.1 -Wl,--version-script=src/syscalls/vdso.version -Wl,--hash-style=both -Wl,-Bsymbolic -Wl,-z,max-page-size=4096 -o $@ $<
 
 obj-$(ARCH)/src/syscalls/vdso_blob.asm.o: src/syscalls/vdso_blob.asm src/syscalls/vdso.so GNUmakefile
-	mkdir -p "$(dir $@)"
-	nasm -I src/syscalls/ $(NASMFLAGS) $< -o $@
+	@mkdir -p "$(dir $@)"
+	@$(if $(filter 1,$(V)),:,printf '  AS      %s\n' '$<')
+	$(Q)nasm -I src/syscalls/ $(NASMFLAGS) $< -o $@
 
 ifneq ($(RUST_LIB),)
 $(RUST_LIB): rust/Cargo.toml rust/.cargo/config.toml $(RUST_SRCS)
-	cargo build --manifest-path rust/Cargo.toml --release --target $(RUST_TARGET)
+	@$(if $(filter 1,$(V)),:,printf '  RUST    %s\n' '$@')
+	$(Q)RUSTFLAGS="$(strip $(RUSTFLAGS) $(RUST_WARNING_FLAGS))" cargo build $(CARGO_QUIET) --manifest-path rust/Cargo.toml --release --target $(RUST_TARGET)
 endif
 
 # Host unit tests for the Rust USB/driver logic (no kernel, no ffi).
@@ -595,7 +622,7 @@ BUILD_ID_SRC := obj-$(ARCH)/build_id.c
 BUILD_ID_OBJ := obj-$(ARCH)/build_id.c.o
 
 bin-$(ARCH)/$(OUTPUT): GNUmakefile linker-scripts/$(ARCH).lds $(OBJ) $(LINUX_OBJ) $(LINUX_EXTRA_OBJS) $(RUST_LIB)
-	mkdir -p "$(dir $@)"
+	@mkdir -p "$(dir $@)"
 	@id='$(BUILD_ID)'; \
 	if [ -z "$$id" ]; then \
 	  rev=$$(git rev-parse --short=10 HEAD 2>/dev/null || echo nogit); \
@@ -604,55 +631,43 @@ bin-$(ARCH)/$(OUTPUT): GNUmakefile linker-scripts/$(ARCH).lds $(OBJ) $(LINUX_OBJ
 	fi; \
 	printf 'const char avory_build_id[] = "%s";\n' "$$id" > $(BUILD_ID_SRC); \
 	echo "  BUILD ID $$id"
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $(BUILD_ID_SRC) -o $(BUILD_ID_OBJ)
-	$(LD) $(LDFLAGS) $(OBJ) $(BUILD_ID_OBJ) $(LINUX_OBJ) $(LINUX_EXTRA_OBJS) $(RUST_LIB) -o $@
+	@$(if $(filter 1,$(V)),:,printf '  CC      %s\n' '$(BUILD_ID_SRC)')
+	$(Q)$(CC) $(CFLAGS) $(CPPFLAGS) $(WARNING_FLAGS) -c $(BUILD_ID_SRC) -o $(BUILD_ID_OBJ)
+	@$(if $(filter 1,$(V)),:,printf '  LD      %s\n' '$@')
+	$(Q)$(LD) $(LDFLAGS) $(OBJ) $(BUILD_ID_OBJ) $(LINUX_OBJ) $(LINUX_EXTRA_OBJS) $(RUST_LIB) -o $@
 
 obj-$(ARCH)/%.c.o: %.c GNUmakefile
-	mkdir -p "$(dir $@)"
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	@$(if $(filter 1,$(V)),:,printf '  CC      %s\n' '$<')
+	$(Q)$(CC) $(CFLAGS) $(CPPFLAGS) $(WARNING_FLAGS) -c $< -o $@
 
 ifeq ($(KPI_BROADCOM_WL),1)
 obj-$(ARCH)/broadcom-wl/%.c.o: $(KPI_BROADCOM_WL_SRC)/%.c GNUmakefile
-	mkdir -p "$(dir $@)"
-	$(CC) $(filter-out $(LINUX_REMOVE_CFLAGS),$(CFLAGS)) $(LINUX_CPPFLAGS) $(filter-out $(LINUX_REMOVE_CFLAGS),$(LINUX_CFLAGS)) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	@$(if $(filter 1,$(V)),:,printf '  CC      %s\n' '$<')
+	$(Q)$(CC) $(filter-out $(LINUX_REMOVE_CFLAGS),$(CFLAGS)) $(LINUX_CPPFLAGS) $(filter-out $(LINUX_REMOVE_CFLAGS),$(LINUX_CFLAGS)) $(WARNING_FLAGS) -c $< -o $@
 endif
 
 # Imported Linux sources.  This pattern is more specific than the generic one
 # above, so make prefers it for obj-$(ARCH)/linux/... targets.
 obj-$(ARCH)/linux/%.c.o: linux/%.c GNUmakefile
-	mkdir -p "$(dir $@)"
-	$(CC) $(filter-out $(LINUX_REMOVE_CFLAGS),$(CFLAGS)) $(LINUX_CPPFLAGS) $(filter-out $(LINUX_REMOVE_CFLAGS),$(LINUX_CFLAGS)) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	@$(if $(filter 1,$(V)),:,printf '  CC      %s\n' '$<')
+	$(Q)$(CC) $(filter-out $(LINUX_REMOVE_CFLAGS),$(CFLAGS)) $(LINUX_CPPFLAGS) $(filter-out $(LINUX_REMOVE_CFLAGS),$(LINUX_CFLAGS)) $(WARNING_FLAGS) -c $< -o $@
 
 ifneq ($(linux-obj-y),)
 # AvoryOS LinuxKPI implementations.  They speak the Linux API (real Linux
 # headers with linuxkpi/include overlaid first) and may also include native
 # kernel headers via -I src when they need AvoryOS primitives.
 obj-$(ARCH)/linuxkpi/src/%.c.o: linuxkpi/src/%.c GNUmakefile
-	mkdir -p "$(dir $@)"
-	$(CC) $(CFLAGS) $(LINUX_CPPFLAGS) $(LINUX_CFLAGS) -I src -I src/include -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	@$(if $(filter 1,$(V)),:,printf '  CC      %s\n' '$<')
+	$(Q)$(CC) $(CFLAGS) $(LINUX_CPPFLAGS) $(LINUX_CFLAGS) $(WARNING_FLAGS) -I src -I src/include -c $< -o $@
 
-# Boot tests that are written against the Linux API directly.
+# Linux-API boot tests need the same real-Linux include paths as imported code.
 obj-$(ARCH)/src/tests/linuxkpi/linux/%.c.o: src/tests/linuxkpi/linux/%.c GNUmakefile
-	mkdir -p "$(dir $@)"
-	$(CC) $(CFLAGS) $(LINUX_CPPFLAGS) $(LINUX_CFLAGS) -I src -I src/include -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	@$(if $(filter 1,$(V)),:,printf '  CC      %s\n' '$<')
+	$(Q)$(CC) $(CFLAGS) $(LINUX_CPPFLAGS) $(LINUX_CFLAGS) $(WARNING_FLAGS) -I src -I src/include -c $< -o $@
 endif
-
-obj-$(ARCH)/%.S.o: %.S GNUmakefile
-	mkdir -p "$(dir $@)"
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-
-ifeq ($(ARCH),x86_64)
-obj-$(ARCH)/%.asm.o: %.asm GNUmakefile
-	mkdir -p "$(dir $@)"
-	nasm $(NASMFLAGS) $< -o $@
 endif
-
-.PHONY: clean
-clean:
-	rm -rf bin-$(ARCH) obj-$(ARCH)
-
-.PHONY: distclean
-distclean:
-	rm -rf bin-* obj-* .cache compile_commands.json
-
-endif # ARCH=aarch64

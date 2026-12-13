@@ -90,6 +90,10 @@ int ext4_check_feature_flags(const ext2_superblock_t *sb,
 #endif
 }
 
+/* Largest read whose partial last block is folded into the run transfer
+ * through a bounce buffer. */
+#define EXT4_TAIL_FOLD_MAX (512u * 1024u)
+
 uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
     ext2_mount_t *mnt = (ext2_mount_t *)node->device;
     if (!mnt) return (uint32_t)-5;
@@ -178,7 +182,12 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
             uint32_t to_copy = mnt->block_size - off_in;
             if (to_copy > size - bytes_read) to_copy = size - bytes_read;
 
-            if (ext2_read_block_data(mnt, disk_block, block_buf)) {
+            /* Long symlink targets are filesystem metadata. Keep them in
+             * the coherent block cache across repeated path walks. */
+            int rc = (inode.i_mode & 0xF000) == EXT2_S_IFLNK
+                         ? ext2_read_block(mnt, disk_block, block_buf)
+                         : ext2_read_block_data(mnt, disk_block, block_buf);
+            if (rc) {
                 error = 5;
                 break;
             }
@@ -196,9 +205,106 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
             continue;
         }
 
+        /* A short file on a sub-page filesystem often spans several
+         * blocks. Use the existing scratch space for one transfer without
+         * copying padding past EOF or crossing an extent boundary. */
+        uint32_t left = size - bytes_read;
+        if (!is_user && left <= sizeof(stack_buf) &&
+            left % mnt->block_size && (inode.i_mode & 0xF000) == EXT2_S_IFREG) {
+            uint32_t blocks = left / mnt->block_size + 1;
+            if (blocks <= run_blocks && blocks * mnt->block_size <= sizeof(stack_buf) &&
+                ext2_try_read_tail(mnt, disk_block, blocks, stack_buf)) {
+                memcpy(buffer + bytes_read, stack_buf, left);
+                bytes_read += left;
+                break;
+            }
+        }
+
         uint32_t blocks_wanted = (size - bytes_read) / mnt->block_size;
         uint32_t to_read_blocks = (run_blocks < blocks_wanted) ? run_blocks : blocks_wanted;
         if (to_read_blocks == 0) to_read_blocks = 1;
+
+        /* Sparse binaries on small-block filesystems leave short holes
+         * between extents that are physically adjacent on disk, and most
+         * files end in a partial block. Reading each extent and the final
+         * partial block separately turned one page-cache window into several
+         * device round trips (Linux merges these adjacent bios when
+         * plugging). Read the whole physical run once, then spread the data
+         * to its logical positions and zero the holes. Full blocks land in
+         * the kernel destination directly (the packed physical image is never
+         * larger than the logical range); a run that ends in the file's
+         * partial last block goes through a bounce buffer with the same
+         * staged/cached/in-flight checks as ext2_try_read_tail(). */
+        uint32_t bs = mnt->block_size;
+        uint32_t left_bytes = size - bytes_read;
+        uint32_t tail_bytes = left_bytes % bs;
+        bool fold_tail = tail_bytes && left_bytes <= EXT4_TAIL_FOLD_MAX &&
+                         (inode.i_mode & 0xF000) == EXT2_S_IFREG;
+        uint32_t limit = blocks_wanted + (fold_tail ? 1 : 0);
+        if (!is_user && to_read_blocks < limit) {
+            enum { EXT4_COALESCE_SEGS = 32 };
+            struct { uint32_t lpos, n; bool hole; } seg[EXT4_COALESCE_SEGS];
+            uint32_t nseg = 1, lpos = to_read_blocks, packed = to_read_blocks;
+            uint64_t next_phys = disk_block + to_read_blocks;
+            seg[0].lpos = 0; seg[0].n = to_read_blocks; seg[0].hole = false;
+            while (lpos < limit && nseg < EXT4_COALESCE_SEGS) {
+                uint32_t rb = 1;
+                uint64_t db = ext4_get_extent_run_cached(mnt, &inode, node->inode,
+                                                         lblock + lpos, &rb);
+                if (rb == 0)
+                    break;
+                uint32_t n = rb < limit - lpos ? rb : limit - lpos;
+                if (db != 0 && db != next_phys)
+                    break;
+                seg[nseg].lpos = lpos; seg[nseg].n = n; seg[nseg].hole = (db == 0);
+                nseg++;
+                lpos += n;
+                if (db) {
+                    packed += n;
+                    next_phys += n;
+                }
+            }
+            while (nseg > 1 && seg[nseg - 1].hole) {
+                nseg--;
+                lpos = seg[nseg].lpos;
+            }
+            bool with_tail = fold_tail && lpos == limit;
+            if (nseg > 1 && disk_block + packed <= mnt->blocks_count) {
+                uint8_t *dst = buffer + bytes_read;
+                uint8_t *img = with_tail ? kmalloc((size_t)lpos * bs) : dst;
+                bool ok = false;
+                if (img && with_tail)
+                    ok = ext2_try_read_tail(mnt, disk_block, packed, img);
+                else if (img)
+                    ok = mnt->dev->read_sectors(mnt->dev,
+                                                (uint64_t)disk_block * (bs / 512),
+                                                packed * (bs / 512), img) == 0;
+                if (ok) {
+                    uint32_t p = packed;
+                    for (uint32_t i = nseg; i-- > 0;) {
+                        if (seg[i].hole) {
+                            memset(img + (size_t)seg[i].lpos * bs, 0, (size_t)seg[i].n * bs);
+                            continue;
+                        }
+                        p -= seg[i].n;
+                        if (p != seg[i].lpos)
+                            memmove(img + (size_t)seg[i].lpos * bs, img + (size_t)p * bs,
+                                    (size_t)seg[i].n * bs);
+                    }
+                    if (with_tail) {
+                        memcpy(dst, img, left_bytes);
+                        kfree(img);
+                        bytes_read += left_bytes;
+                        break;
+                    }
+                    bytes_read += lpos * bs;
+                    continue;
+                }
+                if (with_tail)
+                    kfree(img);
+                /* Fall through to the per-extent path, which reports errors. */
+            }
+        }
 
         if (!is_user) {
             uint64_t lba = (uint64_t)disk_block * (mnt->block_size / 512);
@@ -421,6 +527,7 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
 
         mnt->journal.phase = "write-mapping";
         uint64_t disk_block = ext4_get_block_num(mnt, &inode, logical);
+        bool read_existing = false;
         if (!disk_block) {
             uint64_t allocated = 0;
             uint32_t remaining = size - bytes_written;
@@ -459,13 +566,14 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
             memset(block_buf, 0, mnt->block_size);
         } else if ((in_block || count < mnt->block_size) &&
                    ext4_use_prefetch(mnt, pre, logical, disk_block, block_buf)) {
-            /* Read before the journal was taken; still current. */
+            read_existing = true;
         } else if (in_block || count < mnt->block_size) {
             mnt->journal.phase = "write-data-read";
             if (ext2_read_block_data(mnt, disk_block, block_buf) != 0) {
                 error = 5;
                 break;
             }
+            read_existing = true;
         }
 
         /* The staged source is kernel memory. Batch only complete blocks
@@ -492,6 +600,17 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
             continue;
         }
 
+        /* The journal serializes writers and the partial-block image was
+         * revalidated above. An identical overwrite still updates inode
+         * times and the VFS cache. Never elide initialization of new blocks
+         * or writes extending the file. */
+        if (read_existing && current < inode.i_size &&
+            count <= inode.i_size - current &&
+            !memcmp(block_buf + in_block, buffer + bytes_written, count)) {
+            bytes_written += count;
+            blocks_in_batch++;
+            continue;
+        }
         memcpy(block_buf + in_block, buffer + bytes_written, count);
         mnt->journal.phase = "write-data";
         if (ext2_write_block_nocache(mnt, disk_block, block_buf, NULL, NULL) != 0) {
@@ -701,6 +820,7 @@ int ext4_mount(struct block_device *dev, vfs_node_t *mountpoint) {
     mountpoint->read    = ext4_read_impl;
     mountpoint->write   = ext4_write_impl;
     mountpoint->readdir = ext2_readdir_impl;
+    mountpoint->readdir_batch = ext2_readdir_batch_impl;
     mountpoint->finddir = ext2_finddir_vfs;
     mountpoint->create  = ext4_create_impl;
     mountpoint->mkdir   = ext4_mkdir_impl;

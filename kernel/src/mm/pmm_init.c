@@ -81,9 +81,16 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
 
   for (uint64_t i = 0; i < memmap->entry_count; i++) {
     struct limine_memmap_entry *entry = memmap->entries[i];
-    if (entry->type == LIMINE_MEMMAP_USABLE &&
-        entry->length >= total_metadata_size) {
-      pmm_bitmap = (uint8_t *)(entry->base + hhdm_offset);
+    if (entry->type != LIMINE_MEMMAP_USABLE)
+      continue;
+    uint64_t base = entry->base;
+    uint64_t end = base + entry->length;
+    if (end <= 0x100000ULL)
+      continue;
+    if (base < 0x100000ULL)
+      base = 0x100000ULL;
+    if (end - base >= total_metadata_size) {
+      pmm_bitmap = (uint8_t *)(base + hhdm_offset);
       pmm_managed_bitmap = pmm_bitmap + pmm_bitmap_size;
       pmm_refcounts = (uint16_t *)((uint64_t)pmm_managed_bitmap + pmm_bitmap_size);
 

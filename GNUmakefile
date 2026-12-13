@@ -26,7 +26,7 @@ override IMAGE_NAME := avoryos-$(ARCH)
 # Public release identity embedded in the kernel. BUILD_TAG is generated and
 # persisted for each distinct kernel source state by scripts/kernel-build-tag.py.
 BUILD_NAME ?= Ascension
-BUILD_VERSION ?= 3.0.1
+BUILD_VERSION ?= 3.0.3
 
 # Boot the existing writable disk without traversing its rebuild prerequisites.
 # A missing disk is built normally; use `make disk.img` to refresh it explicitly.
@@ -480,6 +480,7 @@ $(MINIMAL_TOOLS_STAMP): $(MINIMAL_STAMP) scripts/build-minimal.sh \
 		$(wildcard config/sddm/themes/avory/*) \
 		config/init/udhcpc.script \
 		scripts/tests/capture-glx-stall.sh \
+		userland/benchmarks/launch.c \
 		$(wildcard userland/installer/*.c userland/installer/*.h) \
 		$(wildcard build/axon-src/src/*.c build/axon-src/src/*/*.c \
 		           build/axon-src/src/*/*.h build/axon-src/include/axon/*.h \
@@ -541,6 +542,7 @@ BENCH_COMPAT_APP := $(if $(or $(wildcard userland/bench_compat.exe),$(shell comm
 USERLAND_DISK_APPS := \
 	userland/avory_bench.elf \
 	userland/bench_desktop.elf \
+	userland/bench_launch.elf \
 	$(BENCH_COMPAT_APP) \
 	userland/bench_cpu.elf \
 	userland/bench_iterations.elf \
@@ -918,6 +920,8 @@ disk.img: disk-full-force
 		echo "write userland/avory_bench.elf bin/avory_bench"; \
 		echo "rm bin/bench_desktop"; \
 		echo "write userland/bench_desktop.elf bin/bench_desktop"; \
+		echo "rm bin/bench_launch"; \
+		echo "write userland/bench_launch.elf bin/bench_launch"; \
 		if [ -f userland/bench_compat.exe ]; then \
 			echo "rm bin/bench_compat.exe"; \
 			echo "write userland/bench_compat.exe bin/bench_compat.exe"; \
@@ -1118,6 +1122,7 @@ disk.img: disk-full-force
 	@{ \
 		echo "set_inode_field bin/avory_bench mode 0100755"; \
 		echo "set_inode_field bin/bench_desktop mode 0100755"; \
+		echo "set_inode_field bin/bench_launch mode 0100755"; \
 		if [ -f userland/bench_compat.exe ]; then echo "set_inode_field bin/bench_compat.exe mode 0100755"; fi; \
 		echo "set_inode_field bin/bench_cpu mode 0100755"; \
 		echo "set_inode_field bin/bench_iterations mode 0100755"; \
@@ -1216,10 +1221,15 @@ setup: $(ARCH_STAMP)
 	AVORY_BOOTSTRAP_SKIP_ROOTFS=1 ./bootstrap.sh
 
 .PHONY: kernel
+# Parallelize the kernel subbuild for plain `make kernel` invocations while
+# preserving an explicit job count supplied to the top-level make.
+KERNEL_JOBS ?= $(shell nproc 2>/dev/null || echo 1)
+KERNEL_PARALLEL_FLAGS := $(if $(filter -j% --jobs%,$(MAKEFLAGS)),,-j$(KERNEL_JOBS))
+
 kernel: setup
 	@if ! sed -n '/^tag=/p; /^commit=/p' kernel/linux/.pin 2>/dev/null | cmp -s - scripts/linux/baseline.txt; then scripts/linux-import.sh; fi
 	@BUILD_TAG=$$(python3 scripts/kernel-build-tag.py); \
-		$(MAKE) -C kernel KPI_NOUVEAU=1 BUILD_NAME='$(BUILD_NAME)' \
+		$(MAKE) $(KERNEL_PARALLEL_FLAGS) -C kernel KPI_NOUVEAU=1 BUILD_NAME='$(BUILD_NAME)' \
 		BUILD_VERSION='$(BUILD_VERSION)' BUILD_TAG="$$BUILD_TAG"
 	@mkdir -p build/nouveau-618
 	@cp kernel/bin-x86_64/kernel build/nouveau-618/kernel
@@ -1340,6 +1350,7 @@ userland/%.elf: userland/GNUmakefile config/userland-link.ld $(GLIBC_STAMP) $(GL
 # Keep image builds sensitive to benchmark source edits as well as makefiles.
 userland/avory_bench.elf: userland/avory_bench.c
 userland/bench_desktop.elf: userland/benchmarks/desktop.c userland/benchmarks/desktop_storage.c userland/benchmarks/desktop_apps.c userland/benchmarks/desktop_graphics.c userland/benchmarks/desktop.h
+userland/bench_launch.elf: userland/benchmarks/launch.c
 userland/bench_compat.exe: userland/benchmarks/compat_workload.c
 	$(MAKE) -C userland bench_compat.exe
 userland/bench_cpu.elf: userland/benchmarks/unixbench/dhry_1.c userland/benchmarks/unixbench/dhry_2.c userland/benchmarks/unixbench/dhry.h userland/benchmarks/unixbench/timeit.c userland/benchmarks/metrics.c

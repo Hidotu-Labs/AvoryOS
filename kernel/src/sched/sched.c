@@ -214,7 +214,11 @@ void sched_deadline_expire_locked(struct cpu_info *cpu, uint64_t now) {
         rb_entry(cpu->deadline_leftmost, struct thread, deadline_node);
     sched_deadline_remove_locked(cpu, t);
 
-    if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED) {
+    if (sched_thread_killed(t)) {
+      if (t->state != THREAD_ZOMBIE)
+        __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
+      t->wakeup_ticks = 0;
+    } else if (t->state == THREAD_SLEEPING || t->state == THREAD_BLOCKED) {
       bool still_current = cpu->current_thread == t;
       t->state = still_current ? THREAD_RUNNING : THREAD_READY;
       t->wakeup_ticks = 0;
@@ -685,7 +689,8 @@ static void sched_notify_runnable(struct cpu_info *target) {
 }
 
 __attribute__((optimize("O3"))) void sched_enqueue_thread(struct thread *t, struct cpu_info *explicit_cpu) {
-  if (!t || t->is_idle || t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE)
+  if (!t || t->is_idle || t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE ||
+      sched_thread_killed(t))
     return;
 
   uint64_t affinity = __atomic_load_n(&t->cpu_affinity, __ATOMIC_RELAXED);
@@ -857,6 +862,10 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
     eevfd_put_prev_entity(&cpu->eevfd, &prev->se);
   }
 
+  if (!prev->is_idle && sched_thread_killed(prev) &&
+      prev->state != THREAD_ZOMBIE) {
+    __atomic_store_n(&prev->state, THREAD_DEAD, __ATOMIC_RELEASE);
+  }
   if (prev->state == THREAD_ZOMBIE || prev->state == THREAD_DEAD) {
     sched_deadline_remove_locked(cpu, prev);
     if (prev->se.on_rq) {
@@ -929,7 +938,8 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
   while ((next_se = eevfd_pick_next_entity(&cpu->eevfd)) != NULL) {
     struct thread *candidate = rb_entry(next_se, struct thread, se);
     uint8_t state = __atomic_load_n(&candidate->state, __ATOMIC_ACQUIRE);
-    if (state != THREAD_DEAD && state != THREAD_ZOMBIE) {
+    if (state != THREAD_DEAD && state != THREAD_ZOMBIE &&
+        !sched_thread_killed(candidate)) {
       if (cgroupfs_is_throttled_or_frozen(candidate, now_ns) &&
           throttled_count < 16) {
         eevfd_dequeue_entity(&cpu->eevfd, &candidate->se);
@@ -1228,10 +1238,15 @@ __attribute__((optimize("O3"))) void sched_check_resched(bool to_user) {
     goto out;
 
   struct thread *t = cpu->current_thread;
-  if (!__atomic_load_n(&t->need_resched, __ATOMIC_ACQUIRE))
+  bool killed = sched_thread_killed(t);
+  if (!killed && !__atomic_load_n(&t->need_resched, __ATOMIC_ACQUIRE))
     goto out;
 
   uint8_t state = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+  if (killed && state != THREAD_ZOMBIE) {
+    __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
+    state = THREAD_DEAD;
+  }
   bool terminal = state == THREAD_DEAD || state == THREAD_ZOMBIE;
   if (state != THREAD_RUNNING && !terminal)
     goto out;
@@ -1588,6 +1603,10 @@ bool sched_prepare_thread_reap(struct thread *t) {
     return false;
 
   uint8_t state = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+  if (sched_thread_killed(t) && state != THREAD_ZOMBIE && state != THREAD_DEAD) {
+    __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
+    state = THREAD_DEAD;
+  }
   if ((state != THREAD_DEAD && state != THREAD_ZOMBIE) ||
       __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&cpu->current_thread, __ATOMIC_ACQUIRE) == t ||
@@ -1611,7 +1630,7 @@ bool sched_prepare_thread_reap(struct thread *t) {
   return true;
 }
 
-__attribute__((optimize("O3"))) void sched_wakeup(struct thread *t) {
+__attribute__((optimize("O3"))) static void sched_wakeup_impl(struct thread *t, bool parallel) {
   if (!t || t->is_idle || t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE)
     return;
   /* The blocked-state publication and wake decision must share queue_lock.
@@ -1661,8 +1680,8 @@ __attribute__((optimize("O3"))) void sched_wakeup(struct thread *t) {
     uint32_t prev_load = prev_allowed ? sched_cpu_load(prev_cpu) : UINT32_MAX;
     if (prev_allowed &&
         (t->se.critical_depth > 0 || prev_load == 0 ||
-         (prev_cpu == self && prev_load <= 1) ||
-         prev_cpu->eevfd.nr_running == 0)) {
+         (!parallel && ((prev_cpu == self && prev_load <= 1) ||
+                        prev_cpu->eevfd.nr_running == 0)))) {
       target = prev_cpu;
     } else if (self && sched_cpu_accepting_work(self) &&
                (affinity & (1ULL << self->cpu_id)) &&
@@ -1742,7 +1761,10 @@ __attribute__((optimize("O3"))) void sched_wakeup(struct thread *t) {
     }
 
     uint8_t cur_state = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
-    if (cur_state == THREAD_BLOCKED || cur_state == THREAD_SLEEPING) {
+    if (sched_thread_killed(t)) {
+      if (cur_state != THREAD_ZOMBIE && cur_state != THREAD_DEAD)
+        __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
+    } else if (cur_state == THREAD_BLOCKED || cur_state == THREAD_SLEEPING) {
       bool still_current =
           __atomic_load_n(&dest->current_thread, __ATOMIC_ACQUIRE) == t;
       sched_deadline_remove_locked(prev_cpu, t);
@@ -1787,7 +1809,10 @@ __attribute__((optimize("O3"))) void sched_wakeup(struct thread *t) {
       sched_notify_runnable(dest);
   } else {
     uint8_t cur_state = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
-    if (cur_state == THREAD_BLOCKED || cur_state == THREAD_SLEEPING) {
+    if (sched_thread_killed(t)) {
+      if (cur_state != THREAD_ZOMBIE && cur_state != THREAD_DEAD)
+        __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
+    } else if (cur_state == THREAD_BLOCKED || cur_state == THREAD_SLEEPING) {
       t->state = THREAD_READY;
       t->wakeup_ticks = 0;
       sched_enqueue_thread(t, cpu_get_current());
@@ -1795,6 +1820,16 @@ __attribute__((optimize("O3"))) void sched_wakeup(struct thread *t) {
   }
 
   hal_irq_restore(rflags);
+}
+
+void sched_wakeup(struct thread *t) {
+  sched_wakeup_impl(t, false);
+}
+
+/* After exec the child has independent work to do. Give the spawning
+ * parent an idle CPU when possible instead of waiting for work stealing. */
+void sched_wakeup_after_exec(struct thread *t) {
+  sched_wakeup_impl(t, true);
 }
 
 void sched_enforce_affinity(struct thread *t) {

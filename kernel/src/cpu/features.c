@@ -5,6 +5,8 @@
 #include <stddef.h>
 
 #define IA32_PAT_MSR 0x277
+#define MSR_EFER 0xc0000080U
+#define EFER_AUTOIBRS (1ULL << 21)
 
 static inline void cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax,
                          uint32_t *ebx, uint32_t *ecx, uint32_t *edx) {
@@ -255,6 +257,24 @@ bool cpu_has_stibp_flag = false;
 uint8_t cpu_md_clear_active = 0;
 uint16_t cpu_verw_ds = 0x10;
 
+/* AMD CPUID Fn8000_0021_EAX[8] advertises automatic IBRS. Like Linux,
+ * select this mode in EFER on each CPU, including after resume. Keep
+ * legacy IBRS if the feature is absent or the enable bit did not stick. */
+static bool enable_auto_ibrs(void) {
+  uint32_t max_ext, features;
+  cpuid(0x80000000U, 0, &max_ext, NULL, NULL, NULL);
+  if (max_ext < 0x80000021U)
+    return false;
+  cpuid(0x80000021U, 0, &features, NULL, NULL, NULL);
+  if (!(features & (1U << 8)))
+    return false;
+
+  uint64_t efer = rdmsr(MSR_EFER);
+  if (!(efer & EFER_AUTOIBRS))
+    wrmsr(MSR_EFER, efer | EFER_AUTOIBRS);
+  return (rdmsr(MSR_EFER) & EFER_AUTOIBRS) != 0;
+}
+
 // Enable SSE/SSE2, PCID, FSGSBASE, AVX/XSAVE, SMEP and SMAP for long mode.
 void cpu_features_init(void) {
   /* Publish the cached CPUID bits before any of the predicates below runs;
@@ -354,7 +374,7 @@ void cpu_features_init(void) {
   cpu_has_stibp_flag = cpu_has_stibp();
 
   uint64_t spec_ctrl = 0;
-  if (cpu_has_ibrs_flag)
+  if (cpu_has_ibrs_flag && !enable_auto_ibrs())
     spec_ctrl |= SPEC_CTRL_IBRS;
   if (cpu_has_stibp_flag)
     spec_ctrl |= SPEC_CTRL_STIBP;

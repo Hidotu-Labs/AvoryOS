@@ -24,7 +24,7 @@ static void heap_big_report_failure(size_t size, size_t pages) {
         (unsigned long long)pmm_get_free_pages_including_pcp());
 }
 
-void *heap_big_alloc(size_t size) {
+void *heap_big_alloc(size_t size, void *caller) {
   size_t total_size = size + sizeof(struct big_alloc);
   size_t pages = (total_size + PAGE_SIZE - 1) / PAGE_SIZE;
 
@@ -42,6 +42,7 @@ void *heap_big_alloc(size_t size) {
   struct big_alloc *b = (struct big_alloc *)vaddr;
   b->magic = BIG_MAGIC;
   b->pages = pages;
+  b->caller = (uintptr_t)caller;
 
   spinlock_acquire(&heap_vmem_lock);
   b->next = heap_big_alloc_head;
@@ -116,6 +117,11 @@ static void heap_u64_to_str(uint64_t val, char *buf) {
 
 void heap_big_get_info(char *buf) {
   char num_buf[32];
+  struct {
+    uintptr_t caller;
+    uint64_t pages;
+  } sites[64] = {0};
+  uint64_t untracked_pages = 0;
   spinlock_acquire(&heap_vmem_lock);
   strcat(buf, "\nBig Allocations:\n");
   uint32_t big_count = 0;
@@ -123,7 +129,20 @@ void heap_big_get_info(char *buf) {
   for (struct big_alloc *b = heap_big_alloc_head; b; b = b->next) {
     big_count++;
     big_pages += b->pages;
+    size_t i = (b->caller >> 4) % 64;
+    size_t probes = 0;
+    while (probes < 64 && sites[i].caller && sites[i].caller != b->caller) {
+      i = (i + 1) % 64;
+      probes++;
+    }
+    if (!b->caller || probes == 64) {
+      untracked_pages += b->pages;
+    } else {
+      sites[i].caller = b->caller;
+      sites[i].pages += b->pages;
+    }
   }
+  spinlock_release(&heap_vmem_lock);
 
   strcat(buf, "  Count: ");
   heap_u64_to_str(big_count, num_buf);
@@ -139,5 +158,22 @@ void heap_big_get_info(char *buf) {
   heap_u64_to_str(big_pages * PAGE_SIZE / 1024, num_buf);
   strcat(buf, num_buf);
   strcat(buf, " kB\n");
-  spinlock_release(&heap_vmem_lock);
+  strcat(buf, "  Top live allocation callers (return address, pages):\n");
+  for (size_t row = 0; row < 8; row++) {
+    size_t best = 0;
+    for (size_t i = 1; i < 64; i++)
+      if (sites[i].pages > sites[best].pages)
+        best = i;
+    if (!sites[best].pages)
+      break;
+    size_t end = strlen(buf);
+    snprintf(buf + end, 4096 - end, "    %p %llu\n",
+             (void *)sites[best].caller, (unsigned long long)sites[best].pages);
+    sites[best].pages = 0;
+  }
+  if (untracked_pages) {
+    size_t end = strlen(buf);
+    snprintf(buf + end, 4096 - end, "    Untracked: %llu pages\n",
+             (unsigned long long)untracked_pages);
+  }
 }

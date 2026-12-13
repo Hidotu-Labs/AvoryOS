@@ -31,6 +31,49 @@ size_t pmm_pcp_total_cached(void) {
   return total;
 }
 
+static void pmm_pcp_free_batch_to_zones(void **pages, uint32_t count) {
+  if (count == 0)
+    return;
+
+  if (numa_node_count() <= 1) {
+    struct numa_node *dn = numa_get_node(0);
+    pmm_zone_lock(&dn->zone.lock);
+    for (uint32_t i = 0; i < count; i++) {
+      if (i && (i & 63) == 0) {
+        buddy_zone_publish_free_pages(&dn->zone);
+        pmm_zone_unlock(&dn->zone.lock);
+        tlb_shootdown_poll();
+        pmm_zone_lock(&dn->zone.lock);
+      }
+      buddy_free_internal_nopublish(&dn->zone, (uint64_t)pages[i], 0);
+    }
+    buddy_zone_publish_free_pages(&dn->zone);
+    pmm_zone_unlock(&dn->zone.lock);
+    return;
+  }
+
+  uint32_t idx = 0;
+  while (idx < count) {
+    int node = numa_phys_to_node((uint64_t)pages[idx]);
+    struct numa_node *dn = numa_get_node(node);
+    pmm_zone_lock(&dn->zone.lock);
+    uint32_t batched = 0;
+    while (idx < count && numa_phys_to_node((uint64_t)pages[idx]) == node) {
+      if (batched && (batched & 63) == 0) {
+        buddy_zone_publish_free_pages(&dn->zone);
+        pmm_zone_unlock(&dn->zone.lock);
+        tlb_shootdown_poll();
+        pmm_zone_lock(&dn->zone.lock);
+      }
+      buddy_free_internal_nopublish(&dn->zone, (uint64_t)pages[idx], 0);
+      idx++;
+      batched++;
+    }
+    buddy_zone_publish_free_pages(&dn->zone);
+    pmm_zone_unlock(&dn->zone.lock);
+  }
+}
+
 __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
   if (!pcp_initialized)
     return NULL;
@@ -42,12 +85,13 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
     return NULL;
   }
 
-  struct pcp_cache *pcp = &pcp_caches[cpu->cpu_id];
+  uint32_t cpu_id = cpu->cpu_id;
+  struct pcp_cache *pcp = &pcp_caches[cpu_id];
 
   /* A remote pressure drain can move these frames back to the buddy.
    * Hold the cache lock through the pop and reference-count handoff. */
   spinlock_acquire(&pcp->lock);
-  if (pcp->count > 0) {
+  if (__builtin_expect(pcp->count > 0, 1)) {
     void *page = pcp->pages[--pcp->count];
     uint64_t pfn = (uint64_t)page / PAGE_SIZE;
     __atomic_store_n(&pmm_refcounts[pfn - pmm_lowest_page], 1, __ATOMIC_RELEASE);
@@ -55,26 +99,20 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
     hal_irq_restore(flags);
     return page;
   }
+  spinlock_release(&pcp->lock);
+  hal_irq_restore(flags);
 
-  int node = numa_cpu_to_node(cpu->cpu_id);
+  /* Refill a local batch from the buddy zone without holding pcp->lock. */
+  int node = numa_cpu_to_node(cpu_id);
   struct numa_node *n = numa_get_node(node);
+  void *batch[PCP_BATCH];
 
-  // Refill batch from local node's buddy zone
   pmm_zone_lock(&n->zone.lock);
-  for (uint32_t i = 0; i < PCP_BATCH; i++) {
-    void *p = buddy_alloc_page_locked(&n->zone);
-    if (!p)
-      break;
-    /* Cached frames have no external owner. Restore one reference only
-     * when a frame is actually handed to the caller. */
-    __atomic_store_n(&pmm_refcounts[(uint64_t)p / PAGE_SIZE - pmm_lowest_page],
-                      0, __ATOMIC_RELEASE);
-    pcp->pages[pcp->count++] = p;
-  }
+  uint32_t got = buddy_alloc_batch_locked(&n->zone, batch, PCP_BATCH);
   pmm_zone_unlock(&n->zone.lock);
 
   // If local node was empty, try fallback nodes
-  if (pcp->count == 0) {
+  if (got == 0) {
     for (int fb = 0; fb < MAX_NUMA_NODES; fb++) {
       int alt_node = n->fallback_order[fb];
       if (alt_node == NUMA_NO_NODE || alt_node == node)
@@ -84,29 +122,93 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
         continue;
 
       pmm_zone_lock(&an->zone.lock);
-      for (uint32_t i = 0; i < PCP_BATCH; i++) {
-        void *p = buddy_alloc_page_locked(&an->zone);
-        if (!p)
-          break;
-        __atomic_store_n(&pmm_refcounts[(uint64_t)p / PAGE_SIZE - pmm_lowest_page],
-                          0, __ATOMIC_RELEASE);
-        pcp->pages[pcp->count++] = p;
-      }
+      got = buddy_alloc_batch_locked(&an->zone, batch, PCP_BATCH);
       pmm_zone_unlock(&an->zone.lock);
-      if (pcp->count > 0)
+      if (got > 0)
         break;
     }
   }
 
-  void *page = NULL;
-  if (pcp->count > 0) {
-    page = pcp->pages[--pcp->count];
+  if (got == 0)
+    return NULL;
+
+  void *page = batch[--got];
+  uint64_t pfn = (uint64_t)page / PAGE_SIZE;
+  __atomic_store_n(&pmm_refcounts[pfn - pmm_lowest_page], 1, __ATOMIC_RELEASE);
+
+  if (got > 0) {
+    void *overflow[PCP_BATCH];
+    uint32_t overflow_count = 0;
+
+    flags = hal_irq_save();
+    cpu = cpu_get_current();
+    if (cpu && cpu->cpu_id < MAX_CPUS) {
+      pcp = &pcp_caches[cpu->cpu_id];
+      spinlock_acquire(&pcp->lock);
+      uint32_t space = pcp->count < PCP_CAPACITY ? PCP_CAPACITY - pcp->count : 0;
+      uint32_t to_stash = got < space ? got : space;
+      for (uint32_t i = 0; i < to_stash; i++) {
+        pcp->pages[pcp->count++] = batch[i];
+      }
+      spinlock_release(&pcp->lock);
+      for (uint32_t i = to_stash; i < got; i++) {
+        overflow[overflow_count++] = batch[i];
+      }
+    } else {
+      for (uint32_t i = 0; i < got; i++) {
+        overflow[overflow_count++] = batch[i];
+      }
+    }
+    hal_irq_restore(flags);
+
+    if (overflow_count > 0)
+      pmm_pcp_free_batch_to_zones(overflow, overflow_count);
+  }
+
+  return page;
+}
+
+__attribute__((optimize("O3"))) uint32_t
+pmm_pcp_alloc_batch(void **out, uint32_t max_count) {
+  if (!pcp_initialized || max_count == 0)
+    return 0;
+
+  uint32_t got = 0;
+  hal_irq_state_t flags = hal_irq_save();
+  struct cpu_info *cpu = cpu_get_current();
+  if (!cpu || cpu->cpu_id >= MAX_CPUS) {
+    hal_irq_restore(flags);
+    return 0;
+  }
+
+  uint32_t cpu_id = cpu->cpu_id;
+  struct pcp_cache *pcp = &pcp_caches[cpu_id];
+  spinlock_acquire(&pcp->lock);
+  while (got < max_count && pcp->count > 0) {
+    void *page = pcp->pages[--pcp->count];
     uint64_t pfn = (uint64_t)page / PAGE_SIZE;
     __atomic_store_n(&pmm_refcounts[pfn - pmm_lowest_page], 1, __ATOMIC_RELEASE);
+    out[got++] = page;
   }
   spinlock_release(&pcp->lock);
   hal_irq_restore(flags);
-  return page;
+
+  if (got < max_count) {
+    int node = numa_cpu_to_node(cpu_id);
+    struct numa_node *n = numa_get_node(node);
+    pmm_zone_lock(&n->zone.lock);
+    uint32_t buddy_got =
+        buddy_alloc_batch_locked(&n->zone, out + got, max_count - got);
+    pmm_zone_unlock(&n->zone.lock);
+    for (uint32_t i = 0; i < buddy_got; i++) {
+      uint64_t pfn = (uint64_t)out[got + i] / PAGE_SIZE;
+      __atomic_store_n(&pmm_refcounts[pfn - pmm_lowest_page], 1,
+                       __ATOMIC_RELEASE);
+    }
+    got += buddy_got;
+  }
+
+  return got;
 }
 
 __attribute__((optimize("O3"))) bool pmm_pcp_free_page(void *ptr) {
@@ -141,14 +243,7 @@ __attribute__((optimize("O3"))) bool pmm_pcp_free_page(void *ptr) {
   hal_irq_restore(flags);
 
   /* Drain popped pages to their respective NUMA buddy zones without holding pcp->lock */
-  for (uint32_t i = 0; i < PCP_BATCH; i++) {
-    void *drain_p = drain_batch[i];
-    int drain_node = numa_phys_to_node((uint64_t)drain_p);
-    struct numa_node *dn = numa_get_node(drain_node);
-    pmm_zone_lock(&dn->zone.lock);
-    buddy_free_internal(&dn->zone, (uint64_t)drain_p, 0);
-    pmm_zone_unlock(&dn->zone.lock);
-  }
+  pmm_pcp_free_batch_to_zones(drain_batch, PCP_BATCH);
 
   return true;
 }
@@ -175,13 +270,7 @@ void pmm_pcp_drain_local(void) {
   spinlock_release(&pcp->lock);
   hal_irq_restore(flags);
 
-  for (uint32_t i = 0; i < count; i++) {
-    int drain_node = numa_phys_to_node((uint64_t)drain_buf[i]);
-    struct numa_node *dn = numa_get_node(drain_node);
-    pmm_zone_lock(&dn->zone.lock);
-    buddy_free_internal(&dn->zone, (uint64_t)drain_buf[i], 0);
-    pmm_zone_unlock(&dn->zone.lock);
-  }
+  pmm_pcp_free_batch_to_zones(drain_buf, count);
 }
 
 void pmm_pcp_drain_all(void) {
@@ -201,13 +290,7 @@ void pmm_pcp_drain_all(void) {
     pcp->count = 0;
     spinlock_release(&pcp->lock);
 
-    for (uint32_t i = 0; i < count; i++) {
-      int drain_node = numa_phys_to_node((uint64_t)drain_buf[i]);
-      struct numa_node *dn = numa_get_node(drain_node);
-      pmm_zone_lock(&dn->zone.lock);
-      buddy_free_internal(&dn->zone, (uint64_t)drain_buf[i], 0);
-      pmm_zone_unlock(&dn->zone.lock);
-    }
+    pmm_pcp_free_batch_to_zones(drain_buf, count);
   }
 }
 
@@ -348,15 +431,9 @@ void pmm_zero_pool_refill(uint32_t max_pages) {
     uint32_t batch = max_pages > 32 ? 32 : max_pages;
     void *phys_pages[32];
     void *virt_pages[32];
-    uint32_t allocated = 0;
-
-    for (uint32_t i = 0; i < batch; i++) {
-      void *p = pmm_pcp_alloc_page();
-      if (!p)
-        break;
-      phys_pages[allocated] = p;
-      virt_pages[allocated] = PHYS_TO_VIRT((uint64_t)p);
-      allocated++;
+    uint32_t allocated = pmm_pcp_alloc_batch(phys_pages, batch);
+    for (uint32_t i = 0; i < allocated; i++) {
+      virt_pages[i] = PHYS_TO_VIRT((uint64_t)phys_pages[i]);
     }
 
     if (allocated == 0)

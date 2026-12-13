@@ -3,7 +3,7 @@
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
 #include "../fs/vfs.h"
-#include "pmm.h"
+#include "mm/pmm.h"
 #include "tlb_shootdown.h"
 #include "vma.h"
 #include "vmm.h"
@@ -86,6 +86,7 @@ static uint64_t *clone_table(uint64_t *src_table_phys, int level, size_t start,
                      PAGE_SIZE);
               pt_virt[p] = ((uint64_t)new_p & PAGE_MASK) | pte_flags;
             }
+            memset(pt_virt, 0, PAGE_SIZE);
             new_virt[i] = ((uint64_t)pt_phys & PAGE_MASK) | PAGE_FLAG_PRESENT | PAGE_FLAG_RW | PAGE_FLAG_USER;
           }
         }
@@ -168,7 +169,7 @@ static bool clone_table_vma(uint64_t *src_table_phys, int level,
                             size_t start, size_t end,
                             struct vma_list *vmas, uint64_t base_addr,
                             size_t *cow_count, struct vma **vma_cache,
-                            uint64_t **new_table_out) {
+                            bool copy_writable, uint64_t **new_table_out) {
   *new_table_out = NULL;
   /* Leaf tables are allocated only for the first retained PTE. A table of
    * entirely reconstructible file pages costs no child table or frame refs. */
@@ -198,7 +199,8 @@ static bool clone_table_vma(uint64_t *src_table_phys, int level,
         struct vma *hv = find_vma_cached(vmas, child_base, vma_cache);
         if (hv && (hv->flags & MAP_SHARED)) {
           new_virt[i] = src_virt[i] & ~PAGE_FLAG_MLOCKED;
-        } else if (pmm_is_managed(src_virt[i] & PAGE_MASK)) {
+        } else if (pmm_is_managed(src_virt[i] & PAGE_MASK) &&
+                   !(copy_writable && (src_virt[i] & PAGE_FLAG_RW))) {
           clone_share_huge_cow(&src_virt[i], &new_virt[i], cow_count);
         } else {
           void *new_huge = pmm_alloc_huge_page();
@@ -214,6 +216,7 @@ static bool clone_table_vma(uint64_t *src_table_phys, int level,
             if (!pt_phys)
               return false;
             uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pt_phys);
+            memset(pt_virt, 0, PAGE_SIZE);
             new_virt[i] = ((uint64_t)pt_phys & PAGE_MASK) |
                           PAGE_FLAG_PRESENT | PAGE_FLAG_RW | PAGE_FLAG_USER;
             uint64_t src_huge_phys = src_virt[i] & PAGE_MASK;
@@ -264,6 +267,18 @@ static bool clone_table_vma(uint64_t *src_table_phys, int level,
           pmm_incref((void *)phys);
         new_virt[i] = src_virt[i] & ~PAGE_FLAG_MLOCKED;
         devframe_pte_install(page_vaddr, phys);
+      } else if (copy_writable && (src_virt[i] & PAGE_FLAG_RW) &&
+                 pmm_is_managed(phys)) {
+        /* Other parent threads can keep accessing this page throughout
+         * fork. Leave their translation intact so a CoW replacement cannot
+         * expose two different frames to threads sharing a userspace lock. */
+        void *copy = pmm_alloc();
+        if (!copy)
+          return false;
+        memcpy(PHYS_TO_VIRT((uint64_t)copy), PHYS_TO_VIRT(phys), PAGE_SIZE);
+        new_virt[i] = ((uint64_t)copy & PAGE_MASK) |
+                      (src_virt[i] & ~(PAGE_MASK | PAGE_FLAG_MLOCKED |
+                                       PAGE_FLAG_COW | PAGE_FLAG_REFAULT));
       } else {
         // Private: CoW — mark both sides read-only and bump the refcount.
         if (pmm_is_managed(phys)) {
@@ -286,7 +301,7 @@ static bool clone_table_vma(uint64_t *src_table_phys, int level,
       uint64_t *child_new_phys = NULL;
       bool child_ok = clone_table_vma(
           child_src_phys, level - 1, 0, 512, vmas, child_base, cow_count,
-          vma_cache, &child_new_phys);
+          vma_cache, copy_writable, &child_new_phys);
       if (child_new_phys) {
         new_virt[i] = ((uint64_t)child_new_phys & PAGE_MASK) |
                       (src_virt[i] & ~PAGE_MASK);
@@ -348,6 +363,11 @@ uint64_t vmm_clone_user_mappings(uint64_t *src_pml4_phys) {
 
 uint64_t vmm_clone_user_mappings_vma(uint64_t *src_pml4_phys,
                                      struct vma_list *vmas) {
+  return vmm_clone_for_fork(src_pml4_phys, vmas, false);
+}
+
+uint64_t vmm_clone_for_fork(uint64_t *src_pml4_phys, struct vma_list *vmas,
+                            bool copy_writable) {
   vmm_lock_acquire_for(src_pml4_phys, 0);
 
   void *new_pml4_phys = pmm_alloc();
@@ -383,7 +403,7 @@ uint64_t vmm_clone_user_mappings_vma(uint64_t *src_pml4_phys,
     uint64_t *child_new_phys = NULL;
     bool child_ok = clone_table_vma(
         child_src_phys, 3, 0, 512, vmas, base_addr, &cow_count, &vma_cache,
-        &child_new_phys);
+        copy_writable, &child_new_phys);
     if (child_new_phys)
       new_pml4_virt[i] = ((uint64_t)child_new_phys & PAGE_MASK) |
                          (src_pml4_virt[i] & ~PAGE_MASK);

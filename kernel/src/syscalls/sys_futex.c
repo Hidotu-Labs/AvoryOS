@@ -467,6 +467,11 @@ static uint64_t futex_wait(uint32_t *uaddr, uint32_t val,
   }
 
   uint64_t wait_deadline = 0;
+  /* Park start for the hang report. A spurious-wake repark below must keep
+   * this original timestamp: resetting it on every repark makes a genuinely
+   * wedged waiter read parked=0ms (it reparked after the report snapshot),
+   * which hid exactly the threads a hang report exists to name. */
+  uint64_t parked_since_ms = lapic_timer_get_ticks();
   // Set up the thread for blocking
   waiter.thread->state = THREAD_BLOCKED;
 
@@ -494,7 +499,7 @@ static uint64_t futex_wait(uint32_t *uaddr, uint32_t val,
    * can see which bucket this thread parked on and the wake traffic against
    * it.  Cleared again the moment the thread runs (below). */
   waiter.thread->in_futex_wait = true;
-  waiter.thread->blocked_since_ms = lapic_timer_get_ticks();
+  waiter.thread->blocked_since_ms = parked_since_ms;
   waiter.thread->futex_bucket = bucket;
   waiter.thread->blocked_reported = false;
   LOCKDIAG_STAT(futex_waits, 1);
@@ -516,6 +521,18 @@ park_again:
 
   bool was_woken = true;
   if (waiter.queued) {
+    /* The word changed while we were in transit on a spurious wake, but the
+     * wake that accompanied the change did not dequeue us (consumed by
+     * another waiter on this word, or never reached this waiter). Re-parking
+     * without rechecking would sleep on a stale expectation forever -- the
+     * exact shape of a wedged condvar handshake. Match the initial park's
+     * value check: report the wake and let userspace revalidate its
+     * predicate/sequence under its mutex. */
+    if (futex_uaccess_load32(uaddr, __ATOMIC_SEQ_CST) != val) {
+      futex_dequeue(final_bucket, &waiter);
+      spinlock_release(&futex_hash[final_bucket].lock);
+      return 0;
+    }
     /* An unrelated/spurious scheduler wake is not a timeout. Keep the
      * registered waiter and re-arm under its bucket lock until the actual
      * clock deadline, a matching futex wake, or a signal. */
@@ -524,7 +541,7 @@ park_again:
       waiter.thread->wakeup_ticks = wait_deadline;
       waiter.thread->state = THREAD_BLOCKED;
       waiter.thread->in_futex_wait = true;
-      waiter.thread->blocked_since_ms = lapic_timer_get_ticks();
+      waiter.thread->blocked_since_ms = parked_since_ms;
       waiter.thread->futex_bucket = final_bucket;
       spinlock_release(&futex_hash[final_bucket].lock);
       goto park_again;

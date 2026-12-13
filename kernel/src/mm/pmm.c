@@ -503,43 +503,89 @@ __attribute__((optimize("O3"))) void pmm_free_pages(void *ptr, size_t count) {
 
   pmm_zone_lock(&n->zone.lock);
 
-  for (size_t i = 0; i < num_pages; i++) {
-    /* A big block is released page by page, each with its own coalescing
-     * pass. Holding the zone lock (interrupts masked) across all of it keeps
-     * this CPU from answering TLB shootdown IPIs for tens of milliseconds and
-     * stalls every other CPU queued on the lock. Pages already freed stay
-     * freed and the rest are still ours, so letting go between batches is
-     * safe. */
-    if (i && (i & 63) == 0) {
-      pmm_zone_unlock(&n->zone.lock);
-      tlb_shootdown_poll();
-      pmm_zone_lock(&n->zone.lock);
-    }
-    uint64_t phys = addr + i * PAGE_SIZE;
-    /* Mixed/shared blocks must release every last-reference page, even if
-     * another page remains shared or was already released. Buddy coalescing
-     * rebuilds the larger block when its final constituent becomes free. */
-    if (!pmm_put_ref(phys, __builtin_return_address(0)))
-      continue;
-    /* Mirror pmm_decref(): never link a page that is already on the buddy
-     * free list.  put_ref can only reach zero for such a page if the
-     * reference count and the allocation bitmap disagree - the frame was
-     * released through another path - and linking it again would hand it
-     * to a second owner. */
-    if (!pmm_bitmap_test(pmm_bitmap, pfn + i - pmm_lowest_page)) {
-      uint64_t skips =
-          __atomic_add_fetch(&buddy_double_free_skips, 1, __ATOMIC_RELAXED);
-      if (skips <= 8) {
-        kprintf("%s", (KLOG_CLR_RED
-                  "[PMM] WARN: free of already-free page " KLOG_CLR_RESET));
-        kprintf("0x%016llX", (unsigned long long)(phys));
-        kprintf("%s", (" caller="));
-        kprintf("0x%016llX", (unsigned long long)((uint64_t)__builtin_return_address(0)));
-        kprintf("%s", (" - ignored\n"));
+  if (order > 0 && num_pages <= 512) {
+    uint64_t released_bits[8] = {0};
+    size_t released_count = 0;
+    for (size_t i = 0; i < num_pages; i++) {
+      uint64_t phys = addr + i * PAGE_SIZE;
+      if (!pmm_put_ref(phys, __builtin_return_address(0)))
+        continue;
+      if (!pmm_bitmap_test(pmm_bitmap, pfn + i - pmm_lowest_page)) {
+        uint64_t skips =
+            __atomic_add_fetch(&buddy_double_free_skips, 1, __ATOMIC_RELAXED);
+        if (skips <= 8) {
+          kprintf("%s", (KLOG_CLR_RED
+                    "[PMM] WARN: free of already-free page " KLOG_CLR_RESET));
+          kprintf("0x%016llX", (unsigned long long)(phys));
+          kprintf("%s", (" caller="));
+          kprintf("0x%016llX", (unsigned long long)((uint64_t)__builtin_return_address(0)));
+          kprintf("%s", (" - ignored\n"));
+        }
+        continue;
       }
-      continue;
+      released_bits[i >> 6] |= 1ULL << (i & 63);
+      released_count++;
     }
-    buddy_free_internal(&n->zone, phys, 0);
+
+    if (released_count == num_pages) {
+      buddy_free_internal(&n->zone, addr, order);
+    } else if (released_count > 0) {
+      size_t freed_so_far = 0;
+      for (size_t i = 0; i < num_pages; i++) {
+        if (!(released_bits[i >> 6] & (1ULL << (i & 63))))
+          continue;
+        if (freed_so_far && (freed_so_far & 63) == 0) {
+          buddy_zone_publish_free_pages(&n->zone);
+          pmm_zone_unlock(&n->zone.lock);
+          tlb_shootdown_poll();
+          pmm_zone_lock(&n->zone.lock);
+        }
+        buddy_free_internal_nopublish(&n->zone, addr + i * PAGE_SIZE, 0);
+        freed_so_far++;
+      }
+      buddy_zone_publish_free_pages(&n->zone);
+    }
+  } else {
+    for (size_t i = 0; i < num_pages; i++) {
+      /* A big block is released page by page, each with its own coalescing
+       * pass. Holding the zone lock (interrupts masked) across all of it keeps
+       * this CPU from answering TLB shootdown IPIs for tens of milliseconds and
+       * stalls every other CPU queued on the lock. Pages already freed stay
+       * freed and the rest are still ours, so letting go between batches is
+       * safe. */
+      if (i && (i & 63) == 0) {
+        buddy_zone_publish_free_pages(&n->zone);
+        pmm_zone_unlock(&n->zone.lock);
+        tlb_shootdown_poll();
+        pmm_zone_lock(&n->zone.lock);
+      }
+      uint64_t phys = addr + i * PAGE_SIZE;
+      /* Mixed/shared blocks must release every last-reference page, even if
+       * another page remains shared or was already released. Buddy coalescing
+       * rebuilds the larger block when its final constituent becomes free. */
+      if (!pmm_put_ref(phys, __builtin_return_address(0)))
+        continue;
+      /* Mirror pmm_decref(): never link a page that is already on the buddy
+       * free list.  put_ref can only reach zero for such a page if the
+       * reference count and the allocation bitmap disagree - the frame was
+       * released through another path - and linking it again would hand it
+       * to a second owner. */
+      if (!pmm_bitmap_test(pmm_bitmap, pfn + i - pmm_lowest_page)) {
+        uint64_t skips =
+            __atomic_add_fetch(&buddy_double_free_skips, 1, __ATOMIC_RELAXED);
+        if (skips <= 8) {
+          kprintf("%s", (KLOG_CLR_RED
+                    "[PMM] WARN: free of already-free page " KLOG_CLR_RESET));
+          kprintf("0x%016llX", (unsigned long long)(phys));
+          kprintf("%s", (" caller="));
+          kprintf("0x%016llX", (unsigned long long)((uint64_t)__builtin_return_address(0)));
+          kprintf("%s", (" - ignored\n"));
+        }
+        continue;
+      }
+      buddy_free_internal_nopublish(&n->zone, phys, 0);
+    }
+    buddy_zone_publish_free_pages(&n->zone);
   }
 
   pmm_zone_unlock(&n->zone.lock);

@@ -108,7 +108,14 @@ void vfork_release_parent(struct thread *child) {
     __atomic_store_n(&parent->vfork_done, true, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     ptrace_vfork_done(parent, child->tid);
-    sched_wakeup(parent);
+    /* A sibling is a hint that the caller is launching a batch. A lone
+     * child usually has a synchronous waiter, so keep the local handoff.
+     * Never follow this unlocked hint into the mutable sibling list. */
+    if (__atomic_load_n(&child->sibling_next, __ATOMIC_RELAXED) &&
+        child == sched_get_current() && child->mm && child->mm != parent->mm)
+      sched_wakeup_after_exec(parent);
+    else
+      sched_wakeup(parent);
     struct cpu_info *cpu = cpu_get_current();
     if (cpu && cpu->current_thread == child &&
         __atomic_load_n(&parent->cpu_index, __ATOMIC_RELAXED) == cpu->cpu_id)
@@ -122,6 +129,11 @@ static void vfork_wait_for_child(struct thread *parent) {
   uint64_t released_at = 0;
   uint32_t child_tid = parent->vfork_child;
   for (;;) {
+    if (__atomic_load_n(&parent->vfork_done, __ATOMIC_ACQUIRE)) {
+      released_at = __atomic_load_n(&parent->vfork_release_tsc,
+                                     __ATOMIC_RELAXED);
+      break;
+    }
     /* The flag plus one wakeup is the fast path.  Also accept the child's
      * real state: a child seen as a zombie with the parent still waiting
      * (vfork_done=0) stalled kded6 - and every D-Bus caller behind it, such
@@ -247,7 +259,8 @@ static void fork_probe_maybe_dump(void) {
  * clone discards its partial child, so reclaim can run before retrying
  * against the current VMA tree. */
 static uint64_t fork_clone_mappings(uint64_t *pml4, struct mm_struct *mm) {
-  uint64_t cr3 = vmm_clone_user_mappings_vma(pml4, &mm->vmas);
+  uint64_t cr3 = vmm_clone_for_fork(
+      pml4, &mm->vmas, __atomic_load_n(&mm->ref_count, __ATOMIC_ACQUIRE) > 1);
   if (cr3)
     return cr3;
 
@@ -256,7 +269,8 @@ static uint64_t fork_clone_mappings(uint64_t *pml4, struct mm_struct *mm) {
   vmm_defer_drain(16);
   pmm_pcp_drain_all();
   spinlock_acquire(&mm->lock);
-  return vmm_clone_user_mappings_vma(pml4, &mm->vmas);
+  return vmm_clone_for_fork(
+      pml4, &mm->vmas, __atomic_load_n(&mm->ref_count, __ATOMIC_ACQUIRE) > 1);
 }
 
 // sys_fork (raw handler — receives full register frame)
@@ -794,6 +808,21 @@ static uint64_t sys_clone_internal(struct syscall_regs *regs, uint64_t flags,
     cgroupfs_clone_into(child, cgroup_dir);
   else if (!(flags & CLONE_THREAD))
     cgroupfs_fork(parent, child);
+  if (flags & CLONE_THREAD) {
+    extern spinlock_t tid_lock;
+    spinlock_acquire(&tid_lock);
+    bool parent_dying = sched_thread_killed(parent) ||
+                        parent->state == THREAD_DEAD ||
+                        parent->state == THREAD_ZOMBIE;
+    spinlock_release(&tid_lock);
+    if (parent_dying) {
+      __atomic_store_n(&child->killed, true, __ATOMIC_RELEASE);
+      __atomic_store_n(&child->state, THREAD_DEAD, __ATOMIC_RELEASE);
+      while (!sched_reap_thread(child))
+        sched_yield();
+      return (uint64_t)-4;
+    }
+  }
   sched_enqueue_thread(child, target_cpu);
 
   if (vfork) {
@@ -846,8 +875,11 @@ uint64_t sys_vfork(struct syscall_regs *regs) {
   memcpy(child_regs, regs, sizeof(*child_regs));
   child_regs->rax = 0;
 
+  /* As for CLONE_VFORK, the caller blocks immediately. Prefer a local
+   * handoff and keep the borrowed address space on the current CPU. */
+  struct cpu_info *target_cpu = cpu_get_current();
   struct thread *child =
-      sched_create_kernel_thread(fork_child_entry, NULL, false);
+      sched_create_kernel_thread(fork_child_entry, target_cpu, false);
   if (!child) {
     kfree(child_regs);
     return (uint64_t)-12;
@@ -936,7 +968,7 @@ uint64_t sys_vfork(struct syscall_regs *regs) {
   ptrace_fork_event(regs, child, visible_child_tid, child->clone_flags);
   thread_update_fastpath_state(child);
   cgroupfs_fork(parent, child);
-  sched_enqueue_thread(child, NULL);
+  sched_enqueue_thread(child, target_cpu);
 
   vfork_wait_for_child(parent);
   return visible_child_tid;

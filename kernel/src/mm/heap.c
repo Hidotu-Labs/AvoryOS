@@ -18,11 +18,12 @@ void *kmalloc(size_t size) {
     return NULL;
 
   void *ptr = NULL;
-  if (size <= 1024) {
-    ptr = heap_slab_alloc_at(size, __builtin_return_address(0));
+  void *caller = __builtin_return_address(0);
+  if (size <= HEAP_SLAB_MAX_SIZE) {
+    ptr = heap_slab_alloc_at(size, caller);
   }
   if (!ptr) {
-    ptr = heap_big_alloc(size);
+    ptr = heap_big_alloc(size, caller);
   }
   if (ptr) {
     struct thread *cur = sched_get_current();

@@ -1651,24 +1651,38 @@ static uint64_t sys_alarm(uint64_t seconds, uint64_t a1, uint64_t a2,
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD   1
 
-struct rusage {
-  struct { int64_t tv_sec; int64_t tv_usec; } ru_utime; // user CPU time
-  struct { int64_t tv_sec; int64_t tv_usec; } ru_stime; // system CPU time
-  int64_t ru_maxrss;     // maximum resident set size (KB)
-  int64_t ru_ixrss;      // integral shared memory size
-  int64_t ru_idrss;      // integral unshared data size
-  int64_t ru_isrss;      // integral unshared stack size
-  int64_t ru_minflt;     // page reclaims (soft page faults)
-  int64_t ru_majflt;     // page faults (hard page faults)
-  int64_t ru_nswap;      // swaps
-  int64_t ru_inblock;    // block input operations
-  int64_t ru_oublock;    // block output operations
-  int64_t ru_msgsnd;     // IPC messages sent
-  int64_t ru_msgrcv;     // IPC messages received
-  int64_t ru_nsignals;   // signals received
-  int64_t ru_nvcsw;      // voluntary context switches
-  int64_t ru_nivcsw;     // involuntary context switches
-};
+void process_fill_thread_rusage(struct thread *t, struct rusage *ru,
+                                bool take_mm_lock) {
+  memset(ru, 0, sizeof(*ru));
+  if (!t)
+    return;
+
+  uint64_t user_ms = __atomic_load_n(&t->runtime_user_ms, __ATOMIC_RELAXED) +
+                     t->reaped_user_ms;
+  uint64_t system_ms = __atomic_load_n(&t->runtime_system_ms, __ATOMIC_RELAXED) +
+                       t->reaped_system_ms;
+  ru->ru_utime.tv_sec = (int64_t)(user_ms / 1000);
+  ru->ru_utime.tv_usec = (int64_t)((user_ms % 1000) * 1000);
+  ru->ru_stime.tv_sec = (int64_t)(system_ms / 1000);
+  ru->ru_stime.tv_usec = (int64_t)((system_ms % 1000) * 1000);
+
+  struct mm_struct *mm = t->mm;
+  if (mm) {
+    uint64_t faults = __atomic_load_n(&mm->nr_faults, __ATOMIC_RELAXED);
+    uint64_t major = __atomic_load_n(&mm->maj_flt, __ATOMIC_RELAXED);
+    ru->ru_minflt = (int64_t)(faults - major);
+    ru->ru_majflt = (int64_t)major;
+    uint64_t resident = 0;
+    uint64_t brk_cur = __atomic_load_n(&mm->brk_current, __ATOMIC_RELAXED);
+    uint64_t brk_base = __atomic_load_n(&mm->brk_base, __ATOMIC_RELAXED);
+    (void)take_mm_lock;
+    if (brk_cur > brk_base)
+      resident += brk_cur - brk_base;
+    ru->ru_maxrss = (int64_t)(resident / 1024);
+    if (ru->ru_maxrss == 0)
+      ru->ru_maxrss = 4;
+  }
+}
 
 static uint64_t sys_getrusage(uint64_t who, uint64_t usage_ptr, uint64_t a2,
                                uint64_t a3, uint64_t a4, uint64_t a5) {

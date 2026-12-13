@@ -297,9 +297,13 @@ void buddy_zone_seed_block(struct buddy_zone *zone, uint64_t phys, size_t order)
   buddy_publish_free_pages(zone);
 }
 
-__attribute__((optimize("O3"))) void buddy_free_internal(struct buddy_zone *zone,
-                                                         uint64_t phys,
-                                                         size_t order) {
+void buddy_zone_publish_free_pages(struct buddy_zone *zone) {
+  buddy_publish_free_pages(zone);
+}
+
+__attribute__((optimize("O3"))) void
+buddy_free_internal_nopublish(struct buddy_zone *zone, uint64_t phys,
+                              size_t order) {
   uint64_t pfn = phys / PAGE_SIZE;
 
   if (phys & (((uint64_t)1 << (order + 12)) - 1)) {
@@ -311,6 +315,8 @@ __attribute__((optimize("O3"))) void buddy_free_internal(struct buddy_zone *zone
   buddy_trace(zone, phys, order, "free", __builtin_return_address(0));
 
   while (order < MAX_ORDER - 1) {
+    if (zone->free_blocks[order] == 0)
+      break;
     uint64_t buddy_pfn = pfn ^ (1ULL << order);
 
     bool buddy_free = true;
@@ -338,10 +344,15 @@ __attribute__((optimize("O3"))) void buddy_free_internal(struct buddy_zone *zone
   if (buddy_zone_node_valid(zone, &block->node, order)) {
     buddy_report_corruption("double free of linked block", order,
                             &block->node);
-    buddy_publish_free_pages(zone);
     return;
   }
   buddy_list_link(zone, block, order);
+}
+
+__attribute__((optimize("O3"))) void buddy_free_internal(struct buddy_zone *zone,
+                                                         uint64_t phys,
+                                                         size_t order) {
+  buddy_free_internal_nopublish(zone, phys, order);
   buddy_publish_free_pages(zone);
 }
 
@@ -422,6 +433,69 @@ void *buddy_alloc_page_locked(struct buddy_zone *zone) {
   buddy_unmark_returned(pfn);
   buddy_publish_free_pages(zone);
   return (void *)(pfn * PAGE_SIZE);
+}
+
+/* Allocate up to max_count order-0 frames under zone->lock using higher-order
+ * blocks when available so a PCP refill pays one split + one bitmap/refcount
+ * pass instead of 32 order-0 allocations and 32 EPT header touches.
+ * Returned frames have refcount 0 (PCP-owned). */
+__attribute__((optimize("O3"))) uint32_t
+buddy_alloc_batch_locked(struct buddy_zone *zone, void **out,
+                         uint32_t max_count) {
+  uint32_t got = 0;
+
+  while (got < max_count) {
+    uint32_t rem = max_count - got;
+    size_t want_order = 0;
+    while (want_order + 1 < MAX_ORDER && (1u << (want_order + 1)) <= rem) {
+      want_order++;
+    }
+
+    struct buddy_block *block = NULL;
+    size_t cur_order = want_order;
+    while (cur_order < MAX_ORDER) {
+      block = buddy_list_pop(zone, cur_order);
+      if (block)
+        break;
+      cur_order++;
+    }
+
+    if (!block) {
+      /* Fragmented: try smaller orders down to 0 */
+      while (want_order > 0) {
+        want_order--;
+        block = buddy_list_pop(zone, want_order);
+        if (block) {
+          cur_order = want_order;
+          break;
+        }
+      }
+      if (!block)
+        break;
+    }
+
+    uint64_t pfn = buddy_to_phys(block) / PAGE_SIZE;
+    buddy_trace(zone, pfn * PAGE_SIZE, cur_order, "pcp-batch",
+                __builtin_return_address(0));
+
+    while (cur_order > want_order) {
+      cur_order--;
+      uint64_t buddy_pfn = pfn + (1ULL << cur_order);
+      struct buddy_block *buddy = virt_to_buddy(buddy_pfn * PAGE_SIZE);
+      buddy_list_link(zone, buddy, cur_order);
+    }
+
+    uint32_t n_pages = 1u << want_order;
+    pmm_bitmap_set_range(pmm_bitmap, pfn, n_pages);
+    for (uint32_t i = 0; i < n_pages; i++) {
+      __atomic_store_n(&pmm_refcounts[pfn + i - pmm_lowest_page], 0,
+                       __ATOMIC_RELAXED);
+      out[got++] = (void *)((pfn + i) * PAGE_SIZE);
+    }
+  }
+
+  buddy_publish_free_pages(zone);
+  return got;
 }
 
 void *buddy_alloc_pages_range(struct buddy_zone *zone, size_t count,

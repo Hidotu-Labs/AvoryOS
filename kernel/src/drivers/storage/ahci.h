@@ -80,8 +80,8 @@ typedef struct {
     uint32_t i:1;       // Interrupt on completion
 } __attribute__((packed)) ahci_prdt_entry_t;
 
-// AHCI Command Table
-#define AHCI_PRDT_MAX_ENTRIES 8
+// AHCI Command Table (4096 bytes: 128-byte header + 248 PRDT entries)
+#define AHCI_PRDT_MAX_ENTRIES 248
 #define AHCI_PRDT_MAX_BYTES (4u * 1024 * 1024) /* 22-bit DBC field */
 
 typedef struct {

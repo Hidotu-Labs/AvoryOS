@@ -31,6 +31,10 @@ DESKTOP_BENCH_SRC := benchmarks/desktop.c benchmarks/desktop_storage.c benchmark
 bench_desktop.elf: $(DESKTOP_BENCH_SRC) benchmarks/desktop.h $(GLIBC_STAMP) GNUmakefile
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) -I$(GLIBC_SYSROOT)/usr/include/freetype2 $(DESKTOP_BENCH_SRC) -ldl -o $@
 
+# Process-launch benchmark: exec, ld.so, dlopen, real Cinnamon-stack apps.
+bench_launch.elf: benchmarks/launch.c $(GLIBC_STAMP) GNUmakefile
+	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) $< -o $@
+
 # Optional real Win32 workload for Wine/other compatibility runners.
 bench_compat.exe: benchmarks/compat_workload.c
 	x86_64-w64-mingw32-gcc -O2 -Wall -Wextra $< -o $@

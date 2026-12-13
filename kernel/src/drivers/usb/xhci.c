@@ -8,6 +8,7 @@
 #include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/dma_alloc.h"
+#include "../../mm/heap.h"
 #include "../../mm/pmm.h"
 #include "../../mm/vmm.h"
 #include "../../smp/cpu.h"
@@ -74,7 +75,9 @@
    is bounded by elapsed milliseconds instead. */
 #define XHCI_WAIT_MS 500
 
-static struct xhci_controller controllers[XHCI_MAX_CONTROLLERS];
+/* Heap-allocated on probe (~51 KiB each); slots are reused across
+ * xhci_init() re-runs so pointers handed out earlier stay valid. */
+static struct xhci_controller *controllers[XHCI_MAX_CONTROLLERS];
 static int controller_count;
 static int matched_count;
 static const char *last_probe_failure = "none";
@@ -119,7 +122,7 @@ static int xhci_pm_probe(struct device *dev) {
   if (!dev)
     return -1;
   for (int i = 0; i < controller_count; i++) {
-    struct xhci_controller *hc = &controllers[i];
+    struct xhci_controller *hc = controllers[i];
     if (hc->pci && hc->pci->kernel_device == dev) {
       dev->driver_data = hc;
       return 0;
@@ -2755,7 +2758,7 @@ uint64_t xhci_irq_total;
 
 static void xhci_irq(struct registers *regs) {
   for (int i = 0; i < controller_count; i++) {
-    struct xhci_controller *hc = &controllers[i];
+    struct xhci_controller *hc = controllers[i];
     if (hc->irq_vector == 0xFF || regs->int_no != hc->irq_vector)
       continue;
     __atomic_add_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
@@ -2852,7 +2855,7 @@ void xhci_msix_watchdog(void) {
   next_watchdog_ms = now + 10;
 
   for (int i = 0; i < controller_count; i++) {
-    if (__atomic_load_n(&controllers[i].suspending, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&controllers[i]->suspending, __ATOMIC_ACQUIRE)) {
       __atomic_clear(&checking, __ATOMIC_RELEASE);
       return;
     }
@@ -2874,7 +2877,7 @@ void xhci_msix_watchdog(void) {
     usb_retry_failed_enumerations();
 
   for (int i = 0; i < controller_count; i++) {
-    struct xhci_controller *hc = &controllers[i];
+    struct xhci_controller *hc = controllers[i];
     __atomic_add_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&hc->suspending, __ATOMIC_ACQUIRE)) {
       __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
@@ -2985,7 +2988,13 @@ static bool xhci_probe(struct pci_device *pci) {
   last_probe_failure = "controller limit";
   if (controller_count >= XHCI_MAX_CONTROLLERS)
     return false;
-  struct xhci_controller *hc = &controllers[controller_count];
+  if (!controllers[controller_count]) {
+    last_probe_failure = "controller allocation";
+    controllers[controller_count] = kmalloc(sizeof(struct xhci_controller));
+    if (!controllers[controller_count])
+      return false;
+  }
+  struct xhci_controller *hc = controllers[controller_count];
   memset(hc, 0, sizeof(*hc));
   hc->debug_stage = "probe begin";
   hc->pci = pci;
@@ -3184,14 +3193,14 @@ int xhci_get_controller_count(void) { return controller_count; }
 struct xhci_controller *xhci_get_controller(int index) {
   if (index < 0 || index >= controller_count)
     return NULL;
-  return &controllers[index];
+  return controllers[index];
 }
 
 bool xhci_phase2_stress(uint32_t reset_cycles, uint32_t command_count) {
   if (!controller_count)
     return false;
   for (int c = 0; c < controller_count; c++) {
-    struct xhci_controller *hc = &controllers[c];
+    struct xhci_controller *hc = controllers[c];
     for (uint32_t i = 0; i < command_count; i++)
       if (!xhci_noop_command(hc))
         return false;
@@ -3227,7 +3236,7 @@ void xhci_diag(struct usb_diag *d) {
   usb_diag_printf(d, "xHCI driver build: %s %s\n", __DATE__, __TIME__);
   usb_diag_printf(d, "xHCI controllers: %d\n", controller_count);
   for (int c = 0; c < controller_count; c++) {
-    struct xhci_controller *hc = &controllers[c];
+    struct xhci_controller *hc = controllers[c];
     usb_diag_printf(d,
                     "  xhci%d: running=%u ports=%u slots=%u irq=%u msix=%u "
                     "msi=%u events=%llu timeouts=%llu cmd=%llu/%llu\n",

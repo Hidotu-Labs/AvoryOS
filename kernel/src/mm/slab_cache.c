@@ -17,7 +17,6 @@
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
 #include "pmm.h"
-#include "vmm.h"
 
 #define SLAB_PAGE_MAGIC 0xCA04E51A8CA04EULL
 #define PHYS_TO_VIRT(p) ((void *)((uint64_t)(p) + pmm_get_hhdm_offset()))
@@ -183,6 +182,21 @@ kmem_cache_t *kmem_cache_create(const char *name, size_t obj_size,
   return c;
 }
 
+/* Slab frames are allocated through the direct map. Release them without
+ * walking the current process's page tables. Caller holds slab_global_lock. */
+static void slab_page_release(kmem_cache_t *cache, struct slab_page *page) {
+  cache->total_slabs--;
+  pmm_free_page((void *)((uint64_t)page - pmm_get_hhdm_offset()));
+}
+
+static void slab_release_empty(kmem_cache_t *cache) {
+  while (cache->slabs_free) {
+    struct slab_page *page = cache->slabs_free;
+    slab_unlink(&cache->slabs_free, page);
+    slab_page_release(cache, page);
+  }
+}
+
 void kmem_cache_destroy(kmem_cache_t *cache) {
   if (!cache)
     return;
@@ -197,9 +211,12 @@ void kmem_cache_destroy(kmem_cache_t *cache) {
     kprintf("%s", (" active objects!\n"));
   }
 
-  // Find slot and mark as unused
+  // Find slot and release its empty frames before recycling it.
   for (int i = 0; i < SLAB_CACHE_MAX_CACHES; i++) {
     if (&cache_pool[i] == cache && cache_used[i]) {
+      slab_release_empty(cache);
+      if (cache->active_objects)
+        break;
       cache_used[i] = false;
       cache_count--;
       break;
@@ -389,16 +406,7 @@ void kmem_cache_free(kmem_cache_t *cache, void *obj) {
     // cache ever touched a permanent arena page, so any workload measured
     // between clean states counted those pages as drift.
     slab_unlink(&cache->slabs_partial, s);
-    uint64_t *pml4 = vmm_get_active_pml4();
-    uint64_t phys = vmm_virt_to_phys(pml4, (uint64_t)s);
-    if (phys) {
-      pmm_free_page((void *)(phys & 0x000FFFFFFFFFF000ULL));
-      cache->total_slabs--;
-    } else {
-      // Untranslatable: keep bookkeeping consistent via the free list so a
-      // later shrink can revisit it.
-      slab_push(&cache->slabs_free, s);
-    }
+    slab_page_release(cache, s);
   }
 
   spinlock_release(&slab_global_lock);
@@ -410,22 +418,7 @@ void kmem_cache_shrink(kmem_cache_t *cache) {
 
   spinlock_acquire(&slab_global_lock);
 
-  // Release all completely empty slabs
-  // NOTE: We do NOT unmap slab pages because kernel heap page tables are
-  // shared across all process PML4s. Unmapping would corrupt other address
-  // spaces. We simply detach them from the free list and abandon the VA.
-  // The physical frame is returned to PMM.
-  while (cache->slabs_free) {
-    struct slab_page *s = cache->slabs_free;
-    slab_unlink(&cache->slabs_free, s);
-
-    uint64_t *pml4 = vmm_get_active_pml4();
-    uint64_t phys = vmm_virt_to_phys(pml4, (uint64_t)s);
-    if (phys) {
-      pmm_free_page((void *)(phys & 0x000FFFFFFFFFF000ULL));
-    }
-    cache->total_slabs--;
-  }
+  slab_release_empty(cache);
 
   spinlock_release(&slab_global_lock);
 }
@@ -438,16 +431,7 @@ void kmem_cache_shrink_all(void) {
   for (int i = 0; i < SLAB_CACHE_MAX_CACHES; i++) {
     if (!cache_used[i])
       continue;
-    kmem_cache_t *c = &cache_pool[i];
-    while (c->slabs_free) {
-      struct slab_page *s = c->slabs_free;
-      slab_unlink(&c->slabs_free, s);
-      uint64_t *pml4 = vmm_get_active_pml4();
-      uint64_t phys = vmm_virt_to_phys(pml4, (uint64_t)s);
-      if (phys)
-        pmm_free_page((void *)(phys & 0x000FFFFFFFFFF000ULL));
-      c->total_slabs--;
-    }
+    slab_release_empty(&cache_pool[i]);
   }
   spinlock_release(&slab_global_lock);
 }

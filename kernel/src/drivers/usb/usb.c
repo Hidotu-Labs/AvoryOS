@@ -1091,10 +1091,17 @@ void usb_core_diag(struct usb_diag *d) {
 // arrive in one command, with no shell pipeline (some keyboard layouts have
 // no pipe key) and no serial capture.
 static void usb_diag_boot_lines(struct usb_diag *d) {
-  static char logbuf[256 * 1024];
-  uint32_t n = klog_bootlog_read(0, sizeof(logbuf) - 1, (uint8_t *)logbuf);
-  if (!n)
+  /* Heap, not static: this only runs when /proc/usb is read, and a static
+   * copy of the whole boot log sat in .bss for the kernel's lifetime. */
+  enum { USB_DIAG_LOGBUF = 256 * 1024 };
+  char *logbuf = kmalloc(USB_DIAG_LOGBUF);
+  if (!logbuf)
     return;
+  uint32_t n = klog_bootlog_read(0, USB_DIAG_LOGBUF - 1, (uint8_t *)logbuf);
+  if (!n) {
+    kfree(logbuf);
+    return;
+  }
   logbuf[n] = '\0';
 
   /* Keep the last 256 matching lines.  The earliest mouse-probe decisions are
@@ -1136,8 +1143,10 @@ static void usb_diag_boot_lines(struct usb_diag *d) {
     p = nl < end ? nl + 1 : end;
   }
 
-  if (!count)
+  if (!count) {
+    kfree(logbuf);
     return;
+  }
   usb_diag_printf(d, "USB-related boot log (oldest first, last %d lines):\n",
                   count);
   int start = (head - count + USB_DIAG_LINES) % USB_DIAG_LINES;
@@ -1152,6 +1161,7 @@ static void usb_diag_boot_lines(struct usb_diag *d) {
     if (line[copy ? copy - 1 : 0] != '\n')
       usb_diag_printf(d, "\n");
   }
+  kfree(logbuf);
 }
 
 uint32_t usb_diag_read(uint32_t offset, uint32_t size, uint8_t *buffer) {

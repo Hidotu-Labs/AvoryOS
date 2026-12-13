@@ -148,7 +148,12 @@ static ext2_bc_entry_t *ext2_bc_alloc(ext2_mount_t *mnt) {
   ext2_bc_entry_t *e = kmalloc(sizeof(*e));
   if (!e)
     return NULL;
-  e->data = kmalloc(mnt->block_size);
+  /* An exact page through kmalloc needs a second frame for its heap header.
+   * This cache already has a descriptor, so keep that bookkeeping here. */
+  void *frame = mnt->block_size == PAGE_SIZE ? pmm_alloc_page() : NULL;
+  e->data_is_frame = frame != NULL;
+  e->data = frame ? (void *)((uint64_t)frame + pmm_get_hhdm_offset())
+                  : kmalloc(mnt->block_size);
   if (!e->data) {
     kfree(e);
     return NULL;
@@ -183,7 +188,10 @@ bool ext2_bc_matches(ext2_mount_t *mnt, uint64_t num, const void *data) {
 static void ext2_bc_free_chain(ext2_bc_entry_t *e) {
   while (e) {
     ext2_bc_entry_t *next = e->hnext;
-    kfree(e->data);
+    if (e->data_is_frame)
+      pmm_free_page((void *)((uint64_t)e->data - pmm_get_hhdm_offset()));
+    else
+      kfree(e->data);
     kfree(e);
     e = next;
   }
@@ -312,7 +320,252 @@ int ext2_read_block_data(ext2_mount_t *mnt, uint64_t block_num, void *buffer) {
  * cannot be revalidated (journal-staged, hole, or a write was in flight). */
 int ext2_read_block_data_seq(ext2_mount_t *mnt, uint64_t block_num,
                              void *buffer, uint64_t *seq) {
-  return ext2_read_block_impl(mnt, block_num, buffer, false, seq);
+  /* Only partial-write edge blocks use this path. Retain their images for
+   * subsequent read-modify-write operations. The normal block write and
+   * free paths update or invalidate them under the same sequence lock. */
+  return ext2_read_block_impl(mnt, block_num, buffer, true, seq);
+}
+
+/* Metadata read with neighbour clustering, for tables read in index order
+ * (inode tables, linear directories). A miss reads the aligned
+ * EXT2_CLUSTER_BLOCKS window inside
+ * [lo, hi) with one request and publishes every neighbour that is not cached,
+ * not journal-staged and was not written while the read was in flight; the
+ * requested block itself always goes through ext2_read_block's checks. On a
+ * small-block filesystem one inode-table block holds only a few inodes, so a
+ * directory's worth of lookups otherwise costs one device round trip each
+ * (Linux ext4 reads inode_readahead_blks for the same reason). */
+#define EXT2_CLUSTER_BLOCKS 32u
+int ext2_read_block_clustered(ext2_mount_t *mnt, uint64_t block_num,
+                              void *buffer, uint64_t lo, uint64_t hi) {
+  if (!mnt || !mnt->dev || !mnt->block_size || block_num < lo ||
+      block_num >= hi || hi > mnt->blocks_count ||
+      mnt->block_size > PAGE_SIZE)
+    return ext2_read_block(mnt, block_num, buffer);
+
+  spinlock_acquire(&mnt->cache_lock);
+  bool cached = ext2_bc_find_locked(mnt, block_num) != NULL;
+  spinlock_release(&mnt->cache_lock);
+  if (cached)
+    return ext2_read_block(mnt, block_num, buffer);
+
+  uint64_t first = block_num & ~(uint64_t)(EXT2_CLUSTER_BLOCKS - 1);
+  if (first < lo)
+    first = lo;
+  uint64_t end = first + EXT2_CLUSTER_BLOCKS;
+  if (end > hi)
+    end = hi;
+  uint32_t count = (uint32_t)(end - first);
+  if (count < 2)
+    return ext2_read_block(mnt, block_num, buffer);
+
+  uint32_t bs = mnt->block_size;
+  uint8_t *win = kmalloc((size_t)count * bs);
+  uint8_t *probe = kmalloc(bs);
+  if (!win || !probe) {
+    kfree(win);
+    kfree(probe);
+    return ext2_read_block(mnt, block_num, buffer);
+  }
+
+  uint64_t seq[EXT2_CLUSTER_BLOCKS];
+  bool usable[EXT2_CLUSTER_BLOCKS];
+  for (uint32_t i = 0; i < count; i++)
+    usable[i] = !ext3_journal_read_staged(mnt, first + i, probe);
+  spinlock_acquire(&mnt->cache_lock);
+  for (uint32_t i = 0; i < count; i++) {
+    seq[i] = EXT2_SEQ(mnt, first + i)->write_seq;
+    if (EXT2_SEQ(mnt, first + i)->writes_inflight)
+      usable[i] = false;
+  }
+  spinlock_release(&mnt->cache_lock);
+
+  uint32_t spb = bs / 512;
+  if (mnt->dev->read_sectors(mnt->dev, first * spb, count * spb, win) == 0) {
+    for (uint32_t i = 0; i < count; i++) {
+      if (!usable[i] || first + i == block_num)
+        continue;
+      ext2_bc_entry_t *spare = ext2_bc_alloc(mnt);
+      if (!spare)
+        break;
+      ext2_bc_entry_t *to_free = NULL;
+      spinlock_acquire(&mnt->cache_lock);
+      if (!ext2_bc_find_locked(mnt, first + i) &&
+          EXT2_SEQ(mnt, first + i)->write_seq == seq[i] &&
+          !EXT2_SEQ(mnt, first + i)->writes_inflight)
+        ext2_bc_store_locked(mnt, first + i, win + (size_t)i * bs, &spare,
+                             &to_free);
+      spinlock_release(&mnt->cache_lock);
+      if (spare)
+        spare->hnext = to_free, to_free = spare;
+      ext2_bc_free_chain(to_free);
+    }
+    /* Publish the requested block under the same sequence rule; any doubt
+     * falls back to the ordinary checked read below. */
+    uint32_t i = (uint32_t)(block_num - first);
+    if (usable[i]) {
+      ext2_bc_entry_t *spare = ext2_bc_alloc(mnt);
+      ext2_bc_entry_t *to_free = NULL;
+      bool done = false;
+      spinlock_acquire(&mnt->cache_lock);
+      ext2_bc_entry_t *hit = ext2_bc_find_locked(mnt, block_num);
+      if (hit) {
+        memcpy(buffer, hit->data, bs);
+        done = true;
+      } else if (EXT2_SEQ(mnt, block_num)->write_seq == seq[i] &&
+                 !EXT2_SEQ(mnt, block_num)->writes_inflight) {
+        memcpy(buffer, win + (size_t)i * bs, bs);
+        ext2_bc_store_locked(mnt, block_num, buffer, &spare, &to_free);
+        mnt->bc_misses++;
+        done = true;
+      }
+      spinlock_release(&mnt->cache_lock);
+      if (spare)
+        spare->hnext = to_free, to_free = spare;
+      ext2_bc_free_chain(to_free);
+      if (done) {
+        kfree(win);
+        kfree(probe);
+        return 0;
+      }
+    }
+  }
+  kfree(win);
+  kfree(probe);
+  return ext2_read_block(mnt, block_num, buffer);
+}
+
+bool ext2_block_is_cached(ext2_mount_t *mnt, uint64_t block_num) {
+  if (!mnt || block_num == 0)
+    return false;
+  spinlock_acquire(&mnt->cache_lock);
+  bool cached = ext2_bc_find_locked(mnt, block_num) != NULL;
+  spinlock_release(&mnt->cache_lock);
+  return cached;
+}
+
+#define EXT2_PREFETCH_MAX 32u
+void ext2_prefetch_blocks(ext2_mount_t *mnt, const uint64_t *blocks,
+                          uint32_t count) {
+  if (!mnt || !mnt->dev || !mnt->block_size || mnt->block_size > PAGE_SIZE ||
+      !blocks || count == 0)
+    return;
+
+  if (count > EXT2_PREFETCH_MAX)
+    count = EXT2_PREFETCH_MAX;
+
+  uint64_t sorted[EXT2_PREFETCH_MAX];
+  uint32_t valid_n = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    uint64_t b = blocks[i];
+    if (b == 0 || b >= mnt->blocks_count)
+      continue;
+    sorted[valid_n++] = b;
+  }
+  if (valid_n == 0)
+    return;
+
+  /* Insertion sort ascending + deduplicate. */
+  for (uint32_t i = 1; i < valid_n; i++) {
+    uint64_t key = sorted[i];
+    uint32_t j = i;
+    while (j > 0 && sorted[j - 1] > key) {
+      sorted[j] = sorted[j - 1];
+      j--;
+    }
+    sorted[j] = key;
+  }
+  uint32_t uniq_n = 1;
+  for (uint32_t i = 1; i < valid_n; i++) {
+    if (sorted[i] != sorted[uniq_n - 1])
+      sorted[uniq_n++] = sorted[i];
+  }
+
+  uint32_t bs = mnt->block_size;
+  uint8_t *probe = kmalloc(bs);
+  if (!probe)
+    return;
+
+  uint64_t todo[EXT2_PREFETCH_MAX];
+  uint64_t seq[EXT2_PREFETCH_MAX];
+  uint32_t todo_n = 0;
+
+  for (uint32_t i = 0; i < uniq_n; i++) {
+    if (!ext3_journal_read_staged(mnt, sorted[i], probe))
+      todo[todo_n++] = sorted[i];
+  }
+  if (todo_n == 0) {
+    kfree(probe);
+    return;
+  }
+
+  uint32_t keep_n = 0;
+  spinlock_acquire(&mnt->cache_lock);
+  for (uint32_t i = 0; i < todo_n; i++) {
+    uint64_t b = todo[i];
+    if (ext2_bc_find_locked(mnt, b) || EXT2_SEQ(mnt, b)->writes_inflight)
+      continue;
+    todo[keep_n] = b;
+    seq[keep_n] = EXT2_SEQ(mnt, b)->write_seq;
+    keep_n++;
+  }
+  spinlock_release(&mnt->cache_lock);
+
+  kfree(probe);
+  if (keep_n == 0)
+    return;
+
+  uint8_t *buf = kmalloc((size_t)keep_n * bs);
+  if (!buf)
+    return;
+
+  struct block_io_req reqs[EXT2_PREFETCH_MAX];
+  uint32_t req_start[EXT2_PREFETCH_MAX];
+  uint32_t req_blocks[EXT2_PREFETCH_MAX];
+  uint32_t nreqs = 0;
+  uint32_t spb = bs / 512;
+
+  for (uint32_t i = 0; i < keep_n;) {
+    uint32_t run = 1;
+    while (i + run < keep_n && todo[i + run] == todo[i + run - 1] + 1)
+      run++;
+    reqs[nreqs].lba = todo[i] * spb;
+    reqs[nreqs].count = run * spb;
+    reqs[nreqs].buf = buf + (size_t)i * bs;
+    reqs[nreqs].result = -1;
+    req_start[nreqs] = i;
+    req_blocks[nreqs] = run;
+    nreqs++;
+    i += run;
+  }
+
+  block_read_batch(mnt->dev, reqs, nreqs);
+
+  for (uint32_t r = 0; r < nreqs; r++) {
+    if (reqs[r].result != 0)
+      continue;
+    uint32_t base = req_start[r];
+    for (uint32_t k = 0; k < req_blocks[r]; k++) {
+      uint32_t idx = base + k;
+      uint64_t b = todo[idx];
+      ext2_bc_entry_t *spare = ext2_bc_alloc(mnt);
+      if (!spare)
+        break;
+      ext2_bc_entry_t *to_free = NULL;
+      spinlock_acquire(&mnt->cache_lock);
+      if (!ext2_bc_find_locked(mnt, b) &&
+          EXT2_SEQ(mnt, b)->write_seq == seq[idx] &&
+          !EXT2_SEQ(mnt, b)->writes_inflight) {
+        ext2_bc_store_locked(mnt, b, buf + (size_t)idx * bs, &spare, &to_free);
+      }
+      spinlock_release(&mnt->cache_lock);
+      if (spare)
+        spare->hnext = to_free, to_free = spare;
+      ext2_bc_free_chain(to_free);
+    }
+  }
+
+  kfree(buf);
 }
 
 /* True if nothing wrote, allocated or freed `block_num` since its image was
@@ -327,6 +580,32 @@ bool ext2_block_seq_unchanged(ext2_mount_t *mnt, uint64_t block_num,
               !EXT2_SEQ(mnt, block_num)->writes_inflight;
   spinlock_release(&mnt->cache_lock);
   return same;
+}
+
+/* A partial final block would normally go through ext2_read_block_data.
+ * Coalesce it with the preceding full blocks only on a cache miss. If the
+ * tail races a writer, discard the speculative image and use the ordinary
+ * path, including its staged-image and short-read handling. */
+bool ext2_try_read_tail(ext2_mount_t *mnt, uint64_t first, uint32_t count,
+                        uint8_t *scratch) {
+  if (count < 2 || first >= mnt->blocks_count ||
+      count > mnt->blocks_count - first)
+    return false;
+  uint64_t last = first + count - 1;
+  uint32_t sectors = mnt->block_size / 512;
+  if (!sectors || last > (UINT64_MAX - (sectors - 1)) / sectors ||
+      ext3_journal_read_staged(mnt, last, scratch))
+    return false;
+
+  spinlock_acquire(&mnt->cache_lock);
+  bool busy = EXT2_SEQ(mnt, last)->writes_inflight ||
+              ext2_bc_find_locked(mnt, last);
+  uint64_t seq = EXT2_SEQ(mnt, last)->write_seq;
+  spinlock_release(&mnt->cache_lock);
+  if (busy || mnt->dev->read_sectors(mnt->dev, first * sectors,
+                                     count * sectors, scratch))
+    return false;
+  return ext2_block_seq_unchanged(mnt, last, seq);
 }
 
 /* An optional phase pointer belongs to the owning journal transaction. It
@@ -811,7 +1090,12 @@ int ext2_read_inode(ext2_mount_t *mnt, uint32_t inode_num,
   if (!block_buf)
     return -1;
 
-  int err = ext2_read_block(mnt, inode_table_block + block_offset, block_buf);
+  uint64_t table_blocks =
+      ((uint64_t)mnt->inodes_per_group * mnt->inode_size + mnt->block_size - 1) /
+      mnt->block_size;
+  int err = ext2_read_block_clustered(mnt, inode_table_block + block_offset,
+                                      block_buf, inode_table_block,
+                                      inode_table_block + table_blocks);
   if (err) {
     if (heap_used) kfree(block_buf);
     return -1;

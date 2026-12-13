@@ -3,6 +3,59 @@
 #include "fs/ext4/ext4_extent.h"
 #include "sched/sched.h"
 
+/* Linear directory walks visit blocks in logical order. Read forward along
+ * the directory's contiguous extent so a cold scan of a multi-block
+ * directory costs one device request per window instead of one per block
+ * (Linux ext4 reads linear directories in batches for the same reason).
+ * Only read-only walks use this; entry add/remove keep single-block reads. */
+static int ext2_dir_read_block(ext2_mount_t *mnt, ext2_inode_t *dir,
+                               uint32_t logical, uint64_t disk_block,
+                               void *buf) {
+  uint32_t dir_blocks = (dir->i_size + mnt->block_size - 1) / mnt->block_size;
+  if (logical + 1 >= dir_blocks)
+    return ext2_read_block(mnt, disk_block, buf);
+  if (ext2_block_is_cached(mnt, disk_block))
+    return ext2_read_block(mnt, disk_block, buf);
+  if (ext4_inode_has_extents(dir)) {
+    uint32_t run = 1;
+    if (ext4_get_extent_run(mnt, dir, logical, &run) == disk_block && run >= 2) {
+      if (run > dir_blocks - logical)
+        run = dir_blocks - logical;
+      return ext2_read_block_clustered(mnt, disk_block, buf, disk_block,
+                                       disk_block + run);
+    }
+  }
+  uint32_t lookahead = dir_blocks - logical;
+  if (lookahead > 8)
+    lookahead = 8;
+  if (lookahead >= 2) {
+    uint64_t blks[32];
+    uint32_t nblks = 0;
+    blks[nblks++] = disk_block;
+    for (uint32_t i = 1; i < lookahead;) {
+      if (ext4_inode_has_extents(dir)) {
+        uint32_t erun = 1;
+        uint64_t b = ext4_get_extent_run(mnt, dir, logical + i, &erun);
+        if (b && erun > 0) {
+          uint32_t take = erun < lookahead - i ? erun : lookahead - i;
+          for (uint32_t k = 0; k < take && nblks < 32; k++)
+            blks[nblks++] = b + k;
+          i += take;
+          continue;
+        }
+      } else {
+        uint64_t b = ext2_get_block_num(mnt, dir, logical + i);
+        if (b)
+          blks[nblks++] = b;
+      }
+      i++;
+    }
+    if (nblks >= 2)
+      ext2_prefetch_blocks(mnt, blks, nblks);
+  }
+  return ext2_read_block(mnt, disk_block, buf);
+}
+
 static uint8_t ext2_dirent_dtype(uint8_t file_type) {
   switch (file_type) {
   case 1: return DT_REG;  /* EXT2_FT_REG_FILE */
@@ -60,7 +113,8 @@ struct dirent *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie) {
       uint64_t disk_block = ext2_get_block_num(mnt, &inode, logical_block);
       if (disk_block == 0)
         break;
-      if (ext2_read_block(mnt, disk_block, block_buf) != 0)
+      if (ext2_dir_read_block(mnt, &inode, logical_block, disk_block,
+                              block_buf) != 0)
         break;
       loaded_logical_block = logical_block;
     }
@@ -103,6 +157,104 @@ struct dirent *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie) {
   node->readdir_cursor_generation = generation;
   spinlock_release(&node->readdir_cursor_lock);
   return NULL;
+}
+
+/* Same walk as ext2_readdir_impl, but one inode read and one block copy per
+ * directory block instead of per entry: listing /usr/lib (thousands of
+ * entries) through the single-entry path re-read the inode, re-mapped the
+ * logical block and copied the whole block once for every name. */
+int ext2_readdir_batch_impl(vfs_node_t *node, uint64_t cookie,
+                            readdir_emit_t emit, void *ctx) {
+  if (!node || cookie > UINT32_MAX)
+    return 0;
+  ext2_mount_t *mnt = (ext2_mount_t *)node->device;
+  if (!mnt)
+    return -1;
+
+  ext2_inode_t inode;
+  if (ext2_read_inode(mnt, node->inode, &inode))
+    return -1;
+
+  uint8_t *block_buf = kmalloc(mnt->block_size);
+  if (!block_buf)
+    return -1;
+
+  uint32_t dir_size = inode.i_size;
+  uint32_t byte_pos = 0;
+  uint32_t generation = __atomic_load_n(&node->readdir_generation,
+                                        __ATOMIC_ACQUIRE);
+
+  spinlock_acquire(&node->readdir_cursor_lock);
+  if (cookie && cookie == node->readdir_cursor_cookie &&
+      generation == node->readdir_cursor_generation &&
+      node->readdir_cursor_offset <= dir_size) {
+    byte_pos = node->readdir_cursor_offset;
+  }
+  spinlock_release(&node->readdir_cursor_lock);
+
+  struct dirent d;
+  memset(&d, 0, sizeof(d));
+  uint32_t last_taken = 0;
+  bool took_any = false, stopped = false;
+
+  while (byte_pos < dir_size && !stopped) {
+    uint32_t logical_block   = byte_pos / mnt->block_size;
+    uint32_t offset_in_block = byte_pos % mnt->block_size;
+    uint64_t disk_block = ext2_get_block_num(mnt, &inode, logical_block);
+    if (disk_block == 0 ||
+        ext2_dir_read_block(mnt, &inode, logical_block, disk_block,
+                            block_buf) != 0) {
+      byte_pos = dir_size; /* same as single-entry path: end of listing */
+      break;
+    }
+
+    bool bad = false;
+    while (offset_in_block < mnt->block_size && byte_pos < dir_size) {
+      ext2_dirent_t *entry = (ext2_dirent_t *)(block_buf + offset_in_block);
+      if (offset_in_block + 8 > mnt->block_size ||
+          entry->rec_len < 8 ||
+          entry->rec_len > mnt->block_size - offset_in_block ||
+          entry->rec_len > dir_size - byte_pos ||
+          entry->name_len > entry->rec_len - 8) {
+        bad = true;
+        break;
+      }
+      uint32_t next_pos = byte_pos + entry->rec_len;
+      if (entry->inode != 0 && byte_pos >= (uint32_t)cookie) {
+        uint32_t name_len = entry->name_len;
+        if (name_len > 127)
+          name_len = 127;
+        memcpy(d.name, entry->name, name_len);
+        d.name[name_len] = '\0';
+        d.ino = entry->inode;
+        d.d_type = ext2_dirent_dtype(entry->file_type);
+        d.d_off = next_pos;
+        if (emit(ctx, &d)) {
+          stopped = true;
+          break;
+        }
+        last_taken = next_pos;
+        took_any = true;
+      }
+      byte_pos = next_pos;
+      offset_in_block += entry->rec_len;
+    }
+    if (bad)
+      break;
+  }
+
+  kfree(block_buf);
+  spinlock_acquire(&node->readdir_cursor_lock);
+  if (took_any) {
+    node->readdir_cursor_cookie = last_taken;
+    node->readdir_cursor_offset = last_taken;
+  } else {
+    node->readdir_cursor_cookie = 0;
+    node->readdir_cursor_offset = 0;
+  }
+  node->readdir_cursor_generation = generation;
+  spinlock_release(&node->readdir_cursor_lock);
+  return 0;
 }
 
 vfs_node_t *ext2_finddir_impl(vfs_node_t *node, char *name) {
@@ -152,7 +304,8 @@ vfs_node_t *ext2_finddir_impl(vfs_node_t *node, char *name) {
           ext2_get_block_num(mnt, &dir_inode, logical_block);
       if (disk_block == 0)
         break;
-      ext2_read_block(mnt, disk_block, block_buf);
+      ext2_dir_read_block(mnt, &dir_inode, logical_block, disk_block,
+                          block_buf);
     }
 
     ext2_dirent_t *entry = (ext2_dirent_t *)(block_buf + offset_in_block);

@@ -307,6 +307,7 @@ struct thread {
    * ZOMBIE/DEAD thread that is switched out is never run again. */
   bool exit_finishing;
   bool reap_remove_runqueue;   // Remote exit_group victim still needs unlink
+  bool killed;                 // Sticky terminal kill (cannot be overwritten by RUNNING/BLOCKED)
   char cwd_path[256];          // Current working directory
   vfs_node_t *cwd_node;        // Current working directory VFS node
   spinlock_t namespace_lock;
@@ -770,6 +771,7 @@ const char *fd_path_value(struct thread *t, int fd);
 void sched_init(void);
 void sched_run_phase1_test(void);
 void sched_wakeup(struct thread *t);
+void sched_wakeup_after_exec(struct thread *t);
 /* Scoped priority protection for sleeping kernel critical sections. User nice,
  * policy and requested slice remain unchanged. Balance only outer ownership. */
 void sched_critical_enter(void);
@@ -891,6 +893,10 @@ void sched_queue_reap(struct thread *t);
 void sched_queue_reap_and_wait(struct thread *t);
 bool sched_prepare_thread_reap(struct thread *t);
 void sched_terminate_thread_group(struct thread *current);
+
+static inline bool sched_thread_killed(const struct thread *t) {
+  return t && __atomic_load_n(&t->killed, __ATOMIC_ACQUIRE);
+}
 uint32_t sched_collect_child_waiters_locked(struct thread *parent,
                                             struct thread **out, uint32_t cap);
 void sched_wake_child_waiters(struct thread **waiters, uint32_t n);

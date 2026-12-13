@@ -712,21 +712,30 @@ static uint32_t pipe_read(vfs_node_t *node, uint32_t offset, uint32_t size,
             spinlock_release(&ctx->lock);
             return (uint32_t)-4; // -EINTR
         }
+        if (sched_thread_killed(t)) {
+            spinlock_release(&ctx->lock);
+            return (uint32_t)-4;
+        }
         wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
         t->state = THREAD_BLOCKED;
         wait_queue_add(&ctx->wq, &entry);
         if (ctx->count > 0 || !ctx->writer_open) {
-            t->state = THREAD_RUNNING;
+            if (!sched_thread_killed(t))
+                t->state = THREAD_RUNNING;
             spinlock_release(&ctx->lock);
             wait_queue_remove(&ctx->wq, &entry);
-            t->state = THREAD_RUNNING;
+            if (!sched_thread_killed(t))
+                t->state = THREAD_RUNNING;
             spinlock_acquire(&ctx->lock);
             continue;
         }
         spinlock_release(&ctx->lock);
         sched_yield();
-        t->state = THREAD_RUNNING;
+        if (!sched_thread_killed(t))
+            t->state = THREAD_RUNNING;
         wait_queue_remove(&ctx->wq, &entry);
+        if (sched_thread_killed(t))
+            return (uint32_t)-4;
         spinlock_acquire(&ctx->lock);
     }
 
@@ -813,21 +822,30 @@ static int32_t pipe_write_chunk(pipe_ctx_t *ctx, uint32_t size,
             return (uint32_t)-4; // EINTR
         }
 
+        if (sched_thread_killed(t)) {
+            spinlock_release(&ctx->lock);
+            return (uint32_t)-4;
+        }
         wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
         t->state = THREAD_BLOCKED;
         wait_queue_add(&ctx->wq, &entry);
         if (!pipe_full(ctx) || !ctx->reader_open) {
-            t->state = THREAD_RUNNING;
+            if (!sched_thread_killed(t))
+                t->state = THREAD_RUNNING;
             spinlock_release(&ctx->lock);
             wait_queue_remove(&ctx->wq, &entry);
-            t->state = THREAD_RUNNING;
+            if (!sched_thread_killed(t))
+                t->state = THREAD_RUNNING;
             spinlock_acquire(&ctx->lock);
             continue;
         }
         spinlock_release(&ctx->lock);
         sched_yield();
-        t->state = THREAD_RUNNING;
+        if (!sched_thread_killed(t))
+            t->state = THREAD_RUNNING;
         wait_queue_remove(&ctx->wq, &entry);
+        if (sched_thread_killed(t))
+            return (uint32_t)-4;
         spinlock_acquire(&ctx->lock);
     }
 
@@ -1045,22 +1063,29 @@ static uint64_t sys_tee(uint64_t fd_in, uint64_t fd_out, uint64_t len,
             return 0; // EOF: nothing to duplicate
         if (nonblock)
             return (uint64_t)-11; // EAGAIN
+        if (sched_thread_killed(t))
+            return (uint64_t)-4;
         wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
         /* BLOCKED before add + recheck under input lock. */
         t->state = THREAD_BLOCKED;
         spinlock_acquire(&in_ctx->lock);
         wait_queue_add(&in_ctx->wq, &entry);
         if (in_ctx->count > 0 || !in_ctx->writer_open) {
-            t->state = THREAD_RUNNING;
+            if (!sched_thread_killed(t))
+                t->state = THREAD_RUNNING;
             spinlock_release(&in_ctx->lock);
             wait_queue_remove(&in_ctx->wq, &entry);
-            t->state = THREAD_RUNNING;
+            if (!sched_thread_killed(t))
+                t->state = THREAD_RUNNING;
             continue;
         }
         spinlock_release(&in_ctx->lock);
         sched_yield();
-        t->state = THREAD_RUNNING;
+        if (!sched_thread_killed(t))
+            t->state = THREAD_RUNNING;
         wait_queue_remove(&in_ctx->wq, &entry);
+        if (sched_thread_killed(t))
+            return (uint64_t)-4;
     }
 
     uint32_t tee_need = in_ctx->count < (uint32_t)len ? in_ctx->count : (uint32_t)len;

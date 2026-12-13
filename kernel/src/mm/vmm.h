@@ -103,6 +103,11 @@ typedef enum {
   VMM_UNMAP_4K = 1,
   VMM_UNMAP_HUGE = 2,
 } vmm_unmap_kind_t;
+/* First address in [va, end) whose 4 KB PTE is present or holds a swap slot,
+ * or whose 2 MB PDE is a huge leaf; end if there is none. Missing PML4/PDPT/PD
+ * entries (and 1 GB leaves, which vmm_unmap_page_locked() also reports as
+ * holes) are skipped a whole span at a time. Caller holds the vmm lock. */
+uint64_t vmm_next_populated_locked(uint64_t *pml4, uint64_t va, uint64_t end);
 vmm_unmap_kind_t vmm_unmap_page_locked(uint64_t *pml4, uint64_t virtual_addr,
                                        uint64_t *frame_out);
 void vmm_unmap_huge_locked(uint64_t *pml4, uint64_t virtual_addr,
@@ -188,6 +193,9 @@ uint64_t vmm_clone_user_mappings(uint64_t *src_pml4_phys);
 struct vma_list;
 uint64_t vmm_clone_user_mappings_vma(uint64_t *src_pml4_phys,
                                      struct vma_list *vmas);
+
+uint64_t vmm_clone_for_fork(uint64_t *src_pml4_phys, struct vma_list *vmas,
+                            bool copy_writable);
 
 // Create a new blank address space (shallow copy of kernel-space only)
 uint64_t *vmm_create_pml4(void);

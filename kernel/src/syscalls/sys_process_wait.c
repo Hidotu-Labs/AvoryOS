@@ -51,7 +51,6 @@ extern struct thread *global_thread_list;
 
 static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
                           uint64_t rusage, uint64_t a4, uint64_t a5) {
-  (void)rusage;
   (void)a4;
   (void)a5;
   struct thread *current = sched_get_current();
@@ -59,6 +58,8 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
     return (uint64_t)-10; // ECHILD
 
   if (wstatus_ptr != 0 && !is_user_range((const void *)wstatus_ptr, sizeof(int)))
+    return (uint64_t)-14;
+  if (rusage != 0 && !is_user_range((const void *)rusage, sizeof(struct rusage)))
     return (uint64_t)-14;
 
   int target_pid = (int)pid;
@@ -68,6 +69,7 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
     struct thread *zombie = NULL;
     struct thread *zombie_owner = NULL;
     struct thread *tracee_parent_wake = NULL;
+    struct rusage kru;
     uint32_t stopped_tid = 0;
     int stopped_status = 0;
     uint32_t exited_tid = 0;
@@ -112,12 +114,16 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
             stopped_tid = pid_namespace_tid(current, t);
             stopped_status = (t->job_stop_signal << 8) | 0x7f;
             t->job_stop_reported = true;
+            if (rusage != 0)
+              process_fill_thread_rusage(t, &kru, false);
             break;
           }
           if ((options & WCONTINUED) && live && t->job_continued) {
             stopped_tid = pid_namespace_tid(current, t);
             stopped_status = 0xffff;
             t->job_continued = false;
+            if (rusage != 0)
+              process_fill_thread_rusage(t, &kru, false);
             break;
           }
           if (t->state == THREAD_ZOMBIE &&
@@ -169,6 +175,8 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
           t->ptrace_exit_waited = true;
           t->tracer_tid = 0;
           tracee_parent_wake = t->parent;
+          if (rusage != 0)
+            process_fill_thread_rusage(t, &kru, false);
           break;
         }
         if (t->ptrace_stopped && !t->ptrace_stop_waited) {
@@ -180,6 +188,8 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
                            ((sig & 0xff) << 8) | 0x7f;
           stopped_tid = visible;
           t->ptrace_stop_waited = true;
+          if (rusage != 0)
+            process_fill_thread_rusage(t, &kru, false);
           break;
         }
       }
@@ -202,6 +212,21 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
         int status = zombie->termination_signal ? zombie->termination_signal :
                      (zombie->exit_status & 0xFF) << 8;
         if (copy_to_user((void *)wstatus_ptr, &status, sizeof(status)) != 0) {
+          spinlock_acquire(&tid_lock);
+          zombie->sibling_next = current->children;
+          current->children = zombie;
+          spinlock_release(&tid_lock);
+          current->waiting_for_child = false;
+          return (uint64_t)-14;
+        }
+      }
+      if (rusage != 0) {
+        process_fill_thread_rusage(zombie, &kru, true);
+        if (copy_to_user((void *)rusage, &kru, sizeof(kru)) != 0) {
+          spinlock_acquire(&tid_lock);
+          zombie->sibling_next = current->children;
+          current->children = zombie;
+          spinlock_release(&tid_lock);
           current->waiting_for_child = false;
           return (uint64_t)-14;
         }
@@ -225,6 +250,11 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
         current->waiting_for_child = false;
         return (uint64_t)-14;
       }
+      if (rusage != 0 &&
+          copy_to_user((void *)rusage, &kru, sizeof(kru)) != 0) {
+        current->waiting_for_child = false;
+        return (uint64_t)-14;
+      }
       current->waiting_for_child = false;
       return (uint64_t)stopped_tid;
     }
@@ -234,6 +264,11 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
         sched_wakeup(tracee_parent_wake);
       if (wstatus_ptr != 0 &&
           copy_to_user((void *)wstatus_ptr, &exited_status, sizeof(exited_status)) != 0) {
+        current->waiting_for_child = false;
+        return (uint64_t)-14;
+      }
+      if (rusage != 0 &&
+          copy_to_user((void *)rusage, &kru, sizeof(kru)) != 0) {
         current->waiting_for_child = false;
         return (uint64_t)-14;
       }
@@ -323,11 +358,14 @@ static int waitid_copy_siginfo(uint64_t ptr, const struct k_siginfo_child *si) {
 static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
                            uint64_t infop_ptr, uint64_t options,
                            uint64_t rusage, uint64_t a5) {
-  (void)rusage; (void)a5;
+  (void)a5;
 
   struct thread *current = sched_get_current();
   if (!current)
     return (uint64_t)-10; // ECHILD
+
+  if (rusage != 0 && !is_user_range((const void *)rusage, sizeof(struct rusage)))
+    return (uint64_t)-14;
 
   int idtype = (int)idtype_val;
   uint32_t id = (uint32_t)id_val;
@@ -348,6 +386,7 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
     struct thread *zombie_owner = NULL;
     struct thread *ptrace_stopped = NULL;
     struct thread *tracee_parent_wake = NULL;
+    struct rusage kru;
     uint32_t job_pid = 0, job_uid = 0;
     int job_code = 0, job_status = 0;
     uint32_t ptrace_pid = 0, ptrace_uid = 0;
@@ -399,6 +438,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
         if (job_code) {
           job_pid = pid_namespace_tid(current, t);
           job_uid = t->uid;
+          if (rusage != 0)
+            process_fill_thread_rusage(t, &kru, false);
           if (!(options & WNOWAIT)) {
             if (job_code == CLD_STOPPED)
               t->job_stop_reported = true;
@@ -456,6 +497,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
           ptrace_pid = visible;
           ptrace_uid = t->uid;
           ptrace_signal = t->ptrace_stop_signal;
+          if (rusage != 0)
+            process_fill_thread_rusage(t, &kru, false);
           if (!(options & WNOWAIT))
             t->ptrace_stop_waited = true;
           break;
@@ -489,6 +532,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
         ptrace_exit_status = t->termination_signal ? t->termination_signal :
                              (t->exit_status & 0xff);
         ptrace_exit_code = t->termination_signal ? CLD_KILLED : CLD_EXITED;
+        if (rusage != 0)
+          process_fill_thread_rusage(t, &kru, false);
         if (!(options & WNOWAIT)) {
           t->ptrace_exit_waited = true;
           t->tracer_tid = 0;
@@ -521,6 +566,25 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
         si.si_status = zombie->termination_signal ? zombie->termination_signal :
                         zombie->exit_status & 0xFF;
         if (waitid_copy_siginfo(infop_ptr, &si) != 0) {
+          if (!(options & WNOWAIT)) {
+            spinlock_acquire(&tid_lock);
+            zombie->sibling_next = current->children;
+            current->children = zombie;
+            spinlock_release(&tid_lock);
+          }
+          current->waiting_for_child = false;
+          return (uint64_t)-14;
+        }
+      }
+      if (rusage != 0) {
+        process_fill_thread_rusage(zombie, &kru, true);
+        if (copy_to_user((void *)rusage, &kru, sizeof(kru)) != 0) {
+          if (!(options & WNOWAIT)) {
+            spinlock_acquire(&tid_lock);
+            zombie->sibling_next = current->children;
+            current->children = zombie;
+            spinlock_release(&tid_lock);
+          }
           current->waiting_for_child = false;
           return (uint64_t)-14;
         }
@@ -549,6 +613,11 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
           return (uint64_t)-14;
         }
       }
+      if (rusage != 0 &&
+          copy_to_user((void *)rusage, &kru, sizeof(kru)) != 0) {
+        current->waiting_for_child = false;
+        return (uint64_t)-14;
+      }
       current->waiting_for_child = false;
       return 0;
     }
@@ -567,6 +636,11 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
           return (uint64_t)-14;
         }
       }
+      if (rusage != 0 &&
+          copy_to_user((void *)rusage, &kru, sizeof(kru)) != 0) {
+        current->waiting_for_child = false;
+        return (uint64_t)-14;
+      }
       current->waiting_for_child = false;
       return 0;
     }
@@ -584,6 +658,11 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
           current->waiting_for_child = false;
           return (uint64_t)-14;
         }
+      }
+      if (rusage != 0 &&
+          copy_to_user((void *)rusage, &kru, sizeof(kru)) != 0) {
+        current->waiting_for_child = false;
+        return (uint64_t)-14;
       }
       if (tracee_parent_wake && tracee_parent_wake->waiting_for_child)
         sched_wakeup(tracee_parent_wake);

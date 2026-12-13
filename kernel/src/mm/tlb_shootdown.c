@@ -974,6 +974,29 @@ static void do_shootdown(uint64_t addr, uint16_t pcid, uint64_t pml4_base,
         return;
     }
 
+    /* Parallel loaders break private library CoW pages in independent
+     * address spaces. No shared IPI slots are needed for a local flush.
+     * Pin self and order PTE stores before sampling scheduler state, as
+     * the lock below would. The predicate also retires inactive PCIDs.
+     * On any possible target, rescan under the normal sender lock. */
+    if (addr <= USER_SPACE_LIMIT && addr != 0) {
+        hal_irq_state_t flags = hal_irq_save();
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        struct cpu_info *here = cpu_get_current();
+        bool remote = false;
+        for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
+            if (cpu_needs_shootdown(cpu_get_info(i), here, addr, pcid, pml4_base)) {
+                remote = true;
+                break;
+            }
+        }
+        if (!remote)
+            local_flush_for(addr, pcid, pml4_base);
+        hal_irq_restore(flags);
+        if (!remote)
+            return;
+    }
+
     spinlock_acquire(&shootdown_lock);
     lockdiag_spot_take(LOCKDIAG_SPOT_SHOOTDOWN, 0, caller_ip);
 

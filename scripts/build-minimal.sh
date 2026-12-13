@@ -473,6 +473,13 @@ EOF
     chmod 0755 "${ROOTFS_DIR}/usr/local/bin/gpu-diag"
     install -m 0755 "${ROOT_DIR}/scripts/tests/capture-glx-stall.sh" \
         "${ROOTFS_DIR}/usr/local/bin/glxstall"
+    # Process-launch benchmark (exec, ld.so, dlopen, Cinnamon-stack apps).
+    "${ROOT_DIR}/toolchain/x86_64-linux-glibc/bin/x86_64-linux-gcc" -O2 -Wall -Wextra \
+        -fno-stack-protector --sysroot="${ROOTFS_DIR}" \
+        -Wl,-T,"${ROOT_DIR}/config/userland-link.ld" \
+        "${ROOT_DIR}/userland/benchmarks/launch.c" \
+        -o "${ROOTFS_DIR}/usr/local/bin/bench_launch"
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/bench_launch"
 
     # D-Bus and other services need a stable machine-id.
     rm -f "${ROOTFS_DIR}/etc/machine-id"

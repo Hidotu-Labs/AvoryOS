@@ -1772,8 +1772,15 @@ void lockdiag_dump_all(const char *reason) {
        * Main) pay for the scan; every other waiter type always does. */
       if (!t->in_futex_wait || focused || parked_ms > 10000)
         dump_parked_stack(t);
+      /* parked_ms==0 here means the thread (re)parked after
+       * report_start_ms -- a hot condvar waiter that keeps cycling. Those
+       * are precisely the pipeline-head threads a freeze report must prove
+       * or clear (word still == expected = legitimately waiting; word
+       * changed = lost wake), so sample them too instead of skipping
+       * every thread that woke during the seconds-long report scan. */
       if (focused && t->mm &&
-          (!t->in_futex_wait || parked_ms > 10000 || compositor))
+          (!t->in_futex_wait || parked_ms > 10000 || parked_ms == 0 ||
+           compositor))
         dump_user_wait(t);
     }
     }

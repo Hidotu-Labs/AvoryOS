@@ -306,7 +306,10 @@ static void teardown_range_locked(uint64_t *pml4, struct thread *t,
       }
       va += PAGE_SIZE;
     } else if (kind == VMM_UNMAP_HOLE) {
-      va += PAGE_SIZE;
+      /* Jump over the rest of the hole instead of walking all four levels
+       * again for every 4 KB of it: a loader's MAP_FIXED over a 165 MB
+       * reservation, or its munmap, was ~40k walks of absent tables. */
+      va = vmm_next_populated_locked(pml4, va + PAGE_SIZE, end);
     } else {
       // 2 MB PDE. Bulk-release only the whole-block-owned case inline (the
       // same rule as the old per-page path); anything else is rare enough
@@ -1000,11 +1003,20 @@ uint64_t sys_munmap(uint64_t addr, uint64_t length, uint64_t a2, uint64_t a3,
 
   uint64_t batch_bytes = (uint64_t)MUNMAP_BATCH_PAGES * PAGE_SIZE;
   for (uint64_t batch_start = addr; batch_start < end;) {
+    spinlock_acquire(&current->mm->lock);
+    /* Start each batch at the next populated page: the batch bound exists to
+     * cap queued frames, and unpopulated address space queues none. */
+    vmm_lock_acquire_for(pml4, batch_start);
+    batch_start = vmm_next_populated_locked(pml4, batch_start, end);
+    vmm_lock_release();
+    if (batch_start >= end) {
+      spinlock_release(&current->mm->lock);
+      break;
+    }
     uint64_t batch_end = batch_start + batch_bytes;
     if (batch_end < batch_start || batch_end > end)
       batch_end = end;
 
-    spinlock_acquire(&current->mm->lock);
     teardown_range(pml4, current, batch_start, batch_end - batch_start, true,
                    "sys_munmap");
     spinlock_release(&current->mm->lock);

@@ -166,11 +166,20 @@ __attribute__((optimize("O3"))) void eevfd_enqueue_entity(struct eevfd_rq *rq, s
     if (!rq || !se || !eevfd_ptr_sane(rq) || !eevfd_ptr_sane(se) || se->on_rq)
         return;
 
-    /* A node with leftover linkage but on_rq == false is the signature of a
-     * double insertion (or a torn dequeue); linking it again turns the tree
-     * into a cycle and the next insert walks freed/arbitrary memory. */
-    if (se->rb_node.__rb_parent_color || se->rb_node.rb_left || se->rb_node.rb_right)
-        return;
+    /* Leftover linkage on an entity that is not on any runqueue: its last
+     * dequeue unlinked it from the tree (rb_erase) but stale fields remain
+     * in the node. rb_link_node below overwrites parent/children wholesale,
+     * so clear and enqueue. The old code returned silently here, which lost
+     * the wakeup entirely: the caller had already marked the thread READY
+     * and incremented runnable counts, but no runqueue contained it, so it
+     * never dispatched again -- a permanently wedged thread with no error
+     * anywhere. (A genuinely still-linked node cannot reach this branch:
+     * it would have on_rq set and returned above.) */
+    if (se->rb_node.__rb_parent_color || se->rb_node.rb_left || se->rb_node.rb_right) {
+        se->rb_node.__rb_parent_color = 0;
+        se->rb_node.rb_left = NULL;
+        se->rb_node.rb_right = NULL;
+    }
 
     struct rb_node **link = &rq->tasks_tree.rb_node;
     struct rb_node *parent = NULL;

@@ -185,6 +185,7 @@ vfs_node_t *ext2_make_vfs_node(ext2_mount_t *mnt, uint32_t inode_num,
   if (type == EXT2_S_IFDIR) {
     node->flags   = FS_DIRECTORY;
     node->readdir = ext2_readdir_impl;
+    node->readdir_batch = ext2_readdir_batch_impl;
     node->finddir = ext2_finddir_vfs;
     node->create  = (mnt->sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
                         ? ext4_create_impl : ext2_create_impl;

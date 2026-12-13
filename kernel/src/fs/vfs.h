@@ -75,7 +75,7 @@ typedef struct vfs_page {
   bool uptodate;         // Frame contains a complete, valid file page
   bool writeback;        // Filesystem write is currently using this frame
   uint32_t refs;         // Packed: transient count | VFS_PAGE_EVICTED
-  uint64_t last_used;    // Access stamp used for cache reclaim (per-CPU order)
+  uint32_t fill_tid;      // Thread that published this page while loading
   uint64_t dirty_seq;    // Detects modifications racing with writeback
   /* Deferred-free link (fs/vfs_rcu.c): a lockless vfs_cache_lookup() may have
    * observed this page in the radix tree and be about to take a reference
@@ -191,6 +191,13 @@ typedef void (*close_type_t)(struct vfs_node *);
 typedef struct vfs_node *(*open_instance_type_t)(struct vfs_node *);
 typedef int (*ioctl_type_t)(struct vfs_node *, uint32_t request, uint64_t arg);
 typedef struct dirent *(*readdir_type_t)(struct vfs_node *, uint64_t);
+/* Batched readdir: walk entries from `cookie`, calling emit() for each one.
+ * emit() returns 0 to take the entry and continue, nonzero to stop without
+ * taking it (the caller resumes from the last taken entry's d_off). Returns 0
+ * at end of directory or when emit() stopped, negative on error. */
+typedef int (*readdir_emit_t)(void *ctx, const struct dirent *d);
+typedef int (*readdir_batch_type_t)(struct vfs_node *, uint64_t cookie,
+                                    readdir_emit_t emit, void *ctx);
 typedef struct vfs_node *(*finddir_type_t)(struct vfs_node *, char *name);
 typedef int (*create_type_t)(struct vfs_node *, char *name,
                              uint16_t permission);
@@ -252,12 +259,10 @@ typedef struct vfs_node {
   uint32_t inode;
   uint32_t length; // Size of file
   uint32_t impl;   // Implementation-defined
-  void *device;    // Optional binding to driver block device or ramfs specific
-                   // struct
-
   uint32_t atime; // Access time
   uint32_t mtime; // Modification time
   uint32_t ctime; // Creation time
+  void *device;   // Optional binding to a device or filesystem payload
 
   read_type_t read;
   write_type_t write;
@@ -270,6 +275,7 @@ typedef struct vfs_node {
   close_type_t destroy; // Release device payload once a retired node is final
   open_instance_type_t open_instance; // Optional per-open node factory
   readdir_type_t readdir;
+  readdir_batch_type_t readdir_batch; /* optional fast path for getdents */
   finddir_type_t finddir;
   create_type_t create;
   mkdir_type_t mkdir;
@@ -427,6 +433,8 @@ static inline bool vfs_node_unref(vfs_node_t *node) {
   return __atomic_sub_fetch(&node->refcount, 1, __ATOMIC_ACQ_REL) == 0;
 }
 struct dirent *vfs_readdir(vfs_node_t *node, uint64_t cookie);
+int vfs_readdir_batch(vfs_node_t *node, uint64_t cookie, readdir_emit_t emit,
+                      void *ctx);
 /* Set/clear FS_NONBLOCK on node and, for a namespace view, its backing. */
 void vfs_node_set_nonblock(vfs_node_t *node, bool nonblock);
 struct dirent *vfs_readdir_buffer(void);

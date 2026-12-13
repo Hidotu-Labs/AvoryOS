@@ -256,6 +256,19 @@ static int ramdisk_rw(struct ramdisk *rd, uint64_t offset, uint64_t len,
         size_t chunk_len = rem < room ? (size_t)rem : (size_t)room;
         if (idx >= rd->num_chunks)
             return -1;
+        const struct lz4_block *block = &rd->blocks[idx];
+        if (!write && block->raw &&
+            __atomic_load_n(&rd->state[idx], __ATOMIC_ACQUIRE) == CHUNK_EMPTY) {
+            /* A raw LZ4 block already contains the requested bytes. An
+             * EMPTY observation orders this read before a racing write:
+             * writers first materialize a private chunk, and dirty chunks
+             * never return to EMPTY. The boot image itself is immutable. */
+            memcpy(ubuf, rd->lz4_src + block->src_off + in_chunk, chunk_len);
+            ubuf += chunk_len;
+            off += chunk_len;
+            rem -= chunk_len;
+            continue;
+        }
         uint8_t *chunk = ramdisk_chunk_get(rd, idx);
         if (!chunk)
             return -1;

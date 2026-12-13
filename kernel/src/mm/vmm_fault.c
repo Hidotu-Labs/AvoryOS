@@ -2122,6 +2122,8 @@ void vmm_update_vdso_data(void) {
   data[7] = mult_rem_us;
   data[8] = getcpu_mode;
   data[9] = boot_mono_ns;
+  data[10] = boot_mono_ns / 1000000000ULL;
+  data[11] = boot_mono_ns % 1000000000ULL;
 }
 
 

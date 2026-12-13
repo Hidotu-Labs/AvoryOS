@@ -48,6 +48,22 @@ void test_vmm_clone(void) {
     VMM_ASSERT(ok);
   }
 
+  // A multithreaded fork must leave the parent's writable frame in place.
+  uint64_t entries[4];
+  uint64_t original = vmm_debug_walk((uint64_t)parent_pml4, base_vaddr, entries);
+  VMM_ASSERT(original != 0);
+  *(uint64_t *)PHYS_TO_VIRT(original) = 42;
+  uint64_t eager = vmm_clone_for_fork(parent_pml4, &vmas, true);
+  VMM_ASSERT(eager != 0);
+  uint64_t copy = vmm_debug_walk(eager, base_vaddr, entries);
+  VMM_ASSERT(copy && copy != original && (entries[3] & PAGE_FLAG_RW));
+  VMM_ASSERT(*(uint64_t *)PHYS_TO_VIRT(copy) == 42);
+  *(uint64_t *)PHYS_TO_VIRT(copy) = 43;
+  VMM_ASSERT(vmm_debug_walk((uint64_t)parent_pml4, base_vaddr, entries) == original);
+  VMM_ASSERT((entries[3] & (PAGE_FLAG_RW | PAGE_FLAG_COW)) == PAGE_FLAG_RW);
+  VMM_ASSERT(*(uint64_t *)PHYS_TO_VIRT(original) == 42);
+  vmm_free_user_pages_vma(eager, &vmas);
+
   // Benchmark the batched CoW fork clone operation
   uint64_t t0 = rdtsc_fence();
   uint64_t child_pml4 = vmm_clone_user_mappings_vma(parent_pml4, &vmas);

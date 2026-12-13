@@ -256,6 +256,7 @@ int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   mountpoint->length  = root_inode.i_size;
   mountpoint->device  = mnt;
   mountpoint->readdir = ext2_readdir_impl;
+  mountpoint->readdir_batch = ext2_readdir_batch_impl;
   mountpoint->finddir = ext2_finddir_vfs;
   mountpoint->create  = ext2_create_impl;
   mountpoint->mkdir   = ext2_mkdir_impl;
