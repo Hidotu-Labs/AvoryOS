@@ -3,12 +3,11 @@
 
 /* AvoryOS overlay for <linux/acpi.h>.
  *
- * CONFIG_ACPI stays unset in the LinuxKPI config: the native ACPI layer only
- * parses MADT/FADT/MCFG/HPET, and imported drivers take their !CONFIG_ACPI
- * code paths.  Phase 5 adds the table-accessor subset on top of the native
- * `acpi_find_table()` walker so the VFCT/VBIOS groundwork is link-ready for
- * the bare-metal path (the VFIO path reads the ROM BAR instead).  There is no
- * AML interpreter; `acpi_evaluate_*` remains unavailable by design. */
+ * CONFIG_ACPI stays unset in the LinuxKPI config, so imported drivers take
+ * their !CONFIG_ACPI code paths.  The native ACPI layer is uACPI (full AML
+ * interpreter), but only the table-accessor subset is bridged here so the
+ * VFCT/VBIOS groundwork is link-ready for the bare-metal path (the VFIO path
+ * reads the ROM BAR instead).  `acpi_evaluate_*` is not bridged yet. */
 
 #include <linux/types.h>
 #include <linux/suspend.h>
@@ -39,7 +38,7 @@ typedef u32 acpi_status;
 #define ACPI_SUCCESS(a) (!(a))
 #define ACPI_FAILURE(a) ((a) != AE_OK)
 
-/* Layout matches the native `struct acpi_sdt_header` (and upstream actbl.h). */
+/* Layout matches uACPI's `struct acpi_sdt_hdr` (and upstream actbl.h). */
 struct acpi_table_header {
   char signature[4];
   u32 length;
@@ -56,9 +55,9 @@ struct acpi_table_header {
 #define ACPI_SIG_APIC "APIC"
 #define ACPI_SIG_VFCT "VFCT"
 
-/* Instance 0 and 1 both return the first table: the native walker keeps no
- * instance list, and real callers use 1 (amdgpu's VFCT lookup) while test
- * code commonly uses 0.  Recorded in docs/graphics/linuxkpi-driver-development.md. */
+/* Instance 0 and 1 both return the first table: real callers use 1
+ * (amdgpu's VFCT lookup) while test code commonly uses 0.  Recorded in
+ * docs/graphics/linuxkpi-driver-development.md. */
 acpi_status acpi_get_table(char *signature, u32 instance,
                            struct acpi_table_header **out_table);
 void acpi_put_table(struct acpi_table_header *table);

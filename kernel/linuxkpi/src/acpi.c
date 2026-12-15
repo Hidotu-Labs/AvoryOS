@@ -1,9 +1,9 @@
 /* Linux ACPI table access for LinuxKPI (Phase 5 C3).
  *
- * A thin adapter over the native RSDT/XSDT walker.  There is no AML
- * interpreter and no instance list: `acpi_get_table()` returns the first table
- * with the requested 4-character signature, and `acpi_put_table()` is a no-op
- * because the native tables live for the kernel's lifetime.  This is enough
+ * A thin adapter over the native (uACPI) table list: `acpi_get_table()`
+ * returns the first table with the requested 4-character signature, and
+ * `acpi_put_table()` is a no-op because the tables stay mapped for the
+ * kernel's lifetime.  This is enough
  * for the VFCT/VBIOS groundwork and for the FADT/MADT self-test; amdgpu's
  * ACPI file itself stays compiled out while CONFIG_ACPI=n (see the gap log). */
 
@@ -27,7 +27,6 @@ acpi_status acpi_get_table(char *signature, u32 instance,
   if (!header)
     return AE_NOT_FOUND;
 
-  /* The native walker already checksum-validated the table. */
   *out_table = header;
   return AE_OK;
 }

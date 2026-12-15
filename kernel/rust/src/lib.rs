@@ -1,6 +1,5 @@
 #![cfg_attr(not(test), no_std)]
 
-pub mod acpi;
 pub mod fs;
 pub mod net;
 pub mod sched;
