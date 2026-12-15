@@ -61,7 +61,7 @@ uint64_t tlb_shootdown_caller_info(int slot, uint64_t *ip, uint64_t *total,
  * code, which is the filter the stack scans use to spot return addresses. */
 #define KERNEL_IMAGE_BASE 0xFFFFFFFF80000000ULL
 extern char __kernel_text_start[], __kernel_text_end[];
-#include "fs/ext4/ext4.h"
+#include <ascension/fs/ext4/ext4.h>
 
 static ext3_journal_state_t *lockdiag_root_journal(void) {
   /* Root directories have no regular-file read callback. Identify their
@@ -1488,19 +1488,19 @@ void lockdiag_dump_all(const char *reason) {
         uint64_t sampled_ms = lapic_timer_get_ms();
         ld_str(" ready_wait_ms=");
         ld_dec(ready_at && sampled_ms >= ready_at ? sampled_ms - ready_at : 0);
-        ld_str(" vruntime="); ld_dec(t->se.vruntime);
-        ld_str(" vdeadline="); ld_dec(t->se.deadline);
-        ld_str(" weight="); ld_dec(t->se.weight);
-        ld_str(" critical_depth="); ld_dec(t->se.critical_depth);
-        ld_str(" slice_ns="); ld_dec(t->se.slice_ns);
+        ld_str(" vruntime="); ld_dec(sched_pol_se_service(&t->se));
+        ld_str(" vdeadline="); ld_dec(sched_pol_se_deadline(&t->se));
+        ld_str(" weight="); ld_dec(sched_pol_se_weight(&t->se));
+        ld_str(" critical_depth="); ld_dec(sched_pol_se_critical_depth(&t->se));
+        ld_str(" slice_ns="); ld_dec(sched_pol_se_slice_ns(&t->se));
         struct cpu_info *owner_cpu = cpu_get_info(t->cpu_index);
         /* Diagnostic snapshots only: taking queue_lock here can deadlock a
          * report requested by a scheduler/lock stall. These fields need not
          * describe the same instant; the next report can show progress. */
         if (owner_cpu) {
           ld_str("\n[LOCKDIAG] journal owner cpu: queued=");
-          ld_dec(owner_cpu->eevfd.nr_running);
-          ld_str(" vtime="); ld_dec(owner_cpu->eevfd.vtime);
+          ld_dec(sched_pol_rq_nr_running(&owner_cpu->sched_rq));
+          ld_str(" vtime="); ld_dec(sched_pol_rq_floor(&owner_cpu->sched_rq));
           ld_str(" timer_at_ms="); ld_dec(owner_cpu->timer_deadline_ms);
           ld_str(" quantum_at_ms="); ld_dec(owner_cpu->quantum_deadline_ms);
           const struct thread *running =
@@ -1508,8 +1508,8 @@ void lockdiag_dump_all(const char *reason) {
           if (running) {
             ld_str(" current_tid="); ld_dec(running->tid);
             ld_str(" need_resched="); ld_dec(running->need_resched);
-            ld_str(" vruntime="); ld_dec(running->se.vruntime);
-            ld_str(" vdeadline="); ld_dec(running->se.deadline);
+            ld_str(" vruntime="); ld_dec(sched_pol_se_service(&running->se));
+            ld_str(" vdeadline="); ld_dec(sched_pol_se_deadline(&running->se));
           }
         }
         if (!__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) &&

@@ -3,7 +3,7 @@
 
 #include "../console/klog.h"
 #include "../cpu/ktrack.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../include/arch/uaccess.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"

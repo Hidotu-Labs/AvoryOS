@@ -3,7 +3,7 @@
 #include "vmm.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../sched/sched.h"
 #include "heap.h"
 #include "pcid.h"
@@ -162,6 +162,7 @@ void vmm_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas) {
         uint64_t  pt_phys = pd_virt[k] & PAGE_MASK;
         uint64_t *pt_virt = (uint64_t *)(hhdm + pt_phys);
 
+        struct vma *cached_vma = NULL;
         for (size_t l = 0; l < 512; l++) {
           if (zram_pte_slot(pt_virt[l])) {
             zram_slot_put(zram_pte_slot(pt_virt[l]));
@@ -180,7 +181,9 @@ void vmm_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas) {
 
           uint64_t va = ((uint64_t)i << 39) | ((uint64_t)j << 30) |
                         ((uint64_t)k << 21) | ((uint64_t)l << 12);
-          struct vma *v = vma_find(vmas, va);
+          if (!cached_vma || va < cached_vma->start || va >= cached_vma->end)
+            cached_vma = vma_find(vmas, va);
+          struct vma *v = cached_vma;
           if (v && (v->flags & MAP_SYSV_SHM)) {
             pmm_free_page((void *)frame);
             continue;

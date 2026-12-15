@@ -6,7 +6,7 @@
 #include "../../../cpu/tsc.h"
 #include "../../../fb/framebuffer.h"
 #include "../../../fb/vblank.h"
-#include "../../../fs/ramfs.h"
+#include <ascension/fs/ramfs.h>
 #include "../../../lib/string.h"
 #include "../../../mm/heap.h"
 #include "../../../mm/pmm.h"

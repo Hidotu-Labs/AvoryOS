@@ -1,7 +1,7 @@
 #include "socket/af_inet.h"
 #include "console/klog.h"
 #include "apic/lapic_timer.h"
-#include "fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "lib/string.h"
 #include "mm/heap.h"
 #include "mm/vmm.h"
@@ -263,7 +263,7 @@ static ssize_t inet_recvfrom(socket_t *sock, void *buf, size_t len, int flags,
     inet_sock_t *isk = sock->sk;
     if (!isk) return -22;
     inet_sync_node(sock, isk);
-    if (isk->tcp) return tcp_recv(isk->tcp,buf,len,socket_is_nonblocking(sock)||(flags&MSG_DONTWAIT));
+    if (isk->tcp) return tcp_recv(isk->tcp,buf,len,socket_is_nonblocking(sock)||(flags&MSG_DONTWAIT),(flags&MSG_PEEK)!=0);
     if (isk->raw) {
         uint32_t rip=0;
         ssize_t r=raw_icmp_recv(isk->raw,buf,len,&rip,socket_is_nonblocking(sock)||(flags&MSG_DONTWAIT));

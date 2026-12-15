@@ -3,7 +3,7 @@
 #include "af_netlink.h"
 #include "genl_bridge.h"
 #include "../console/klog.h"
-#include "../fs/sysfs.h"
+#include <ascension/fs/sysfs.h>
 #include "../lib/string.h"
 #include "../net/core.h"
 #include "../net/ipv4.h"

@@ -1,7 +1,7 @@
 #ifndef DRM_H
 #define DRM_H
 
-#include "../../../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../../../lib/list.h"
 #include "../../../lib/string.h"
 #include "../../../lock/spinlock.h"

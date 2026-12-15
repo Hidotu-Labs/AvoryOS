@@ -1,6 +1,6 @@
-#include "../fs/cgroupfs.h"
-#include "../fs/mount_namespace.h"
-#include "../fs/tmpfs.h"
+#include <ascension/fs/cgroupfs.h>
+#include <ascension/fs/mount_namespace.h>
+#include <ascension/fs/tmpfs.h>
 #include "mm/zram.h"
 
 #include "../apic/lapic_timer.h"
@@ -8,7 +8,7 @@
 #include "../console/klog.h"
 #include "../cpu/kpf_dump.h"
 #include "../cpu/msr.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../hal/hal.h"
 #include "../lib/string.h"
 #include "../lib/tsc.h"
@@ -381,7 +381,7 @@ static void vmm_map_cow_cluster(uint64_t *pml4, uint64_t cr2,
     if (page_off + PAGE_SIZE > eff_file_size)
       continue; // partial tail: zeros come from the copy-now path
     uint32_t file_off = (uint32_t)(vma_offset + page_off);
-    vfs_page_t *p = asc_radix_tree_lookup(&node->pages, (uint64_t)(file_off >> 12));
+    vfs_page_t *p = vfs_pc_tree_lookup(&node->pages, (uint64_t)(file_off >> 12));
     if (p && vfs_cache_page_valid(p) && !p->loading && p->uptodate &&
         p->frame_phys && !vfs_page_is_evicted(p)) {
       batch[batch_count].vpage = vpage;
@@ -474,7 +474,7 @@ static void vmm_map_tmpfs_cluster(uint64_t *pml4, uint64_t cr2,
       continue;
 
     uint32_t index = (uint32_t)(file_off >> 12);
-    tmpfs_page_t *p = (tmpfs_page_t *)asc_radix_tree_lookup(&file->pages, index);
+    tmpfs_page_t *p = (tmpfs_page_t *)rave_lookup(&file->pages, index);
     if (p && p->phys && pmm_is_managed(p->phys)) {
       batch[batch_count].vpage = vpage;
       batch[batch_count].phys = p->phys;
@@ -644,12 +644,17 @@ static int vmm_handle_page_fault_inner(uint64_t cr2, uint64_t error_code,
 
   /* Swap faults must precede anonymous zero-fill/fault-around: a
    * compressed non-present PTE is data, never an empty mapping. */
-  if (user_mode && zram_under_pressure()) {
-    bool irq_state = pf_enable_irqs_for_wait();
-    zram_balance();
-    pf_restore_irqs_after_wait(irq_state);
+  if (user_mode) {
+    static uint32_t zram_press_tick[MAX_CPUS][16];
+    struct cpu_info *zcpu = cpu_get_current();
+    uint32_t zcid = (zcpu && zcpu->cpu_id < MAX_CPUS) ? zcpu->cpu_id : 0;
+    if ((++zram_press_tick[zcid][0] & 63u) == 0 && zram_under_pressure()) {
+      bool irq_state = pf_enable_irqs_for_wait();
+      zram_balance();
+      pf_restore_irqs_after_wait(irq_state);
+    }
   }
-  if (!present_bit) {
+  if (!present_bit && zram_has_stored_pages()) {
     bool irq_state = pf_enable_irqs_for_wait();
     int swapped = zram_fault(current->mm, target_cr3, cr2, write_fault, exec_fault);
     if (user_mode && swapped == -12) {
@@ -846,7 +851,7 @@ retry_cow:
       // Stale TLB: Another thread in this process already broke CoW on this
       // page.
       WALK_UNLOCK();
-      tlb_shootdown_page(virt);
+      __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
       return 0;
     }
 
@@ -1676,7 +1681,7 @@ retry_cow:
           continue;
 
         uint32_t foff = (uint32_t)(vma_offset + (vpage - vma_start));
-        vfs_page_t *p = asc_radix_tree_lookup(&node->pages, (uint64_t)(foff >> 12));
+        vfs_page_t *p = vfs_pc_tree_lookup(&node->pages, (uint64_t)(foff >> 12));
         if (p && vfs_cache_page_valid(p) && !p->loading && p->uptodate &&
         p->frame_phys && !vfs_page_is_evicted(p)) {
           batch[batch_count].vpage = vpage;

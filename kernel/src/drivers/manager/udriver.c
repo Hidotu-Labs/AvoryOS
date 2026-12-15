@@ -5,9 +5,9 @@
 #include "drivers/manager/device.h"
 #include "drivers/pci/pci.h"
 #include "drivers/pci/pci_irq.h"
-#include "fs/devfs.h"
-#include "fs/sysfs_pci.h"
-#include "fs/vfs.h"
+#include <ascension/fs/devfs.h>
+#include <ascension/fs/sysfs_pci.h>
+#include <ascension/fs/vfs.h>
 #include <ascension/io/io.h>
 #include "lib/string.h"
 #include "mm/heap.h"

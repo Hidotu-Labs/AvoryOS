@@ -3,7 +3,7 @@
 
 // Shared types, constants, and helpers used across the sys_io modules.
 
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lock/spinlock.h"
 #include "../sched/wait.h"
 #include "../mm/vmm.h"
@@ -266,9 +266,9 @@ struct oss_count_info {
 // ---------------------------------------------------------------------------
 // inotify
 // ---------------------------------------------------------------------------
-#include "../fs/inotify_limits.h"
+#include <ascension/fs/inotify_limits.h>
 
-#include "../fs/inotify.h"
+#include <ascension/fs/inotify.h>
 #define INOTIFY_QUEUE_SIZE 64
 
 typedef struct {

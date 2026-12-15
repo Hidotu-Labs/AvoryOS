@@ -13,6 +13,10 @@ struct zram_stats {
 };
 void zram_init(void);
 bool zram_is_enabled(void);
+extern uint64_t zram_stored_pages_hint;
+static inline bool zram_has_stored_pages(void) {
+  return __atomic_load_n(&zram_stored_pages_hint, __ATOMIC_RELAXED) != 0;
+}
 void zram_get_stats(struct zram_stats *out);
 /* Immutable compressed objects. Each PTE and in-flight reader owns a ref. */
 bool zram_store_init(uint32_t capacity, uint64_t limit);

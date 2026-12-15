@@ -15,7 +15,7 @@
 #include "../drivers/serial.h"
 #include "../lib/string.h"
 #include "../lib/tsc.h"
-#include "../fs/vfs_rcu.h"
+#include <ascension/fs/vfs_rcu.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -979,10 +979,40 @@ static void do_shootdown(uint64_t addr, uint16_t pcid, uint64_t pml4_base,
      * Pin self and order PTE stores before sampling scheduler state, as
      * the lock below would. The predicate also retires inactive PCIDs.
      * On any possible target, rescan under the normal sender lock. */
-    if (addr <= USER_SPACE_LIMIT && addr != 0) {
+    bool user_scoped = (addr <= USER_SPACE_LIMIT && addr != 0) ||
+                       addr == TLB_SHOOTDOWN_CONTEXT;
+    if (user_scoped) {
         hal_irq_state_t flags = hal_irq_save();
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         struct cpu_info *here = cpu_get_current();
+        uint64_t root = pml4_base & CR3_ADDR_MASK;
+        bool is_user_root = here && root != 0 &&
+                            (!here->kernel_cr3 ||
+                             root != (here->kernel_cr3 & CR3_ADDR_MASK));
+        if (is_user_root) {
+            struct thread *cur = here->current_thread;
+            if (cur && !cur->is_idle && cur->mm &&
+                (cur->cr3 & CR3_ADDR_MASK) == root &&
+                __atomic_load_n(&cur->mm->ref_count, __ATOMIC_ACQUIRE) == 1) {
+                if (cpu_has_pcid()) {
+                    for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
+                        struct cpu_info *c = cpu_get_info(i);
+                        if (!c || c == here)
+                            continue;
+                        if (c->status != CPU_STATUS_ONLINE &&
+                            c->status != CPU_STATUS_BSP)
+                            continue;
+                        if (pcid != PCID_KERNEL && pcid <= PCID_MAX)
+                            cpu_pcid_invalidate(c, pcid);
+                        else
+                            cpu_pcid_invalidate_all(c);
+                    }
+                }
+                local_flush_for(addr, pcid, pml4_base);
+                hal_irq_restore(flags);
+                return;
+            }
+        }
         bool remote = false;
         for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
             if (cpu_needs_shootdown(cpu_get_info(i), here, addr, pcid, pml4_base)) {

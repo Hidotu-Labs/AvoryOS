@@ -10,7 +10,7 @@
 #include "../cpu/msr.h"
 #include "../hal/hal.h"
 #include "../sched/elf.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../include/arch/uaccess.h"
 #include "../lib/string.h"
 #include "../lock/spinlock.h"

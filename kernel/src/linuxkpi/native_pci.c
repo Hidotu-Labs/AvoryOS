@@ -10,7 +10,7 @@
 #include "drivers/pci/pci.h"
 #include "drivers/pci/pcie.h"
 #include "drivers/manager/device.h"
-#include "fs/sysfs_pci.h"
+#include <ascension/fs/sysfs_pci.h>
 #include "lib/string.h"
 
 #include <stdint.h>

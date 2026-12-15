@@ -1,7 +1,7 @@
 // AF_UNIX – Bind logic (abstract and filesystem namespaces)
 
 #include "af_unix_internal.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 
 static int unix_bind_abstract(unix_sock_t *usk, struct sockaddr_un *sun,
                               int addrlen) {

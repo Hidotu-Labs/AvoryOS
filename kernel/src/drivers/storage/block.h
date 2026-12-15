@@ -151,7 +151,7 @@ static inline struct block_device *block_ref(struct block_device *dev) {
 void block_put(struct block_device *dev);
 
 static inline bool block_device_gone(const struct block_device *dev) {
-    return __atomic_load_n(&dev->gone, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&dev->gone, __ATOMIC_ACQUIRE);
 }
 
 // Register a block device. Returns 0 on success, -1 if full.  Emits a sysfs
@@ -193,22 +193,32 @@ int block_write_batch(struct block_device *dev, struct block_io_req *reqs,
 // Linux-compatible 512-byte units. Call only on success from the driver
 // read/write entry points (and the partition wrappers); lock-free atomics
 // mean no per-device lock is needed.
-static inline void block_stat_read(struct block_device *dev, uint32_t count) {
-  if (!dev || count == 0)
+static inline void block_stat_read_n(struct block_device *dev, uint32_t n_reqs,
+                                     uint64_t total_count) {
+  if (!dev || total_count == 0 || n_reqs == 0)
     return;
   uint64_t s512 =
-      (uint64_t)count * (dev->sector_size ? dev->sector_size : 512) / 512;
-  __atomic_add_fetch(&dev->stat_reads, 1, __ATOMIC_RELAXED);
+      total_count * (dev->sector_size ? dev->sector_size : 512) / 512;
+  __atomic_add_fetch(&dev->stat_reads, n_reqs, __ATOMIC_RELAXED);
   __atomic_add_fetch(&dev->stat_read_sectors, s512, __ATOMIC_RELAXED);
 }
 
-static inline void block_stat_write(struct block_device *dev, uint32_t count) {
-  if (!dev || count == 0)
+static inline void block_stat_read(struct block_device *dev, uint32_t count) {
+  block_stat_read_n(dev, 1, count);
+}
+
+static inline void block_stat_write_n(struct block_device *dev, uint32_t n_reqs,
+                                      uint64_t total_count) {
+  if (!dev || total_count == 0 || n_reqs == 0)
     return;
   uint64_t s512 =
-      (uint64_t)count * (dev->sector_size ? dev->sector_size : 512) / 512;
-  __atomic_add_fetch(&dev->stat_writes, 1, __ATOMIC_RELAXED);
+      total_count * (dev->sector_size ? dev->sector_size : 512) / 512;
+  __atomic_add_fetch(&dev->stat_writes, n_reqs, __ATOMIC_RELAXED);
   __atomic_add_fetch(&dev->stat_write_sectors, s512, __ATOMIC_RELAXED);
+}
+
+static inline void block_stat_write(struct block_device *dev, uint32_t count) {
+  block_stat_write_n(dev, 1, count);
 }
 
 // Create and register a partition on a parent block device.

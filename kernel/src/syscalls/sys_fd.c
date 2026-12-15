@@ -7,11 +7,11 @@
 #include "../fb/framebuffer.h"
 #include "../drivers/gpu/drm/drm.h"
 #include "../font/font.h"
-#include "../fs/procfs.h"
-#include "../fs/ramfs.h"
-#include "../fs/vfs.h"
-#include "../fs/fifo.h"
-#include "../fs/fuse.h"
+#include <ascension/fs/procfs.h>
+#include <ascension/fs/ramfs.h>
+#include <ascension/fs/vfs.h>
+#include <ascension/fs/fifo.h>
+#include <ascension/fs/fuse.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
@@ -21,12 +21,12 @@
 #include "sys_io_shared.h"
 #include "syscall.h"
 #include "sysdiag.h"
-#include "../fs/ext2.h"
-#include "../fs/ext4.h"
-#include "../fs/exfat.h"
-#include "../fs/fat32.h"
-#include "../fs/cgroupfs.h"
-#include "../fs/tmpfs.h"
+#include <ascension/fs/ext2.h>
+#include <ascension/fs/ext4.h>
+#include <ascension/fs/exfat.h>
+#include <ascension/fs/fat32.h>
+#include <ascension/fs/cgroupfs.h>
+#include <ascension/fs/tmpfs.h>
 #include "../drivers/storage/block.h"
 #include "arch/uaccess.h"
 #include <stdint.h>
@@ -84,16 +84,22 @@ static int fd_find_free_locked(struct thread *t, int from) {
 
 
 
-int alloc_fd(struct thread *t) {
-  if (!t || !t->files)
-    return -1;
-  spinlock_acquire(&t->files->lock);
+static int alloc_fd_locked(struct thread *t) {
   int fd = fd_find_free_locked(t, 0);
   if (fd >= 0) {
     fd_description_set_locked(t, fd, 0);
     t->files->fds[fd] = FD_RESERVED;
     t->files->next_fd = (uint32_t)fd + 1;
+    fd_table_note_fd_locked(t->files, (uint32_t)fd);
   }
+  return fd;
+}
+
+int alloc_fd(struct thread *t) {
+  if (!t || !t->files)
+    return -1;
+  spinlock_acquire(&t->files->lock);
+  int fd = alloc_fd_locked(t);
   spinlock_release(&t->files->lock);
   return fd;
 }
@@ -109,6 +115,7 @@ int alloc_fd_from(struct thread *t, int from) {
     /* A minimum-fd allocation must not hide free slots below it. */
     if ((uint32_t)fd == t->files->next_fd)
       t->files->next_fd = (uint32_t)fd + 1;
+    fd_table_note_fd_locked(t->files, (uint32_t)fd);
   }
   spinlock_release(&t->files->lock);
   return fd;
@@ -266,9 +273,9 @@ static void fd_set_offset(struct thread *t, uint64_t fd,
  * Wayland/file pattern) stay on the caller's stack; larger ones use the
  * heap. Pair with fd_release_iov(). Returns 0 on success, -12 on allocation
  * failure, -14 on a bad user pointer. */
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 #include "../sched/capability.h"
-#include "../fs/ext3/ext3.h"
+#include <ascension/fs/ext3/ext3.h>
 #define fs_root vfs_task_root()
 
 #define FD_IOV_STACK_MAX 16u
@@ -870,28 +877,37 @@ device_vfs_lookup:
 
 open_done:
   char full_path[256];
-  spinlock_acquire(&t->files->lock);
-  const char *base_path = t->cwd_path;
-  if (path[0] != '/' && dirfd != AT_FDCWD && FD_IN_RANGE(t, dirfd))
-    base_path = fd_path_value(t, dirfd);
-  bool path_ok = vfs_namespace_active() && node->view_backing
-      ? vfs_namespace_node_path(node, full_path, sizeof(full_path))
-      : fd_make_path(full_path, sizeof(full_path), base_path, path);
-  spinlock_release(&t->files->lock);
+  bool path_ok;
+  if (vfs_namespace_active() && node->view_backing) {
+    path_ok = vfs_namespace_node_path(node, full_path, sizeof(full_path));
+  } else if (path[0] == '/') {
+    path_ok = fd_make_path(full_path, sizeof(full_path), "/", path);
+  } else {
+    spinlock_acquire(&t->files->lock);
+    const char *base_path = t->cwd_path;
+    if (dirfd != AT_FDCWD && FD_IN_RANGE(t, dirfd))
+      base_path = fd_path_value(t, dirfd);
+    path_ok = fd_make_path(full_path, sizeof(full_path), base_path, path);
+    spinlock_release(&t->files->lock);
+  }
   if (!path_ok) {
     if (node_owned) vfs_close(node);
     return (uint64_t)-36; // ENAMETOOLONG: never retain a truncated pathname
   }
 
-  fd = alloc_fd(t);
+  if (node_owned) {
+    if (node->open)
+      node->open(node);
+  } else {
+    vfs_open(node);
+  }
+  spinlock_acquire(&t->files->lock);
+  fd = t->files ? alloc_fd_locked(t) : -1;
   if (fd < 0) {
-    if (node_owned) vfs_close(node);
+    spinlock_release(&t->files->lock);
+    vfs_close(node);
     return (uint64_t)-24; // EMFILE
   }
-
-  vfs_open(node);
-  if (node_owned) vfs_close(node); // descriptor holds its own reference now
-  spinlock_acquire(&t->files->lock);
   t->fd_offsets[fd] = 0;
   t->fd_flags[fd] = flags & ~(uint64_t)O_CLOEXEC;
   if (flags & O_CLOEXEC)
@@ -904,7 +920,8 @@ open_done:
   }
   t->fds[fd] = node; /* publish only after offset, flags and path are installed */
   spinlock_release(&t->files->lock);
-  if (strcmp(node->name, "ptmx") == 0) {
+  if ((node->flags & FS_TYPE_MASK) == FS_CHARDEV &&
+      strcmp(node->name, "ptmx") == 0) {
     kprintf("%s", (" fd="));
     kprintf("%llu", (unsigned long long)((uint64_t)fd));
     kprintf("%s", (" tid="));
@@ -1147,25 +1164,35 @@ static uint64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags,
     return 0;
   }
 
-  for (uint64_t fd = first; fd <= last; fd++) {
+  vfs_node_t *to_close[64];
+  uint64_t fd = first;
+  for (;;) {
+    uint32_t batch = 0;
     spinlock_acquire(&t->files->lock);
-    if (fd >= t->files->capacity) {
-      spinlock_release(&t->files->lock);
-      break;
+    uint32_t limit = t->files->max_fd;
+    if (limit > t->files->capacity)
+      limit = t->files->capacity;
+    uint64_t end = last < (uint64_t)limit ? last + 1 : (uint64_t)limit;
+    while (fd < end && batch < 64) {
+      vfs_node_t *node = t->files->fds[fd];
+      if (node && node != FD_RESERVED) {
+        t->files->fds[fd] = NULL;
+        t->files->fd_offsets[fd] = 0;
+        t->files->fd_flags[fd] = 0;
+        fd_path_clear(t, (int)fd);
+        if (fd < t->files->next_fd)
+          t->files->next_fd = (uint32_t)fd;
+        to_close[batch++] = node;
+      }
+      fd++;
     }
-    vfs_node_t *node = t->files->fds[fd];
-    if (!node || node == FD_RESERVED) {
-      spinlock_release(&t->files->lock);
-      continue;
-    }
-    t->files->fds[fd] = NULL;
-    t->files->fd_offsets[fd] = 0;
-    t->files->fd_flags[fd] = 0;
-    fd_path_clear(t, (int)fd);
-    if (fd < t->files->next_fd)
-      t->files->next_fd = (uint32_t)fd;
+    bool done = (fd >= end);
     spinlock_release(&t->files->lock);
-    vfs_close(node);
+
+    for (uint32_t i = 0; i < batch; i++)
+      vfs_close(to_close[i]);
+    if (done)
+      break;
   }
   return 0;
 }
@@ -1232,6 +1259,7 @@ static int64_t fd_duplicate(struct thread *t, uint64_t oldfd,
   fd_path_dup(t, (int)target, (int)oldfd);
   if (target == t->files->next_fd)
     t->files->next_fd++;
+  fd_table_note_fd_locked(t->files, target);
   spinlock_release(&t->files->lock);
 
   vfs_open(node);
@@ -1370,6 +1398,16 @@ static int64_t fd_read_to_user(vfs_node_t *node, uint64_t offset, size_t count,
   if (asc_vfs_node_is_linux_file(node)) {
     uint32_t chunk = count > 0x7ffff000U ? 0x7ffff000U : (uint32_t)count;
     return (int32_t)fd_vfs_read(node, offset, chunk, user_buf);
+  }
+  if ((node->flags & (FS_TYPE_MASK | FS_PAGE_CACHE)) ==
+          (FS_FILE | FS_PAGE_CACHE) &&
+      !node->io64 && (!node->view_backing || !vfs_backing_node(node)->io64) &&
+      offset < (uint64_t)UINT32_MAX) {
+    uint64_t max_chunk = (uint64_t)UINT32_MAX - offset;
+    uint32_t chunk = count > 0x7ffff000U ? 0x7ffff000U : (uint32_t)count;
+    if (chunk > max_chunk)
+      chunk = (uint32_t)max_chunk;
+    return (int32_t)vfs_read(node, offset, chunk, user_buf);
   }
   bool packet_pipe = pipe_is_packet(node);
   if (packet_pipe && count > PIPE_PACKET_SIZE)

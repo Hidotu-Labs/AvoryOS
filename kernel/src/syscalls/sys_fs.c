@@ -5,7 +5,7 @@
 #include "sys_io_shared.h"
 #include "../console/klog.h"
 #include "../fb/framebuffer.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
@@ -15,8 +15,8 @@
 #include "../lib/tsc.h"
 #include <stdint.h>
 
-#include "../fs/mount_namespace.h"
-#include "../fs/fuse.h"
+#include <ascension/fs/mount_namespace.h>
+#include <ascension/fs/fuse.h>
 #include "../sched/capability.h"
 #define fs_root vfs_task_root()
 

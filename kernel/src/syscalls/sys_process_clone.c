@@ -24,9 +24,9 @@
 #include "../sched/seccomp.h"
 #include "../sched/net_namespace.h"
 #include "../sched/user_namespace.h"
-#include "../fs/cgroupfs.h"
-#include "../fs/mount_namespace.h"
-#include "../fs/tmpfs.h"
+#include <ascension/fs/cgroupfs.h>
+#include <ascension/fs/mount_namespace.h>
+#include <ascension/fs/tmpfs.h>
 #include "../sched/wait.h"
 #include "../smp/cpu.h"
 #include "sys_io_shared.h"
@@ -82,10 +82,7 @@ static void process_inherit_scheduler(struct thread *child,
   child->sched_policy = policy;
   child->sched_rt_priority = rt_priority;
   child->sched_reset_on_fork = false;
-  child->se.custom_slice = false;
-  eevfd_set_nice(&child->se, nice);
-  if (parent->se.custom_slice && policy == parent->sched_policy)
-    eevfd_set_slice(&child->se, parent->se.slice_ns);
+  sched_pol_inherit(&child->se, &parent->se, nice, policy == parent->sched_policy);
 }
 
 /* Real-vfork rendezvous release (see struct thread::vfork_done). The child's
@@ -349,7 +346,7 @@ uint64_t sys_fork(struct syscall_regs *regs) {
   // 4. Create a kernel thread for the child process, not yet runnable.
   TSC_BEGIN(fork_thread);
   struct thread *child =
-      sched_create_kernel_thread(fork_child_entry, NULL, false);
+      sched_create_clone_thread(fork_child_entry, NULL);
   if (!child) {
     kfree(child_regs);
     pcid_free(child_mm->pcid);
@@ -632,9 +629,14 @@ static uint64_t sys_clone_internal(struct syscall_regs *regs, uint64_t flags,
     vmm_drain_deferred_work();
   }
 
-  struct cpu_info *target_cpu = vfork ? cpu_get_current() : NULL;
+  struct cpu_info *self = cpu_get_current();
+  struct cpu_info *target_cpu =
+      (vfork && self &&
+       __atomic_load_n(&self->runnable_count, __ATOMIC_RELAXED) <= 1)
+          ? self
+          : NULL;
   struct thread *child =
-      sched_create_kernel_thread(fork_child_entry, target_cpu, false);
+      sched_create_clone_thread(fork_child_entry, target_cpu);
   if (!child) {
     PIDFD_UNRESERVE();
     if (private_mm) {
@@ -814,6 +816,16 @@ static uint64_t sys_clone_internal(struct syscall_regs *regs, uint64_t flags,
     bool parent_dying = sched_thread_killed(parent) ||
                         parent->state == THREAD_DEAD ||
                         parent->state == THREAD_ZOMBIE;
+    /* A thread joins its process's cgroup. Membership is per tgid, but CPU
+     * charging and cpu.max throttling read t->cgroup, which stayed NULL for
+     * pthreads: they ran unaccounted and outside the quota. A concurrent
+     * cgroup.procs move rewrites every thread of the tgid under tid_lock,
+     * and child->tgid is already published, so copying under tid_lock
+     * either sees the new group or is overwritten by that walk. Groups are
+     * never freed, so the pointer needs no reference. */
+    __atomic_store_n(&child->cgroup,
+                     __atomic_load_n(&parent->cgroup, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
     spinlock_release(&tid_lock);
     if (parent_dying) {
       __atomic_store_n(&child->killed, true, __ATOMIC_RELEASE);
@@ -876,10 +888,15 @@ uint64_t sys_vfork(struct syscall_regs *regs) {
   child_regs->rax = 0;
 
   /* As for CLONE_VFORK, the caller blocks immediately. Prefer a local
-   * handoff and keep the borrowed address space on the current CPU. */
-  struct cpu_info *target_cpu = cpu_get_current();
+   * handoff when this CPU has no other queued work; otherwise spread to an
+   * idle CPU so parallel spawn batches do not pile onto CPU 0. */
+  struct cpu_info *self = cpu_get_current();
+  struct cpu_info *target_cpu =
+      (self && __atomic_load_n(&self->runnable_count, __ATOMIC_RELAXED) <= 1)
+          ? self
+          : NULL;
   struct thread *child =
-      sched_create_kernel_thread(fork_child_entry, target_cpu, false);
+      sched_create_clone_thread(fork_child_entry, target_cpu);
   if (!child) {
     kfree(child_regs);
     return (uint64_t)-12;

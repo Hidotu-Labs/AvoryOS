@@ -153,48 +153,56 @@ void numa_init(struct limine_rsdp_response *rsdp, uint64_t hhdm_offset) {
 
   numa_range_count = 0;
 
+  /* acpi_tables_init() (uACPI early table access) ran before this, so the
+   * firmware tables are reachable without the heap. */
+  (void)hhdm_offset;
   struct acpi_srat *srat = NULL;
-  if (rsdp && rsdp->address) {
-    srat = (struct acpi_srat *)acpi_early_find_table(rsdp, hhdm_offset, "SRAT");
-  }
+  if (rsdp && rsdp->address)
+    srat = (struct acpi_srat *)acpi_find_table(ACPI_SRAT_SIGNATURE);
 
-  if (srat && srat->header.length > sizeof(struct acpi_srat)) {
-    uint8_t *entry_ptr = srat->entries;
-    uint8_t *end = (uint8_t *)srat + srat->header.length;
+  if (srat && srat->hdr.length > sizeof(struct acpi_srat)) {
+    uint8_t *entry_ptr = (uint8_t *)srat->entries;
+    uint8_t *end = (uint8_t *)srat + srat->hdr.length;
 
-    while (entry_ptr < end) {
-      struct acpi_srat_entry_header *hdr = (struct acpi_srat_entry_header *)entry_ptr;
-      if (hdr->length == 0)
+    while (entry_ptr + sizeof(struct acpi_entry_hdr) <= end) {
+      struct acpi_entry_hdr *hdr = (struct acpi_entry_hdr *)entry_ptr;
+      if (hdr->length == 0 || entry_ptr + hdr->length > end)
         break; // Malformed entry guard
 
-      if (hdr->type == 0 && hdr->length >= sizeof(struct acpi_srat_cpu_affinity)) {
-        struct acpi_srat_cpu_affinity *cpu = (struct acpi_srat_cpu_affinity *)entry_ptr;
-        if (cpu->flags & 1) {
-          uint32_t domain = cpu->proximity_domain_lo |
-                            ((uint32_t)cpu->proximity_domain_hi[0] << 8) |
-                            ((uint32_t)cpu->proximity_domain_hi[1] << 16) |
-                            ((uint32_t)cpu->proximity_domain_hi[2] << 24);
+      if (hdr->type == ACPI_SRAT_ENTRY_TYPE_PROCESSOR_AFFINITY &&
+          hdr->length >= sizeof(struct acpi_srat_processor_affinity)) {
+        struct acpi_srat_processor_affinity *cpu =
+            (struct acpi_srat_processor_affinity *)entry_ptr;
+        if (cpu->flags & ACPI_SRAT_PROCESSOR_ENABLED) {
+          uint32_t domain = cpu->proximity_domain_low |
+                            ((uint32_t)cpu->proximity_domain_high[0] << 8) |
+                            ((uint32_t)cpu->proximity_domain_high[1] << 16) |
+                            ((uint32_t)cpu->proximity_domain_high[2] << 24);
           if (domain < MAX_NUMA_NODES) {
-            numa_apic_nodes[cpu->apic_id] = (int)domain;
+            numa_apic_nodes[cpu->id] = (int)domain;
             numa_nodes[domain].online = true;
           }
         }
-      } else if (hdr->type == 1 && hdr->length >= sizeof(struct acpi_srat_mem_affinity)) {
-        struct acpi_srat_mem_affinity *mem = (struct acpi_srat_mem_affinity *)entry_ptr;
-        if (mem->flags & 1) {
-          uint64_t base = (uint64_t)mem->base_address_lo | ((uint64_t)mem->base_address_hi << 32);
-          uint64_t length = (uint64_t)mem->length_lo | ((uint64_t)mem->length_hi << 32);
+      } else if (hdr->type == ACPI_SRAT_ENTRY_TYPE_MEMORY_AFFINITY &&
+                 hdr->length >= sizeof(struct acpi_srat_memory_affinity)) {
+        struct acpi_srat_memory_affinity *mem =
+            (struct acpi_srat_memory_affinity *)entry_ptr;
+        if (mem->flags & ACPI_SRAT_MEMORY_ENABLED) {
+          uint64_t base = mem->address;
+          uint64_t length = mem->length;
           uint32_t domain = mem->proximity_domain;
           if (domain < MAX_NUMA_NODES && length > 0) {
             numa_register_memory_range(base, length, (int)domain);
           }
         }
-      } else if (hdr->type == 2 && hdr->length >= sizeof(struct acpi_srat_x2apic_affinity)) {
-        struct acpi_srat_x2apic_affinity *x2 = (struct acpi_srat_x2apic_affinity *)entry_ptr;
-        if (x2->flags & 1) {
+      } else if (hdr->type == ACPI_SRAT_ENTRY_TYPE_X2APIC_AFFINITY &&
+                 hdr->length >= sizeof(struct acpi_srat_x2apic_affinity)) {
+        struct acpi_srat_x2apic_affinity *x2 =
+            (struct acpi_srat_x2apic_affinity *)entry_ptr;
+        if (x2->flags & ACPI_SRAT_PROCESSOR_ENABLED) {
           uint32_t domain = x2->proximity_domain;
-          if (domain < MAX_NUMA_NODES && x2->x2apic_id < 256) {
-            numa_apic_nodes[x2->x2apic_id] = (int)domain;
+          if (domain < MAX_NUMA_NODES && x2->id < 256) {
+            numa_apic_nodes[x2->id] = (int)domain;
             numa_nodes[domain].online = true;
           }
         }
@@ -204,9 +212,12 @@ void numa_init(struct limine_rsdp_response *rsdp, uint64_t hhdm_offset) {
     }
 
     // Parse SLIT if present
-    struct acpi_slit *slit = (struct acpi_slit *)acpi_early_find_table(rsdp, hhdm_offset, "SLIT");
-    if (slit && slit->localities_count > 0) {
-      uint64_t count = slit->localities_count;
+    struct acpi_slit *slit =
+        (struct acpi_slit *)acpi_find_table(ACPI_SLIT_SIGNATURE);
+    if (slit && slit->num_localities > 0 &&
+        slit->hdr.length >= sizeof(struct acpi_slit) +
+                                slit->num_localities * slit->num_localities) {
+      uint64_t count = slit->num_localities;
       for (uint64_t i = 0; i < count && i < MAX_NUMA_NODES; i++) {
         for (uint64_t j = 0; j < count && j < MAX_NUMA_NODES; j++) {
           numa_nodes[i].distance[j] = slit->matrix[i * count + j];

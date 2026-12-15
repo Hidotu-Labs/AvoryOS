@@ -11,9 +11,9 @@
 // re-attach the host /sys/fs/cgroup that way and have no working fallback.
 #include "sys_io_shared.h"
 #include "../console/klog.h"
-#include "../fs/mount_namespace.h"
-#include "../fs/tmpfs.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/mount_namespace.h>
+#include <ascension/fs/tmpfs.h>
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../sched/capability.h"

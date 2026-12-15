@@ -9,7 +9,7 @@
 #endif
 #include "../lib/tsc.h"
 #include "../console/klog.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "heap.h"
 #include "slab_cache.h"
 

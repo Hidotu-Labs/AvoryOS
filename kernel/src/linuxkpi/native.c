@@ -5,7 +5,7 @@
 #include "smp/cpu.h"
 #include "lib/tsc.h"
 #include "mm/tlb_shootdown.h"
-#include "fs/vfs_rcu.h"
+#include <ascension/fs/vfs_rcu.h>
 
 void linuxkpi_tlb_poll(void) {
   tlb_shootdown_poll();

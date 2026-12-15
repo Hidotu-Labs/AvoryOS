@@ -18,9 +18,9 @@
 #include "../../console/klog.h"
 #include "../../drivers/timer/rtc.h"
 #include "../../fb/framebuffer.h"
-#include "../../fs/ramfs.h"
+#include <ascension/fs/ramfs.h>
 #include "../../lock/lockdiag.h"
-#include "../../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../../lib/string.h"
 #include "../../lock/spinlock.h"
 #include "../../mm/heap.h"

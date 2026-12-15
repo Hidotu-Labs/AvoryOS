@@ -1,7 +1,7 @@
 #include "kinit.h"
 
 #include "console/klog.h"
-#include "fs/sysfs.h"
+#include <ascension/fs/sysfs.h>
 #include "lib/string.h"
 #include "net/core.h"
 #include "net/dhcp.h"

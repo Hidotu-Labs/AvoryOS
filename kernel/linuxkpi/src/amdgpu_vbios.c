@@ -3,7 +3,7 @@
  * LinuxKPI keeps CONFIG_ACPI=n globally and omits arch/x86 IORESOURCE_ROM_SHADOW
  * setup, which disables both amdgpu_acpi_vfct_bios() and legacy 0xC0000 shadow
  * ROM mapping for APUs.  Try:
- *   1. ACPI VFCT (including unchecked checksum / RSDT fallback, logging tables)
+ *   1. ACPI VFCT (uACPI returns it even with a bad checksum; logs tables)
  *   2. Upstream amdgpu_get_bios() (VRAM BAR / Expansion ROM BAR)
  *   3. Legacy VGA shadow ROM at physical 0xC0000 (128 KiB, AtomBIOS verified)
  */
@@ -20,10 +20,6 @@
 #include <linuxkpi/native_acpi.h>
 
 extern bool linuxkpi_original_amdgpu_get_bios(struct amdgpu_device *adev);
-/* kernel/src/acpi/acpi.c (builtin types only). */
-extern unsigned acpi_find_sysmem_regions(uint64_t min_len, uint64_t max_len,
-                                         uint64_t *base, uint64_t *len,
-                                         unsigned max);
 
 static bool linuxkpi_check_atom_bios(struct amdgpu_device *adev, size_t size) {
   uint16_t bios_header_start;
@@ -74,26 +70,17 @@ static int linuxkpi_vfct_match(struct amdgpu_device *adev,
 
 static bool linuxkpi_amdgpu_acpi_vfct_bios(struct amdgpu_device *adev) {
   struct acpi_table_header *hdr = NULL;
-  bool used_put = false;
-  bool csum_ok = true;
   u32 tbl_size;
   UEFI_ACPI_VFCT *vfct;
   unsigned int offset;
   bool found = false;
 
-  if (ACPI_SUCCESS(acpi_get_table(ACPI_SIG_VFCT, 1, &hdr)) && hdr) {
-    used_put = true;
-  } else {
-    hdr = linuxkpi_acpi_find_table_unchecked(ACPI_SIG_VFCT, &csum_ok);
-    if (!hdr) {
-      char tables[192];
-      linuxkpi_acpi_format_table_signatures(tables, sizeof(tables));
-      kprintf("[INFO] LinuxKPI: amdgpu VFCT ACPI table not present for %04x:%04x (ACPI: %s)\n",
-            adev->pdev->vendor, adev->pdev->device, tables);
-      return false;
-    }
-    if (!csum_ok)
-      kprintf("[WARN] LinuxKPI: ACPI VFCT table has invalid checksum, trying anyway\n");
+  if (ACPI_FAILURE(acpi_get_table(ACPI_SIG_VFCT, 1, &hdr)) || !hdr) {
+    char tables[192];
+    linuxkpi_acpi_format_table_signatures(tables, sizeof(tables));
+    kprintf("[INFO] LinuxKPI: amdgpu VFCT ACPI table not present for %04x:%04x (ACPI: %s)\n",
+          adev->pdev->vendor, adev->pdev->device, tables);
+    return false;
   }
 
   tbl_size = hdr->length;
@@ -142,8 +129,7 @@ static bool linuxkpi_amdgpu_acpi_vfct_bios(struct amdgpu_device *adev) {
            "ACPI VFCT table present but no matching image found, skipping\n");
 
 out:
-  if (used_put)
-    acpi_put_table(hdr);
+  acpi_put_table(hdr);
   return found;
 }
 
@@ -265,9 +251,9 @@ static size_t linuxkpi_rom_match(const uint8_t __iomem *rom, size_t avail,
  * uncached ioremap() - never a blind walk of reserved RAM, which can hit
  * SMRAM or chipset windows and machine-check the CPU. */
 static bool linuxkpi_amdgpu_atrm_region_bios(struct amdgpu_device *adev) {
-  uint64_t base[16], len[16];
-  unsigned n = acpi_find_sysmem_regions(0x8000, LINUXKPI_VBIOS_MAX, base, len,
-                                        16);
+  unsigned long long base[16], len[16];
+  unsigned n = linuxkpi_acpi_find_sysmem_regions(0x8000, LINUXKPI_VBIOS_MAX,
+                                                 base, len, 16);
   for (unsigned i = 0; i < n; i++) {
     /* Firmware RAM buffers live below the 32-bit MMIO hole. */
     if (base[i] < 0x100000 || base[i] + len[i] > 0xE0000000ULL)

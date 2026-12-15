@@ -95,7 +95,10 @@ void lapic_timer_handler(struct registers *regs) {
     }
 
     struct cpu_info *cpu = cpu_get_current();
-    if (cpu) cpu->timer_deadline_ms = 0;
+    if (cpu) {
+        cpu->timer_deadline_ms = 0;
+        cpu->timer_deadline_ns = 0;
+    }
     extern void timerfd_tick(void);
     timerfd_tick();
     if (cpu == cpu_get_bsp()) {
@@ -421,7 +424,10 @@ uint64_t lapic_timer_get_boot_mono_ns(void) {
 
 
 static void lapic_timer_arm_local(struct cpu_info *cpu, uint64_t deadline_ms) {
-    if (cpu) cpu->timer_deadline_ms = deadline_ms;
+    if (cpu) {
+        cpu->timer_deadline_ms = deadline_ms;
+        cpu->timer_deadline_ns = deadline_ms * 1000000ULL;
+    }
     if (use_tsc_deadline) {
         uint64_t khz = tsc_get_freq_khz();
         uint64_t target_tsc = (deadline_ms > boot_mono_ms)
@@ -460,6 +466,49 @@ void lapic_timer_rearm_if_earlier(uint64_t deadline_ms) {
         deadline_ms < cpu->timer_deadline_ms ||
         cpu->timer_deadline_ms <= monotonic_ms())
         lapic_timer_arm_local(cpu, deadline_ms);
+    hal_irq_restore(flags);
+}
+
+/* Nanosecond-resolution variant used by the scheduler's sub-millisecond
+ * quantum (SCHED_HRTICK). timer_deadline_ms keeps the ceiling of the ns
+ * deadline, so the millisecond API above still compares correctly against
+ * it; timer_deadline_ns is exact for either kind of arm. */
+static void lapic_timer_arm_local_ns(struct cpu_info *cpu, uint64_t deadline_ns) {
+    if (cpu) {
+        cpu->timer_deadline_ns = deadline_ns;
+        cpu->timer_deadline_ms = (deadline_ns + 999999ULL) / 1000000ULL;
+    }
+    if (use_tsc_deadline) {
+        uint64_t khz = tsc_get_freq_khz();
+        uint64_t target_tsc = boot_tsc;
+        if (deadline_ns > boot_mono_ns)
+            target_tsc += (uint64_t)(((__uint128_t)(deadline_ns - boot_mono_ns) * khz +
+                                      999999ULL) / 1000000ULL);
+        if (target_tsc == 0)
+            target_tsc = 1;
+        wrmsr(IA32_TSC_DEADLINE, target_tsc);
+        return;
+    }
+    uint64_t now_ns = monotonic_ns();
+    uint32_t count = 1;
+    if (deadline_ns > now_ns && ticks_per_ms) {
+        __uint128_t c = ((__uint128_t)(deadline_ns - now_ns) * ticks_per_ms + 999999ULL) /
+                        1000000ULL;
+        count = c > 0xffffffffULL ? 0xffffffffU : (uint32_t)(c ? c : 1);
+    }
+    lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_ONESHOT | LAPIC_TIMER_VECTOR);
+    lapic_write(LAPIC_TIMER_INIT, count);
+}
+
+void lapic_timer_rearm_if_earlier_ns(uint64_t deadline_ns) {
+    if ((!use_tsc_deadline && !ticks_per_ms) || !lapic_is_ready()) return;
+    hal_irq_state_t flags = hal_irq_save();
+    struct cpu_info *cpu = cpu_get_current();
+    /* Same lost-interrupt rule as lapic_timer_rearm_if_earlier(). */
+    if (!cpu || cpu->timer_deadline_ns == 0 ||
+        deadline_ns < cpu->timer_deadline_ns ||
+        cpu->timer_deadline_ns <= monotonic_ns())
+        lapic_timer_arm_local_ns(cpu, deadline_ns);
     hal_irq_restore(flags);
 }
 

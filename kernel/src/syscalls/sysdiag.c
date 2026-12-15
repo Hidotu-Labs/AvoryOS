@@ -7,7 +7,7 @@
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
 #include "../drivers/serial.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
 #include "../mm/vma.h"

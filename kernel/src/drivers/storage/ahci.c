@@ -339,15 +339,27 @@ ahci_drive_table(struct ahci_drive *drive, int slot) {
  * buffer needs only word alignment. If the descriptor budget runs out, trim
  * the tail to whole sectors so the next command can continue at that offset.
  */
+static inline uint64_t ahci_virt_to_phys_fast(uint64_t *pml4, uint64_t va) {
+  if (pmm_kernel_ptr_is_managed((const void *)va))
+    return va - pmm_get_hhdm_offset();
+  return vmm_virt_to_phys(pml4, va);
+}
+
 static uint32_t ahci_build_prdt(ahci_command_table_t *table, uint64_t cr3,
                                 uint64_t va, uint32_t max_bytes,
                                 uint32_t *out_entries) {
   uint32_t covered = 0;
   uint32_t entries = 0;
+  uint64_t cached_va = 0;
+  uint64_t cached_phys = 0;
 
   while (covered < max_bytes && entries < AHCI_PRDT_MAX_ENTRIES) {
     uint64_t cur_va = va + covered;
-    uint64_t phys = vmm_virt_to_phys((uint64_t *)cr3, cur_va);
+    uint64_t phys = (cur_va == cached_va && cached_phys)
+                        ? cached_phys
+                        : ahci_virt_to_phys_fast((uint64_t *)cr3, cur_va);
+    cached_va = 0;
+    cached_phys = 0;
     if (!phys)
       return 0;
 
@@ -361,8 +373,13 @@ static uint32_t ahci_build_prdt(ahci_command_table_t *table, uint64_t cr3,
       uint64_t end_phys = phys + run;
       if ((end_phys >> 32) != (phys >> 32))
         break; /* would cross a 4 GiB boundary */
-      if (vmm_virt_to_phys((uint64_t *)cr3, cur_va + run) != end_phys)
+      uint64_t next_phys =
+          ahci_virt_to_phys_fast((uint64_t *)cr3, cur_va + run);
+      if (next_phys != end_phys) {
+        cached_va = cur_va + run;
+        cached_phys = next_phys;
         break; /* physically discontiguous */
+      }
 
       uint32_t step = PAGE_SIZE;
       if (step > remaining - run)
@@ -975,7 +992,7 @@ static void ahci_start_slot_common(struct ahci_drive *drive, int slot,
 
   /* PxIS is intentionally NOT cleared here: status bits are consumed by the
    * IRQ handler (under drive->lock) or by the waiter's CI/SACT poll. */
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
   if (is_ncq)
     port->sact = 1u << slot;
   port->ci = 1u << slot;
@@ -1411,12 +1428,15 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
 
       ahci_command_header_t *header = ahci_drive_header(drive, slot);
       ahci_command_table_t *table = ahci_drive_table(drive, slot);
+      spinlock_release(&drive->lock);
+
       memset(table, 0, 128);
 
       uint32_t entries = 0;
       covered =
           ahci_build_prdt(table, cr3, (uint64_t)buf, chunk * 512u, &entries);
       if (!covered || (covered & 511u)) {
+        spinlock_acquire(&drive->lock);
         drive->slot_issued[slot] = false;
         drive->slot_issued_mask &= ~(1u << slot);
         __atomic_store_n(&drive->slot_state[slot], AHCI_SLOT_FREE,
@@ -1436,6 +1456,18 @@ static int ahci_io_direct(struct ahci_drive *drive, uint64_t lba,
       header->prdtl = entries;
 
       sectors = covered / 512u;
+      spinlock_acquire(&drive->lock);
+      if (drive->failed) {
+        drive->slot_issued[slot] = false;
+        drive->slot_issued_mask &= ~(1u << slot);
+        __atomic_store_n(&drive->slot_state[slot], AHCI_SLOT_FREE,
+                         __ATOMIC_RELEASE);
+        if (drive->port_owner_slot == slot)
+          drive->port_owner_slot = -1;
+        spinlock_release(&drive->lock);
+        rc = AHCI_WAIT_ERROR;
+        break;
+      }
       if (is_write)
         __atomic_store_n(&drive->has_writes, true, __ATOMIC_RELEASE);
       ahci_start_slot(drive, slot,
@@ -1775,7 +1807,7 @@ static void ahci_wait_slots_batch(struct ahci_drive *drive, const int *slots,
 
     if (sched_thread_killed(self)) {
       for (int j = 0; j < nslots; j++) {
-        if (slot_rc[j] == 0)
+        if (slot_rc[j] > 0)
           slot_rc[j] = AHCI_WAIT_ERROR;
       }
       break;
@@ -1978,7 +2010,7 @@ static int ahci_read_batch(struct block_device *dev, struct block_io_req *reqs,
                                rj->lba, rj->count, true);
       mask |= (1u << slots[j]);
     }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     drive->port->sact = mask;
     drive->port->ci = mask;
     spinlock_release(&drive->lock);
@@ -1986,20 +2018,27 @@ static int ahci_read_batch(struct block_device *dev, struct block_io_req *reqs,
 
     ahci_wait_slots_batch(drive, slots, k, slot_rc, AHCI_IO_TIMEOUT_MS);
 
+    uint64_t batch_sectors = 0;
+    uint32_t batch_reqs = 0;
     for (int j = 0; j < k; j++) {
       struct block_io_req *rj = &reqs[req_idx[j]];
       if (slot_rc[j] == AHCI_WAIT_OK) {
         rj->result = 0;
-        block_stat_read(dev, rj->count);
+        batch_sectors += rj->count;
+        batch_reqs++;
       } else {
         int rc = ahci_io_drive(drive, rj->lba, rj->count, rj->buf, 0);
         rj->result = rc;
-        if (rc == 0)
-          block_stat_read(dev, rj->count);
-        else
+        if (rc == 0) {
+          batch_sectors += rj->count;
+          batch_reqs++;
+        } else {
           overall = -1;
+        }
       }
     }
+    if (batch_reqs)
+      block_stat_read_n(dev, batch_reqs, batch_sectors);
   }
 
   return overall;

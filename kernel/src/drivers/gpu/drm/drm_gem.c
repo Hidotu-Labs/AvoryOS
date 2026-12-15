@@ -3,7 +3,7 @@
 #include "../../../mm/heap.h"
 #include "../../../lib/string.h"
 #include "../../../console/klog.h"
-#include "../../../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../../../mm/zram.h"
 #include "../../../sched/sched.h"
 

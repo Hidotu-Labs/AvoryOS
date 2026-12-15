@@ -26,7 +26,7 @@
 // what this kernel actually does: fork and clone copy the working directory
 // and the signal-handler table instead of sharing a reference-counted object.
 
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lib/csprng.h"
 #include "../sched/sched.h"
 #include "../socket/epoll.h"

@@ -5,35 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// HPET ACPI Table
-struct acpi_hpet {
-    char signature[4];           // "HPET"
-    uint32_t length;
-    uint8_t revision;
-    uint8_t checksum;
-    char oem_id[6];
-    char oem_table_id[8];
-    uint32_t oem_revision;
-    uint32_t creator_id;
-    uint32_t creator_revision;
-    // HPET-specific fields
-    uint8_t hardware_rev_id;
-    uint8_t comparator_count:5;
-    uint8_t counter_size:1;
-    uint8_t reserved:1;
-    uint8_t legacy_replacement:1;
-    uint16_t pci_vendor_id;
-    struct {
-        uint8_t space_id;         // 0 = system memory, 1 = I/O space
-        uint8_t register_bit_width;
-        uint8_t register_bit_offset;
-        uint8_t reserved;
-        uint64_t address;
-    } __attribute__((packed)) base_address;
-    uint8_t hpet_number;
-    uint16_t minimum_tick;
-    uint8_t page_protection;
-} __attribute__((packed));
+/* The HPET ACPI table layout is uACPI's struct acpi_hpet (<uacpi/acpi.h>). */
 
 // HPET MMIO Registers
 // General Capabilities and ID Register (offset 0x00)

@@ -230,6 +230,8 @@ static inline void futex_enqueue(uint32_t bucket, struct futex_waiter *waiter) {
     futex_hash[bucket].head = waiter;
   }
   futex_hash[bucket].tail = waiter;
+  if (waiter->thread)
+    __atomic_add_fetch(&waiter->thread->futex_active_waiters, 1, __ATOMIC_RELEASE);
   __atomic_add_fetch(&futex_hash[bucket].waiters, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -250,6 +252,8 @@ static inline void futex_dequeue(uint32_t bucket, struct futex_waiter *waiter) {
   waiter->prev = NULL;
   waiter->next = NULL;
   waiter->queued = false;
+  if (waiter->thread)
+    __atomic_sub_fetch(&waiter->thread->futex_active_waiters, 1, __ATOMIC_RELEASE);
   __atomic_sub_fetch(&futex_hash[bucket].waiters, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -274,8 +278,31 @@ bool futex_remove_thread_waiters(struct thread *thread) {
   if (!thread)
     return true;
 
-  for (uint32_t bucket = 0; futex_initialized && bucket < FUTEX_HASH_SIZE;
+  if (!futex_initialized ||
+      __atomic_load_n(&thread->futex_active_waiters, __ATOMIC_ACQUIRE) == 0) {
+    return __atomic_load_n(&thread->futex_wake_claims, __ATOMIC_ACQUIRE) == 0;
+  }
+
+  uint32_t hint_b = __atomic_load_n(&thread->futex_bucket, __ATOMIC_RELAXED);
+  if (hint_b < FUTEX_HASH_SIZE &&
+      __atomic_load_n(&futex_hash[hint_b].waiters, __ATOMIC_RELAXED) != 0) {
+    spinlock_acquire(&futex_hash[hint_b].lock);
+    struct futex_waiter *w = futex_hash[hint_b].head;
+    while (w) {
+      struct futex_waiter *next = w->next;
+      if (w->thread == thread)
+        futex_dequeue(hint_b, w);
+      w = next;
+    }
+    spinlock_release(&futex_hash[hint_b].lock);
+  }
+
+  for (uint32_t bucket = 0;
+       bucket < FUTEX_HASH_SIZE &&
+       __atomic_load_n(&thread->futex_active_waiters, __ATOMIC_ACQUIRE) > 0;
        bucket++) {
+    if (bucket == hint_b)
+      continue;
     // Fast path: skip empty buckets locklessly without touching spinlock
     if (__atomic_load_n(&futex_hash[bucket].waiters, __ATOMIC_RELAXED) == 0)
       continue;

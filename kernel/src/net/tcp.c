@@ -1,7 +1,7 @@
 #include "net/tcp.h"
 #include "apic/lapic_timer.h"
 #include "console/klog.h"
-#include "fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "lib/rbtree.h"
 #include "lib/string.h"
 #include "lock/spinlock.h"
@@ -1524,7 +1524,7 @@ int tcp_send(struct tcp_tcb *t, const void *buf, size_t len, bool nonblock)
     }
 }
 
-int tcp_recv(struct tcp_tcb *t, void *buf, size_t len, bool nonblock)
+int tcp_recv(struct tcp_tcb *t, void *buf, size_t len, bool nonblock, bool peek)
 {
     for (;;) {
         size_t avail;
@@ -1553,30 +1553,32 @@ int tcp_recv(struct tcp_tcb *t, void *buf, size_t len, bool nonblock)
                 memcpy((uint8_t *)buf + first, &t->rx_buffer[0], count - first);
             }
 
-            size_t used_before = t->rx_head - t->rx_tail;
-            size_t old_space = used_before < t->rx_capacity
-                                   ? (t->rx_capacity - used_before)
-                                   : 0;
-            t->rx_tail += count;
-            size_t used_after = t->rx_head - t->rx_tail;
-
             bool send_ack = false;
-            size_t new_space = used_after < t->rx_capacity
-                                   ? (t->rx_capacity - used_after)
-                                   : 0;
-            size_t old_wnd = (old_space >> t->rcv_wscale) << t->rcv_wscale;
-            size_t new_wnd = (new_space >> t->rcv_wscale) << t->rcv_wscale;
-            if ((t->state == TCP_ESTABLISHED || t->state == TCP_CLOSE_WAIT) &&
-                (t->unacked_packets > 0 ||
-                 (old_wnd < t->mss && new_wnd >= t->mss) ||
-                 (old_wnd < t->rx_capacity / 2 &&
-                  new_wnd >= t->rx_capacity / 2))) {
-                t->unacked_packets = 0;
-                t->ack_deadline = 0;
-                send_ack = true;
-            }
+            if (!peek) {
+                size_t used_before = t->rx_head - t->rx_tail;
+                size_t old_space = used_before < t->rx_capacity
+                                       ? (t->rx_capacity - used_before)
+                                       : 0;
+                t->rx_tail += count;
+                size_t used_after = t->rx_head - t->rx_tail;
 
-            tcp_timer_refresh_locked(t);
+                size_t new_space = used_after < t->rx_capacity
+                                       ? (t->rx_capacity - used_after)
+                                       : 0;
+                size_t old_wnd = (old_space >> t->rcv_wscale) << t->rcv_wscale;
+                size_t new_wnd = (new_space >> t->rcv_wscale) << t->rcv_wscale;
+                if ((t->state == TCP_ESTABLISHED || t->state == TCP_CLOSE_WAIT) &&
+                    (t->unacked_packets > 0 ||
+                     (old_wnd < t->mss && new_wnd >= t->mss) ||
+                     (old_wnd < t->rx_capacity / 2 &&
+                      new_wnd >= t->rx_capacity / 2))) {
+                    t->unacked_packets = 0;
+                    t->ack_deadline = 0;
+                    send_ack = true;
+                }
+
+                tcp_timer_refresh_locked(t);
+            }
             spinlock_release(&lock);
             if (send_ack)
                 emit(t, ACK, NULL, 0);

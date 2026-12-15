@@ -1,4 +1,5 @@
 #include "../sched/capability.h"
+extern bool ptrace_ever_used;
 // Process syscall implementation.
 #include "../acpi/acpi.h"
 #include "../apic/lapic_timer.h"
@@ -25,7 +26,7 @@
 #include "../sched/seccomp.h"
 #include "../sched/net_namespace.h"
 #include "../include/arch/uaccess.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 #include "../sched/wait.h"
 #include "../smp/cpu.h"
 #include "sys_io_shared.h"
@@ -153,7 +154,8 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
     }
     /* A ptrace tracer may wait for a tracee that is not its child. These
      * reports are stop events: they never unlink or reap the target. */
-    if (!zombie && !stopped_tid) {
+    if (!zombie && !stopped_tid &&
+        __atomic_load_n(&ptrace_ever_used, __ATOMIC_ACQUIRE)) {
       for (struct thread *t = global_thread_list; t; t = t->global_next) {
         if (t->tracer_tid != current->tid)
           continue;
@@ -473,7 +475,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
         break;
     }
 
-    if ((options & WSTOPPED) && !job_code) {
+    if ((options & WSTOPPED) && !job_code &&
+        __atomic_load_n(&ptrace_ever_used, __ATOMIC_ACQUIRE)) {
       for (struct thread *t = global_thread_list; t; t = t->global_next) {
         if (t->tracer_tid != current->tid)
           continue;
@@ -506,7 +509,8 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
       }
     }
 
-    if ((options & WEXITED) && !ptrace_stopped && !job_code) {
+    if ((options & WEXITED) && !ptrace_stopped && !job_code &&
+        __atomic_load_n(&ptrace_ever_used, __ATOMIC_ACQUIRE)) {
       for (struct thread *t = global_thread_list; t; t = t->global_next) {
         if (t->tracer_tid != current->tid || t->ptrace_exit_waited ||
             (t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD))

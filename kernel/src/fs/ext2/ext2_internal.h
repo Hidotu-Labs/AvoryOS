@@ -1,8 +1,8 @@
 #ifndef FS_EXT2_INTERNAL_H
 #define FS_EXT2_INTERNAL_H
 
-#include "ext2.h"
-#include "fs/ext3/ext3.h"
+#include <ascension/fs/ext2/ext2.h>
+#include <ascension/fs/ext3/ext3.h>
 #include "console/klog.h"
 #include "lib/string.h"
 #include "mm/heap.h"

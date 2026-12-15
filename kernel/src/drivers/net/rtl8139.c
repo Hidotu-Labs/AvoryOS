@@ -3,7 +3,7 @@
 #include "console/klog.h"
 #include "drivers/pci/pci.h"
 #include "drivers/manager/device.h"
-#include "fs/sysfs_pci.h"
+#include <ascension/fs/sysfs_pci.h>
 #include <ascension/io/io.h>
 #include "lib/string.h"
 #include "mm/pmm.h"

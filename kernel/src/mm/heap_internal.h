@@ -33,7 +33,7 @@ struct slab_cache {
   struct slab *partial;
   struct slab *full;
   struct slab *free;
-};
+} __attribute__((aligned(64)));
 
 #define CACHE_COUNT 13
 #define HEAP_SLAB_MAX_SIZE 1984

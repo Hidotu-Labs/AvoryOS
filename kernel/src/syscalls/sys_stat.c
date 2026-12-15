@@ -5,14 +5,15 @@
 #include "../console/klog.h"
 #include "../drivers/storage/block.h"
 #include "../fb/framebuffer.h"
-#include "../fs/fuse.h"
-#include "../fs/mount_namespace.h"
-#include "../fs/procfs.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/fuse.h>
+#include <ascension/fs/mount_namespace.h>
+#include <ascension/fs/procfs.h>
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../mm/vmm.h"
 #include "../sched/sched.h"
+#include "../smp/cpu.h"
 #include "syscall.h"
 #include <stdint.h>
 
@@ -134,12 +135,15 @@ static vfs_node_t *stat_resolve_node(vfs_node_t *base, const char *path) {
     vfs_node_t *node = vfs_resolve_path_at(base, path);
     if (node)
         return node;
-    vfs_node_t *link = vfs_resolve_symlink_node(base, path);
-    if (!link)
-        return NULL;
-    node = procfs_socket_fd_stat_target(link);
-    vfs_close(link);
-    return node;
+    if (path && strncmp(path, "/proc/", 6) == 0) {
+        vfs_node_t *link = vfs_resolve_symlink_node(base, path);
+        if (!link)
+            return NULL;
+        node = procfs_socket_fd_stat_target(link);
+        vfs_close(link);
+        return node;
+    }
+    return NULL;
 }
 
 static uint64_t sys_stat(uint64_t path_ptr, uint64_t statbuf_ptr, uint64_t a2,
@@ -608,16 +612,52 @@ static uint64_t getdents_common(uint64_t fd, uint64_t dirp, uint64_t count,
         .abi = abi,
     };
     if (!c.cap) return 0;
-    c.kbuf = kmalloc(c.cap);
-    if (!c.kbuf) return (uint64_t)-12;
+
+    static void *getdents_pcpu_buf[MAX_CPUS];
+    static uint32_t getdents_pcpu_busy[MAX_CPUS];
+    uint8_t stack_buf[4096];
+    int pcpu_idx = -1;
+    bool heap_buf = false;
+
+    if (c.cap <= sizeof(stack_buf)) {
+        c.kbuf = stack_buf;
+    } else {
+        struct cpu_info *cpu = cpu_get_current();
+        if (cpu && cpu->cpu_id < MAX_CPUS &&
+            __atomic_exchange_n(&getdents_pcpu_busy[cpu->cpu_id], 1,
+                                __ATOMIC_ACQUIRE) == 0) {
+            void *pbuf = __atomic_load_n(&getdents_pcpu_buf[cpu->cpu_id],
+                                         __ATOMIC_ACQUIRE);
+            if (!pbuf) {
+                pbuf = kmalloc(GETDENTS_BOUNCE_MAX);
+                if (pbuf)
+                    __atomic_store_n(&getdents_pcpu_buf[cpu->cpu_id], pbuf,
+                                     __ATOMIC_RELEASE);
+            }
+            if (pbuf) {
+                c.kbuf = pbuf;
+                pcpu_idx = (int)cpu->cpu_id;
+            } else {
+                __atomic_store_n(&getdents_pcpu_busy[cpu->cpu_id], 0,
+                                 __ATOMIC_RELEASE);
+            }
+        }
+        if (!c.kbuf) {
+            c.kbuf = kmalloc(c.cap);
+            if (!c.kbuf) return (uint64_t)-12;
+            heap_buf = true;
+        }
+    }
 
     vfs_readdir_batch(node, c.cookie, getdents_emit, &c);
 
-    if (c.written && copy_to_user(buf, c.kbuf, c.written) != 0) {
+    int copy_err = (c.written && copy_to_user(buf, c.kbuf, c.written) != 0);
+    if (pcpu_idx >= 0)
+        __atomic_store_n(&getdents_pcpu_busy[pcpu_idx], 0, __ATOMIC_RELEASE);
+    else if (heap_buf)
         kfree(c.kbuf);
+    if (copy_err)
         return (uint64_t)-14;
-    }
-    kfree(c.kbuf);
     fd_offset_set(t, fd, c.cookie);
     return c.written;
 }

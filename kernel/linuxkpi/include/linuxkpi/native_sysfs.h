@@ -3,7 +3,7 @@
 
 /* Native sysfs bridge for LinuxKPI implementation files.
  *
- * The native sysfs tree (kernel/src/fs/sysfs.c) was static; these entry points
+ * The native sysfs tree (kernel/src/fs/pseudo/sysfs.c) was static; these entry points
  * let the device-core shim materialize dynamic class/device directories and
  * attribute files.  Only builtin types are used so this header can be included
  * next to the real Linux headers.

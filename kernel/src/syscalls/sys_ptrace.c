@@ -19,6 +19,7 @@
 #include "../smp/cpu.h"
 
 #define PTRACE_TRACEME 0
+bool ptrace_ever_used = false;
 #define PTRACE_PEEKTEXT 1
 #define PTRACE_PEEKDATA 2
 #define PTRACE_PEEKUSR 3
@@ -349,6 +350,8 @@ void ptrace_fork_event(struct syscall_regs *regs, struct thread *child,
     return;
   }
   child->tracer_tid = tracer_tid;
+  if (tracer_tid)
+    __atomic_store_n(&ptrace_ever_used, true, __ATOMIC_RELEASE);
   child->ptrace_options = parent->ptrace_options;
   child->ptrace_seized = parent->ptrace_seized;
   child->ptrace_exit_waited = false;
@@ -793,6 +796,7 @@ static uint64_t ptrace_request(uint64_t request, uint64_t pid_val,
       return neg_errno(EPERM);
     }
     caller->tracer_tid = caller->parent ? caller->parent->tid : caller->tid;
+    __atomic_store_n(&ptrace_ever_used, true, __ATOMIC_RELEASE);
     spinlock_release(&tid_lock);
     return 0;
   }
@@ -855,6 +859,7 @@ static uint64_t ptrace_request(uint64_t request, uint64_t pid_val,
       return neg_errno(EPERM);
     }
     target->tracer_tid = caller->tid;
+    __atomic_store_n(&ptrace_ever_used, true, __ATOMIC_RELEASE);
     target->ptrace_seized = request == PTRACE_SEIZE;
     target->ptrace_options = request == PTRACE_SEIZE ? data : 0;
     target->ptrace_syscall_trace = false;

@@ -9,7 +9,7 @@
 #include "../drivers/storage/nvme.h"
 #include "../drivers/net/e1000.h"
 #include "../drivers/timer/rtc.h"
-#include "../fs/cgroupfs.h"
+#include <ascension/fs/cgroupfs.h>
 #include "../hal/hal.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"
@@ -25,7 +25,7 @@
 #include "../sched/pid_namespace.h"
 #include "../sched/seccomp.h"
 #include "../sched/net_namespace.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 #include "../sched/wait.h"
 #include "../smp/cpu.h"
 #include "sys_io_shared.h"

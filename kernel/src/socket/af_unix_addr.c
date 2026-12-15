@@ -4,7 +4,7 @@
 // address-lookup helpers used by the rest of the subsystem.
 
 #include "af_unix_internal.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 
 // ── Global registry ───────────────────────────────────────────────────────────
 

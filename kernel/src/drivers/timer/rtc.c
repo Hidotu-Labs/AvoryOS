@@ -5,8 +5,8 @@
 #include "../../lock/spinlock.h"
 #include "../../apic/lapic_timer.h"
 #include "../../mm/vmm.h"
-#include "../../fs/devfs.h"
-#include "../../fs/vfs.h"
+#include <ascension/fs/devfs.h>
+#include <ascension/fs/vfs.h>
 #include "../../sched/sched.h"
 #include "../../sched/capability.h"
 #include "arch/uaccess.h"

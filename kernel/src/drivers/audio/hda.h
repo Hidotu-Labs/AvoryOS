@@ -3,7 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include "../../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 
 // Intel High Definition Audio (HDA) Controller Registers (BAR0 MMIO)
 #define HDA_REG_GCAP        0x00 // Global Capabilities (16-bit)

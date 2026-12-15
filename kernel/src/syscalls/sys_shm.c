@@ -11,7 +11,7 @@
 #include "../lock/spinlock.h"
 #include "../mm/pmm.h"
 #include "../mm/heap.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../mm/shm.h"
 #include "../mm/vma.h"
 #include "../mm/vmm.h"

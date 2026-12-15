@@ -47,6 +47,8 @@ uint64_t lapic_timer_get_boot_mono_ns(void);
 // Program the current CPU's one-shot timer with an absolute deadline.
 void lapic_timer_arm_at(uint64_t deadline_ms);
 void lapic_timer_rearm_if_earlier(uint64_t deadline_ms);
+// Nanosecond-resolution rearm (same "only if earlier" rule).
+void lapic_timer_rearm_if_earlier_ns(uint64_t deadline_ns);
 
 // Sleep for approximately `ms` milliseconds using the LAPIC timer.
 void lapic_timer_sleep(uint32_t ms);

@@ -64,10 +64,8 @@ bool pmm_pcp_free_page(void *ptr) { (void)ptr; return false; }
 size_t pmm_pcp_total_cached(void) { return 0; }
 size_t pmm_zero_pool_total_cached(void) { return 0; }
 
-void *acpi_early_find_table(struct limine_rsdp_response *response,
-                            uint64_t offset, const char signature[4]) {
-    (void)response;
-    (void)offset;
+// The DTB boot has no ACPI tables; mm/numa.c falls back to one node.
+void *acpi_find_table(const char *signature) {
     (void)signature;
     return NULL;
 }

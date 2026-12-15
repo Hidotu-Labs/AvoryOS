@@ -8,8 +8,8 @@
 #define EPOLL_DEBUG_MISSED_WAKE 1
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../fs/mount_namespace.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/mount_namespace.h>
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../sched/sched.h"

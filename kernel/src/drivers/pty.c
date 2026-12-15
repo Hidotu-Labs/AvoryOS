@@ -5,7 +5,7 @@
 #include "pty.h"
 #include "../console/klog.h"
 #include "../fb/framebuffer.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../mm/pmm.h"

@@ -316,7 +316,8 @@ static ssize_t inet6_recvfrom(socket_t *sock, void *buf, size_t len, int flags,
   struct inet6_sock *s = sock->sk;
   if (s->tcp)
     return tcp_recv(s->tcp, buf, len,
-                    socket_is_nonblocking(sock) || (flags & MSG_DONTWAIT));
+                    socket_is_nonblocking(sock) || (flags & MSG_DONTWAIT),
+                    (flags & MSG_PEEK) != 0);
   for (;;) {
     spinlock_acquire(&udp6_lock);
     if (s->tail != s->head) {

@@ -129,7 +129,7 @@ struct sockaddr_nl {
 
 // Maximum Values
 #define UNIX_PATH_MAX 108
-#define SOCKET_MAX_FDS 256 // Max sockets per process (separate from MAX_FDS)
+#define SOCKET_MAX_FDS 1024 // Max sockets per process (separate from MAX_FDS)
 
 // Forward Declarations
 struct socket;

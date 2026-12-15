@@ -19,8 +19,8 @@
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "socket/af_netlink.h"
-#include "fs/sysfs.h"
-#include "fs/vfs.h"
+#include <ascension/fs/sysfs.h>
+#include <ascension/fs/vfs.h>
 #include <stdint.h>
 #define GPU_CONTROLQ   0
 #define GPU_CURSORQ    1

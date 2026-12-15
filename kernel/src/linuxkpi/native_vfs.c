@@ -8,9 +8,9 @@
 
 #include "sched/sched.h"
 #include "sched/wait.h"
-#include "fs/devfs.h"
+#include <ascension/fs/devfs.h>
 #include "socket/epoll.h"
-#include "fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "lib/string.h"
 #include "mm/heap.h"
 #include "syscalls/sys_io_shared.h"

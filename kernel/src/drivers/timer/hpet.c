@@ -83,7 +83,7 @@ static void hpet_watchdog_handler(struct registers *regs) {
 
 // ACPI Table Parsing
 static struct acpi_hpet *hpet_find_table(void) {
-    return (struct acpi_hpet *)acpi_find_table("HPET");
+    return (struct acpi_hpet *)acpi_find_table(ACPI_HPET_SIGNATURE);
 }
 
 // Public API Implementation
@@ -101,13 +101,13 @@ bool hpet_init(void) {
     kprintf("%s", ("[OK] HPET ACPI table found.\n"));
     
     // Validate the table
-    if (hpet_table->base_address.space_id != 0) {
+    if (hpet_table->address.address_space_id != UACPI_ADDRESS_SPACE_SYSTEM_MEMORY) {
         kprintf("%s", ("[ERR] HPET is not in system memory space.\n"));
         return false;
     }
     
     // Map the HPET MMIO region
-    uint64_t phys_addr = hpet_table->base_address.address;
+    uint64_t phys_addr = hpet_table->address.address;
     hpet_base = (volatile uint64_t *)(phys_addr + pmm_get_hhdm_offset());
     
     kprintf("%s", ("     HPET Base Address: 0x"));

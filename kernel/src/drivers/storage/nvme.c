@@ -19,7 +19,7 @@
 #include "mm/vmm.h"
 #include "sched/sched.h"
 #include "sched/wait.h"
-#include "fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "smp/cpu.h"
 
 #include <stdbool.h>
@@ -74,7 +74,7 @@ struct nvme_queue {
  * only touch its own queue's fields, so scaling never contends on a shared
  * lock.  A controller reset still tears all queues down together.
  */
-struct nvme_iovq {
+struct __attribute__((aligned(64))) nvme_iovq {
   struct nvme_queue q;
   spinlock_t lock;    /* CID bitmap, verdicts, SQ tail */
   spinlock_t cq_lock; /* single CQ consumer */
@@ -261,25 +261,13 @@ static struct nvme_iovq *nvme_current_vq(struct nvme_controller *ctrl) {
   if (self && self->cpu_affinity) {
     uint64_t mask = self->cpu_affinity;
     if ((mask & (mask - 1)) == 0) {
-      uint32_t pinned = 0;
-      while (!(mask & 1u)) {
-        mask >>= 1;
-        pinned++;
-      }
+      uint32_t pinned = (uint32_t)__builtin_ctzll(mask);
       if (pinned < ctrl->io_queue_count) {
         cpu = pinned;
-        ctrl->hint_hits++;
-        ctrl->hint_cpu[pinned]++;
       }
-    } else {
-      ctrl->nohint_multi++;
     }
-  } else {
-    ctrl->nohint_none++;
   }
 
-  ctrl->cpu_seen |= 1ull << (cpu & 63);
-  ctrl->apic_seen |= 1ull << (lapic_get_id() & 63);
   return &ctrl->io[cpu % ctrl->io_queue_count];
 }
 
@@ -1567,7 +1555,8 @@ static void nvme_drain_cq(struct nvme_controller *ctrl, struct nvme_iovq *vq,
     return;
 
   spinlock_acquire(&vq->cq_lock);
-  bool woke = false;
+  uint32_t consumed = 0;
+  uint64_t wake_mask = 0;
   for (;;) {
     volatile nvme_completion_t *cqe = &q->cq[q->head];
     uint16_t status = cqe->status;
@@ -1584,27 +1573,33 @@ static void nvme_drain_cq(struct nvme_controller *ctrl, struct nvme_iovq *vq,
     int verdict = NVME_CQE_SC(status) == NVME_SC_SUCCESS ? 1 : -1;
 
     if (cid < NVME_CID_MAX) {
-      spinlock_acquire(&vq->lock);
-      if (vq->cid_result[cid] == 0)
-        vq->cid_result[cid] = verdict;
-      spinlock_release(&vq->lock);
-      if (wake) {
-        wait_queue_wake_all(&vq->cid_wq[cid]);
-        woke = true;
-      }
+      int expected = 0;
+      __atomic_compare_exchange_n(&vq->cid_result[cid], &expected, verdict,
+                                  false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+      if (wake)
+        wake_mask |= (1ULL << cid);
     }
 
+    consumed++;
     q->head = (uint16_t)((q->head + 1) % q->depth);
     if (q->head == 0)
       q->phase ^= 1u;
   }
-  /* Batch waiters watch a CID set, not one CID; one wake per drain is enough
-   * for them to re-scan and sort out which members are still outstanding. */
-  if (woke)
-    wait_queue_wake_all(&vq->batch_wq);
-  nvme_ring_doorbell(ctrl, q->cq_db_off, q->cq_shadow_db, q->cq_shadow_ei,
-                     q->head);
+  if (consumed > 0)
+    nvme_ring_doorbell(ctrl, q->cq_db_off, q->cq_shadow_db, q->cq_shadow_ei,
+                       q->head);
   spinlock_release(&vq->cq_lock);
+
+  /* Wake waiters outside cq_lock so IRQ-off time stays minimal. */
+  if (wake_mask) {
+    uint64_t mask = wake_mask;
+    while (mask) {
+      int c = __builtin_ctzll(mask);
+      mask &= mask - 1;
+      wait_queue_wake_all(&vq->cid_wq[c]);
+    }
+    wait_queue_wake_all(&vq->batch_wq);
+  }
 }
 
 /*
@@ -1783,10 +1778,12 @@ static bool nvme_irq_restore_after_s3(struct nvme_controller *ctrl) {
 static int nvme_take_verdict(struct nvme_iovq *vq, uint32_t cid) {
   if (cid >= NVME_CID_MAX)
     return 0;
+  if (__atomic_load_n(&vq->cid_result[cid], __ATOMIC_ACQUIRE) == 0)
+    return 0;
   spinlock_acquire(&vq->lock);
-  int verdict = vq->cid_result[cid];
+  int verdict = __atomic_load_n(&vq->cid_result[cid], __ATOMIC_RELAXED);
   if (verdict) {
-    vq->cid_result[cid] = 0;
+    __atomic_store_n(&vq->cid_result[cid], 0, __ATOMIC_RELAXED);
     vq->cid_in_use &= ~(1ull << cid);
   }
   spinlock_release(&vq->lock);
@@ -1938,7 +1935,13 @@ static int nvme_io_wait(struct nvme_controller *ctrl, struct nvme_iovq *vq,
       return -2;
     }
 
-    if (!can_block || rdtsc() - poll_start < poll_cycles) {
+    if (!can_block) {
+      tlb_shootdown_poll();
+      vfs_rcu_poll();
+      hal_cpu_relax();
+      continue;
+    }
+    if (rdtsc() - poll_start < poll_cycles) {
       hal_cpu_relax();
       continue;
     }
@@ -1954,7 +1957,6 @@ static int nvme_io_wait(struct nvme_controller *ctrl, struct nvme_iovq *vq,
     hal_irq_state_t irq_flags = hal_irq_save();
     self->wakeup_ticks = lapic_timer_get_ticks() + 10;
     self->state = THREAD_BLOCKED;
-    ctrl->wait_blocks++;
     wait_queue_add(&vq->cid_wq[cid], &wqe);
     if (__atomic_load_n(&vq->cid_result[cid], __ATOMIC_ACQUIRE) != 0) {
       self->state = THREAD_RUNNING;
@@ -2062,7 +2064,13 @@ static int nvme_io_wait_many(struct nvme_controller *ctrl, struct nvme_iovq *vq,
       return -2;
     }
 
-    if (!can_block || rdtsc() - poll_start < poll_cycles) {
+    if (!can_block) {
+      tlb_shootdown_poll();
+      vfs_rcu_poll();
+      hal_cpu_relax();
+      continue;
+    }
+    if (rdtsc() - poll_start < poll_cycles) {
       hal_cpu_relax();
       continue;
     }
@@ -2078,7 +2086,6 @@ static int nvme_io_wait_many(struct nvme_controller *ctrl, struct nvme_iovq *vq,
     hal_irq_state_t irq_flags = hal_irq_save();
     self->wakeup_ticks = lapic_timer_get_ticks() + 10;
     self->state = THREAD_BLOCKED;
-    ctrl->wait_blocks++;
     wait_queue_add(&vq->batch_wq, &wqe);
     bool ready = false;
     for (unsigned i = 0; i < n; i++) {
@@ -2110,6 +2117,12 @@ static int nvme_io_wait_many(struct nvme_controller *ctrl, struct nvme_iovq *vq,
  * last slot of a page points at the next list page with bit 0 set.  `cid`
  * selects the per-command list pool.
  */
+static inline uint64_t nvme_virt_to_phys_fast(uint64_t *pml4, uint64_t va) {
+  if (pmm_kernel_ptr_is_managed((const void *)va))
+    return va - pmm_get_hhdm_offset();
+  return vmm_virt_to_phys(pml4, va);
+}
+
 static bool nvme_build_prp(struct nvme_iovq *vq, uint32_t cid, uint64_t va,
                            uint32_t bytes, uint64_t *prp1_out,
                            uint64_t *prp2_out) {
@@ -2122,7 +2135,7 @@ static bool nvme_build_prp(struct nvme_iovq *vq, uint32_t cid, uint64_t va,
   if (bytes == 0 || bytes > NVME_MAX_TRANSFER || (va & 3u))
     return false;
 
-  uint64_t first = vmm_virt_to_phys(pml4, va);
+  uint64_t first = nvme_virt_to_phys_fast(pml4, va);
   if (!first)
     return false;
 
@@ -2138,7 +2151,7 @@ static bool nvme_build_prp(struct nvme_iovq *vq, uint32_t cid, uint64_t va,
     return false;
 
   if (remaining <= NVME_PAGE_SIZE) {
-    uint64_t phys = vmm_virt_to_phys(pml4, next);
+    uint64_t phys = nvme_virt_to_phys_fast(pml4, next);
     if (!phys)
       return false;
     *prp2_out = phys;
@@ -2174,7 +2187,7 @@ static bool nvme_build_prp(struct nvme_iovq *vq, uint32_t cid, uint64_t va,
     }
 
     uint64_t phys =
-        vmm_virt_to_phys(pml4, next + (uint64_t)i * NVME_PAGE_SIZE);
+        nvme_virt_to_phys_fast(pml4, next + (uint64_t)i * NVME_PAGE_SIZE);
     if (!phys)
       return false;
     list[placed++] = phys;
@@ -2191,14 +2204,17 @@ static bool nvme_build_prp(struct nvme_iovq *vq, uint32_t cid, uint64_t va,
  * bitmap shift can never overflow; -1 means every CID is outstanding.
  */
 static int nvme_cid_claim_locked(struct nvme_iovq *vq) {
-  for (uint32_t i = 0; i < vq->q.depth && i < NVME_CID_MAX; i++) {
-    if (!(vq->cid_in_use & (1ull << i))) {
-      vq->cid_in_use |= 1ull << i;
-      vq->cid_result[i] = 0;
-      return (int)i;
-    }
-  }
-  return -1;
+  uint32_t limit = vq->q.depth < NVME_CID_MAX ? vq->q.depth : NVME_CID_MAX;
+  if (limit == 0)
+    return -1;
+  uint64_t valid_mask = (limit >= 64) ? ~0ULL : ((1ULL << limit) - 1ULL);
+  uint64_t free_mask = (~vq->cid_in_use) & valid_mask;
+  if (!free_mask)
+    return -1;
+  int cid = __builtin_ctzll(free_mask);
+  vq->cid_in_use |= 1ull << cid;
+  __atomic_store_n(&vq->cid_result[cid], 0, __ATOMIC_RELAXED);
+  return cid;
 }
 
 /*
@@ -2426,17 +2442,20 @@ static int nvme_io_bounce(struct nvme_controller *ctrl,
   int rc = 0;
   bool dma_safe = true;
 
-  /* Zero first: neither a device short-read nor a partially filled write path
-   * may expose stale allocator contents through the bounce page. */
-  memset(bounce, 0, (size_t)pages * PAGE_SIZE);
-
+  /* Zero first on reads (or tail slack on writes): neither a device short-read
+   * nor a partially filled write path may expose stale allocator contents. */
   if (write) {
+    size_t total_bytes = (size_t)pages * PAGE_SIZE;
+    if (chunk_bytes < total_bytes)
+      memset(bounce + chunk_bytes, 0, total_bytes - chunk_bytes);
     if (user_ptr) {
       if (copy_from_user(bounce, buf, chunk_bytes) != 0)
         rc = -1;
     } else {
       memcpy(bounce, buf, chunk_bytes);
     }
+  } else {
+    memset(bounce, 0, (size_t)pages * PAGE_SIZE);
   }
 
   if (rc == 0) {
@@ -2767,6 +2786,7 @@ static int nvme_batch_submit(struct nvme_controller *ctrl,
     unsigned wave = 0;
     int wave_rc = 0;
     uint64_t wave_t0 = rdtsc();
+    uint64_t wave_bytes = 0;
 
     while (i < n && wave < NVME_BATCH_WAVE_MAX &&
            nvme_batch_entry_fast(ctrl, ns, &reqs[i])) {
@@ -2821,12 +2841,7 @@ static int nvme_batch_submit(struct nvme_controller *ctrl,
         break;
       }
 
-      struct block_device *dev = &ns->blkdev;
-      __atomic_add_fetch(write ? &dev->hw_writes : &dev->hw_reads, 1,
-                         __ATOMIC_RELAXED);
-      __atomic_add_fetch(write ? &dev->hw_write_bytes : &dev->hw_read_bytes,
-                         bytes, __ATOMIC_RELAXED);
-
+      wave_bytes += bytes;
       cids[wave] = (uint32_t)cid;
       slots[wave] = i;
       wave++;
@@ -2834,6 +2849,11 @@ static int nvme_batch_submit(struct nvme_controller *ctrl,
     }
 
     if (wave) {
+      struct block_device *dev = &ns->blkdev;
+      __atomic_add_fetch(write ? &dev->hw_writes : &dev->hw_reads, wave,
+                         __ATOMIC_RELAXED);
+      __atomic_add_fetch(write ? &dev->hw_write_bytes : &dev->hw_read_bytes,
+                         wave_bytes, __ATOMIC_RELAXED);
       int verdicts[NVME_BATCH_WAVE_MAX];
       int rc = nvme_io_wait_many(ctrl, vq, cids, verdicts, wave, generation);
       if (!write)

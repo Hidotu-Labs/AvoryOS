@@ -2,7 +2,7 @@
 #include "fb.h"
 #include "terminal.h"
 #include "vblank.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../mm/vmm.h"
 #include "../lib/string.h"
 #include "../console/klog.h"

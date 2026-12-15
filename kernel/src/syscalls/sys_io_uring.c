@@ -19,8 +19,8 @@
 #include "sys_io_shared.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../fs/mount_namespace.h"
-#include "../fs/ramfs.h"
+#include <ascension/fs/mount_namespace.h>
+#include <ascension/fs/ramfs.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../mm/pmm.h"

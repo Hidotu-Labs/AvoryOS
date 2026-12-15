@@ -1,7 +1,7 @@
 #include "mm/zram.h"
 // Memory Management Syscalls: mmap, munmap, brk
-#include "../fs/vfs.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/vfs.h>
+#include <ascension/fs/mount_namespace.h>
 #include "../lib/string.h"
 #include "../mm/pmm.h"
 #include "../mm/numa.h"
@@ -966,7 +966,7 @@ uint64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags,
 // sys_munmap
 // Linux ABI: munmap(addr, length)
 //   rdi=addr  rsi=length
-#define MUNMAP_BATCH_PAGES 32
+#define MUNMAP_BATCH_PAGES 128
 uint64_t sys_munmap(uint64_t addr, uint64_t length, uint64_t a2, uint64_t a3,
                     uint64_t a4, uint64_t a5) {
   (void)a2;
@@ -994,24 +994,28 @@ uint64_t sys_munmap(uint64_t addr, uint64_t length, uint64_t a2, uint64_t a3,
   uint64_t *pml4 = vmm_get_active_pml4();
   uint64_t end = addr + aligned_len;
 
-  spinlock_acquire(&current->mm->lock);
-  /* Reserve the range as inaccessible before dropping mm->lock.  That stops
-   * page faults from reinstalling PTEs and keeps mmap's gap search from reusing
-   * the address while teardown runs in bounded batches. */
-  vma_mprotect(&current->mm->vmas, addr, end, PROT_NONE);
-  spinlock_release(&current->mm->lock);
+  if (__atomic_load_n(&current->mm->ref_count, __ATOMIC_RELAXED) > 1) {
+    spinlock_acquire(&current->mm->lock);
+    /* Reserve the range as inaccessible before dropping mm->lock.  That stops
+     * page faults from reinstalling PTEs and keeps mmap's gap search from reusing
+     * the address while teardown runs in bounded batches. */
+    vma_mprotect(&current->mm->vmas, addr, end, PROT_NONE);
+    spinlock_release(&current->mm->lock);
+  }
 
   uint64_t batch_bytes = (uint64_t)MUNMAP_BATCH_PAGES * PAGE_SIZE;
   for (uint64_t batch_start = addr; batch_start < end;) {
     spinlock_acquire(&current->mm->lock);
-    /* Start each batch at the next populated page: the batch bound exists to
-     * cap queued frames, and unpopulated address space queues none. */
-    vmm_lock_acquire_for(pml4, batch_start);
-    batch_start = vmm_next_populated_locked(pml4, batch_start, end);
-    vmm_lock_release();
-    if (batch_start >= end) {
-      spinlock_release(&current->mm->lock);
-      break;
+    if (end - batch_start > batch_bytes) {
+      /* Start each batch at the next populated page: the batch bound exists to
+       * cap queued frames, and unpopulated address space queues none. */
+      vmm_lock_acquire_for(pml4, batch_start);
+      batch_start = vmm_next_populated_locked(pml4, batch_start, end);
+      vmm_lock_release();
+      if (batch_start >= end) {
+        spinlock_release(&current->mm->lock);
+        break;
+      }
     }
     uint64_t batch_end = batch_start + batch_bytes;
     if (batch_end < batch_start || batch_end > end)
@@ -1169,21 +1173,24 @@ static uint64_t sys_mprotect_common(uint64_t addr, uint64_t len, uint64_t prot,
 
 
   uint64_t end = addr + aligned_len;
-  spinlock_acquire(&current->mm->lock);
-  for (uint64_t cursor = addr; cursor < end;) {
-    struct vma *area = vma_find(&current->mm->vmas, cursor);
-    if (!area) { spinlock_release(&current->mm->lock); return E_NOMEM; }
-    if (((prot & PROT_WRITE) && (area->flags & MAP_DENY_SHARED_WRITE)) ||
-        ((prot & PROT_EXEC) && (area->flags & MAP_DENY_EXEC))) {
-      spinlock_release(&current->mm->lock);
-      return (uint64_t)-13;
+  uint64_t max_batch_bytes = (uint64_t)MPROTECT_BATCH_PAGES * PAGE_SIZE;
+  if (end - addr > max_batch_bytes) {
+    spinlock_acquire(&current->mm->lock);
+    for (uint64_t cursor = addr; cursor < end;) {
+      struct vma *area = vma_find(&current->mm->vmas, cursor);
+      if (!area) { spinlock_release(&current->mm->lock); return E_NOMEM; }
+      if (((prot & PROT_WRITE) && (area->flags & MAP_DENY_SHARED_WRITE)) ||
+          ((prot & PROT_EXEC) && (area->flags & MAP_DENY_EXEC))) {
+        spinlock_release(&current->mm->lock);
+        return (uint64_t)-13;
+      }
+      cursor = area->end;
     }
-    cursor = area->end;
+    spinlock_release(&current->mm->lock);
   }
-  spinlock_release(&current->mm->lock);
+  uint64_t *pml4_virt = PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
   for (uint64_t batch_start = addr; batch_start < end;) {
-    uint64_t batch_end = batch_start +
-        (uint64_t)MPROTECT_BATCH_PAGES * PAGE_SIZE;
+    uint64_t batch_end = batch_start + max_batch_bytes;
     if (batch_end < batch_start || batch_end > end)
       batch_end = end;
 
@@ -1206,25 +1213,67 @@ static uint64_t sys_mprotect_common(uint64_t addr, uint64_t len, uint64_t prot,
     uint64_t touched_va = 0;
     struct vma *page_vma = NULL;
     uint64_t page_vma_end = batch_start;
+    uint64_t *pt_virt = NULL;
+    uint64_t pt_base_va = ~(uint64_t)0;
+    bool pt_is_huge = false;
 
-    for (uint64_t va = batch_start; va < batch_end; va += PAGE_SIZE) {
-      /* A normal 4 KB mapping needs only one page-table walk here. The old
-       * path walked once for vmm_virt_to_phys(), again for the software bits,
-       * and a third time in vmm_map_page_locked(). */
-      uint64_t *old_leaf = vmm_get_leaf_entry_ptr(pml4, va);
-      if (!old_leaf)
-        continue;
+    for (uint64_t va = batch_start; va < batch_end;) {
+      uint64_t pt_key = va & ~((1ULL << 21) - 1);
+      if (pt_key != pt_base_va) {
+        size_t pml4_idx = (va >> 39) & 0x1FF;
+        uint64_t pml4e = pml4_virt[pml4_idx];
+        if (!(pml4e & PAGE_FLAG_PRESENT)) {
+          uint64_t next_va = ((va >> 39) + 1ULL) << 39;
+          va = (next_va > va && next_va < batch_end) ? next_va : batch_end;
+          continue;
+        }
+        uint64_t *pdpt = PHYS_TO_VIRT(pml4e & PAGE_MASK);
+        size_t pdpt_idx = (va >> 30) & 0x1FF;
+        uint64_t pdpte = pdpt[pdpt_idx];
+        if (!(pdpte & PAGE_FLAG_PRESENT)) {
+          uint64_t next_va = ((va >> 30) + 1ULL) << 30;
+          va = (next_va > va && next_va < batch_end) ? next_va : batch_end;
+          continue;
+        }
+        if (pdpte & PAGE_FLAG_PS) {
+          pt_virt = &pdpt[pdpt_idx];
+          pt_is_huge = true;
+          pt_base_va = pt_key;
+        } else {
+          uint64_t *pd = PHYS_TO_VIRT(pdpte & PAGE_MASK);
+          size_t pd_idx = (va >> 21) & 0x1FF;
+          uint64_t pde = pd[pd_idx];
+          if (!(pde & PAGE_FLAG_PRESENT)) {
+            uint64_t next_va = ((va >> 21) + 1ULL) << 21;
+            va = (next_va > va && next_va < batch_end) ? next_va : batch_end;
+            continue;
+          }
+          if (pde & PAGE_FLAG_PS) {
+            pt_virt = &pd[pd_idx];
+            pt_is_huge = true;
+          } else {
+            pt_virt = PHYS_TO_VIRT(pde & PAGE_MASK);
+            pt_is_huge = false;
+          }
+          pt_base_va = pt_key;
+        }
+      }
+      uint64_t *old_leaf = pt_is_huge ? pt_virt : &pt_virt[(va >> 12) & 0x1FF];
       uint64_t old_entry = *old_leaf;
-      if (!(old_entry & PAGE_FLAG_PRESENT))
+      if (!(old_entry & PAGE_FLAG_PRESENT)) {
+        va += PAGE_SIZE;
         continue;
+      }
 
       /* Bit 7 is PAT in a 4 KB PTE and PS in a huge leaf, so use the old
        * translation helper on that uncommon path rather than guessing. */
-      bool special_leaf = (old_entry & PAGE_FLAG_PS) != 0;
+      bool special_leaf = pt_is_huge;
       uint64_t phys = special_leaf ? vmm_virt_to_phys(pml4, va)
                                    : (old_entry & PAGE_MASK);
-      if (phys == 0)
+      if (phys == 0) {
+        va += PAGE_SIZE;
         continue;
+      }
 
       uint64_t new_flags = build_page_flags(prot);
       /* The lock bit is software PTE state, independent of access rights.
@@ -1278,6 +1327,7 @@ static uint64_t sys_mprotect_common(uint64_t addr, uint64_t len, uint64_t prot,
           if (touched_pages++ == 0)
             touched_va = va;
         }
+        va += PAGE_SIZE;
         continue;
       }
 
@@ -1289,6 +1339,7 @@ static uint64_t sys_mprotect_common(uint64_t addr, uint64_t len, uint64_t prot,
       }
       if (changed && touched_pages++ == 0)
         touched_va = va;
+      va += PAGE_SIZE;
     }
 
     if (ok) {

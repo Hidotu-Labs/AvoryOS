@@ -5,7 +5,7 @@
 #include "drivers/manager/device.h"
 #include "drivers/pci/pci.h"
 #include "drivers/pci/pci_irq.h"
-#include "fs/sysfs_pci.h"
+#include <ascension/fs/sysfs_pci.h>
 #include "hal/hal.h"
 #include "lib/string.h"
 #include "mm/pmm.h"

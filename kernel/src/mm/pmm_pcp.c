@@ -25,7 +25,10 @@ void pmm_pcp_init(void) {
 
 size_t pmm_pcp_total_cached(void) {
   size_t total = 0;
-  for (uint32_t i = 0; i < MAX_CPUS; i++) {
+  uint32_t ncpus = cpu_get_count();
+  if (ncpus == 0 || ncpus > MAX_CPUS)
+    ncpus = MAX_CPUS;
+  for (uint32_t i = 0; i < ncpus; i++) {
     total += __atomic_load_n(&pcp_caches[i].count, __ATOMIC_RELAXED);
   }
   return total;
@@ -78,12 +81,9 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
   if (!pcp_initialized)
     return NULL;
 
-  hal_irq_state_t flags = hal_irq_save();
   struct cpu_info *cpu = cpu_get_current();
-  if (!cpu || cpu->cpu_id >= MAX_CPUS) {
-    hal_irq_restore(flags);
+  if (!cpu || cpu->cpu_id >= MAX_CPUS)
     return NULL;
-  }
 
   uint32_t cpu_id = cpu->cpu_id;
   struct pcp_cache *pcp = &pcp_caches[cpu_id];
@@ -96,11 +96,9 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
     uint64_t pfn = (uint64_t)page / PAGE_SIZE;
     __atomic_store_n(&pmm_refcounts[pfn - pmm_lowest_page], 1, __ATOMIC_RELEASE);
     spinlock_release(&pcp->lock);
-    hal_irq_restore(flags);
     return page;
   }
   spinlock_release(&pcp->lock);
-  hal_irq_restore(flags);
 
   /* Refill a local batch from the buddy zone without holding pcp->lock. */
   int node = numa_cpu_to_node(cpu_id);
@@ -140,7 +138,7 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
     void *overflow[PCP_BATCH];
     uint32_t overflow_count = 0;
 
-    flags = hal_irq_save();
+    hal_irq_state_t flags = hal_irq_save();
     cpu = cpu_get_current();
     if (cpu && cpu->cpu_id < MAX_CPUS) {
       pcp = &pcp_caches[cpu->cpu_id];
@@ -215,12 +213,9 @@ __attribute__((optimize("O3"))) bool pmm_pcp_free_page(void *ptr) {
   if (!pcp_initialized || !ptr)
     return false;
 
-  hal_irq_state_t flags = hal_irq_save();
   struct cpu_info *cpu = cpu_get_current();
-  if (!cpu || cpu->cpu_id >= MAX_CPUS) {
-    hal_irq_restore(flags);
+  if (!cpu || cpu->cpu_id >= MAX_CPUS)
     return false;
-  }
 
   struct pcp_cache *pcp = &pcp_caches[cpu->cpu_id];
 
@@ -228,7 +223,6 @@ __attribute__((optimize("O3"))) bool pmm_pcp_free_page(void *ptr) {
   if (pcp->count < PCP_CAPACITY) {
     pcp->pages[pcp->count++] = ptr;
     spinlock_release(&pcp->lock);
-    hal_irq_restore(flags);
     return true;
   }
 
@@ -240,7 +234,6 @@ __attribute__((optimize("O3"))) bool pmm_pcp_free_page(void *ptr) {
   }
   pcp->pages[pcp->count++] = ptr;
   spinlock_release(&pcp->lock);
-  hal_irq_restore(flags);
 
   /* Drain popped pages to their respective NUMA buddy zones without holding pcp->lock */
   pmm_pcp_free_batch_to_zones(drain_batch, PCP_BATCH);

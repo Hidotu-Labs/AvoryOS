@@ -37,7 +37,7 @@ static void print_uint32(uint32_t num) {
 
 void pcie_init(void) {
     mcfg = acpi_get_mcfg();
-    if (mcfg && mcfg->header.length < sizeof(struct acpi_mcfg))
+    if (mcfg && mcfg->hdr.length < sizeof(struct acpi_mcfg))
         mcfg = NULL;
     if (mcfg) {
         struct device *sys_node = device_find_by_path("/sys");
@@ -45,9 +45,9 @@ void pcie_init(void) {
         if (!pci_root)
             pci_root = device_create(sys_node, "pci");
 
-        size_t entries = (mcfg->header.length - sizeof(struct acpi_mcfg)) / sizeof(struct acpi_mcfg_entry);
+        size_t entries = (mcfg->hdr.length - sizeof(struct acpi_mcfg)) / sizeof(struct acpi_mcfg_allocation);
         for (size_t i = 0; i < entries; i++) {
-            struct acpi_mcfg_entry *entry = &mcfg->entries[i];
+            struct acpi_mcfg_allocation *entry = &mcfg->entries[i];
             
             char seg_name[16];
             // Format: seg0, seg1...
@@ -59,17 +59,17 @@ void pcie_init(void) {
             if (seg_dev)
                 seg_dev->pm_managed_by_core = true;
             device_add_resource(seg_dev, RES_MEM, "ecam",
-                                entry->base_address + ((uint64_t)entry->start_bus_number << 20),
-                                entry->base_address + (((uint64_t)entry->end_bus_number + 1) << 20));
+                                entry->address + ((uint64_t)entry->start_bus << 20),
+                                entry->address + (((uint64_t)entry->end_bus + 1) << 20));
             
             console_puts("     Segment ");
-            print_uint32(entry->pci_segment_group_number);
+            print_uint32(entry->segment);
             console_puts(": Bus ");
-            print_uint32(entry->start_bus_number);
+            print_uint32(entry->start_bus);
             console_puts("-");
-            print_uint32(entry->end_bus_number);
+            print_uint32(entry->end_bus);
             console_puts(" at 0x");
-            print_hex64(entry->base_address);
+            print_hex64(entry->address);
             console_puts("\n");
         }
     } else {
@@ -77,15 +77,15 @@ void pcie_init(void) {
     }
 }
 
-static struct acpi_mcfg_entry *pcie_find_mcfg(uint8_t bus) {
-    if (!mcfg || mcfg->header.length < sizeof(struct acpi_mcfg))
+static struct acpi_mcfg_allocation *pcie_find_mcfg(uint8_t bus) {
+    if (!mcfg || mcfg->hdr.length < sizeof(struct acpi_mcfg))
         return NULL;
 
-    size_t entries = (mcfg->header.length - sizeof(struct acpi_mcfg)) / sizeof(struct acpi_mcfg_entry);
+    size_t entries = (mcfg->hdr.length - sizeof(struct acpi_mcfg)) / sizeof(struct acpi_mcfg_allocation);
     for (size_t index = 0; index < entries; index++) {
-        struct acpi_mcfg_entry *entry = &mcfg->entries[index];
-        if (entry->pci_segment_group_number == 0 &&
-            bus >= entry->start_bus_number && bus <= entry->end_bus_number)
+        struct acpi_mcfg_allocation *entry = &mcfg->entries[index];
+        if (entry->segment == 0 &&
+            bus >= entry->start_bus && bus <= entry->end_bus)
             return entry;
     }
     return NULL;
@@ -101,10 +101,10 @@ static void *pcie_get_config_addr(uint8_t bus, uint8_t slot, uint8_t func,
         (offset & (width - 1)))
         return NULL;
 
-    struct acpi_mcfg_entry *entry = pcie_find_mcfg(bus);
+    struct acpi_mcfg_allocation *entry = pcie_find_mcfg(bus);
     if (!entry)
         return NULL;
-    uint64_t addr = entry->base_address;
+    uint64_t addr = entry->address;
     addr += (uint64_t)bus << 20;
     addr += (uint64_t)slot << 15;
     addr += (uint64_t)func << 12;

@@ -167,6 +167,12 @@ static uint64_t sys_clock_gettime(uint64_t clk_id, uint64_t tp_ptr, uint64_t a2,
     struct thread *cur = sched_get_current();
     uint32_t id;
     bool group, user_only;
+    if (clk_id == 3 && cur) {
+      uint64_t cpu_ns = sched_current_runtime_ns();
+      ts[0] = cpu_ns / 1000000000ULL;
+      ts[1] = cpu_ns % 1000000000ULL;
+      return copy_to_user((void *)tp_ptr, ts, sizeof(ts)) ? (uint64_t)-14 : 0;
+    }
     if (clk_id == 2 || clk_id == 3) {
       if (!cur)
         return (uint64_t)-22;

@@ -24,7 +24,7 @@
 #include "../sched/pid_namespace.h"
 #include "../sched/seccomp.h"
 #include "../sched/net_namespace.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 #include "../sched/wait.h"
 #include "../smp/cpu.h"
 #include "sys_io_shared.h"
@@ -53,31 +53,35 @@ static void exec_close_cloexec(struct thread *t) {
   if (!t || !t->files)
     return;
 
-  spinlock_acquire(&t->files->lock);
-  uint32_t cap = t->files->capacity;
-  spinlock_release(&t->files->lock);
-
-  for (uint32_t fd = 0; fd < cap; fd++) {
+  vfs_node_t *to_close[64];
+  uint32_t fd = 0;
+  for (;;) {
+    uint32_t batch = 0;
     spinlock_acquire(&t->files->lock);
-    if (fd >= t->files->capacity) {
-      spinlock_release(&t->files->lock);
-      break;
+    uint32_t limit = t->files->max_fd;
+    if (limit > t->files->capacity)
+      limit = t->files->capacity;
+    while (fd < limit && batch < 64) {
+      vfs_node_t *node = t->files->fds[fd];
+      if (fd_is_valid_node(node) &&
+          (t->files->fd_flags[fd] & FD_FLAGS_CLOEXEC_BIT)) {
+        t->files->fds[fd] = NULL;
+        t->files->fd_offsets[fd] = 0;
+        t->files->fd_flags[fd] = 0;
+        fd_path_clear(t, (int)fd);
+        if (fd < t->files->next_fd)
+          t->files->next_fd = fd;
+        to_close[batch++] = node;
+      }
+      fd++;
     }
-    vfs_node_t *node = t->files->fds[fd];
-    if (!fd_is_valid_node(node) ||
-        !(t->files->fd_flags[fd] & FD_FLAGS_CLOEXEC_BIT)) {
-      spinlock_release(&t->files->lock);
-      continue;
-    }
-
-    t->files->fds[fd] = NULL;
-    t->files->fd_offsets[fd] = 0;
-    t->files->fd_flags[fd] = 0;
-    fd_path_clear(t, fd);
-    if ((uint32_t)fd < t->files->next_fd)
-      t->files->next_fd = (uint32_t)fd;
+    bool done = (fd >= limit);
     spinlock_release(&t->files->lock);
-    vfs_close(node);
+
+    for (uint32_t i = 0; i < batch; i++)
+      vfs_close(to_close[i]);
+    if (done)
+      break;
   }
 }
 
@@ -720,6 +724,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
     current->comm[ci] = '\0';
   }
 
+#if !defined(SCHED_POLICY_BACKEND_PULSE)
   // Automatic desktop interactive prioritization (KDE Plasma, KWin, Xorg)
   if (strcmp(current->comm, "kwin_x11") == 0 ||
       strcmp(current->comm, "kwin_x11-bin") == 0 ||
@@ -729,8 +734,9 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
       strcmp(current->comm, "Xorg") == 0 ||
       strcmp(current->comm, "Xwayland") == 0) {
     sched_set_priority(current, process_nice_to_sched_priority(-10), -10);
-    eevfd_set_slice(&current->se, EEVFD_INTERACTIVE_SLICE_NS);
+    sched_set_slice(current, EEVFD_INTERACTIVE_SLICE_NS);
   }
+#endif
 
   if (current->is_forked_child) {
     klog_proc_exec(current->tid, path);

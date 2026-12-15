@@ -3,7 +3,7 @@
 // Implements epoll_create1, epoll_ctl, epoll_wait, and epoll_pwait syscalls
 
 #include "../console/klog.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../sched/sched.h"

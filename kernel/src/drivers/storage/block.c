@@ -3,8 +3,8 @@
 #include "drivers/storage/mbr.h"
 #include <stddef.h>
 
-#include "fs/devfs.h"
-#include "fs/sysfs.h"
+#include <ascension/fs/devfs.h>
+#include <ascension/fs/sysfs.h>
 #include "lock/spinlock.h"
 
 /* registered[] is compacted on removal.  next_minor only grows, so a
@@ -14,8 +14,8 @@ static int num_devices = 0;
 static uint32_t next_minor = 0;
 static spinlock_t block_table_lock = SPINLOCK_INIT;
 
-#include "fs/ramfs.h"
-#include "fs/vfs.h"
+#include <ascension/fs/ramfs.h>
+#include <ascension/fs/vfs.h>
 #include "lib/string.h"
 #include "mm/heap.h"
 #include "mm/vmm.h"
@@ -255,9 +255,16 @@ static int partition_read_batch(struct block_device *dev,
       j++;
     }
     int rc = block_read_batch(wrap->parent, &reqs[i], j - i);
-    for (unsigned k = i; k < j; k++)
-      if (reqs[k].result == 0)
-        block_stat_read(dev, reqs[k].count);
+    uint64_t batch_sectors = 0;
+    uint32_t batch_reqs = 0;
+    for (unsigned k = i; k < j; k++) {
+      if (reqs[k].result == 0) {
+        batch_sectors += reqs[k].count;
+        batch_reqs++;
+      }
+    }
+    if (batch_reqs)
+      block_stat_read_n(dev, batch_reqs, batch_sectors);
     if (rc < worst)
       worst = rc;
     i = j;
@@ -291,9 +298,16 @@ static int partition_write_batch(struct block_device *dev,
       j++;
     }
     int rc = block_write_batch(wrap->parent, &reqs[i], j - i);
-    for (unsigned k = i; k < j; k++)
-      if (reqs[k].result == 0)
-        block_stat_write(dev, reqs[k].count);
+    uint64_t batch_sectors = 0;
+    uint32_t batch_reqs = 0;
+    for (unsigned k = i; k < j; k++) {
+      if (reqs[k].result == 0) {
+        batch_sectors += reqs[k].count;
+        batch_reqs++;
+      }
+    }
+    if (batch_reqs)
+      block_stat_write_n(dev, batch_reqs, batch_sectors);
     if (rc < worst)
       worst = rc;
     i = j;

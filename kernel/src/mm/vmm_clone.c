@@ -2,7 +2,7 @@
 #include "mm/zram.h"
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "mm/pmm.h"
 #include "tlb_shootdown.h"
 #include "vma.h"

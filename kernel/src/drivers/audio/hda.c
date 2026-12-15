@@ -11,8 +11,8 @@
 #include "../../cpu/irq.h"
 #include "../../cpu/isr.h"
 #include "../../fb/framebuffer.h"
-#include "../../fs/vfs.h"
-#include "../../fs/sysfs_pci.h"
+#include <ascension/fs/vfs.h>
+#include <ascension/fs/sysfs_pci.h>
 #include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../mm/heap.h"

@@ -19,8 +19,8 @@
 
 #include "../console/klog.h"
 #include "../cpu/features.h"
-#include "../fs/devfs.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/devfs.h>
+#include <ascension/fs/vfs.h>
 #include "../include/arch/uaccess.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"

@@ -3,8 +3,8 @@
 #include <ascension/drivers/ntsync/ntsync.h>
 #include "../../apic/lapic_timer.h"
 #include "../../cpu/features.h"
-#include "../../fs/devfs.h"
-#include "../../fs/vfs.h"
+#include <ascension/fs/devfs.h>
+#include <ascension/fs/vfs.h>
 #include "../../lib/string.h"
 #include "../../lock/spinlock.h"
 #include "../../mm/heap.h"

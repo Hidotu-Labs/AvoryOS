@@ -2,7 +2,7 @@
 
 #include "console/klog.h"
 #include "fb/framebuffer.h"
-#include "fs/tmpfs.h"
+#include <ascension/fs/tmpfs.h>
 #include "mm/heap.h"
 #include "mm/pcid.h"
 #include "mm/slab_cache.h"

@@ -1,7 +1,7 @@
 #ifndef SYS_PROCESS_INTERNAL_H
 #define SYS_PROCESS_INTERNAL_H
 
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../sched/wait.h"
 #include <stdbool.h>
 #include <stdint.h>

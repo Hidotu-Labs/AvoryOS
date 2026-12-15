@@ -1,6 +1,7 @@
 #include "boot_prof.h"
 #include "kinit.h"
 
+#include "acpi/acpi.h"
 #include "console/klog.h"
 #include "drivers/gpu/virtio_gpu/virtio_gpu.h"
 #include "drivers/i2c/smbus_piix4.h"
@@ -112,6 +113,9 @@ void kinit_wait_usb_ready(void) {
 void kinit_probe_hardware(bool dump_usb) {
   pci_init();
   boot_prof_mark("pci_init_done");
+  /* uACPI namespace: AML may touch PCI config space, so after enumeration. */
+  acpi_subsystem_init();
+  boot_prof_mark("acpi_subsystem_done");
   smbus_piix4_init();
   if (!virtio_gpu_init()) {
     kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET

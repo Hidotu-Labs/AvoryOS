@@ -28,8 +28,8 @@
 #include "../sched/seccomp.h"
 #include "../sched/net_namespace.h"
 #include "../sched/user_namespace.h"
-#include "../fs/mount_namespace.h"
-#include "../fs/ext3/ext3.h"
+#include <ascension/fs/mount_namespace.h>
+#include <ascension/fs/ext3/ext3.h>
 #include "../sched/wait.h"
 #include "../smp/cpu.h"
 #include "sys_io_shared.h"

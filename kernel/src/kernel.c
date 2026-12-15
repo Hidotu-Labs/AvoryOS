@@ -9,7 +9,7 @@
 #include "drivers/serial.h"
 #include "fb/framebuffer.h"
 #include "drivers/timer/rtc.h"
-#include "fs/sysfs.h"
+#include <ascension/fs/sysfs.h>
 #include "hal/hal.h"
 #include "kinit/boot_prof.h"
 #include "kinit/kinit.h"
@@ -403,6 +403,8 @@ __attribute__((no_stack_protector)) void kmain(void) {
     halt();
   }
 
+  /* uACPI early table access: SRAT/SLIT for NUMA before the PMM exists. */
+  acpi_tables_init(rsdp_request.response);
   numa_init(rsdp_request.response, hhdm_request.response->offset);
   pmm_init(memmap_request.response, hhdm_request.response->offset);
   boot_prof_mark("pmm_init_done");
@@ -536,7 +538,23 @@ mount_fail:
          console_has_pending_swap())
             ? 1
             : 2000;
-    lapic_timer_rearm_if_earlier(lapic_timer_get_ms() + idle_ms);
+    /* Phase 8G: same recovery fix as the AP idle loop (smp/cpu.c) - when
+     * the timer deadline is stale after a dropped tick, rearming at
+     * now+2000 would stall an overdue sleeper for the full slow tick. */
+    uint64_t arm_ms = lapic_timer_get_ms() + idle_ms;
+    {
+        struct cpu_info *bsp = cpu_get_current();
+        struct rb_node *due_node =
+            bsp ? __atomic_load_n(&bsp->deadline_leftmost, __ATOMIC_ACQUIRE) : NULL;
+        if (due_node) {
+            uint64_t due =
+                rb_entry(due_node, struct thread, deadline_node)->wakeup_ticks;
+            if (due < arm_ms)
+                arm_ms = due;
+        }
+    }
+    lapic_timer_rearm_if_earlier(arm_ms);
+    sched_try_idle_steal();
     hal_cpu_halt();
   }
 }

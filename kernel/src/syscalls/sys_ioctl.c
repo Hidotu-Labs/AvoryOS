@@ -4,8 +4,8 @@
 #include "../fb/framebuffer.h"
 #include "../drivers/pty.h"
 #include "../font/font.h"
-#include "../fs/vfs.h"
-#include "../fs/fat32.h"
+#include <ascension/fs/vfs.h>
+#include <ascension/fs/fat32.h>
 #include "arch/uaccess.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"

@@ -24,7 +24,7 @@
 #include "../sched/pid_namespace.h"
 #include "../sched/seccomp.h"
 #include "../sched/net_namespace.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 #include "../sched/wait.h"
 #include "../socket/epoll.h"
 #include "../smp/cpu.h"

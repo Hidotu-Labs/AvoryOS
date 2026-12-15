@@ -137,9 +137,10 @@ void cpu_pcid_invalidate(struct cpu_info *cpu, uint16_t pcid) {
   if (!cpu || pcid == PCID_KERNEL || pcid > PCID_MAX)
     return;
   size_t word = pcid / 64;
-  size_t bit = pcid % 64;
-  __atomic_and_fetch(&cpu->active_pcids_bmp[word], ~(1ULL << bit),
-                     __ATOMIC_ACQ_REL);
+  uint64_t mask = 1ULL << (pcid % 64);
+  if (!(__atomic_load_n(&cpu->active_pcids_bmp[word], __ATOMIC_RELAXED) & mask))
+    return;
+  __atomic_and_fetch(&cpu->active_pcids_bmp[word], ~mask, __ATOMIC_ACQ_REL);
 }
 
 void cpu_pcid_invalidate_all(struct cpu_info *cpu) {

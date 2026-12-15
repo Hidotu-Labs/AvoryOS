@@ -1,11 +1,11 @@
 #include "alsa_emu.h"
 #include "audio_dsp.h"
 #include "hda.h"
-#include "../../fs/sysfs.h"
+#include <ascension/fs/sysfs.h>
 #include "../../console/klog.h"
 #include "../../fb/framebuffer.h"
-#include "../../fs/ramfs.h"
-#include "../../fs/vfs.h"
+#include <ascension/fs/ramfs.h>
+#include <ascension/fs/vfs.h>
 #include <ascension/io/io.h>
 #include "../../include/arch/uaccess.h"
 #include "../../lib/string.h"

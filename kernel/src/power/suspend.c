@@ -72,6 +72,17 @@ int power_s3_prepare(uint64_t resume_rsp, uint64_t resume_rip) {
     return -95;
   }
 
+  /* _PTS/_SST. Runs with the APs parked and the scheduler frozen, so the
+   * ACPI layer spins rather than blocks until acpi_leave_s3(). */
+  if (!acpi_prepare_s3()) {
+    kprintf("%s", ("[S3] Refusing suspend: ACPI _PTS preparation failed.\n"));
+    cpu_cancel_s3_wake();
+    (void)dm_resume_devices();
+    sched_power_thaw_current();
+    cpu_release_aps();
+    return -5;
+  }
+
   s3_prepared = true;
   return 0;
 }
@@ -114,6 +125,7 @@ void power_s3_cancel(void) {
   cpu_cancel_s3_wake();
   lapic_timer_resume_from_s3(false);
   hal_irq_enable();
+  acpi_leave_s3();
   (void)dm_resume_devices();
   cpu_release_aps();
   sched_power_thaw_current();
@@ -125,6 +137,7 @@ int power_s3_resume(void) {
     return -22;
   cpu_cancel_s3_wake();
   hal_irq_enable();
+  acpi_leave_s3();
   cpu_resume_aps();
   sched_resume_from_s3();
   int result = dm_resume_devices();

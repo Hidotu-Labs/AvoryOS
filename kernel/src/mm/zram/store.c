@@ -356,6 +356,7 @@ uint32_t zram_store_page(const void *page) {
    * zram_slot_get() and zram_slot_read(). */
   __atomic_store_n(&slots[id].refs, 1, __ATOMIC_RELEASE);
   stats.stored_pages++;
+  __atomic_add_fetch(&zram_stored_pages_hint, 1, __ATOMIC_RELAXED);
   stats.compressed_bytes += n;
   if (same)
     stats.same_pages++;
@@ -442,6 +443,7 @@ void zram_slot_put(uint32_t id) {
   }
   stats.compressed_bytes -= s->length;
   stats.stored_pages--;
+  __atomic_sub_fetch(&zram_stored_pages_hint, 1, __ATOMIC_RELAXED);
   if (!s->length)
     stats.same_pages--;
   memset(s, 0, sizeof(*s));
@@ -481,6 +483,8 @@ int zram_slot_read(uint32_t id, void *page) {
       (const void *)((uintptr_t)s->pool->phys + pmm_get_hhdm_offset() + s->offset);
   return zram_lz4_decompress(data, length, page, 4096);
 }
+uint64_t zram_stored_pages_hint = 0;
+
 void zram_store_stats(struct zram_stats *out) {
   spinlock_acquire(&lock);
   *out = stats;

@@ -198,7 +198,7 @@ int tcp_active_open6(struct tcp_tcb *, const uint8_t[16], uint16_t);
 int tcp_bind(struct tcp_tcb *, uint32_t, uint16_t);
 int tcp_bind6(struct tcp_tcb *, const uint8_t[16], uint16_t);
 int tcp_send(struct tcp_tcb *, const void *, size_t, bool nonblock);
-int tcp_recv(struct tcp_tcb *, void *, size_t, bool);
+int tcp_recv(struct tcp_tcb *, void *, size_t, bool, bool);
 int tcp_close(struct tcp_tcb *);
 int tcp_listen(struct tcp_tcb *, int);
 struct tcp_tcb *tcp_accept(struct tcp_tcb *, bool);
