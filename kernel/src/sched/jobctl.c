@@ -14,13 +14,14 @@
 #include "../console/klog.h"
 #include "../fb/framebuffer.h"
 #include "../drivers/pty.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 #include "../mm/heap.h"
 #include "pid_namespace.h"
 #include "sched.h"
 
 extern spinlock_t tid_lock;
 extern struct thread *global_thread_list;
+static bool job_stop_ever_used = false;
 
 void signal_send_pgid(uint32_t pgid, int sig);
 void signal_notify_thread(struct thread *t, int sig);
@@ -169,6 +170,7 @@ bool jobctl_do_stop(struct thread *current, int sig) {
     if (g->tgid != current->tgid || !jobctl_thread_live(g))
       continue;
     g->job_stop_signal = (uint8_t)sig;
+    __atomic_store_n(&job_stop_ever_used, true, __ATOMIC_RELEASE);
     g->job_stop_reported = false;
     g->job_continued = false;
     if (g->tid == g->tgid)
@@ -189,6 +191,8 @@ bool jobctl_do_stop(struct thread *current, int sig) {
 
 void jobctl_exit_orphan_check(struct thread *exiting) {
   if (!exiting)
+    return;
+  if (!__atomic_load_n(&job_stop_ever_used, __ATOMIC_ACQUIRE))
     return;
   enum { MAX_GROUPS = 16 };
   uint32_t groups[MAX_GROUPS];

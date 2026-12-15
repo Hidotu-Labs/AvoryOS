@@ -5,7 +5,7 @@
 #include "../cpu/isr.h"
 #include "../cpu/msr.h"
 #include "../fb/framebuffer.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../mm/pmm.h"
@@ -1387,6 +1387,7 @@ bool process_exec_argv(const char **argv) {
     current_thread->fds[1] = console_node;
     current_thread->fds[2] = console_node;
     current_thread->files->next_fd = 3;
+    current_thread->files->max_fd = 3;
     current_thread->fd_offsets[0] = 0;
     current_thread->fd_offsets[1] = 0;
     current_thread->fd_offsets[2] = 0;

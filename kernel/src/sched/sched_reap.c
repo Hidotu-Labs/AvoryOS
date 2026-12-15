@@ -7,7 +7,7 @@
 #include "pid_namespace.h"
 #include "net_namespace.h"
 #include "user_namespace.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 #include "../lib/string.h"
 #include "wait.h"
 #include "hal/hal.h"
@@ -16,8 +16,8 @@
 #include "../console/klog.h"
 #include "../cpu/fpu.h"
 #include "../drivers/storage/ahci.h"
-#include "../fs/procfs.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/procfs.h>
+#include <ascension/fs/vfs.h>
 #include "../socket/epoll.h"
 #include "../lock/spinlock.h"
 #include "../mm/heap.h"
@@ -277,12 +277,14 @@ bool sched_reap_thread(struct thread *t) {
   }
 
   // exit_group can reap related clone threads in any order. Clear every
-  // surviving back-pointer before the thread object is freed.
-  for (struct thread *it = global_thread_list; it; it = it->global_next) {
-    if (it->parent == t) {
-      it->parent = NULL;
-      it->sibling_next = NULL;
-    }
+  // surviving child's back-pointer before the thread object is freed.
+  struct thread *child = t->children;
+  while (child) {
+    struct thread *next_child = child->sibling_next;
+    if (child->parent == t)
+      child->parent = NULL;
+    child->sibling_next = NULL;
+    child = next_child;
   }
   t->parent = NULL;
   t->children = NULL;

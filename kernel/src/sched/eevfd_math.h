@@ -73,6 +73,14 @@ static inline uint32_t nice_to_wmult(int nice) {
     return prio_to_wmult[NICE_TO_INDEX(nice)];
 }
 
+static inline uint32_t eevfd_calc_wmult(uint32_t weight) {
+    if (weight <= 1U)
+        return 0U; /* Handled by fast path in calc_delta_vruntime() */
+    if (weight > 1000000U)
+        weight = 1000000U;
+    return (uint32_t)((1ULL << 32) / weight);
+}
+
 /**
  * Calculates virtual runtime advance for a task that ran for delta_exec_ns.
  * delta_vruntime = (delta_exec_ns * 1024) / weight = (delta_exec_ns * wmult) >> 22
@@ -80,13 +88,10 @@ static inline uint32_t nice_to_wmult(int nice) {
 static inline uint64_t calc_delta_vruntime(uint64_t delta_exec_ns, uint32_t weight, uint32_t wmult) {
     if (weight == EEVFD_NICE_0_WEIGHT)
         return delta_exec_ns;
+    if (weight <= 1U)
+        return (delta_exec_ns <= (UINT64_MAX >> 10)) ? (delta_exec_ns << 10) : UINT64_MAX;
 
-    /* Avoid 64-bit multiplication overflow for huge delta_exec_ns */
-    if (__builtin_expect(delta_exec_ns <= (UINT64_MAX >> 29), 1)) {
-        return (delta_exec_ns * (uint64_t)wmult) >> 22;
-    } else {
-        return ((delta_exec_ns >> 10) * (uint64_t)wmult) >> 12;
-    }
+    return (uint64_t)(((__uint128_t)delta_exec_ns * (uint64_t)wmult) >> 22);
 }
 
 /**

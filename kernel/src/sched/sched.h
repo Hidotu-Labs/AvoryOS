@@ -2,12 +2,12 @@
 #define SCHED_H
 
 #include "../cpu/isr.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lib/rbtree.h"
 #include "../mm/vma.h"
 #include "../mm/mempolicy.h"
 #include "../smp/cpu.h"
-#include "eevfd.h"
+#include "sched_policy.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -86,7 +86,7 @@ void mm_put(struct mm_struct *mm, uint64_t cr3);
 
 
 #define FD_INITIAL_CAPACITY 32
-#define MAX_FDS 1024
+#define MAX_FDS 4096
 
 /* Per-open metadata, shared by dup and fork. The name and file position
  * have the same lifetime; independent opens allocate independent objects. */
@@ -112,10 +112,16 @@ struct fd_table {
   void *array_buf;
   /* Lowest descriptor which may be free. Protected by lock. */
   uint32_t next_fd;
+  uint32_t max_fd;
   uint32_t capacity;
   uint32_t ref_count;
   spinlock_t lock;
 };
+
+static inline void fd_table_note_fd_locked(struct fd_table *files, uint32_t fd) {
+  if (files && fd + 1 > files->max_fd)
+    files->max_fd = fd + 1;
+}
 
 // Signal constants
 #define SIGHUP 1
@@ -423,8 +429,8 @@ struct thread {
   // invalid when the thread is descheduled, leading to corrupted wait queues
   struct wait_queue_entry *wq_entry_next; // For multi-wait (epoll)
 
-  // Scheduling/EEVFD priority state
-  struct sched_entity se;  // EEVFD scheduling entity
+  // Scheduling policy entity
+  sched_entity_t se;       // Scheduling entity (EEVFD or PULSE)
   uint32_t cpu_index;      // Index of CPU this thread is enqueued on
   bool has_started;        // True once dispatched at least once
   uint8_t priority;        // Current dynamic priority (0-31)
@@ -492,6 +498,7 @@ struct thread {
   bool in_futex_wait;
   bool blocked_reported; // already named once by the stuck-waiter warning
   uint32_t futex_bucket; // futex_hash bucket, 0xFFFFFFFF when not waiting
+  uint32_t futex_active_waiters;
   /* Deferred futex wake ownership count (sys_futex.c).  A waker unlinks one of
    * this thread's waiters under a bucket lock, claims the thread, and delivers
    * sched_wakeup() after dropping the lock; the reaper waits for this to reach
@@ -795,6 +802,9 @@ struct thread *sched_create_kernel_thread(void (*entry_point)(void),
 struct thread *sched_create_kernel_thread_sized(
     void (*entry_point)(void), struct cpu_info *explicit_cpu, bool enqueue,
     size_t stack_size);
+struct thread *sched_create_clone_thread(void (*entry_point)(void),
+                                         struct cpu_info *explicit_cpu);
+void sched_mark_cpu_idle(uint32_t cpu_id, bool idle);
 
 void sched_tick(struct registers *regs);
 void sched_yield_user(void);
@@ -827,8 +837,11 @@ static inline struct thread *sched_get_current(void) {
 
 // Load balancing / dispatching
 void sched_enqueue_thread(struct thread *t, struct cpu_info *explicit_cpu);
+void sched_try_idle_steal(void);
 void sched_enforce_affinity(struct thread *t);
+uint64_t sched_current_runtime_ns(void);
 bool sched_set_priority(struct thread *t, uint8_t priority, int8_t nice_value);
+bool sched_set_slice(struct thread *t, uint64_t slice_ns);
 bool sched_set_attributes(struct thread *t, uint8_t priority, int8_t nice_value,
                           uint8_t policy, uint8_t rt_priority, bool reset_on_fork);
 bool sched_validate_runqueues(struct cpu_info *cpu);

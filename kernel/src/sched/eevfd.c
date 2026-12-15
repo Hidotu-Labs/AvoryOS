@@ -107,6 +107,14 @@ void eevfd_note_sleep(struct sched_entity *se) {
     se->burst_exec_us = 0;
 }
 
+void eevfd_note_block(struct eevfd_rq *rq, struct sched_entity *se) {
+    if (!se)
+        return;
+    if (rq)
+        se->lag = (int64_t)rq->vtime - (int64_t)se->vruntime;
+    eevfd_note_sleep(se);
+}
+
 void eevfd_place_entity(struct eevfd_rq *rq, struct sched_entity *se, bool initial_spawn) {
     if (!rq || !se || !eevfd_ptr_sane(rq) || !eevfd_ptr_sane(se))
         return;
@@ -424,10 +432,6 @@ bool eevfd_check_preempt(struct eevfd_rq *rq, struct sched_entity *curr,
                          struct sched_entity *woken) {
     if (!rq || !curr || !woken)
         return false;
-
-    /* Condition 0: Always preempt idle thread */
-    if (curr->nice_value == 19 && curr->weight == 15)
-        return true;
 
     /* Condition 1: Current task ran past its allocated slice or deadline */
     if (curr->vruntime >= curr->deadline)

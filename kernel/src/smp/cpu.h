@@ -2,7 +2,7 @@
 #define SMP_CPU_H
 
 #include "../lock/spinlock.h"
-#include "../sched/eevfd.h"
+#include "../sched/sched_policy.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -60,7 +60,14 @@ struct cpu_info {
   struct thread *timer_heap[MAX_TIMER_HEAP_SIZE];
   uint32_t timer_heap_count;
   struct thread *fpu_owner; // Currently loaded FPU/SSE state owner on this CPU
-  struct eevfd_rq eevfd;    // EEVFD Runqueue structure
+#if defined(SCHED_POLICY_BACKEND_PULSE)
+  sched_rq_t sched_rq;    // PULSE Runqueue structure
+#else
+  union {
+    sched_rq_t sched_rq;  // Policy-neutral alias
+    struct eevfd_rq eevfd; // EEVFD Runqueue structure (AArch64/legacy compat)
+  };
+#endif
   uint64_t active_pcids_bmp[64]; // PCID caching tracking (4096 bits)
   // CR3 value currently loaded on this CPU (base | PCID | NOFLUSH bits), or 0
   // before the first tracked load.  TLB shootdowns consult this to skip CPUs
@@ -92,6 +99,12 @@ struct cpu_info {
   uint32_t steal_seen_seq;
   bool steal_overload_announced;
   bool steal_has_migratable;
+  /* Set under queue_lock when the pick loop set aside a queued thread whose
+   * affinity excludes this CPU; cleared by sched_drain_affinity_evictions. */
+  bool affinity_evict_pending;
+  /* Exact form of timer_deadline_ms (which holds its ceiling); written with
+   * it by every LAPIC arm and cleared by the timer ISR. */
+  uint64_t timer_deadline_ns;
 } __attribute__((aligned(64)));
 
 

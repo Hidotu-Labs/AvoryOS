@@ -69,6 +69,7 @@ void eevfd_entity_init(struct sched_entity *se, int nice, uint64_t slice_ns);
 void eevfd_set_nice(struct sched_entity *se, int nice);
 void eevfd_set_slice(struct sched_entity *se, uint64_t slice_ns);
 void eevfd_note_sleep(struct sched_entity *se);
+void eevfd_note_block(struct eevfd_rq *rq, struct sched_entity *se);
 
 /* Enqueue / Dequeue */
 void eevfd_place_entity(struct eevfd_rq *rq, struct sched_entity *se, bool initial_spawn);

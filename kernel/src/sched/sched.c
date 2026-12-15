@@ -1,18 +1,20 @@
 #include "sched.h"
 #include "eevfd_math.h"
-#include "../fs/cgroupfs.h"
+#include <ascension/fs/cgroupfs.h>
+
+static inline uint32_t sched_calc_eff_weight(struct thread *t) {
+  int effective = sched_pol_se_critical_depth(&t->se) ? -20 : t->se.nice_value;
+  uint32_t base_w = nice_to_weight(effective);
+  return cgroupfs_effective_cpu_weight(t, base_w);
+}
 
 static inline void sched_sync_cgroup_weight(struct thread *t) {
   if (!t || t->is_idle)
     return;
-  int effective = t->se.critical_depth ? -20 : t->se.nice_value;
+  int effective = sched_pol_se_critical_depth(&t->se) ? -20 : t->se.nice_value;
   uint32_t base_w = nice_to_weight(effective);
   uint32_t eff_w = cgroupfs_effective_cpu_weight(t, base_w);
-  if (eff_w != t->se.weight) {
-    t->se.weight = eff_w;
-    t->se.wmult = (eff_w == base_w) ? nice_to_wmult(effective)
-                                    : (uint32_t)((1ULL << 32) / eff_w);
-  }
+  sched_pol_sync_weight(&t->se, eff_w, base_w, effective);
 }
 #include "sched_internal.h"
 #include "hal/hal.h"
@@ -25,8 +27,8 @@ static inline void sched_sync_cgroup_weight(struct thread *t) {
 #include "../cpu/fpu.h"
 #include <ascension/arch/x86_64/idt.h>
 #include "../cpu/msr.h"
-#include "../fs/procfs.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/procfs.h>
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../lib/tsc.h"
 #include "../lock/spinlock.h"
@@ -44,10 +46,10 @@ extern void signal_notify_thread(struct thread *t, int sig);
 static struct thread *sched_power_freeze_owner;
 
 #define SCHED_STEAL_SAMPLE_WIDTH 4U
-#define SCHED_STEAL_EMPTY_MIN_MS 4U
-#define SCHED_STEAL_EMPTY_MAX_MS 64U
-#define SCHED_STEAL_CAND_MIN_MS 2U
-#define SCHED_STEAL_CAND_MAX_MS 16U
+#define SCHED_STEAL_EMPTY_MIN_MS 1U
+#define SCHED_STEAL_EMPTY_MAX_MS 8U
+#define SCHED_STEAL_CAND_MIN_MS 1U
+#define SCHED_STEAL_CAND_MAX_MS 4U
 
 /* Bitmask of CPUs with >= 2 runnable tasks and at least one migratable
  * task, plus a monotonic sequence bumped on false->true transitions. Both are
@@ -67,11 +69,12 @@ static inline bool sched_task_migratable_from(struct thread *t,
 
 static inline void sched_announce_overload_locked(struct cpu_info *cpu) {
   if (__atomic_load_n(&cpu->runnable_count, __ATOMIC_RELAXED) >= 2 &&
-      cpu->steal_has_migratable && !cpu->steal_overload_announced &&
-      cpu->cpu_id < 64) {
-    cpu->steal_overload_announced = true;
-    __atomic_fetch_or(&sched_steal_donor_mask, 1ULL << cpu->cpu_id,
-                      __ATOMIC_RELEASE);
+      cpu->steal_has_migratable && cpu->cpu_id < 64) {
+    if (!cpu->steal_overload_announced) {
+      cpu->steal_overload_announced = true;
+      __atomic_fetch_or(&sched_steal_donor_mask, 1ULL << cpu->cpu_id,
+                        __ATOMIC_RELEASE);
+    }
     __atomic_add_fetch(&sched_steal_overload_seq, 1, __ATOMIC_RELEASE);
   }
 }
@@ -131,9 +134,20 @@ static void ipi_reschedule_handler(struct registers *regs) {
  * ran the interval instead of repeating an evenly split system average. */
 static void sched_account_cpu_time_locked(struct cpu_info *cpu, uint64_t now_ms)
 {
-  /* Zero is a valid timestamp during boot. A repeated or older sample
-   * must not subtract from the per-CPU counters or move the baseline back. */
-  if (!cpu || now_ms <= cpu->stats_last_ms)
+  /* Zero is a valid timestamp during boot. A repeated sample adds nothing.
+   * Only this CPU samples its own baseline (under its queue_lock, from its
+   * own TSC), so an older sample means the clock itself was rebased:
+   * sched_init() seeds stats_last_ms before lapic_timer_init() resets the
+   * monotonic base to zero, leaving the baseline seconds in the future.
+   * Holding that stale baseline skipped every charge - user/system time,
+   * cgroup usage_usec and cpu.max throttling - until uptime caught up. */
+  if (!cpu)
+    return;
+  if (now_ms < cpu->stats_last_ms) {
+    cpu->stats_last_ms = now_ms;
+    return;
+  }
+  if (now_ms == cpu->stats_last_ms)
     return;
   uint64_t elapsed = now_ms - cpu->stats_last_ms;
   cpu->stats_last_ms = now_ms;
@@ -231,10 +245,11 @@ void sched_deadline_expire_locked(struct cpu_info *cpu, uint64_t now) {
          * sched_set_priority() operates on the wrong CPU's tree.
          * Also never insert an entity a racing wakeup already linked: a
          * second rb_insert turns the runqueue tree into a cycle. */
-        if (!t->se.on_rq) {
+        if (!sched_pol_se_on_rq(&t->se)) {
           t->cpu_index = cpu->cpu_id;
-          eevfd_place_entity(&cpu->eevfd, &t->se, false);
-          eevfd_enqueue_entity(&cpu->eevfd, &t->se);
+          sched_sync_cgroup_weight(t);
+          sched_pol_wake(&cpu->sched_rq, &t->se);
+          sched_pol_enqueue(&cpu->sched_rq, &t->se);
           t->on_runqueue = true;
           sched_inc_runnable_locked(cpu, t);
         }
@@ -245,25 +260,46 @@ void sched_deadline_expire_locked(struct cpu_info *cpu, uint64_t now) {
   }
 }
 
+#if SCHED_HRTICK
+/* Never program a quantum interrupt closer than this: a tick that lands a
+ * few ns before the policy sees the slice as spent would otherwise rearm for
+ * the leftover sliver again and again. */
+#define SCHED_HRTICK_MIN_NS 50000ULL
+#endif
+
 void sched_arm_next_deadline(struct cpu_info *cpu,
                              struct thread *next_t) {
   uint64_t now = lapic_timer_get_ms();
+#if SCHED_HRTICK
+  /* Sub-millisecond quantum: arm the exact end of the remaining physical
+   * slice (PULSE's 250 us boost quantum would otherwise round up to 1 ms).
+   * Timed sleepers stay millisecond-granular. */
+  uint64_t now_ns = lapic_timer_get_ns();
+  uint64_t deadline_ns = 0;
+  if (next_t && !next_t->is_idle) {
+    uint64_t remaining_ns =
+        sched_pol_remaining_quantum_ns(&cpu->sched_rq, &next_t->se, now_ns);
+    if (remaining_ns < SCHED_HRTICK_MIN_NS)
+      remaining_ns = SCHED_HRTICK_MIN_NS;
+    deadline_ns = now_ns + remaining_ns;
+    cpu->quantum_deadline_ms = (deadline_ns + 999999ULL) / 1000000ULL;
+  } else {
+    cpu->quantum_deadline_ms = 0;
+  }
+  if (cpu->deadline_leftmost) {
+    uint64_t earliest_ns =
+        rb_entry(cpu->deadline_leftmost, struct thread, deadline_node)
+            ->wakeup_ticks * 1000000ULL;
+    if (!deadline_ns || earliest_ns < deadline_ns)
+      deadline_ns = earliest_ns;
+  }
+  (void)now;
+  if (deadline_ns) lapic_timer_rearm_if_earlier_ns(deadline_ns);
+#else
   uint64_t deadline = 0;
   if (next_t && !next_t->is_idle) {
-    uint64_t remaining_ns = next_t->se.slice_ns;
-    if (cpu->eevfd.nr_running) {
-      uint64_t used = eevfd_curr_runtime(&cpu->eevfd, &next_t->se,
-                                         lapic_timer_get_ns());
-      remaining_ns = used < remaining_ns ? remaining_ns - used : 1;
-      /* A preempted task can resume a partly consumed virtual request. Do
-       * not grant a fresh request just because it was dispatched again. */
-      uint64_t virtual_left = next_t->se.deadline > next_t->se.vruntime
-                                  ? next_t->se.deadline - next_t->se.vruntime : 0;
-      uint64_t request_left = (uint64_t)(((__uint128_t)virtual_left *
-                                         next_t->se.weight) / EEVFD_NICE_0_WEIGHT);
-      if (request_left < remaining_ns)
-        remaining_ns = request_left ? request_left : 1;
-    }
+    uint64_t remaining_ns = sched_pol_remaining_quantum_ns(
+        &cpu->sched_rq, &next_t->se, lapic_timer_get_ns());
     /* Re-arm the remaining budget, not another full slice on every timer
      * interrupt. Keep the existing millisecond timer resolution. */
     uint64_t slice_ms = (remaining_ns + 999999ULL) / 1000000ULL;
@@ -281,6 +317,7 @@ void sched_arm_next_deadline(struct cpu_info *cpu,
       deadline = earliest;
   }
   if (deadline) lapic_timer_rearm_if_earlier(deadline);
+#endif
 }
 
 static uint32_t sched_runnable_snapshot(struct cpu_info *cpu) {
@@ -293,6 +330,27 @@ static bool sched_cpu_accepting_work(struct cpu_info *cpu) {
     return false;
   uint8_t status = __atomic_load_n(&cpu->status, __ATOMIC_ACQUIRE);
   return status == CPU_STATUS_BSP || status == CPU_STATUS_ONLINE;
+}
+
+/* True when t must leave cpu because its affinity mask excludes it and an
+ * allowed CPU can take it. A thread holding a priority-ceiling kernel lock or
+ * queued on the deadline tree is never evicted: the drain below cannot move
+ * either, so setting it aside would strand it. The common case costs one
+ * load and a bit test; the online scan only runs for an excluded thread. */
+static bool sched_affinity_must_evict(struct thread *t, struct cpu_info *cpu) {
+  uint64_t aff = __atomic_load_n(&t->cpu_affinity, __ATOMIC_RELAXED);
+  if (__builtin_expect(!aff || cpu->cpu_id >= 64 ||
+                           (aff & (1ULL << cpu->cpu_id)), 1))
+    return false;
+  if (t->is_idle || t->deadline_queued ||
+      sched_pol_se_critical_depth(&t->se) > 0)
+    return false;
+  uint32_t count = cpu_get_count();
+  for (uint32_t i = 0; i < count && i < 64; i++) {
+    if ((aff & (1ULL << i)) && sched_cpu_accepting_work(cpu_get_info(i)))
+      return true;
+  }
+  return false;
 }
 
 static inline bool sched_should_try_steal(struct cpu_info *cpu,
@@ -396,7 +454,7 @@ void sched_init(void) {
       continue;
 
     spinlock_init(&cpu->queue_lock);
-    eevfd_rq_init(&cpu->eevfd);
+    sched_pol_rq_init(&cpu->sched_rq);
     cpu->deadline_tree.rb_node = NULL;
     cpu->deadline_leftmost = NULL;
     cpu->stats_user_ms = 0;
@@ -440,7 +498,7 @@ void sched_init(void) {
     idle_thread->state = THREAD_RUNNING;
 
     // Idle thread initialized with nice 19 (lowest priority)
-    eevfd_entity_init(&idle_thread->se, 19, EEVFD_MAX_SLICE_NS);
+    sched_pol_entity_init(&idle_thread->se, 19, EEVFD_MAX_SLICE_NS);
     idle_thread->priority = SCHED_PRIORITY_IDLE;
     idle_thread->static_priority = SCHED_PRIORITY_IDLE;
     idle_thread->nice_value = 19;
@@ -608,17 +666,17 @@ static bool sched_steal_one_task(struct cpu_info *dst_cpu) {
   sched_lock_two_rq(dst_cpu, busiest);
 
   bool stolen = false;
-  bool dst_got_work = (dst_cpu->eevfd.nr_running > 0);
+  bool dst_got_work = (sched_pol_rq_nr_running(&dst_cpu->sched_rq) > 0);
   uint64_t checked = 0;
   if (!dst_got_work &&
       sched_cpu_accepting_work(dst_cpu) &&
       sched_cpu_accepting_work(busiest) &&
-      busiest->eevfd.nr_running >= 1 &&
+      sched_pol_rq_nr_running(&busiest->sched_rq) >= 1 &&
       __atomic_load_n(&busiest->runnable_count, __ATOMIC_RELAXED) >= 2) {
-    for (struct rb_node *n = rb_first(&busiest->eevfd.tasks_tree); n;
-         n = rb_next(n)) {
+    sched_pol_iter_t it;
+    for (sched_entity_t *se = sched_pol_iter_begin(&busiest->sched_rq, &it); se;
+         se = sched_pol_iter_next(&it)) {
       checked++;
-      struct sched_entity *se = rb_entry(n, struct sched_entity, rb_node);
       struct thread *cand = rb_entry(se, struct thread, se);
 
       if (cand->is_idle || cand == busiest->current_thread)
@@ -627,20 +685,19 @@ static bool sched_steal_one_task(struct cpu_info *dst_cpu) {
         continue;
       if (__atomic_load_n(&cand->state, __ATOMIC_ACQUIRE) != THREAD_READY)
         continue;
-      if (cand->deadline_queued || cand->se.critical_depth > 0)
+      if (cand->deadline_queued || sched_pol_se_critical_depth(&cand->se) > 0)
         continue;
       uint64_t aff = __atomic_load_n(&cand->cpu_affinity, __ATOMIC_RELAXED);
       if (aff && !(aff & (1ULL << dst_cpu->cpu_id)))
         continue;
 
       /* Migrate `cand` from `busiest` to `dst_cpu` */
-      eevfd_dequeue_entity(&busiest->eevfd, &cand->se);
+      sched_pol_migrate_queued(&busiest->sched_rq, &dst_cpu->sched_rq, &cand->se);
       cand->on_runqueue = false;
       sched_dec_runnable_locked(busiest);
 
       __atomic_store_n(&cand->cpu_index, dst_cpu->cpu_id, __ATOMIC_RELEASE);
-      eevfd_migrate_entity(&busiest->eevfd, &dst_cpu->eevfd, &cand->se);
-      eevfd_enqueue_entity(&dst_cpu->eevfd, &cand->se);
+      sched_pol_enqueue(&dst_cpu->sched_rq, &cand->se);
       cand->on_runqueue = true;
       sched_inc_runnable_locked(dst_cpu, cand);
       stolen = true;
@@ -667,6 +724,118 @@ static bool sched_steal_one_task(struct cpu_info *dst_cpu) {
   return stolen;
 }
 
+void sched_try_idle_steal(void) {
+  if (__atomic_load_n(&sched_steal_donor_mask, __ATOMIC_RELAXED) == 0)
+    return;
+
+  hal_irq_state_t flags = hal_irq_save();
+  struct cpu_info *cpu = cpu_get_current();
+  bool got_work = false;
+  if (cpu && sched_cpu_accepting_work(cpu) && cpu->current_thread &&
+      cpu->current_thread->is_idle &&
+      sched_pol_rq_nr_running(&cpu->sched_rq) == 0 &&
+      sched_should_try_steal(cpu, lapic_timer_get_ms())) {
+    got_work = sched_steal_one_task(cpu);
+  }
+  hal_irq_restore(flags);
+  if (got_work)
+    sched_yield();
+}
+
+/* Moves queued threads whose affinity excludes `src` to an allowed CPU. The
+ * pick loop sets such threads aside and raises affinity_evict_pending; this
+ * runs after the switch (when switch.asm has cleared the outgoing thread's
+ * on_cpu) and from the tick. Called with IRQs masked and no runqueue lock
+ * held. The victim pointer is only dereferenced again after it is found on
+ * src's runqueue under both locks, so a thread reaped in between is never
+ * touched. Bounded: at most SCHED_AFFINITY_EVICT_BATCH moves per call. */
+#define SCHED_AFFINITY_EVICT_BATCH 8
+static void sched_drain_affinity_evictions(struct cpu_info *src) {
+  if (__builtin_expect(
+          !src || !__atomic_load_n(&src->affinity_evict_pending, __ATOMIC_RELAXED),
+          1))
+    return;
+
+  for (uint32_t budget = SCHED_AFFINITY_EVICT_BATCH;; budget--) {
+    spinlock_acquire(&src->queue_lock);
+    __atomic_store_n(&src->affinity_evict_pending, false, __ATOMIC_RELAXED);
+    struct thread *victim = NULL;
+    uint64_t aff = 0;
+    int pref_node = -1;
+    bool retry_later = false;
+    sched_pol_iter_t it;
+    for (sched_entity_t *se = sched_pol_iter_begin(&src->sched_rq, &it); se;
+         se = sched_pol_iter_next(&it)) {
+      struct thread *cand = rb_entry(se, struct thread, se);
+      if (cand == src->current_thread || !sched_affinity_must_evict(cand, src))
+        continue;
+      if (__atomic_load_n(&cand->on_cpu, __ATOMIC_ACQUIRE) ||
+          __atomic_load_n(&cand->state, __ATOMIC_ACQUIRE) != THREAD_READY) {
+        retry_later = true;
+        continue;
+      }
+      victim = cand;
+      aff = __atomic_load_n(&cand->cpu_affinity, __ATOMIC_RELAXED);
+      if (cand->numa_policy.mode != MPOL_DEFAULT)
+        pref_node = mempolicy_select_node(&cand->numa_policy, 0);
+      break;
+    }
+    if (retry_later || (victim && !budget))
+      __atomic_store_n(&src->affinity_evict_pending, true, __ATOMIC_RELAXED);
+    spinlock_release(&src->queue_lock);
+    if (!victim || !budget)
+      break;
+
+    struct cpu_info *dest = sched_least_loaded_cpu(aff, pref_node, NULL);
+    if (!sched_cpu_accepting_work(dest) || dest == src) {
+      __atomic_store_n(&src->affinity_evict_pending, true, __ATOMIC_RELAXED);
+      break;
+    }
+
+    sched_lock_two_rq(src, dest);
+    bool migrated = false;
+    bool present = false;
+    for (sched_entity_t *se = sched_pol_iter_begin(&src->sched_rq, &it); se;
+         se = sched_pol_iter_next(&it)) {
+      if (se == &victim->se) {
+        present = true;
+        break;
+      }
+    }
+    if (present && sched_cpu_accepting_work(dest) &&
+        __atomic_load_n(&victim->cpu_index, __ATOMIC_RELAXED) == src->cpu_id &&
+        !__atomic_load_n(&victim->on_cpu, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&victim->state, __ATOMIC_ACQUIRE) == THREAD_READY &&
+        sched_affinity_must_evict(victim, src)) {
+      uint64_t now_aff = __atomic_load_n(&victim->cpu_affinity, __ATOMIC_RELAXED);
+      if (now_aff & (1ULL << dest->cpu_id)) {
+        sched_pol_migrate_queued(&src->sched_rq, &dest->sched_rq, &victim->se);
+        victim->on_runqueue = false;
+        sched_dec_runnable_locked(src);
+        __atomic_store_n(&victim->cpu_index, dest->cpu_id, __ATOMIC_RELEASE);
+        sched_sync_cgroup_weight(victim);
+        sched_pol_enqueue(&dest->sched_rq, &victim->se);
+        victim->on_runqueue = true;
+        sched_inc_runnable_locked(dest, victim);
+        migrated = true;
+      }
+    }
+    if (present && !migrated)
+      __atomic_store_n(&src->affinity_evict_pending, true, __ATOMIC_RELAXED);
+    sched_unlock_two_rq(src, dest);
+    if (migrated && lapic_is_ready())
+      lapic_send_ipi(dest->apic_id, IPI_VECTOR_RESCHEDULE);
+    if (!migrated)
+      break;
+  }
+
+  /* Anything left (deferred, failed move, batch exhausted) is retried from
+   * the next tick on this CPU; make sure one is coming. */
+  if (__atomic_load_n(&src->affinity_evict_pending, __ATOMIC_RELAXED) &&
+      src == cpu_get_current())
+    lapic_timer_rearm_if_earlier(lapic_timer_get_ms() + 1);
+}
+
 /* Called after releasing runqueue locks, with local IRQs still masked.
  * A local task-context wake has no IRQ epilogue of its own. Queue a self IPI
  * so it reaches the same guarded scheduling boundary as a remote wake, rather
@@ -680,10 +849,9 @@ static void sched_notify_runnable(struct cpu_info *target) {
     if (running)
       __atomic_store_n(&running->need_resched, true, __ATOMIC_RELEASE);
     lapic_timer_rearm_if_earlier(lapic_timer_get_ms() + 1);
-    /* The current hardirq already calls sched_check_resched after EOI and
-     * irq_exit. Avoid an extra interrupt for every fence in an MSI batch. */
-    if (running && running->kpi_irq_depth)
-      return;
+    /* Syscall and hardirq exit paths already call sched_check_resched()
+     * before returning, so a hardware self-IPI is redundant. */
+    return;
   }
   lapic_send_ipi(target->apic_id, IPI_VECTOR_RESCHEDULE);
 }
@@ -731,7 +899,7 @@ __attribute__((optimize("O3"))) void sched_enqueue_thread(struct thread *t, stru
     spinlock_acquire(&target_cpu->queue_lock);
   }
 
-  if (t->on_runqueue || t->se.on_rq) {
+  if (t->on_runqueue || sched_pol_se_on_rq(&t->se)) {
     spinlock_release(&target_cpu->queue_lock);
     hal_irq_restore(irq_flags);
     return;
@@ -739,8 +907,11 @@ __attribute__((optimize("O3"))) void sched_enqueue_thread(struct thread *t, stru
 
   t->ready_since_ms = lapic_timer_get_ms();
   sched_sync_cgroup_weight(t);
-  eevfd_place_entity(&target_cpu->eevfd, &t->se, (t->se.vruntime == 0));
-  eevfd_enqueue_entity(&target_cpu->eevfd, &t->se);
+  if (!sched_pol_se_initialized(&t->se))
+    sched_pol_place_new(&target_cpu->sched_rq, &t->se);
+  else
+    sched_pol_wake(&target_cpu->sched_rq, &t->se);
+  sched_pol_enqueue(&target_cpu->sched_rq, &t->se);
   t->on_runqueue = true;
   if (t->state == THREAD_READY || t->state == THREAD_RUNNING)
     sched_inc_runnable_locked(target_cpu, t);
@@ -749,7 +920,8 @@ __attribute__((optimize("O3"))) void sched_enqueue_thread(struct thread *t, stru
 
   struct thread *running = target_cpu->current_thread;
   bool kick_cpu = !running || running == target_cpu->idle_thread || running->is_idle ||
-                  eevfd_check_preempt(&target_cpu->eevfd, &running->se, &t->se);
+                  sched_pol_should_preempt(&target_cpu->sched_rq, &running->se,
+                                           &t->se, lapic_timer_get_ns());
   spinlock_release(&target_cpu->queue_lock);
 
   if (kick_cpu)
@@ -831,7 +1003,10 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
 
   /* Fast-path: single runnable task on this core. Zero tree overhead.
    * Only applicable on non-voluntary preemption/ticks. */
-  if (!voluntary_yield && prev->state == THREAD_RUNNING && !prev->is_idle && cpu->eevfd.nr_running == 0) {
+  if (!voluntary_yield && prev->state == THREAD_RUNNING && !prev->is_idle &&
+      sched_pol_rq_nr_running(&cpu->sched_rq) == 0 &&
+      !cgroupfs_is_throttled_or_frozen(prev, now_ns) &&
+      !sched_affinity_must_evict(prev, cpu)) {
     /* This core runs one CPU-bound thread and has nothing queued, so the
      * idle steal further down is never reached. Tasks queued behind a busy
      * neighbour then wait for that neighbour's slice on every tick. Pull one
@@ -842,9 +1017,10 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
       sched_steal_one_task(cpu);
       spinlock_acquire(&cpu->queue_lock);
     }
-    if (cpu->eevfd.nr_running == 0) {
-      eevfd_update_curr(&cpu->eevfd, now_ns);
-      prev->runtime_total = prev->se.prev_sum_exec_ns / 1000000ULL;
+    if (sched_pol_rq_nr_running(&cpu->sched_rq) == 0) {
+      sched_pol_account_curr(&cpu->sched_rq, now_ns);
+      sched_pol_single_task_tick(&cpu->sched_rq, &prev->se);
+      prev->runtime_total = sched_pol_se_sum_exec_ns(&prev->se) / 1000000ULL;
       sched_arm_next_deadline(cpu, prev);
       spinlock_release(&cpu->queue_lock);
       hal_irq_restore(irq_flags);
@@ -855,11 +1031,11 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
   }
 
   if (!prev->is_idle) {
-    eevfd_update_curr(&cpu->eevfd, now_ns);
-    prev->runtime_total = prev->se.prev_sum_exec_ns / 1000000ULL;
+    sched_pol_account_curr(&cpu->sched_rq, now_ns);
+    prev->runtime_total = sched_pol_se_sum_exec_ns(&prev->se) / 1000000ULL;
     if (prev->state == THREAD_BLOCKED || prev->state == THREAD_SLEEPING)
-      eevfd_note_sleep(&prev->se);
-    eevfd_put_prev_entity(&cpu->eevfd, &prev->se);
+      sched_pol_block(&cpu->sched_rq, &prev->se);
+    sched_pol_put_prev(&cpu->sched_rq, &prev->se);
   }
 
   if (!prev->is_idle && sched_thread_killed(prev) &&
@@ -868,55 +1044,36 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
   }
   if (prev->state == THREAD_ZOMBIE || prev->state == THREAD_DEAD) {
     sched_deadline_remove_locked(cpu, prev);
-    if (prev->se.on_rq) {
-      eevfd_dequeue_entity(&cpu->eevfd, &prev->se);
+    if (sched_pol_se_on_rq(&prev->se)) {
+      sched_pol_dequeue(&cpu->sched_rq, &prev->se);
       prev->on_runqueue = false;
     }
     sched_dec_runnable_locked(cpu);
   } else if (prev->state == THREAD_BLOCKED || prev->state == THREAD_SLEEPING) {
-    if (prev->se.on_rq) {
-      eevfd_dequeue_entity(&cpu->eevfd, &prev->se);
+    if (sched_pol_se_on_rq(&prev->se)) {
+      sched_pol_dequeue(&cpu->sched_rq, &prev->se);
       prev->on_runqueue = false;
     }
     sched_dec_runnable_locked(cpu);
   } else {
     /* prev is still running or ready */
-    if (!prev->is_idle && !prev->se.on_rq) {
-      if (voluntary_yield) {
-        /* Linux yield_task_fair: advance vruntime so other waiting tasks run next */
-        if (cpu->eevfd.rb_leftmost) {
-          struct sched_entity *left = rb_entry(cpu->eevfd.rb_leftmost, struct sched_entity, rb_node);
-          if (prev->se.vruntime < left->vruntime + prev->se.slice_ns)
-            prev->se.vruntime = left->vruntime + prev->se.slice_ns;
-        }
-        prev->se.deadline = calc_deadline(prev->se.vruntime, prev->se.slice_ns, prev->se.weight, prev->se.wmult);
-        prev->se.min_deadline = prev->se.deadline;
-      } else {
-        /* Involuntary preemption/tick: only recalculate deadline if expired */
-        if (prev->se.deadline <= prev->se.vruntime) {
-          prev->se.deadline = calc_deadline(prev->se.vruntime, prev->se.slice_ns, prev->se.weight, prev->se.wmult);
-          prev->se.min_deadline = prev->se.deadline;
-        }
-      }
+    if (!prev->is_idle && !sched_pol_se_on_rq(&prev->se)) {
+      sched_pol_prepare_requeue(&cpu->sched_rq, &prev->se, voluntary_yield);
       __atomic_store_n(&prev->cpu_index, cpu->cpu_id, __ATOMIC_RELEASE);
       sched_sync_cgroup_weight(prev);
-      eevfd_enqueue_entity(&cpu->eevfd, &prev->se);
+      sched_pol_enqueue(&cpu->sched_rq, &prev->se);
       prev->on_runqueue = true;
     }
   }
 
   /* Work-stealing: if this core has no runnable tasks, try pulling one off-CPU
-   * task from a busy core before falling back to the idle thread.
-   * CRITICAL: Never drop cpu->queue_lock here if `prev` is blocking/sleeping!
-   * A concurrent sched_wakeup(prev) checks prev's state under cpu->queue_lock;
-   * dropping queue_lock while prev->state is THREAD_BLOCKED/SLEEPING but before
-   * cpu->current_thread is switched away would let sched_wakeup() see
-   * still_current == true and set prev->state = THREAD_RUNNING without
-   * enqueuing prev on the runqueue, causing a lost wakeup when sched_schedule
-   * subsequently switches to idle_thread! */
-  if (cpu->eevfd.nr_running == 0 &&
+   * task from a busy core before falling back to the idle thread. Never drop
+   * queue_lock while prev is BLOCKED/SLEEPING/ZOMBIE/DEAD: a concurrent
+   * wakeup would see current_thread == prev and skip enqueuing it. */
+  if (sched_pol_rq_nr_running(&cpu->sched_rq) == 0 &&
       (prev->is_idle || prev->state == THREAD_RUNNING ||
-       prev->state == THREAD_READY)) {
+       prev->state == THREAD_READY) &&
+      __atomic_load_n(&sched_steal_donor_mask, __ATOMIC_RELAXED) != 0) {
     if (sched_should_try_steal(cpu, now)) {
       spinlock_release(&cpu->queue_lock);
       sched_steal_one_task(cpu);
@@ -927,23 +1084,33 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
     }
   }
 
-  // 2. Select earliest eligible virtual deadline task. A remote kill can
-  // publish a terminal state while the task is still linked on this runqueue.
-  // Never dispatch such an entity: unlink it under the same lock that
-  // serializes dispatch with sched_prepare_thread_reap().
-  struct sched_entity *next_se;
+  // 2. Select next eligible task.
+  sched_entity_t *next_se;
   struct thread *next_t = NULL;
-  struct thread *throttled[16];
-  int throttled_count = 0;
-  while ((next_se = eevfd_pick_next_entity(&cpu->eevfd)) != NULL) {
+  struct thread *throttled_head = NULL;
+  uint64_t earliest_unthrottle_ns = UINT64_MAX;
+  while ((next_se = sched_pol_pick(&cpu->sched_rq)) != NULL) {
     struct thread *candidate = rb_entry(next_se, struct thread, se);
     uint8_t state = __atomic_load_n(&candidate->state, __ATOMIC_ACQUIRE);
     if (state != THREAD_DEAD && state != THREAD_ZOMBIE &&
         !sched_thread_killed(candidate)) {
-      if (cgroupfs_is_throttled_or_frozen(candidate, now_ns) &&
-          throttled_count < 16) {
-        eevfd_dequeue_entity(&cpu->eevfd, &candidate->se);
-        throttled[throttled_count++] = candidate;
+      /* Its affinity excludes this CPU (e.g. sched_setaffinity on a running
+       * thread, or a wake that raced its on_cpu tail): set it aside and let
+       * sched_drain_affinity_evictions() move it after the switch. */
+      if (__builtin_expect(sched_affinity_must_evict(candidate, cpu), 0)) {
+        sched_pol_dequeue(&cpu->sched_rq, &candidate->se);
+        candidate->rq_next = throttled_head;
+        throttled_head = candidate;
+        __atomic_store_n(&cpu->affinity_evict_pending, true, __ATOMIC_RELAXED);
+        continue;
+      }
+      uint64_t until_ns = cgroupfs_throttle_until_ns(candidate, now_ns);
+      if (until_ns != 0) {
+        sched_pol_dequeue(&cpu->sched_rq, &candidate->se);
+        candidate->rq_next = throttled_head;
+        throttled_head = candidate;
+        if (until_ns != UINT64_MAX && until_ns < earliest_unthrottle_ns)
+          earliest_unthrottle_ns = until_ns;
         continue;
       }
       next_t = candidate;
@@ -951,12 +1118,15 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
     }
 
     sched_deadline_remove_locked(cpu, candidate);
-    eevfd_dequeue_entity(&cpu->eevfd, &candidate->se);
+    sched_pol_dequeue(&cpu->sched_rq, &candidate->se);
     candidate->on_runqueue = false;
     sched_dec_runnable_locked(cpu);
   }
-  for (int ti = 0; ti < throttled_count; ti++) {
-    eevfd_enqueue_entity(&cpu->eevfd, &throttled[ti]->se);
+  while (throttled_head) {
+    struct thread *ti = throttled_head;
+    throttled_head = ti->rq_next;
+    ti->rq_next = NULL;
+    sched_pol_enqueue(&cpu->sched_rq, &ti->se);
   }
 
   // 3. Perform the switch
@@ -966,12 +1136,18 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
 
   if (next_t && !next_t->is_idle) {
     next_t->ready_since_ms = 0;
-    eevfd_set_next_entity(&cpu->eevfd, &next_t->se);
-    next_t->se.exec_start_ns = now_ns;
+    sched_pol_dispatch(&cpu->sched_rq, &next_t->se, now_ns);
     next_t->on_runqueue = false;
   }
 
   sched_arm_next_deadline(cpu, next_t);
+  if (next_t && next_t->is_idle && earliest_unthrottle_ns != UINT64_MAX &&
+      earliest_unthrottle_ns > now_ns) {
+    uint64_t wait_ms = (earliest_unthrottle_ns - now_ns + 999999ULL) / 1000000ULL;
+    if (wait_ms < 1)
+      wait_ms = 1;
+    lapic_timer_rearm_if_earlier(now + wait_ms);
+  }
 
   if (next_t && next_t != prev) {
     if (!prev->is_idle && prev->state == THREAD_RUNNING) {
@@ -1115,11 +1291,29 @@ __attribute__((optimize("O3"))) static void sched_schedule(bool voluntary_yield)
 
     spinlock_release(&cpu->queue_lock);
     switch_context(prev, next_t);
+    /* Resumed (possibly on another CPU): the outgoing thread's on_cpu is
+     * clear now, so a thread set aside for affinity can be moved. */
+    sched_drain_affinity_evictions(cpu_get_current());
   } else {
     spinlock_release(&cpu->queue_lock);
+    sched_drain_affinity_evictions(cpu);
   }
 
   hal_irq_restore(irq_flags);
+}
+
+/* CLOCK_THREAD_CPUTIME_ID for the caller: the policy's nanosecond runtime
+ * plus the running tail, instead of tick-sampled whole milliseconds. */
+uint64_t sched_current_runtime_ns(void) {
+  hal_irq_state_t flags = hal_irq_save();
+  struct cpu_info *cpu = cpu_get_current();
+  struct thread *t = cpu ? cpu->current_thread : NULL;
+  uint64_t ns = 0;
+  if (t && !t->is_idle)
+    ns = sched_pol_se_runtime_now_ns(&cpu->sched_rq, &t->se,
+                                     lapic_timer_get_ns());
+  hal_irq_restore(flags);
+  return ns;
 }
 
 __attribute__((optimize("O3"))) void sched_yield(void) {
@@ -1162,10 +1356,9 @@ void sched_resume_from_s3(void) {
     hal_irq_state_t flags = hal_irq_save();
     spinlock_acquire(&cpu->queue_lock);
     cpu->stats_last_ms = now_ms;
-    if (cpu->current_thread)
-      cpu->current_thread->se.exec_start_ns = now_ns;
-    if (cpu->eevfd.curr)
-      cpu->eevfd.curr->exec_start_ns = now_ns;
+    sched_pol_resume_exec_start(&cpu->sched_rq,
+                                cpu->current_thread ? &cpu->current_thread->se : NULL,
+                                now_ns);
     sched_deadline_expire_locked(cpu, now_ms);
     spinlock_release(&cpu->queue_lock);
     hal_irq_restore(flags);
@@ -1191,8 +1384,16 @@ static void sched_critical_change(bool enter) {
     return;
   hal_irq_state_t flags = hal_irq_save();
   spinlock_acquire(&cpu->queue_lock);
-  struct sched_entity *se = &t->se;
-  eevfd_update_curr(&cpu->eevfd, lapic_timer_get_ns());
+  sched_entity_t *se = &t->se;
+  sched_pol_account_curr(&cpu->sched_rq, lapic_timer_get_ns());
+#if defined(SCHED_POLICY_BACKEND_PULSE)
+  int next_nice = t->nice_value;
+  bool will_enter = enter && se->critical_depth == 0;
+  bool will_exit = !enter && se->critical_depth == 1;
+  int eff_nice = will_enter ? -20 : (will_exit ? next_nice : (se->critical_depth ? -20 : next_nice));
+  uint32_t eff_w = cgroupfs_effective_cpu_weight(t, nice_to_weight(eff_nice));
+  pulse_critical_change(&cpu->sched_rq, se, enter, eff_w);
+#else
   bool change = false;
   if (enter) {
     if (se->critical_depth != UINT16_MAX)
@@ -1203,13 +1404,13 @@ static void sched_critical_change(bool enter) {
   if (change) {
     bool queued = se->on_rq;
     if (queued) eevfd_dequeue_entity(&cpu->eevfd, se);
-    /* Rebase into the new weight domain without carrying user-priority debt
-     * into the protected section or manufacturing credit when it ends. */
     se->vruntime = cpu->eevfd.vtime;
     se->lag = 0;
     eevfd_set_nice(se, se->nice_value);
+    sched_sync_cgroup_weight(t);
     if (queued) eevfd_enqueue_entity(&cpu->eevfd, se);
   }
+#endif
   spinlock_release(&cpu->queue_lock);
   hal_irq_restore(flags);
 }
@@ -1410,6 +1611,8 @@ __attribute__((optimize("O3"))) void sched_tick(struct registers *regs) {
       }
     }
 
+    sched_drain_affinity_evictions(cpu);
+
     hal_irq_state_t flags = hal_irq_save();
     spinlock_acquire(&cpu->queue_lock);
 
@@ -1418,38 +1621,32 @@ __attribute__((optimize("O3"))) void sched_tick(struct registers *regs) {
     sched_deadline_expire_locked(cpu, now);
 
     if (!curr->is_idle) {
-      eevfd_update_curr(&cpu->eevfd, now_ns);
-      curr->runtime_total = curr->se.prev_sum_exec_ns / 1000000ULL;
+      sched_pol_account_curr(&cpu->sched_rq, now_ns);
+      curr->runtime_total = sched_pol_se_sum_exec_ns(&curr->se) / 1000000ULL;
     }
 
     bool preempt = false;
-    if (curr->is_idle && cpu->eevfd.nr_running == 0 &&
+    if (curr->is_idle && sched_pol_rq_nr_running(&cpu->sched_rq) == 0 &&
         sched_should_try_steal(cpu, now)) {
       spinlock_release(&cpu->queue_lock);
       sched_steal_one_task(cpu);
       spinlock_acquire(&cpu->queue_lock);
     }
 
-    if (curr->is_idle && cpu->eevfd.nr_running > 0) {
+    if (curr->is_idle && sched_pol_rq_nr_running(&cpu->sched_rq) > 0) {
       preempt = true;
     } else if (!curr->is_idle &&
                cgroupfs_is_throttled_or_frozen(curr, now_ns)) {
       preempt = true;
-    } else if (!curr->is_idle && cpu->eevfd.nr_running > 0) {
-      uint64_t exec_delta = eevfd_curr_runtime(&cpu->eevfd, &curr->se, now_ns);
-      if (curr->se.vruntime >= curr->se.deadline || exec_delta >= curr->se.slice_ns) {
-        preempt = true;
-      } else if (exec_delta >= EEVFD_INTERACTIVE_MIN_GRANULARITY_NS) {
-        /* Tree order is virtual runtime, not deadline order. A short request
-         * may sit behind a CPU-bound entity and still deserve preemption. */
-        struct sched_entity *candidate = eevfd_peek_eligible_entity(&cpu->eevfd);
-        if (candidate && eevfd_check_preempt(&cpu->eevfd, &curr->se, candidate)) {
-          preempt = true;
-        }
-      }
+    } else if (!curr->is_idle && sched_affinity_must_evict(curr, cpu)) {
+      preempt = true;
+    } else if (!curr->is_idle && sched_pol_rq_nr_running(&cpu->sched_rq) > 0) {
+      preempt = sched_pol_tick_needs_preempt(&cpu->sched_rq, &curr->se, now_ns);
     }
 
     if (!preempt) {
+      if (!curr->is_idle)
+        sched_pol_single_task_tick(&cpu->sched_rq, &curr->se);
       sched_arm_next_deadline(cpu, curr);
     }
     spinlock_release(&cpu->queue_lock);
@@ -1474,7 +1671,7 @@ bool sched_validate_runqueues(struct cpu_info *cpu) {
   if (!cpu) return false;
   hal_irq_state_t flags = hal_irq_save();
   spinlock_acquire(&cpu->queue_lock);
-  bool valid = eevfd_validate_rq(&cpu->eevfd);
+  bool valid = sched_pol_validate_rq(&cpu->sched_rq);
   spinlock_release(&cpu->queue_lock);
   hal_irq_restore(flags);
   return valid;
@@ -1490,24 +1687,45 @@ static bool sched_update_priority(struct thread *t, uint8_t priority,
   t->static_priority = priority;
   t->priority = priority;
   t->nice_value = nice_value;
-  bool queued = t->se.on_rq;
+  bool queued = sched_pol_se_on_rq(&t->se);
+  if (sched_pol_rq_is_curr(&cpu->sched_rq, &t->se))
+    sched_pol_account_curr(&cpu->sched_rq, lapic_timer_get_ns());
   if (queued)
-    eevfd_dequeue_entity(&cpu->eevfd, &t->se);
+    sched_pol_dequeue(&cpu->sched_rq, &t->se);
   if (policy >= 0) {
     t->sched_policy = (uint8_t)policy;
     t->sched_rt_priority = rt_priority;
     t->sched_reset_on_fork = reset_on_fork;
     t->se.custom_slice = false;
   }
-  eevfd_set_nice(&t->se, (int)nice_value);
+  sched_pol_set_nice(&t->se, (int)nice_value);
   if (policy == 1 || policy == 2)
-    eevfd_set_slice(&t->se, EEVFD_LATENCY_SLICE_NS);
+    sched_pol_set_slice(&t->se, EEVFD_LATENCY_SLICE_NS);
   else if (policy == 3)
-    eevfd_set_slice(&t->se, EEVFD_BATCH_SLICE_NS);
+    sched_pol_set_slice(&t->se, EEVFD_BATCH_SLICE_NS);
   else if (policy == 5)
-    eevfd_set_slice(&t->se, EEVFD_MAX_SLICE_NS);
+    sched_pol_set_slice(&t->se, EEVFD_MAX_SLICE_NS);
+  sched_sync_cgroup_weight(t);
   if (queued)
-    eevfd_enqueue_entity(&cpu->eevfd, &t->se);
+    sched_pol_enqueue(&cpu->sched_rq, &t->se);
+  spinlock_release(&cpu->queue_lock);
+  hal_irq_restore(flags);
+  return true;
+}
+
+bool sched_set_slice(struct thread *t, uint64_t slice_ns) {
+  if (!t || t->is_idle) return false;
+  hal_irq_state_t flags;
+  struct cpu_info *cpu = sched_lock_task_rq(t, &flags);
+  if (!cpu) return false;
+  if (sched_pol_rq_is_curr(&cpu->sched_rq, &t->se))
+    sched_pol_account_curr(&cpu->sched_rq, lapic_timer_get_ns());
+  bool queued = sched_pol_se_on_rq(&t->se);
+  if (queued)
+    sched_pol_dequeue(&cpu->sched_rq, &t->se);
+  sched_pol_set_slice(&t->se, slice_ns);
+  if (queued)
+    sched_pol_enqueue(&cpu->sched_rq, &t->se);
   spinlock_release(&cpu->queue_lock);
   hal_irq_restore(flags);
   return true;
@@ -1533,9 +1751,9 @@ void sched_print_tasks(void) {
     hal_irq_state_t irq_flags = hal_irq_save();
     spinlock_acquire(&cpu->queue_lock);
 
-    struct rb_node *n = rb_first(&cpu->eevfd.tasks_tree);
-    while (n) {
-      struct sched_entity *se = rb_entry(n, struct sched_entity, rb_node);
+    sched_pol_iter_t it;
+    sched_entity_t *se = sched_pol_iter_begin(&cpu->sched_rq, &it);
+    while (se) {
       struct thread *curr = rb_entry(se, struct thread, se);
 
       kprintf("%s", ("TID: "));
@@ -1550,18 +1768,18 @@ void sched_print_tasks(void) {
         kprintf("%llu", (unsigned long long)((uint64_t)curr->nice_value));
       }
       kprintf("%s", (" W: "));
-      kprintf("%llu", (unsigned long long)(curr->se.weight));
+      kprintf("%llu", (unsigned long long)(sched_pol_se_weight(&curr->se)));
       kprintf("%s", (" V: "));
-      kprintf("%llu", (unsigned long long)(curr->se.vruntime / 1000000ULL));
+      kprintf("%llu", (unsigned long long)(sched_pol_se_service(&curr->se) / 1000000ULL));
       kprintf("%s", (" D: "));
-      kprintf("%llu", (unsigned long long)(curr->se.deadline / 1000000ULL));
+      kprintf("%llu", (unsigned long long)(sched_pol_se_deadline(&curr->se) / 1000000ULL));
       kprintf("%s", (" State: "));
       kprintf("%s", (curr->state == THREAD_RUNNING ? "RUN " : "RDY "));
       kprintf("%s", (" Comm: "));
       kprintf("%s", (curr->comm));
       kprintf("%s", ("\n"));
 
-      n = rb_next(n);
+      se = sched_pol_iter_next(&it);
     }
     spinlock_release(&cpu->queue_lock);
     hal_irq_restore(irq_flags);
@@ -1575,14 +1793,12 @@ void remove_from_runqueue(struct thread *t) {
   struct cpu_info *cpu_local = sched_lock_task_rq(t, &flags);
   if (!cpu_local) return;
   sched_deadline_remove_locked(cpu_local, t);
-  if (t->se.on_rq) {
-    eevfd_dequeue_entity(&cpu_local->eevfd, &t->se);
+  if (sched_pol_se_on_rq(&t->se)) {
+    sched_pol_dequeue(&cpu_local->sched_rq, &t->se);
     t->on_runqueue = false;
     sched_dec_runnable_locked(cpu_local);
   }
-  if (cpu_local->eevfd.curr == &t->se) {
-    cpu_local->eevfd.curr = NULL;
-  }
+  sched_pol_clear_curr_if(&cpu_local->sched_rq, &t->se);
   spinlock_release(&cpu_local->queue_lock);
   hal_irq_restore(flags);
 }
@@ -1617,13 +1833,12 @@ bool sched_prepare_thread_reap(struct thread *t) {
   }
 
   sched_deadline_remove_locked(cpu, t);
-  if (t->se.on_rq) {
-    eevfd_dequeue_entity(&cpu->eevfd, &t->se);
+  if (sched_pol_se_on_rq(&t->se)) {
+    sched_pol_dequeue(&cpu->sched_rq, &t->se);
     t->on_runqueue = false;
     sched_dec_runnable_locked(cpu);
   }
-  if (cpu->eevfd.curr == &t->se)
-    cpu->eevfd.curr = NULL;
+  sched_pol_clear_curr_if(&cpu->sched_rq, &t->se);
 
   spinlock_release(&cpu->queue_lock);
   hal_irq_restore(irq_flags);
@@ -1679,9 +1894,9 @@ __attribute__((optimize("O3"))) static void sched_wakeup_impl(struct thread *t, 
     bool prev_allowed = prev_cpu && (affinity & (1ULL << prev_cpu->cpu_id));
     uint32_t prev_load = prev_allowed ? sched_cpu_load(prev_cpu) : UINT32_MAX;
     if (prev_allowed &&
-        (t->se.critical_depth > 0 || prev_load == 0 ||
+        (sched_pol_se_critical_depth(&t->se) > 0 || prev_load == 0 ||
          (!parallel && ((prev_cpu == self && prev_load <= 1) ||
-                        prev_cpu->eevfd.nr_running == 0)))) {
+                        sched_pol_rq_nr_running(&prev_cpu->sched_rq) == 0)))) {
       target = prev_cpu;
     } else if (self && sched_cpu_accepting_work(self) &&
                (affinity & (1ULL << self->cpu_id)) &&
@@ -1780,20 +1995,19 @@ __attribute__((optimize("O3"))) static void sched_wakeup_impl(struct thread *t, 
         t->ready_since_ms = 0;
       else if (!t->ready_since_ms)
         t->ready_since_ms = lapic_timer_get_ms();
-      if (!still_current && !t->se.on_rq) {
+      if (!still_current && !sched_pol_se_on_rq(&t->se)) {
         __atomic_store_n(&t->cpu_index, dest->cpu_id, __ATOMIC_RELEASE);
-        if (dest != prev_cpu)
-          eevfd_migrate_entity(&prev_cpu->eevfd, &dest->eevfd, &t->se);
-        else
-          eevfd_place_entity(&dest->eevfd, &t->se, false);
-        eevfd_enqueue_entity(&dest->eevfd, &t->se);
+        sched_sync_cgroup_weight(t);
+        sched_pol_wake(&dest->sched_rq, &t->se);
+        sched_pol_enqueue(&dest->sched_rq, &t->se);
         t->on_runqueue = true;
         sched_inc_runnable_locked(dest, t);
 
         struct thread *running = dest->current_thread;
         bool should_kick =
             !running || running->is_idle || running == dest->idle_thread ||
-            eevfd_check_preempt(&dest->eevfd, &running->se, &t->se);
+            sched_pol_should_preempt(&dest->sched_rq, &running->se, &t->se,
+                                     lapic_timer_get_ns());
 
         notify = should_kick;
       }
@@ -1880,14 +2094,13 @@ void sched_enforce_affinity(struct thread *t) {
   if (__atomic_load_n(&t->cpu_index, __ATOMIC_RELAXED) == src->cpu_id) {
     if (!__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_READY &&
-        t->se.on_rq && !t->deadline_queued) {
-      eevfd_dequeue_entity(&src->eevfd, &t->se);
+        sched_pol_se_on_rq(&t->se) && !t->deadline_queued) {
+      sched_pol_migrate_queued(&src->sched_rq, &dest->sched_rq, &t->se);
       t->on_runqueue = false;
       sched_dec_runnable_locked(src);
 
       __atomic_store_n(&t->cpu_index, dest->cpu_id, __ATOMIC_RELEASE);
-      eevfd_migrate_entity(&src->eevfd, &dest->eevfd, &t->se);
-      eevfd_enqueue_entity(&dest->eevfd, &t->se);
+      sched_pol_enqueue(&dest->sched_rq, &t->se);
       t->on_runqueue = true;
       sched_inc_runnable_locked(dest, t);
       migrated = true;

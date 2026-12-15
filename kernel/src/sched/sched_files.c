@@ -3,7 +3,7 @@
 #include "sched.h"
 #include "sched_internal.h"
 #include "../console/klog.h"
-#include "../fs/vfs.h"
+#include <ascension/fs/vfs.h>
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
 #include "../mm/heap.h"
@@ -213,8 +213,25 @@ bool sched_ensure_files(struct thread *t) {
   return true;
 }
 
+static uint32_t fd_table_limit_locked(const struct fd_table *files) {
+  uint32_t limit = files->max_fd;
+  if (limit > files->capacity)
+    limit = files->capacity;
+  return limit;
+}
+
+static uint32_t fd_table_required_cap(uint32_t max_fd) {
+  uint32_t cap = FD_INITIAL_CAPACITY;
+  while (cap < max_fd && cap < MAX_FDS)
+    cap <<= 1;
+  if (cap > MAX_FDS)
+    cap = MAX_FDS;
+  return cap;
+}
+
 static void fd_table_destroy(struct fd_table *files, bool debug_forked) {
-  for (uint32_t i = 0; i < files->capacity; i++) {
+  uint32_t limit = fd_table_limit_locked(files);
+  for (uint32_t i = 0; i < limit; i++) {
     if (files->reserved_nodes[i]) {
       vfs_close(files->reserved_nodes[i]);
       files->reserved_nodes[i] = NULL;
@@ -306,7 +323,9 @@ bool sched_share_files(struct thread *child, struct thread *parent) {
 /* The destination is private and large enough for the locked source. */
 static void fd_table_copy_locked(struct fd_table *dst, struct fd_table *src) {
   dst->next_fd = src->next_fd;
-  for (uint32_t fd = 0; fd < src->capacity; fd++) {
+  uint32_t limit = fd_table_limit_locked(src);
+  uint32_t new_max = 0;
+  for (uint32_t fd = 0; fd < limit; fd++) {
     vfs_node_t *node = src->fds[fd];
     if (!node || node == (vfs_node_t *)-1)
       continue;
@@ -322,13 +341,16 @@ static void fd_table_copy_locked(struct fd_table *dst, struct fd_table *src) {
     if (desc)
       __atomic_add_fetch(&desc->ref_count, 1, __ATOMIC_RELAXED);
     dst->fd_paths[fd] = desc;
+    new_max = fd + 1;
   }
+  dst->max_fd = new_max;
 }
 
 /* The copied slots already hold pins, so finishing the copy needs no scratch
  * allocation and can invoke filesystem callbacks outside the source lock. */
 static void fd_table_finish_copy(struct fd_table *dst) {
-  for (uint32_t fd = 0; fd < dst->capacity; fd++) {
+  uint32_t limit = fd_table_limit_locked(dst);
+  for (uint32_t fd = 0; fd < limit; fd++) {
     vfs_node_t *node = dst->fds[fd];
     if (!node)
       continue;
@@ -345,7 +367,7 @@ bool sched_copy_files(struct thread *child, struct thread *parent) {
   struct fd_table *dst = child->files;
   for (;;) {
     spinlock_acquire(&src->lock);
-    uint32_t required = src->capacity;
+    uint32_t required = fd_table_required_cap(fd_table_limit_locked(src));
     if (dst->capacity >= required) {
       fd_table_copy_locked(dst, src);
       spinlock_release(&src->lock);
@@ -375,7 +397,7 @@ bool sched_unshare_files(struct thread *t) {
     spinlock_release(&t->files->lock);
     return true;
   }
-  uint32_t needed_cap = t->files->capacity;
+  uint32_t needed_cap = fd_table_required_cap(fd_table_limit_locked(t->files));
   spinlock_release(&t->files->lock);
 
   struct fd_table *new_files = fd_table_create();
@@ -398,8 +420,9 @@ bool sched_unshare_files(struct thread *t) {
       fd_table_destroy(new_files, false);
       return true;
     }
-    if (old_files->capacity > new_files->capacity) {
-      needed_cap = old_files->capacity;
+    uint32_t old_req = fd_table_required_cap(fd_table_limit_locked(old_files));
+    if (old_req > new_files->capacity) {
+      needed_cap = old_req;
       spinlock_release(&old_files->lock);
       continue;
     }

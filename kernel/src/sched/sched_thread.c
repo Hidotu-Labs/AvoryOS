@@ -1,4 +1,4 @@
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/mount_namespace.h>
 #include "pid_namespace.h"
 #include "net_namespace.h"
 #include "capability.h"
@@ -9,9 +9,9 @@
 #include "hal/hal.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../fs/procfs.h"
-#include "../fs/vfs.h"
-#include "../fs/mount_namespace.h"
+#include <ascension/fs/procfs.h>
+#include <ascension/fs/vfs.h>
+#include <ascension/fs/mount_namespace.h>
 #include "../lib/csprng.h"
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
@@ -233,7 +233,7 @@ extern void thread_stub(void); // Defined in switch.asm
 extern void signal_send(struct thread *t, int sig);
 extern void signal_notify_thread(struct thread *t, int sig);
 
-#define KSTACK_CACHE_PER_CPU 2
+#define KSTACK_CACHE_PER_CPU 8
 #define KSTACK_GLOBAL_POOL_MAX 16
 #define KSTACK_CANARY 0xAFE57AC05AFE57ACULL
 #define KSTACK_CANARY_WORDS 8
@@ -649,10 +649,10 @@ static void thread_exit(void) {
   }
 }
 
-struct thread *sched_create_kernel_thread_sized(void (*entry)(void),
-                                                struct cpu_info *explicit_cpu,
-                                                bool enqueue,
-                                                size_t stack_size) {
+static struct thread *sched_create_thread_ex(void (*entry)(void),
+                                             struct cpu_info *explicit_cpu,
+                                             bool enqueue, size_t stack_size,
+                                             bool alloc_mm, bool init_fpu) {
   if (stack_size < THREAD_STACK_SIZE || (stack_size % PAGE_SIZE) != 0)
     return NULL;
   // Allocate thread struct
@@ -661,6 +661,7 @@ struct thread *sched_create_kernel_thread_sized(void (*entry)(void),
     return NULL;
 
   memset(t, 0, sizeof(struct thread));
+  t->futex_bucket = 0xFFFFFFFFu;
   t->stack_canary = stack_chk_gen_canary();
   spinlock_init(&t->namespace_lock);
   t->start_time_ms = lapic_timer_get_ms();
@@ -692,13 +693,15 @@ struct thread *sched_create_kernel_thread_sized(void (*entry)(void),
 
   // Root kernel threads get their own MM by default.
   // fork/clone/exec will replace/refcount this later as needed.
-  t->mm = kmalloc(sizeof(struct mm_struct));
-  if (t->mm) {
-    memset(t->mm, 0, sizeof(struct mm_struct));
-    vma_list_init(&t->mm->vmas);
-    t->mm->ref_count = 1;
-    t->mm->pcid = pcid_alloc();
-    spinlock_init(&t->mm->lock);
+  if (alloc_mm) {
+    t->mm = kmalloc(sizeof(struct mm_struct));
+    if (t->mm) {
+      memset(t->mm, 0, sizeof(struct mm_struct));
+      vma_list_init(&t->mm->vmas);
+      t->mm->ref_count = 1;
+      t->mm->pcid = pcid_alloc();
+      spinlock_init(&t->mm->lock);
+    }
   }
 
   uint32_t cpu_count = cpu_get_count();
@@ -715,7 +718,7 @@ struct thread *sched_create_kernel_thread_sized(void (*entry)(void),
     t->cpu_index = home_cpu->cpu_id;
 
   t->state = THREAD_READY;
-  eevfd_entity_init(&t->se, 0, 0);
+  sched_pol_entity_init(&t->se, 0, 0);
   t->priority = SCHED_PRIORITY_DEFAULT;
   t->static_priority = SCHED_PRIORITY_DEFAULT;
   t->nice_value = 0;
@@ -761,7 +764,8 @@ struct thread *sched_create_kernel_thread_sized(void (*entry)(void),
 
   t->rsp = stack_top;
 
-  fpu_init_thread(t);
+  if (init_fpu)
+    fpu_init_thread(t);
 
   /* Publish only after all allocations and context initialization succeed. */
   spinlock_acquire(&tid_lock);
@@ -798,6 +802,20 @@ struct thread *sched_create_kernel_thread_sized(void (*entry)(void),
   }
 
   return t;
+}
+
+struct thread *sched_create_kernel_thread_sized(void (*entry)(void),
+                                                struct cpu_info *explicit_cpu,
+                                                bool enqueue,
+                                                size_t stack_size) {
+  return sched_create_thread_ex(entry, explicit_cpu, enqueue, stack_size, true,
+                                true);
+}
+
+struct thread *sched_create_clone_thread(void (*entry)(void),
+                                         struct cpu_info *explicit_cpu) {
+  return sched_create_thread_ex(entry, explicit_cpu, false, THREAD_STACK_SIZE,
+                                false, false);
 }
 
 struct thread *sched_create_kernel_thread(void (*entry)(void),
@@ -1245,6 +1263,10 @@ void sched_reparent_children(struct thread *parent) {
     return;
 
   spinlock_acquire(&tid_lock);
+  if (!parent->children) {
+    spinlock_release(&tid_lock);
+    return;
+  }
 
   // Linux process children belong to the thread group for wait purposes.
   // Keep them with a live group member when a pthread exits.

@@ -576,6 +576,7 @@ __attribute__((no_stack_protector)) void ap_main(struct cpu_info *bootstrap) {
   while (1) {
     if (cpu_ap_park_if_idle(current))
       continue;
+    sched_try_idle_steal();
     extern void sched_reap_orphaned_zombies(void);
     sched_reap_orphaned_zombies();
     /* rearm_if_earlier(), not arm_at(): a sleeping thread's deadline may have
@@ -598,9 +599,20 @@ __attribute__((no_stack_protector)) void ap_main(struct cpu_info *bootstrap) {
       pmm_zero_pool_refill(32);
     /* Slow tick at 2 s: lockdiag flags a CPU hung after 3 s
      * (LOCKDIAG_HUNG_CPU_MS), so 2 s still reports promptly while halving
-     * idle wakeups vs the old 1 s. */
-    lapic_timer_rearm_if_earlier(lapic_timer_get_ms() +
-                                 ((defer_pending || zero_refill) ? 1 : 2000));
+     * idle wakeups vs the old 1 s. Phase 8G: when recovering from a stale
+     * timer_deadline (dropped tick), rearm_if_earlier(now+2000) would arm a
+     * full 2 s even with an overdue sleeper queued on this CPU (observed:
+     * nanosleep(1ms) occasionally taking 2000ms). Arm at the earliest
+     * queued sleeper deadline instead when one is sooner. */
+    uint64_t arm_ms = lapic_timer_get_ms() + ((defer_pending || zero_refill) ? 1 : 2000);
+    struct rb_node *due_node =
+        __atomic_load_n(&current->deadline_leftmost, __ATOMIC_ACQUIRE);
+    if (due_node) {
+        uint64_t due = rb_entry(due_node, struct thread, deadline_node)->wakeup_ticks;
+        if (due < arm_ms)
+            arm_ms = due;
+    }
+    lapic_timer_rearm_if_earlier(arm_ms);
     hal_cpu_halt();
   }
 }
@@ -1030,10 +1042,9 @@ void cpu_save_s3_context(void) {
 }
 
 bool cpu_prepare_s3_wake(uint64_t resume_rsp, uint64_t resume_rip) {
-  uint8_t s3_type_a, s3_type_b;
   uint32_t wake_vector = cpu_s3_wake_vector();
   if (!wake_vector || !resume_rsp || !resume_rip || !s3_aps_quiesced ||
-      !acpi_get_sleep_types(3, &s3_type_a, &s3_type_b))
+      !acpi_s3_supported())
     return false;
 
   uint64_t tramp_virt = 0x8000u + pmm_get_hhdm_offset();
