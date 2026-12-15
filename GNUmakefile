@@ -26,7 +26,7 @@ override IMAGE_NAME := avoryos-$(ARCH)
 # Public release identity embedded in the kernel. BUILD_TAG is generated and
 # persisted for each distinct kernel source state by scripts/kernel-build-tag.py.
 BUILD_NAME ?= Ascension
-BUILD_VERSION ?= 3.0.3
+BUILD_VERSION ?= 3.1.0
 
 # Boot the existing writable disk without traversing its rebuild prerequisites.
 # A missing disk is built normally; use `make disk.img` to refresh it explicitly.

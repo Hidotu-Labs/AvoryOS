@@ -23,6 +23,15 @@ interrupts, virtual memory, heap, ACPI, and CPU state. The higher-half path
 starts the scheduler and APs, discovers block devices, initializes the VFS
 and drivers, and then mounts a root filesystem.
 
+ACPI is provided by [uACPI](https://github.com/uACPI/uACPI). `bootstrap.sh`
+checks it out into `kernel/uacpi` (git-ignored) at the commit pinned by
+`UACPI_COMMIT`; bump that deliberately, since the host interface in
+`kernel/src/acpi/uacpi_host.c` tracks uACPI's kernel API. It comes up in three stages:
+early table access before the PMM (SRAT/SLIT for NUMA), MADT parsing after
+the VMM, and the full AML namespace, SCI, GPEs and power button right after
+PCI enumeration. Sleep (S3/S4), power-off and reset go through uACPI. The boot
+option `acpi=tables` skips the AML stage and keeps table access only.
+
 For root discovery, the kernel first checks for a Limine disk module exposed
 as `ram0`. If it contains a partition table, partition 1 is tried first; the
 whole module is then tried as a raw filesystem. Only after those module paths

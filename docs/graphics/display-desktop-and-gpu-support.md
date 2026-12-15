@@ -32,6 +32,6 @@ test. Avoid copying claims from old investigation notes.
 
 Sources: [DRM and VirtIO-GPU code](../../kernel/src/drivers/gpu/),
 [LinuxKPI GPU imports](../../kernel/linuxkpi/),
-[kernel sysfs GPU attributes](../../kernel/src/fs/sysfs_pci.c),
+[kernel sysfs GPU attributes](../../kernel/src/fs/pseudo/sysfs_pci.c),
 [display configuration](../../config/xorg/),
 [QEMU profiles](../../GNUmakefile).

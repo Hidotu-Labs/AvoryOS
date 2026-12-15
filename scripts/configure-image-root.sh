@@ -121,6 +121,20 @@ if [ -d "${ROOTFS_DIR}/usr/share/glib-2.0/schemas" ]; then
         echo "Warning: glib-compile-schemas not found on the host; GSettings will be unavailable" >&2
     fi
 fi
+GIOMODULE_CACHE=""
+if [ -d "${ROOTFS_DIR}/usr/lib/gio/modules" ]; then
+    if command -v gio-querymodules >/dev/null 2>&1; then
+        if LD_LIBRARY_PATH="${ROOTFS_DIR}/usr/lib:${ROOTFS_DIR}/usr/lib/gvfs${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+           gio-querymodules "${ROOTFS_DIR}/usr/lib/gio/modules" &&
+           [ -s "${ROOTFS_DIR}/usr/lib/gio/modules/giomodule.cache" ]; then
+            GIOMODULE_CACHE="${ROOTFS_DIR}/usr/lib/gio/modules/giomodule.cache"
+        else
+            echo "Warning: gio-querymodules failed; GSettings module lookup will be slower" >&2
+        fi
+    else
+        echo "Warning: gio-querymodules not found on the host; GSettings module lookup will be slower" >&2
+    fi
+fi
 # Rootless extraction also skips the glibc ldconfig hook, leaving a stale
 # /etc/ld.so.cache that names only a few dozen libraries. ld.so then walks the
 # whole search path for every other DT_NEEDED entry, costing thousands of
@@ -259,6 +273,14 @@ EOF
             'rm usr/share/glib-2.0/schemas/gschemas.compiled' \
             "write ${GSCHEMAS_COMPILED} usr/share/glib-2.0/schemas/gschemas.compiled"
     fi
+    if [ -n "${GIOMODULE_CACHE}" ] && [ -f "${GIOMODULE_CACHE}" ]; then
+        printf '%s\n' \
+            'rm usr/lib/gio/modules/giomodule.cache' \
+            "write ${GIOMODULE_CACHE} usr/lib/gio/modules/giomodule.cache" \
+            'set_inode_field usr/lib/gio/modules/giomodule.cache uid 0' \
+            'set_inode_field usr/lib/gio/modules/giomodule.cache gid 0' \
+            'set_inode_field usr/lib/gio/modules/giomodule.cache mode 0100644'
+    fi
     if [ -n "${LDSO_CACHE}" ]; then
         printf '%s\n' 'rm etc/ld.so.cache' "write ${LDSO_CACHE} etc/ld.so.cache"
     fi
@@ -299,6 +321,13 @@ done
 if [ -n "${GSCHEMAS_COMPILED}" ]; then
     if ! debugfs -R "stat /usr/share/glib-2.0/schemas/gschemas.compiled" "${IMAGE}" >/dev/null 2>&1; then
         echo "Could not install /usr/share/glib-2.0/schemas/gschemas.compiled into the image" >&2
+        exit 1
+    fi
+fi
+
+if [ -n "${GIOMODULE_CACHE}" ]; then
+    if ! debugfs -R "stat /usr/lib/gio/modules/giomodule.cache" "${IMAGE}" >/dev/null 2>&1; then
+        echo "Could not install /usr/lib/gio/modules/giomodule.cache into the image" >&2
         exit 1
     fi
 fi

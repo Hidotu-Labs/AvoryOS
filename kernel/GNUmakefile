@@ -219,6 +219,42 @@ ifeq ($(NVME_BATCH_IO),1)
 override CPPFLAGS += -DNVME_BATCH_IO=1
 endif
 
+# Scheduler policy backend selector: pulse (default) | eevfd
+SCHED_POLICY_BACKEND ?= pulse
+ifeq ($(filter $(SCHED_POLICY_BACKEND),eevfd pulse),)
+$(error Invalid SCHED_POLICY_BACKEND='$(SCHED_POLICY_BACKEND)' (expected eevfd or pulse))
+endif
+ifeq ($(SCHED_POLICY_BACKEND),pulse)
+override CPPFLAGS += -DSCHED_POLICY_BACKEND_PULSE=1
+else
+override CPPFLAGS += -DSCHED_POLICY_BACKEND_EEVFD=1
+endif
+
+# PULSE runqueue backend selector: rbtree (default) | bucket
+PULSE_RQ_BACKEND ?= rbtree
+ifeq ($(filter $(PULSE_RQ_BACKEND),rbtree bucket),)
+$(error Invalid PULSE_RQ_BACKEND='$(PULSE_RQ_BACKEND)' (expected rbtree or bucket))
+endif
+ifeq ($(PULSE_RQ_BACKEND),bucket)
+override CPPFLAGS += -DPULSE_RQ_BACKEND_BUCKET=1
+else
+override CPPFLAGS += -DPULSE_RQ_BACKEND_RBTREE=1
+endif
+
+# PULSE Window lookahead/boost ablation: 1 (default) | 0
+PULSE_WINDOW ?= 1
+ifeq ($(filter $(PULSE_WINDOW),0 1),)
+$(error Invalid PULSE_WINDOW='$(PULSE_WINDOW)' (expected 0 or 1))
+endif
+override CPPFLAGS += -DPULSE_WINDOW_ENABLED=$(PULSE_WINDOW)
+
+# Sub-millisecond scheduler quantum timer: 0 (default, 1 ms rounding) | 1
+SCHED_HRTICK ?= 0
+ifeq ($(filter $(SCHED_HRTICK),0 1),)
+$(error Invalid SCHED_HRTICK='$(SCHED_HRTICK)' (expected 0 or 1))
+endif
+override CPPFLAGS += -DSCHED_HRTICK=$(SCHED_HRTICK)
+
 ifeq ($(ARCH),x86_64)
     NASMFLAGS := -g
 endif
@@ -250,6 +286,7 @@ override CPPFLAGS := \
     -I src/include \
     -I linuxkpi/include \
     -I limine-protocol/include \
+    -I uacpi/include \
     -isystem freestnd-c-hdrs/include \
     $(CPPFLAGS) \
     -MMD \
@@ -502,8 +539,16 @@ override LDFLAGS += \
     --gc-sections \
     -T linker-scripts/$(ARCH).lds
 
-override SRCFILES := $(shell find -L src cc-runtime/src -type f -not -path 'src/arch/*' 2>/dev/null | LC_ALL=C sort)
+override SRCFILES := $(shell find -L src cc-runtime/src uacpi/source -type f -not -path 'src/arch/*' 2>/dev/null | LC_ALL=C sort)
 override SRCFILES += $(shell find -L src/arch/$(ARCH) -type f 2>/dev/null | LC_ALL=C sort)
+# uACPI is the kernel's ACPI implementation; its host glue is
+# src/acpi/uacpi_host.c. bootstrap.sh checks it out at a pinned commit.
+ifeq ($(wildcard uacpi/source/uacpi.c),)
+    ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
+        $(error kernel/uacpi is missing: run ./bootstrap.sh from the repository root)
+    endif
+endif
+obj-$(ARCH)/uacpi/source/%.c.o: override CPPFLAGS += -include src/acpi/uacpi_overrides.h
 
 override CFILES := $(filter-out src/syscalls/vdso.c,$(filter %.c,$(SRCFILES)))
 # Linux-API tests are compiled with Linux headers by a dedicated rule below;
@@ -534,7 +579,6 @@ ifeq ($(USE_RUST),1)
     obj-$(ARCH)/src/drivers/storage/mbr.c.o: override CPPFLAGS += -DUSE_RUST_STORAGE=1
     obj-$(ARCH)/src/drivers/storage/gpt.c.o: override CPPFLAGS += -DUSE_RUST_STORAGE=1
     obj-$(ARCH)/src/sched/process.c.o: override CPPFLAGS += -DUSE_RUST_ELF=1
-    obj-$(ARCH)/src/acpi/acpi.c.o: override CPPFLAGS += -DUSE_RUST_ACPI=1
     obj-$(ARCH)/src/fs/ext4/ext4_mount.c.o: override CPPFLAGS += -DUSE_RUST_EXT4=1
     obj-$(ARCH)/src/fs/ext4/ext4_extent.c.o: override CPPFLAGS += -DUSE_RUST_EXT4=1
     obj-$(ARCH)/src/drivers/usb/usb.c.o: override CPPFLAGS += -DUSE_RUST_USB=1
@@ -577,9 +621,9 @@ $(BUILD_ID_STAMP): build-id-force
 	@printf '%s\n' 'BUILD_NAME=$(BUILD_NAME) BUILD_VERSION=$(BUILD_VERSION) BUILD_TAG=$(BUILD_TAG)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 obj-$(ARCH)/src/cpu/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
-    obj-$(ARCH)/src/syscalls/sys_process.c.o obj-$(ARCH)/src/fs/procfs.c.o: override CPPFLAGS += $(BUILD_ID_CPPFLAGS)
+    obj-$(ARCH)/src/syscalls/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o: override CPPFLAGS += $(BUILD_ID_CPPFLAGS)
 obj-$(ARCH)/src/cpu/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
-    obj-$(ARCH)/src/syscalls/sys_process.c.o obj-$(ARCH)/src/fs/procfs.c.o: $(BUILD_ID_STAMP)
+    obj-$(ARCH)/src/syscalls/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o: $(BUILD_ID_STAMP)
 
 # NVME_BATCH_IO changes only the NVMe driver's registered block operations.
 # Track it separately so enabling or disabling the path rebuilds that object
@@ -591,6 +635,14 @@ $(NVME_BATCH_STAMP): nvme-batch-force
 	@printf '%s\n' 'NVME_BATCH_IO=$(NVME_BATCH_IO)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 obj-$(ARCH)/src/drivers/storage/nvme.c.o: $(NVME_BATCH_STAMP)
+
+SCHED_POLICY_STAMP := obj-$(ARCH)/.sched-policy-backend
+.PHONY: sched-policy-force
+$(SCHED_POLICY_STAMP): sched-policy-force
+	@mkdir -p "$(dir $@)"
+	@printf '%s\n%s\n%s\n%s\n' 'SCHED_POLICY_BACKEND=$(SCHED_POLICY_BACKEND)' 'PULSE_RQ_BACKEND=$(PULSE_RQ_BACKEND)' 'SCHED_HRTICK=$(SCHED_HRTICK)' 'PULSE_WINDOW=$(PULSE_WINDOW)' > $@.tmp
+	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
+$(filter obj-$(ARCH)/src/%,$(OBJ)): $(SCHED_POLICY_STAMP)
 
 -include $(HEADER_DEPS)
 

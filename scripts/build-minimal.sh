@@ -954,6 +954,14 @@ for dirpath, _, _ in os.walk(root, topdown=False):
             glib-compile-schemas "${ROOTFS_DIR}/usr/share/glib-2.0/schemas" 2>/dev/null || true
         fi
     fi
+    if [ -d "${ROOTFS_DIR}/usr/lib/gio/modules" ]; then
+        if [ -x "${ROOTFS_DIR}/usr/bin/gio-querymodules" ] &&
+           target_run /usr/bin/gio-querymodules /usr/lib/gio/modules 2>/dev/null; then
+            :
+        elif command -v gio-querymodules >/dev/null 2>&1; then
+            gio-querymodules "${ROOTFS_DIR}/usr/lib/gio/modules" 2>/dev/null || true
+        fi
+    fi
     if [ -d "${ROOTFS_DIR}/usr/share/applications" ]; then
         if [ -x "${ROOTFS_DIR}/usr/bin/update-desktop-database" ] &&
            target_run /usr/bin/update-desktop-database /usr/share/applications 2>/dev/null; then

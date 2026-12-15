@@ -19,6 +19,9 @@ QEMU.
 
 - **Kernel:** x86_64 virtual memory, SMP scheduling, processes, syscalls, VFS,
   and networking.
+- **ACPI:** full ACPI support through [uACPI](https://github.com/uACPI/uACPI),
+  including the AML interpreter, SCI and GPE events, the power button, S3
+  suspend, S4 hibernate, power-off, and reset.
 - **Drivers:** native storage, USB, and VirtIO-GPU paths, plus selected Linux
   drivers integrated through LinuxKPI.
 - **Userland:** an Arch-package-based root filesystem with glibc, command-line
@@ -47,7 +50,9 @@ make
 make run
 ```
 
-The default `make` builds the kernel, boot ISO, desktop disk image, OVMF
+`./bootstrap.sh` fetches the kernel's external sources (cc-runtime,
+limine-protocol, freestnd-c-hdrs, and uACPI at the commit pinned in the
+script) and the prebuilt cross-compiler. The default `make` builds the kernel, boot ISO, desktop disk image, OVMF
 firmware, and configured Nouveau firmware profile. It also prepares managed
 build dependencies, so the initial build can take time and needs network
 access. `make run` requests KVM; use `make run-tcg` for QEMU software
@@ -130,6 +135,11 @@ of that code. The imported revision is recorded in
 [upstream driver import guide](docs/development/upstream-driver-imports.md)
 for how that source is brought into AvoryOS. Imported files retain their own
 copyright and license notices; those terms apply to the respective files.
+
+ACPI support is provided by [uACPI](https://github.com/uACPI/uACPI), a
+portable ACPI implementation. Thanks to its authors and contributors.
+`bootstrap.sh` checks it out into `kernel/uacpi` at a pinned commit; it is
+distributed under its own license (see `kernel/uacpi/LICENSE`).
 
 ## License
 

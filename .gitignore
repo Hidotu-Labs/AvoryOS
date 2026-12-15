@@ -5,6 +5,7 @@
 /kernel/cc-runtime/
 /kernel/limine-protocol/
 /kernel/freestnd-c-hdrs/
+/kernel/uacpi/
 /kernel/bin-*/
 /kernel/obj-*/
 /kernel/rust/target/
