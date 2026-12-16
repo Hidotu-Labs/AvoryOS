@@ -684,7 +684,18 @@ bool napi_schedule_prep(struct napi_struct *napi) {
   struct frontend_napi *entry = find_napi_locked(napi);
   if (entry && entry->native && !test_bit(NAPI_STATE_DISABLE, &napi->state)) {
     start = !test_and_set_bit(NAPI_STATE_SCHED, &napi->state);
-    if (!start) {
+    if (start) {
+      /* Arm the GRO hard-IRQ defer for this schedule cycle only, as
+       * upstream does in napi_schedule_prep. Re-arming it on every
+       * nonzero napi_complete_done (the old behaviour) meant a driver
+       * with napi_defer_hard_irqs set (r8169 via
+       * netdev_sw_irq_coalesce_default_on) never re-enabled its IRQ
+       * under continuous traffic: poll -> defer -> 1 ms timer -> poll,
+       * for the whole transfer, with ktimers/net-worker churn on top of
+       * the actual RX work. */
+      entry->defer_hard_irqs_count =
+          entry->dev ? entry->dev->napi_defer_hard_irqs : 0;
+    } else {
       /* The first producer may still be masking its hardware IRQ before
        * calling __napi_schedule(). Only an active poll needs a repoll. */
       linuxkpi_native_napi_mark_missed(entry->native);
@@ -699,6 +710,12 @@ static void frontend_napi_schedule(struct napi_struct *napi) {
   spin_lock_irqsave(&frontend_lock, irq_flags);
   struct frontend_napi *entry = find_napi_locked(napi);
   struct linuxkpi_native_napi *native = entry ? entry->native : NULL;
+  /* A prep-less __napi_schedule starts a new cycle too; arm the defer
+   * budget for it unless prep already did (SCHED set means mid-cycle). */
+  if (entry && native && !test_bit(NAPI_STATE_DISABLE, &napi->state) &&
+      !test_bit(NAPI_STATE_SCHED, &napi->state))
+    entry->defer_hard_irqs_count =
+        entry->dev ? entry->dev->napi_defer_hard_irqs : 0;
   if (!native || test_bit(NAPI_STATE_DISABLE, &napi->state) ||
       linuxkpi_native_napi_schedule(native) != 0)
     clear_bit(NAPI_STATE_SCHED, &napi->state);
@@ -716,14 +733,20 @@ bool napi_complete_done(struct napi_struct *napi, int work_done) {
                                ? entry->dev->napi_defer_hard_irqs : 0;
   if (entry && entry->native && !test_bit(NAPI_STATE_DISABLE, &napi->state) &&
       max_defer > 0) {
-    if (work_done > 0)
-      entry->defer_hard_irqs_count = max_defer;
+    /* Spend the budget armed by napi_schedule_prep; do not re-arm it
+     * here (see prep). One successful defer per schedule cycle, then
+     * completion re-enables the driver's hard IRQ as upstream does. */
     if (entry->defer_hard_irqs_count > 0 &&
         linuxkpi_native_napi_defer(entry->native, work_done)) {
+      /* Honour the driver's GRO flush timeout, floored at the ktimer
+       * thread's 1 ms granularity. */
+      uint64_t defer_ns = entry->dev->gro_flush_timeout;
       entry->defer_hard_irqs_count--;
       __atomic_add_fetch(&entry->references, 1, __ATOMIC_RELAXED);
       spin_unlock_irqrestore(&frontend_lock, irq_flags);
-      hrtimer_start(&entry->defer_timer, ns_to_ktime(1000000ULL),
+      if (defer_ns < 1000000ULL)
+        defer_ns = 1000000ULL;
+      hrtimer_start(&entry->defer_timer, ns_to_ktime(defer_ns),
                     HRTIMER_MODE_REL);
       if (test_bit(NAPI_STATE_DISABLE, &napi->state))
         hrtimer_cancel(&entry->defer_timer);

@@ -1,4 +1,4 @@
-"""Phase 7 PULSE vs EEVFD guest benchmark suite (QEMU/KVM probe).
+"""Phase 7 PULSE vs EEVDF guest benchmark suite (QEMU/KVM probe).
 
 Boots the kernel named by AVORY_TEST_KERNEL (default kernel/bin-x86_64/kernel)
 with the benchmark program as /bin/probe-init. Every measurement is emitted

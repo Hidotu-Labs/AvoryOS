@@ -1,7 +1,7 @@
 #include "ext2_internal.h"
 #include "fs/ext4/ext4_dir_index.h"
 #include <ascension/fs/ext4/ext4_extent.h>
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 
 /* Linear directory walks visit blocks in logical order. Read forward along
  * the directory's contiguous extent so a cold scan of a multi-block

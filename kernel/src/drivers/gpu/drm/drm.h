@@ -379,8 +379,8 @@ struct drm_gem_mmap {
   uint64_t addr;
 };
 
-#include "../../../sched/sched.h"
-#include "../../../sched/wait.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
 
 /* Per-object property value slot — declared early, used by drm_mode_object */
 struct drm_prop_value {

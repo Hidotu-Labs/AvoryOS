@@ -3,8 +3,8 @@
  * An off-CPU task's buffer is always authoritative, including on migration. */
 #include "fpu.h"
 #include "features.h"
-#include "../sched/sched.h"
-#include "../smp/cpu.h"
+#include <ascension/sched/sched.h>
+#include "../smp/smp.h"
 #include "../hal/hal.h"
 #include "../lib/string.h"
 #include "../console/klog.h"

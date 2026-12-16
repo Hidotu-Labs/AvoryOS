@@ -8,9 +8,9 @@
 #include "../../../fb/vblank.h"
 #include <ascension/fs/ramfs.h>
 #include "../../../lib/string.h"
-#include "../../../mm/heap.h"
-#include "../../../mm/pmm.h"
-#include "../../../mm/vmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
 #include "arch/uaccess.h"
 
 #include <linuxkpi/native_vfs.h>

@@ -3,7 +3,7 @@
 from pathlib import Path
 import re, json
 root=Path(__file__).resolve().parents[1]
-source=(root/'kernel/src/syscalls/sys_compat.c').read_text()
+source=(root/'kernel/src/syscalls/compat/sys_compat.c').read_text()
 source=source[source.index('static int compat_syscall_number'):source.index('/* Keep the unmodified')]
 known={int(n) for n in re.findall(r'case (\d+):',source)}|{243}
 linux=Path('/usr/include/asm/unistd_32.h').read_text()

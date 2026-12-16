@@ -3,8 +3,8 @@
 #include <limine.h>
 #include "font/font.h"
 #include "lib/string.h"
-#include "mm/numa.h"
-#include "mm/pmm.h"
+#include <ascension/mm/numa.h>
+#include <ascension/mm/pmm.h>
 
 #define SECTION(name) __attribute__((used, section(name)))
 #define REQUEST SECTION(".limine_requests")

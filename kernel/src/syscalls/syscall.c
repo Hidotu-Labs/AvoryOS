@@ -1,16 +1,16 @@
-#include "syscall.h"
+#include <ascension/syscalls/syscall.h>
 #include "../apic/lapic_timer.h"
-#include "sysdiag.h"
-#include "sys_ptrace.h"
+#include <ascension/syscalls/sysdiag.h>
+#include <ascension/syscalls/sys_ptrace.h>
 #include "../console/klog.h"
 #include "../cpu/ktrack.h"
 #include "../cpu/msr.h"
 #include "../lib/string.h"
 #include "../lib/tsc.h"
-#include "../sched/sched.h"
-#include "../sched/seccomp.h"
-#include "../sched/pid_namespace.h"
-#include "../smp/cpu.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/seccomp.h>
+#include <ascension/sched/pid_namespace.h>
+#include "../smp/smp.h"
 #include "arch/uaccess.h"
 #include <stdint.h>
 

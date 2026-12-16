@@ -3,8 +3,8 @@
 #include <stddef.h>
 
 #include "hal/hal.h"
-#include "mm/pmm.h"
-#include "smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include "smp/smp.h"
 
 _Static_assert(offsetof(struct frame, pc) == 248, "saved ELR offset");
 _Static_assert(offsetof(struct frame, pstate) == 256, "saved SPSR offset");

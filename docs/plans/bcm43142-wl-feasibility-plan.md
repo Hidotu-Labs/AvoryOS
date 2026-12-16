@@ -45,7 +45,7 @@ device reliably with the experimental build.
 
 - Verify the wrapper's wireless userspace interface. For its `cfg80211` path,
   connect `nl80211` discovery, command dispatch, and events to AvoryOS's
-  [Generic Netlink socket path](../../kernel/src/socket/af_netlink.c).
+  [Generic Netlink socket path](../../kernel/src/socket/netlink/af_netlink.c).
 - Verify scan results, WPA2 association through `wpa_supplicant`, DHCP, DNS,
   bidirectional traffic, and reconnect after reboot.
 - Document the tested package, BIOS and PCI IDs, build and probe options, and

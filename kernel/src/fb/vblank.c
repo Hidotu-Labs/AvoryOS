@@ -1,8 +1,8 @@
 #include "vblank.h"
 #include "../apic/lapic_timer.h"
 #include "../lock/spinlock.h"
-#include "../sched/sched.h"
-#include "../sched/wait.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
 
 #define VBLANK_DEFAULT_HZ 60
 #define VBLANK_MIN_HZ 24

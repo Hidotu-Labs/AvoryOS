@@ -4,12 +4,12 @@
 #include "hal/hal.h"
 #include "lib/string.h"
 #include "lock/spinlock.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 #include "net/core.h"
 #include "net/ipv6.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "socket/af_netlink.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include <ascension/socket/af_netlink.h>
 
 #include <stddef.h>
 #include <stdint.h>

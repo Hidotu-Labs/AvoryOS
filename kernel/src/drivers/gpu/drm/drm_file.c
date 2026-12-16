@@ -5,9 +5,9 @@
 #include "../../../fb/framebuffer.h"
 #include <ascension/fs/ramfs.h>
 #include "../../../lib/string.h"
-#include "../../../mm/heap.h"
-#include "../../../mm/vmm.h"
-#include "../../../sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
 #include "drm.h"
 #include "drivers/gpu/virtio_gpu/virtio_gpu.h"
 

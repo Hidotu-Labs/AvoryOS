@@ -1,7 +1,7 @@
 #ifndef KEYBOARD_H
 #define KEYBOARD_H
 
-#include "../../sched/wait.h"
+#include <ascension/sched/wait.h>
 #include "drivers/input/scancode.h"
 #include <stdbool.h>
 #include <stdint.h>

@@ -6,11 +6,11 @@
 #include <ascension/io/io.h>
 #include "lib/string.h"
 #include "lock/spinlock.h"
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 #include "net/core.h"
-#include "sched/sched.h"
-#include "socket/af_netlink.h"
-#include "smp/cpu.h"
+#include <ascension/sched/sched.h>
+#include <ascension/socket/af_netlink.h>
+#include "smp/smp.h"
 
 #include <stddef.h>
 #include <stdint.h>

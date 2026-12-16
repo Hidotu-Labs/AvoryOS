@@ -4,7 +4,7 @@
 #include "avm_lapic.h"
 
 #include "../apic/lapic.h"
-#include "../smp/cpu.h"
+#include "../smp/smp.h"
 #include "../apic/lapic_timer.h"
 #include "../lib/string.h"
 

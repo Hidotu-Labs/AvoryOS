@@ -1,6 +1,6 @@
 #include "irq.h"
 #include "../console/klog.h"
-#include "../mm/heap.h"
+#include <ascension/mm/heap.h>
 #include "acpi/acpi.h"
 #include <ascension/apic/ioapic.h>
 #include <ascension/apic/lapic.h>

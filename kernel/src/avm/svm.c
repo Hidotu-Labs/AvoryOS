@@ -10,15 +10,15 @@
 
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../sched/sched.h"
+#include <ascension/sched/sched.h>
 #include "../cpu/features.h"
 #include "../cpu/msr.h"
 #include "../hal/hal.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"
-#include "../mm/pmm.h"
-#include "../mm/vmm.h"
-#include "../smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include "../smp/smp.h"
 
 #define CR4_OSXSAVE (1ull << 18)
 

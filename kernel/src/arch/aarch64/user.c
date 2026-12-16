@@ -7,10 +7,10 @@
 #include "lib/string.h"
 #include "hal/hal.h"
 #include "lock/spinlock.h"
-#include "mm/pmm.h"
-#include "mm/vma.h"
-#include "sched/elf.h"
-#include "smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vma.h>
+#include <ascension/sched/elf.h>
+#include "smp/smp.h"
 
 #define EM_AARCH64 183
 #define USER_IMAGE_MIN 0x10000UL

@@ -4,7 +4,7 @@
 #include <ascension/fs/ext4/ext4_extent.h>
 #include "lib/string.h"
 #include "hal/hal.h"
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 #include "lock/spinlock.h"
 
 #define ROOT_BLOCK_SIZE 4096

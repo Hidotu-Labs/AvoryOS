@@ -17,7 +17,7 @@
  */
 
 #include <linux/types.h>
-#include "mm/pmm.h"    /* PAGE_SIZE, pmm_alloc_page, pmm_free_page,
+#include <ascension/mm/pmm.h>    /* PAGE_SIZE, pmm_alloc_page, pmm_free_page,
                           pmm_get_hhdm_offset, pmm_incref, pmm_decref */
 
 /* ── Core page descriptor ────────────────────────────────────────────────── */

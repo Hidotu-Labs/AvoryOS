@@ -3,9 +3,9 @@
 #include "fb/framebuffer.h"
 #include "lib/csprng.h"
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
 #include <ascension/fs/vfs.h>
 
 static uint32_t random_read(struct vfs_node *node, uint32_t offset,

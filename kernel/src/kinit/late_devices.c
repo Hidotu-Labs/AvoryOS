@@ -10,7 +10,7 @@
 #include "drivers/net/rtl8139.h"
 #include "lib/string.h"
 #include "net/core.h"
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 
 extern void ksm_init(void);
 extern void zram_init(void);

@@ -4,7 +4,7 @@
 Builds optimized PULSE kernels (RB/Bucket, +window-off RB ablation), then
 runs, sequentially (never concurrent):
   1. host unit/differential tests + host microbench (3 interleaved rounds)
-  2. Phase 7 guest suite on: corrected EEVFD (orig), original Phase 7
+  2. Phase 7 guest suite on: corrected EEVDF (orig), original Phase 7
      PULSE RB, optimized Phase 8 PULSE RB, original Phase 7 PULSE Bucket,
      optimized Phase 8 PULSE Bucket, optimized RB window-off ablation
      (2 boots each, rotated order)
@@ -34,7 +34,7 @@ ORIG = ROOT / "build" / "phase8" / "orig-kernels"
 
 # label -> (kernel path or None=build, make vars)
 CONFIGS = {
-    "A-eevfd": (ROOT / "build/phase8/kernels/A8-eevfd-timerfix", None),
+    "A-eevdf": (ROOT / "build/phase8/kernels/A8-eevdf-timerfix", None),
     "B7-pulse-rb-orig": (ORIG / "B-pulse-rb", None),
     "B8-pulse-rb-opt": (None, dict(SCHED_POLICY_BACKEND="pulse", PULSE_RQ_BACKEND="rbtree", PULSE_WINDOW="1", SCHED_HRTICK="0")),
     "C7-pulse-bucket-orig": (ORIG / "C-pulse-bucket", None),
@@ -80,9 +80,9 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
 
     # orig A kernel may only exist in phase7 kernels dir; copy if needed
-    if not (ORIG / "A-eevfd").exists() and (ROOT / "build/phase7/kernels/A-eevfd").exists():
+    if not (ORIG / "A-eevdf").exists() and (ROOT / "build/phase7/kernels/A-eevdf").exists():
         ORIG.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "build/phase7/kernels/A-eevfd", ORIG / "A-eevfd")
+        shutil.copy2(ROOT / "build/phase7/kernels/A-eevdf", ORIG / "A-eevdf")
 
     kernels = {}
     for label, (path, vars_) in CONFIGS.items():

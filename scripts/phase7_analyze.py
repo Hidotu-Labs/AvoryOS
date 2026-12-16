@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Phase 7 analyzer: parse raw host/guest benchmark results in
 build/phase7/, aggregate trials (median/min/max), compute percentage
-differences vs the corrected EEVFD baseline (config A), evaluate the
+differences vs the corrected EEVDF baseline (config A), evaluate the
 Phase 7 engineering targets, and emit:
   build/phase7/summary.json
-  docs/architecture/pulse-vs-eevfd-phase7-report.md (tables; narrative
+  docs/architecture/pulse-vs-eevdf-phase7-report.md (tables; narrative
   section is filled in by hand after reviewing the numbers)
 
 Lower is better for: wall_ms, *_us latencies, avg_us, cycles, ns.
@@ -20,11 +20,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 P7 = ROOT / "build" / "phase7"
-REPORT = ROOT / "docs/architecture/pulse-vs-eevfd-phase7-report.md"
+REPORT = ROOT / "docs/architecture/pulse-vs-eevdf-phase7-report.md"
 
-BASE = "A-eevfd"
-LABELS = ["A-eevfd", "B-pulse-rb", "C-pulse-bucket", "D-pulse-rb-hrtick",
-          "E-pulse-bucket-hrtick", "F-eevfd-hrtick", "G-pulse-rb-win0"]
+BASE = "A-eevdf"
+LABELS = ["A-eevdf", "B-pulse-rb", "C-pulse-bucket", "D-pulse-rb-hrtick",
+          "E-pulse-bucket-hrtick", "F-eevdf-hrtick", "G-pulse-rb-win0"]
 SHORT = {l: l.split("-", 1)[0] for l in LABELS}
 
 # bench -> (unit, value_key_or_mode, direction)  mode: key name in JSON
@@ -218,11 +218,11 @@ def main():
 
     # ---- build report tables
     L = []
-    L.append("# PULSE vs EEVFD — Phase 7 Performance Benchmark Report\n")
+    L.append("# PULSE vs EEVDF — Phase 7 Performance Benchmark Report\n")
     L.append("Phase 7: PULSE Performance Benchmarking & Release Validation. "
              "All numbers below are computed by `scripts/phase7_analyze.py` from the raw "
              "results in `build/phase7/` (guest serial logs, host JSONL, kernel binaries). "
-             "Percentages are relative to config **A (corrected EEVFD baseline)**; "
+             "Percentages are relative to config **A (corrected EEVDF baseline)**; "
              "positive % = improvement over A.\n")
     if env:
         L.append("## Environment\n")
@@ -240,12 +240,12 @@ def main():
     L.append("| Label | Scheduler | Runqueue | Window | HRTICK | Stripped kernel bytes |")
     L.append("|---|---|---|---|---|---|")
     role = {
-        "A-eevfd": ("EEVFD", "RB-tree", "n/a", "0"),
+        "A-eevdf": ("EEVDF", "RB-tree", "n/a", "0"),
         "B-pulse-rb": ("PULSE", "RB-tree", "1", "0"),
         "C-pulse-bucket": ("PULSE", "Bucket", "1", "0"),
         "D-pulse-rb-hrtick": ("PULSE", "RB-tree", "1", "1"),
         "E-pulse-bucket-hrtick": ("PULSE", "Bucket", "1", "1"),
-        "F-eevfd-hrtick": ("EEVFD", "RB-tree", "n/a", "1"),
+        "F-eevdf-hrtick": ("EEVDF", "RB-tree", "n/a", "1"),
         "G-pulse-rb-win0": ("PULSE", "RB-tree", "0 (ablation)", "0"),
     }
     for l in LABELS:
@@ -256,18 +256,18 @@ def main():
 
     # Host microbench
     L.append("## 2. Host runqueue microbenchmark (cycles, median of all trials)\n")
-    L.append("Compiled from the real `eevfd.c`/`pulse.c` on the host (same flags all variants). "
+    L.append("Compiled from the real `eevdf.c`/`pulse.c` on the host (same flags all variants). "
              "`full_cycle` = pick + dispatch + account(250µs) + put-prev + requeue-prep + enqueue. "
              "Bucket-sized runqueues are ~1.1 KiB vs ~88 B RB-tree (64 buckets × 16 B + tree). "
-             "EEVFD entity 96 B, PULSE RB entity 104 B, PULSE Bucket entity 104 B.\n")
+             "EEVDF entity 96 B, PULSE RB entity 104 B, PULSE Bucket entity 104 B.\n")
     for scenario in ("spread8ms", "spread200ms"):
         L.append(f"### Scenario {scenario}\n")
-        L.append("| N | op | EEVFD | PULSE-RB | PULSE-Bucket | RB-win0 | Bucket-win0 | RB vs EEVFD % | Bucket vs EEVFD % |")
+        L.append("| N | op | EEVDF | PULSE-RB | PULSE-Bucket | RB-win0 | Bucket-win0 | RB vs EEVDF % | Bucket vs EEVDF % |")
         L.append("|---|---|---|---|---|---|---|---|---|")
         Ns = [1, 2, 4, 8, 16, 64, 256, 1024] if scenario == "spread8ms" else [64, 256, 1024]
         for n in Ns:
             for op in ("full_cycle", "pick", "enq_deq_pair", "update_curr"):
-                ee = host_median(hgroups, "eevfd", scenario, n, op)
+                ee = host_median(hgroups, "eevdf", scenario, n, op)
                 rb = host_median(hgroups, "pulse-rbtree", scenario, n, op, "pulse7_bench_rb") if False else None
                 # variant filtering: rb-win0 binary name pulse7_bench_rb_win0 also
                 # matches prefix pulse7_bench_rb, so filter exactly:
@@ -278,17 +278,17 @@ def main():
                 bk = hm("pulse-bucket", "pulse7_bench_bucket")
                 rb0 = hm("pulse-rbtree", "pulse7_bench_rb_win0")
                 bk0 = hm("pulse-bucket", "pulse7_bench_bucket_win0")
-                ee_any = med([c for _, c in hgroups.get(("eevfd", scenario, n, op), [])])
+                ee_any = med([c for _, c in hgroups.get(("eevdf", scenario, n, op), [])])
                 d_rb = pct_diff(ee_any, rb, "low")
                 d_bk = pct_diff(ee_any, bk, "low")
                 L.append(f"| {n} | {op} | {fmt(ee_any,0)} | {fmt(rb,0)} | {fmt(bk,0)} | {fmt(rb0,0)} | {fmt(bk0,0)} | {fmt(d_rb,1)} | {fmt(d_bk,1)} |")
         L.append("")
 
     # Guest headline
-    L.append("## 3. Guest benchmarks (QEMU/KVM, 4 vCPU) — median vs EEVFD baseline A\n")
+    L.append("## 3. Guest benchmarks (QEMU/KVM, 4 vCPU) — median vs EEVDF baseline A\n")
     L.append("Positive % = better than A. Trial counts in summary.json; each cell pools "
              "all trials from both boots of that config.\n")
-    L.append("| Bench (metric) | A-eevfd | B-pulse-rb | C-pulse-bucket | D-pulse-rb-hrtick | E-pulse-bucket-hrtick | F-eevfd-hrtick | G-pulse-rb-win0 |")
+    L.append("| Bench (metric) | A-eevdf | B-pulse-rb | C-pulse-bucket | D-pulse-rb-hrtick | E-pulse-bucket-hrtick | F-eevdf-hrtick | G-pulse-rb-win0 |")
     L.append("|---|---|---|---|---|---|---|---|")
     for bench, key, direction in GUEST_BENCHES:
         row = guest_med[(bench, key)]
@@ -300,7 +300,7 @@ def main():
         L.append(f"| {bench} ({key}) | " + " | ".join(cells) + " |")
     L.append("")
     L.append("### SMP scaling (cpu-bound wall, fixed work per worker)\n")
-    L.append("| Workers | A-eevfd ms | B-pulse-rb | C-pulse-bucket | D-pulse-rb-hrtick | E-pulse-bucket-hrtick | F-eevfd-hrtick | G-pulse-rb-win0 |")
+    L.append("| Workers | A-eevdf ms | B-pulse-rb | C-pulse-bucket | D-pulse-rb-hrtick | E-pulse-bucket-hrtick | F-eevdf-hrtick | G-pulse-rb-win0 |")
     L.append("|---|---|---|---|---|---|---|---|")
     for w in (1, 2, 4):
         row = smp[w]
@@ -330,7 +330,7 @@ def main():
     L.append("### Latency percentiles per trial (median across trials)\n")
     for bench, keys in PCT_BENCHES:
         L.append(f"#### {bench} (µs)\n")
-        L.append("| Percentile | A-eevfd | B-pulse-rb | C-pulse-bucket | D-pulse-rb-hrtick | E-pulse-bucket-hrtick | F-eevfd-hrtick | G-pulse-rb-win0 |")
+        L.append("| Percentile | A-eevdf | B-pulse-rb | C-pulse-bucket | D-pulse-rb-hrtick | E-pulse-bucket-hrtick | F-eevdf-hrtick | G-pulse-rb-win0 |")
         L.append("|---|---|---|---|---|---|---|---|")
         for key in keys:
             row = guest_med[(bench, key)]
@@ -368,26 +368,26 @@ def main():
     def hm_exact(backend, variant, scenario, n, op):
         xs = [c for v, c in hgroups.get((backend, scenario, n, op), []) if v == variant]
         return med(xs)
-    ee16 = med([c for _, c in hgroups.get(("eevfd", "spread8ms", 16, "full_cycle"), [])])
+    ee16 = med([c for _, c in hgroups.get(("eevdf", "spread8ms", 16, "full_cycle"), [])])
     rb16 = hm_exact("pulse-rbtree", "pulse7_bench_rb", "spread8ms", 16, "full_cycle")
     bk16 = hm_exact("pulse-bucket", "pulse7_bench_bucket", "spread8ms", 16, "full_cycle")
     wake = guest_med.get(("wake_latency_futex", "p99_us"), {})
     cpu_med = guest_med.get(("cpu_bound", "wall_ms"), {})
     L.append(f"- **Scheduler overhead ≥20% reduction** (host full_cycle, N=16, spread8ms): "
-             f"EEVFD {fmt(ee16,0)} cy, PULSE-RB {fmt(rb16,0)} cy ({fmt(pct_diff(ee16, rb16, 'low'),1)}%), "
+             f"EEVDF {fmt(ee16,0)} cy, PULSE-RB {fmt(rb16,0)} cy ({fmt(pct_diff(ee16, rb16, 'low'),1)}%), "
              f"PULSE-Bucket {fmt(bk16,0)} cy ({fmt(pct_diff(ee16, bk16, 'low'),1)}%). "
              f"Per-N values in §2.\n")
     L.append(f"- **P99 wakeup latency ≥15% reduction**: wake_latency_futex p99 A={fmt(wake.get(BASE))}µs, "
              f"B={fmt(wake.get('B-pulse-rb'))}µs ({fmt(pct_diff(wake.get(BASE), wake.get('B-pulse-rb'), 'low'),1)}%), "
              f"C={fmt(wake.get('C-pulse-bucket'))}µs ({fmt(pct_diff(wake.get(BASE), wake.get('C-pulse-bucket')),1)}%), "
              f"D={fmt(wake.get('D-pulse-rb-hrtick'))}µs ({fmt(pct_diff(wake.get(BASE), wake.get('D-pulse-rb-hrtick')),1)}%), "
-             f"F={fmt(wake.get('F-eevfd-hrtick'))}µs ({fmt(pct_diff(wake.get(BASE), wake.get('F-eevfd-hrtick')),1)}%).\n")
+             f"F={fmt(wake.get('F-eevdf-hrtick'))}µs ({fmt(pct_diff(wake.get(BASE), wake.get('F-eevdf-hrtick')),1)}%).\n")
     L.append(f"- **CPU-bound regression ≤2%**: cpu_bound wall A={fmt(cpu_med.get(BASE))}ms, "
              f"B {fmt(pct_diff(cpu_med.get(BASE), cpu_med.get('B-pulse-rb'), 'low'),1)}%, "
              f"C {fmt(pct_diff(cpu_med.get(BASE), cpu_med.get('C-pulse-bucket')),1)}%, "
              f"D {fmt(pct_diff(cpu_med.get(BASE), cpu_med.get('D-pulse-rb-hrtick')),1)}%, "
              f"E {fmt(pct_diff(cpu_med.get(BASE), cpu_med.get('E-pulse-bucket-hrtick')),1)}%, "
-             f"F {fmt(pct_diff(cpu_med.get(BASE), cpu_med.get('F-eevfd-hrtick')),1)}%, "
+             f"F {fmt(pct_diff(cpu_med.get(BASE), cpu_med.get('F-eevdf-hrtick')),1)}%, "
              f"G {fmt(pct_diff(cpu_med.get(BASE), cpu_med.get('G-pulse-rb-win0')),1)}%.\n")
     # Preserve hand-written conclusions section across regenerations.
     narrative = ("<!-- NARRATIVE: conclusions, wins/losses, RB vs Bucket, HRTICK, limitations, "
@@ -406,7 +406,7 @@ def main():
     L.append("- Aggregates: `build/phase7/summary.json`; environment: `build/phase7/environment.json`; kernel hashes/sizes: `build/phase7/kernels/*.json`")
     L.append("- Reproduce all: `python3 scripts/phase7_run.py --boots 2 --host-rounds 3 --cpus 4` then `python3 scripts/phase7_analyze.py`")
     L.append("- Single config guest boot: `AVORY_TEST_KERNEL=build/phase7/kernels/<label> python3 scripts/tests/test_pulse7_bench_boot.py --label <label> --cpus 4`")
-    L.append("- Kernel builds: `make -C kernel -j12 SCHED_POLICY_BACKEND=<eevfd|pulse> PULSE_RQ_BACKEND=<rbtree|bucket> PULSE_WINDOW=<0|1> SCHED_HRTICK=<0|1>` (defaults: eevfd/rbtree/window=1/hrtick=0)\n")
+    L.append("- Kernel builds: `make -C kernel -j12 SCHED_POLICY_BACKEND=<eevdf|pulse> PULSE_RQ_BACKEND=<rbtree|bucket> PULSE_WINDOW=<0|1> SCHED_HRTICK=<0|1>` (defaults: eevdf/rbtree/window=1/hrtick=0)\n")
 
     REPORT.write_text("\n".join(L) + "\n")
     print(f"wrote {REPORT} and {P7/'summary.json'}")

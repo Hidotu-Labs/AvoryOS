@@ -1,10 +1,10 @@
 #include "ext2_internal.h"
 #include <ascension/fs/ext4/ext4.h>
 #include <ascension/fs/ext4/ext4_extent.h>
-#include "mm/vmm.h"
-#include "syscalls/syscall.h"
+#include <ascension/mm/vmm.h>
+#include <ascension/syscalls/syscall.h>
 #include "arch/uaccess.h"
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 
 /* A failed disk read must never publish the previous scratch block as data. */
 uint32_t ext2_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size,

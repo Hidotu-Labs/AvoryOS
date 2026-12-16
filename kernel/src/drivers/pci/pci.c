@@ -6,8 +6,8 @@
 #include <ascension/io/io.h>
 #include "lock/spinlock.h"
 #include "lib/string.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
 #include <stddef.h>
 static struct pci_device devices[PCI_MAX_DEVICES];
 static uint32_t device_count = 0;

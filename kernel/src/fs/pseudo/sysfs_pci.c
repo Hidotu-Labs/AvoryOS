@@ -5,9 +5,9 @@
 #include "drivers/pci/pci.h"
 #include <ascension/fs/ramfs.h>
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "sched/capability.h"
-#include "sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/capability.h>
+#include <ascension/sched/sched.h>
 #include <linuxkpi/native_sysfs.h>
 
 #define PCI_SYSFS_MAX_DEVICES PCI_MAX_DEVICES

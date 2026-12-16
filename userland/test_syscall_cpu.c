@@ -14,7 +14,7 @@
  * Portability notes:
  *   - On Linux all clocks are real: THREAD_CPUTIME is scheduler-accounted CPU.
  *   - On AvoryOS CLOCK_THREAD_CPUTIME_ID is currently aliased to monotonic
- *     (see kernel/src/syscalls/sys_arch.c) and getrusage() is 1ms-granular
+ *     (see kernel/src/syscalls/arch/sys_arch.c) and getrusage() is 1ms-granular
  *     (see sys_process.c: runtime_total ticks).  There the cycles/op column
  *     is the most precise per-syscall CPU signal; cpu% will read ~100% for
  *     spin loops by construction.

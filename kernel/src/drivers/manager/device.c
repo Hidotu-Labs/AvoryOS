@@ -4,7 +4,7 @@
 #include "drivers/pci/pci.h"
 #include <ascension/io/io.h>
 #include "lib/string.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 
 static struct device *root_node;
 static struct bus_type *bus_list;

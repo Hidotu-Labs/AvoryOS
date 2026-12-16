@@ -44,7 +44,7 @@
 #define pulse_iter_begin      DIFF_SYM(pulse_iter_begin)
 #define pulse_iter_next       DIFF_SYM(pulse_iter_next)
 
-#include "../../../kernel/src/sched/pulse.c"
+#include "../../../kernel/src/sched/pulse/pulse.c"
 #include "pulse_diff_ops.h"
 
 struct diff_ctx {

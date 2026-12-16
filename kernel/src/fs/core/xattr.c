@@ -2,7 +2,7 @@
 #include <ascension/fs/mount_namespace.h>
 #include "lib/string.h"
 #include "lock/spinlock.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 #include <stdint.h>
 
 #define XATTR_MAX_VALUE_SIZE 65536

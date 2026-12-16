@@ -3,8 +3,8 @@
 #include "console/klog.h"
 #include "drivers/timer/rtc.h"
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
 #include <ascension/fs/vfs.h>
 #include <linux/errno.h>
 #include <stddef.h>

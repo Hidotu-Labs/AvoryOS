@@ -11,11 +11,11 @@
 #include "lib/string.h"
 #include "lib/tsc.h"
 #include "lock/spinlock.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include "smp/smp.h"
 #include "drivers/manager/device.h"
 #include <stdbool.h>
 #include <stddef.h>

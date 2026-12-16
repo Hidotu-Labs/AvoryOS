@@ -18,6 +18,11 @@ TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
 Restart=always
+# Interactive bash ignores SIGTERM: like getty@.service, follow it with
+# SIGHUP so the shell exits at once instead of holding shutdown for the
+# 90 s stop timeout until SIGKILL.
+SendSIGHUP=yes
+TimeoutStopSec=5s
 
 [Install]
 WantedBy=multi-user.target

@@ -8,7 +8,7 @@
 #include "svm.h"
 
 #include "../lib/string.h"
-#include "../mm/pmm.h"
+#include <ascension/mm/pmm.h>
 
 #define APIC_BASE_GPA 0xFEE00000ull
 #define IOAPIC_BASE_GPA 0xFEC00000ull

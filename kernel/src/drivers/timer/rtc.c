@@ -4,11 +4,11 @@
 #include "../../lib/string.h"
 #include "../../lock/spinlock.h"
 #include "../../apic/lapic_timer.h"
-#include "../../mm/vmm.h"
+#include <ascension/mm/vmm.h>
 #include <ascension/fs/devfs.h>
 #include <ascension/fs/vfs.h>
-#include "../../sched/sched.h"
-#include "../../sched/capability.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/capability.h>
 #include "arch/uaccess.h"
 #include <stdbool.h>
 

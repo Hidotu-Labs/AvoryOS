@@ -6,14 +6,14 @@
  *
  * This file is native: it must never include Linux headers. */
 
-#include "sched/sched.h"
-#include "sched/wait.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
 #include <ascension/fs/devfs.h>
-#include "socket/epoll.h"
+#include <ascension/socket/epoll.h>
 #include <ascension/fs/vfs.h>
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "syscalls/sys_io_shared.h"
+#include <ascension/mm/heap.h>
+#include <ascension/syscalls/sys_io_shared.h>
 
 #include <linuxkpi/native_vfs.h>
 
@@ -22,8 +22,7 @@
 #define KPI_O_CLOEXEC 0x80000u
 #define KPI_FD_FLAGS_CLOEXEC_BIT (1u << 24)
 
-/* Same reservation marker as src/syscalls/sys_io_shared.h: alloc_fd() parks
- * this in the slot so a second allocation cannot take it. */
+/* Match the reserved-fd marker used by the syscall implementation. */
 #define KPI_FD_RESERVED ((vfs_node_t *)-1)
 
 /* ── node callbacks: forward to the Linux bridge ────────────────────────── */

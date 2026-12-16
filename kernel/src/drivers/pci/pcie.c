@@ -1,7 +1,7 @@
 #include "acpi/acpi.h"
 #include "drivers/manager/device.h"
 #include "lib/string.h"
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 #include "console/console.h"
 #include <stddef.h>
 

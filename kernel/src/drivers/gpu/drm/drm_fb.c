@@ -14,7 +14,7 @@
 #include "drm.h"
 #include "drivers/gpu/virtio_gpu/virtio_gpu.h"
 #include "../../../console/klog.h"
-#include "../../../mm/heap.h"
+#include <ascension/mm/heap.h>
 #include "../../../lib/string.h"
 
 extern struct drm_gem_object *ascentdrm_file_gem_lookup(struct drm_file *file,

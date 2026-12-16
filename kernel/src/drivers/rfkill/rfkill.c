@@ -24,10 +24,10 @@
 #include "../../lib/list.h"
 #include "../../lib/string.h"
 #include "../../lock/spinlock.h"
-#include "../../mm/heap.h"
-#include "../../sched/sched.h"
-#include "../../sched/wait.h"
-#include "../../socket/epoll.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include <ascension/socket/epoll.h>
 
 #define RFKILL_MAX_SWITCHES 16
 #define RFKILL_EVENT_QUEUE 32

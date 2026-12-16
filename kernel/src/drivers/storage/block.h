@@ -93,6 +93,8 @@ struct block_device {
     int (*write_batch)(struct block_device *dev, struct block_io_req *reqs, unsigned n);
     int (*flush)(struct block_device *dev);
     void *driver_data;          // Opaque pointer for the specific driver
+    // Optional filesystem/device-specific ioctls not handled by block.c.
+    int (*ioctl)(struct block_device *dev, uint32_t cmd, uint64_t arg);
 
     /* I/O statistics for /proc/diskstats (all in 512-byte sector units,
      * matching Linux which always reports 512B units regardless of the
@@ -256,6 +258,12 @@ struct block_device *block_find_by_type(uint8_t partition_type);
 
 // Check if a block device is a partition device.
 bool block_is_partition(const struct block_device *dev);
+
+// True when the global mount table references this device.
+bool block_is_mounted(const struct block_device *dev);
+
+// Refresh the published /dev node's cached byte length after capacity changes.
+void block_update_capacity(struct block_device *dev);
 
 // True when a registered device has this name.  Takes no reference.
 bool block_name_in_use(const char *name);

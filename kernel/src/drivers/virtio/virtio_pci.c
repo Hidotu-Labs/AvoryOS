@@ -2,9 +2,9 @@
 #include "hal/hal.h"
 #include <ascension/drivers/virtio/virtio.h>
 #include "drivers/pci/pci.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
-#include "mm/heap.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/mm/heap.h>
 #include "console/klog.h"
 #include "lib/string.h"
 #include <stdint.h>

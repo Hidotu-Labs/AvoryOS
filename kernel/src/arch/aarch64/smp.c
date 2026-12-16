@@ -3,8 +3,8 @@
 #include <limine.h>
 #include <stddef.h>
 #include "hal/hal.h"
-#include "mm/pmm.h"
-#include "smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include "smp/smp.h"
 
 #define SMP_CPUS 4
 #define SMP_SGI 1
@@ -337,7 +337,7 @@ bool arm_smp_probe(const struct limine_mp_response *mp, const struct arm_platfor
     arm_log("AArch64 cross-CPU SGI and TLB invalidation: PASS\n");
     if (!exercise_scheduler())
         return false;
-    arm_log("AArch64 secondary CPU EEVFD scheduling: PASS\n");
+    arm_log("AArch64 secondary CPU EEVDF scheduling: PASS\n");
     if (!exercise_balancing())
         return false;
     arm_log("AArch64 automatic kernel thread placement: PASS\n");

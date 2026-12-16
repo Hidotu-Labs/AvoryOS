@@ -1,6 +1,6 @@
 #ifndef VIRTIO_GPU_SCANOUT_H
 #define VIRTIO_GPU_SCANOUT_H
-#include "mm/dma_alloc.h"
+#include <ascension/mm/dma_alloc.h>
 #include <stdbool.h>
 #include <stdint.h>
 struct vgpu_scanout_damage;

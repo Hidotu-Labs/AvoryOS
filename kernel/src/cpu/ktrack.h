@@ -29,7 +29,7 @@
 #define KSUBSYS_AUDIO      "DRIVERS/AUDIO"
 #define KSUBSYS_SYSCALL    "SYSCALL"
 
-#include "../sched/sched.h"
+#include <ascension/sched/sched.h>
 
 void ktrack_record(const char *subsys, const char *file, uint32_t line, const char *func, int64_t err);
 

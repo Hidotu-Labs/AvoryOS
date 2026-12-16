@@ -3,7 +3,7 @@
 #include "fs/ext2/ext2_internal.h"
 #include <ascension/fs/ext3/ext3.h>
 #include "lib/string.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 
 static int insert_into_leaf(
     uint8_t *block_buffer,

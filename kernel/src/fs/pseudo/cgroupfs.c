@@ -4,11 +4,11 @@
 #include "apic/lapic_timer.h"
 #include "lib/string.h"
 #include "lock/spinlock.h"
-#include "mm/heap.h"
-#include "mm/vmm.h"
-#include "mm/zram.h"
-#include "sched/pid_namespace.h"
-#include "sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/mm/zram.h>
+#include <ascension/sched/pid_namespace.h>
+#include <ascension/sched/sched.h>
 
 extern spinlock_t tid_lock;
 extern struct thread *global_thread_list;

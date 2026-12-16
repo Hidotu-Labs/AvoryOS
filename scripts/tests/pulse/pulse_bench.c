@@ -1,4 +1,4 @@
-#include "../../../kernel/src/sched/pulse.h"
+#include <ascension/sched/pulse.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>

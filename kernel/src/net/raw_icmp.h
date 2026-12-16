@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <ascension/fs/vfs.h>
-#include "sched/wait.h"
+#include <ascension/sched/wait.h>
 typedef int64_t ssize_t;
 #define RAW_ICMP_MAX_SOCKETS 8
 #define RAW_ICMP_QUEUE_DEPTH 8

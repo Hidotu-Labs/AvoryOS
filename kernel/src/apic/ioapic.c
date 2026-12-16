@@ -1,5 +1,5 @@
 #include <ascension/apic/ioapic.h>
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 #include "console/console.h"
 
 // MMIO layout

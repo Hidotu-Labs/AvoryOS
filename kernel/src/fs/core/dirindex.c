@@ -2,7 +2,7 @@
 #include "console/klog.h"
 #include "lib/string.h"
 #include "lib/tsc.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 
 /* First insertion allocates this many chain heads (128 bytes, lazily, so
  * empty directories pay nothing); the table doubles whenever a child would

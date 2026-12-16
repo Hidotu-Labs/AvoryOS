@@ -7,10 +7,10 @@
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
 #include "../../lib/string.h"
-#include "../../mm/dma_alloc.h"
-#include "../../mm/heap.h"
-#include "../../mm/pmm.h"
-#include "../../sched/sched.h"
+#include <ascension/mm/dma_alloc.h>
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/sched/sched.h>
 
 #define USB_REQ_GET_DESCRIPTOR 0x06
 #define USB_DESC_CONFIGURATION 0x02

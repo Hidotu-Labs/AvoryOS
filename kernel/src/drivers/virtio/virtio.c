@@ -1,7 +1,7 @@
 #include <ascension/drivers/virtio/virtio.h>
 #include "console/klog.h"
 #include "lib/string.h"
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 #include <stdint.h>
 
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))

@@ -4,7 +4,7 @@
 #include "drivers/storage/block.h"
 #include <ascension/fs/vfs.h>
 #include "lock/spinlock.h"
-#include "sched/wait.h"
+#include <ascension/sched/wait.h>
 #include <stdbool.h>
 #include <stdint.h>
 

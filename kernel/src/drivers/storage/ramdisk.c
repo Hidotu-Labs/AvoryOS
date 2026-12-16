@@ -2,8 +2,8 @@
 #include "apic/lapic_timer.h"
 #include "drivers/storage/block.h"
 #include "console/klog.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
 #include "mm/zram/lz4.h"
 #include "lib/string.h"
 #include "hal/hal.h"

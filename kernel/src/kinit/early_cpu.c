@@ -3,6 +3,7 @@
 #include "apic/lapic_timer.h"
 #include "console/klog.h"
 #include "cpu/features.h"
+#include <ascension/fault/fault.h>
 #include <ascension/arch/x86_64/gdt.h>
 #include <ascension/arch/x86_64/idt.h>
 #include "cpu/isr.h"
@@ -12,9 +13,9 @@
 #include "drivers/timer/pit.h"
 #include "drivers/timer/rtc.h"
 #include "hal/hal.h"
-#include "socket/epoll.h"
-#include "socket/socket.h"
-#include "syscalls/syscall.h"
+#include <ascension/socket/epoll.h>
+#include <ascension/socket/socket.h>
+#include <ascension/syscalls/syscall.h>
 #include <ascension/cpu/pic.h>
 #include <ascension/io/io.h>
 
@@ -29,7 +30,7 @@ void kinit_early_cpu_interrupts(void) {
   syscall_init();
   socket_init();
   epoll_init();
-  isr_init_exceptions();
+  fault_init_exceptions();
 
   pic_remap(32, 40);
   outb(0x21, 0xF8);

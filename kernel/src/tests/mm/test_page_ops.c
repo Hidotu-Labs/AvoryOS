@@ -2,10 +2,10 @@
 #include "console/klog.h"
 #include "lib/string.h"
 #include "lib/tsc.h"
-#include "mm/page_ops.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
-#include "mm/vmm_internal.h"
+#include <ascension/mm/page_ops.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include "mm/vmm/vmm_internal.h"
 #include "cpu/features.h"
 #include <stdint.h>
 #include <stdbool.h>

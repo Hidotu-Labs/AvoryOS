@@ -3,7 +3,7 @@
  * upload callback cannot interfere with a desktop client. */
 #include "drivers/gpu/drm/drm.h"
 #include "console/klog.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 extern drm_cursor_fn_t g_ascent_drm_cursor_fn;
 extern drm_commit_damage_fn_t g_ascent_drm_commit_damage_fn;
 

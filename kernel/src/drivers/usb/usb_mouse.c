@@ -30,12 +30,12 @@
 #include "../../console/klog.h"
 #include <ascension/io/io.h>
 #include "../../lib/string.h"
-#include "../../mm/dma_alloc.h"
-#include "../../mm/heap.h"
+#include <ascension/mm/dma_alloc.h>
+#include <ascension/mm/heap.h>
 #include "../input/mouse.h"
 #include "ehci.h"
 #include "ohci.h"
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 #include "uhci.h"
 #include "usb.h"
 #include "xhci.h"

@@ -5,7 +5,7 @@ AARCH64_LD ?= ld.lld
 AARCH64_BOOT := src/arch/aarch64
 AARCH64_RULES := GNUmakefile $(AARCH64_BOOT)/GNUmakefile
 AARCH64_OBJ := $(addprefix obj-aarch64/,entry.o vectors.o boot.o early_vm.o platform.o interrupt.o user.o block.o root.o core.o kthread.o smp.o net.o)
-AARCH64_OBJ += $(addprefix obj-aarch64/,mm/pmm.o mm/pmm_init.o mm/pmm_buddy.o mm/numa.o mm/vma.o sched/eevfd.o lib/rbtree.o lib/string.o lib/kprintf.o kprintf.o drivers/storage/block.o net/core.o sched/wait.o font/font.o)
+AARCH64_OBJ += $(addprefix obj-aarch64/,mm/pmm.o mm/pmm_init.o mm/pmm_buddy.o mm/numa.o mm/vma.o sched/eevdf/eevdf.o lib/rbtree.o lib/string.o lib/kprintf.o kprintf.o drivers/storage/block.o net/core.o sched/wait/wait.o font/font.o)
 AARCH64_FLAGS := --target=aarch64-none-elf -ffreestanding -fno-stack-protector \
 	-I include -I uacpi/include \
 	-DLOCKDIAG=0 -fno-pic -mgeneral-regs-only -mno-outline-atomics -ffunction-sections -fdata-sections -O2 -g -Wall -Wextra -Werror

@@ -2,9 +2,9 @@
  * native headers only; see linuxkpi/native.h for the contract. */
 
 #include "hal/hal.h"
-#include "smp/cpu.h"
+#include "smp/smp.h"
 #include "lib/tsc.h"
-#include "mm/tlb_shootdown.h"
+#include <ascension/mm/tlb_shootdown.h>
 #include <ascension/fs/vfs_rcu.h>
 
 void linuxkpi_tlb_poll(void) {

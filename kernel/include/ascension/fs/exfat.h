@@ -2,7 +2,7 @@
 #define FS_EXFAT_H
 
 #include "drivers/storage/block.h"
-#include "sched/wait.h"
+#include <ascension/sched/wait.h>
 #include <ascension/fs/vfs.h>
 #include <stdbool.h>
 #include <stdint.h>

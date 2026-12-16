@@ -13,7 +13,8 @@
  *   1. acpi_tables_init()     - before the PMM/heap: early table access only.
  *   2. acpi_init()            - after the VMM: parses the MADT.
  *   3. acpi_subsystem_init()  - after PCI enumeration with the scheduler up:
- *                               loads the namespace, runs _INI/_STA, enables
+ *                               loads the namespace, installs the EC
+ *                               OpRegion handler, runs _INI/_STA, enables
  *                               the SCI and fixed events. */
 
 #include <limine.h>

@@ -8,12 +8,12 @@ Usage:
                                 [--skip-host] [--skip-guest] [--only label,...]
 
 Configs:
-  A eevfd                EEVFD corrected baseline, HRTICK=0
+  A eevdf                EEVDF corrected baseline, HRTICK=0
   B pulse-rb             PULSE RB-tree, Window=1, HRTICK=0
   C pulse-bucket         PULSE Bucket,  Window=1, HRTICK=0
   D pulse-rb-hrtick      PULSE RB-tree, Window=1, HRTICK=1
   E pulse-bucket-hrtick  PULSE Bucket,  Window=1, HRTICK=1
-  F eevfd-hrtick         EEVFD, HRTICK=1 (timer-resolution control)
+  F eevdf-hrtick         EEVDF, HRTICK=1 (timer-resolution control)
   G pulse-rb-win0        PULSE RB-tree, Window=0 (window ablation)
 """
 import argparse
@@ -31,12 +31,12 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "phase7"
 
 CONFIGS = {
-    "A-eevfd": dict(SCHED_POLICY_BACKEND="eevfd", PULSE_RQ_BACKEND="rbtree", PULSE_WINDOW="1", SCHED_HRTICK="0"),
+    "A-eevdf": dict(SCHED_POLICY_BACKEND="eevdf", PULSE_RQ_BACKEND="rbtree", PULSE_WINDOW="1", SCHED_HRTICK="0"),
     "B-pulse-rb": dict(SCHED_POLICY_BACKEND="pulse", PULSE_RQ_BACKEND="rbtree", PULSE_WINDOW="1", SCHED_HRTICK="0"),
     "C-pulse-bucket": dict(SCHED_POLICY_BACKEND="pulse", PULSE_RQ_BACKEND="bucket", PULSE_WINDOW="1", SCHED_HRTICK="0"),
     "D-pulse-rb-hrtick": dict(SCHED_POLICY_BACKEND="pulse", PULSE_RQ_BACKEND="rbtree", PULSE_WINDOW="1", SCHED_HRTICK="1"),
     "E-pulse-bucket-hrtick": dict(SCHED_POLICY_BACKEND="pulse", PULSE_RQ_BACKEND="bucket", PULSE_WINDOW="1", SCHED_HRTICK="1"),
-    "F-eevfd-hrtick": dict(SCHED_POLICY_BACKEND="eevfd", PULSE_RQ_BACKEND="rbtree", PULSE_WINDOW="1", SCHED_HRTICK="1"),
+    "F-eevdf-hrtick": dict(SCHED_POLICY_BACKEND="eevdf", PULSE_RQ_BACKEND="rbtree", PULSE_WINDOW="1", SCHED_HRTICK="1"),
     "G-pulse-rb-win0": dict(SCHED_POLICY_BACKEND="pulse", PULSE_RQ_BACKEND="rbtree", PULSE_WINDOW="0", SCHED_HRTICK="0"),
 }
 
@@ -151,7 +151,7 @@ def main():
         "configs": {l: CONFIGS[l] for l in labels},
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "commands": {
-            "build": "make -C kernel -j12 SCHED_POLICY_BACKEND=<eevfd|pulse> PULSE_RQ_BACKEND=<rbtree|bucket> PULSE_WINDOW=<0|1> SCHED_HRTICK=<0|1>",
+            "build": "make -C kernel -j12 SCHED_POLICY_BACKEND=<eevdf|pulse> PULSE_RQ_BACKEND=<rbtree|bucket> PULSE_WINDOW=<0|1> SCHED_HRTICK=<0|1>",
             "host_bench": "scripts/tests/pulse/pulse7_bench_{rb,rb_win0,bucket,bucket_win0}",
             "guest": "AVORY_TEST_KERNEL=build/phase7/kernels/<label> python3 scripts/tests/test_pulse7_bench_boot.py --label <label> --cpus 4",
         },

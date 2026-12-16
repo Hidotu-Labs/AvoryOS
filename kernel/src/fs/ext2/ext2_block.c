@@ -3,7 +3,7 @@
 #include "drivers/timer/rtc.h"
 #include <ascension/fs/ext4/ext4_extent.h>
 #include "console/klog.h"
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 
 uint32_t ext2_current_time(void) {
   /* Never touch the CMOS RTC here: rtc_get_timestamp() costs ~50us (eight
@@ -14,7 +14,7 @@ uint32_t ext2_current_time(void) {
   return (uint32_t)(rtc_get_boot_timestamp() + lapic_timer_get_ms() / 1000);
 }
 
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 
 #define EXT2_SEQ(mnt, num) (&(mnt)->bc_seq[(num) % EXT2_SEQ_BUCKETS])
 

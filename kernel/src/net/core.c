@@ -4,12 +4,12 @@
 #include "hal/hal.h"
 #include "lib/string.h"
 #include "lock/spinlock.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
 #include "net/tcp.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "smp/cpu.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include "smp/smp.h"
 
 #define NET_PACKET_HOT_CAPACITY 512
 #define NET_RX_BATCH_MAX 64

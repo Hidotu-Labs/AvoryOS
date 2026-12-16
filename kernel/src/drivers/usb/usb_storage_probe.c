@@ -15,7 +15,7 @@
 #include "../../console/klog.h"
 #include "../../lib/kprintf.h"
 #include "../../lib/string.h"
-#include "../../mm/dma_alloc.h"
+#include <ascension/mm/dma_alloc.h>
 
 #define ST_CBW_SIG 0x43425355U
 #define ST_CSW_SIG 0x53425355U

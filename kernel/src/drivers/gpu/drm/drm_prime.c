@@ -1,7 +1,7 @@
 #include "drm.h"
 #include "console/klog.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
 #include <linuxkpi/native_prime.h>
 #include <linuxkpi/gpu_diag.h>
 

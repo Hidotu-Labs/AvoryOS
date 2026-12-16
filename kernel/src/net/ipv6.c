@@ -5,8 +5,8 @@
 #include "lock/spinlock.h"
 #include "net/core.h"
 #include "apic/lapic_timer.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
 
 #define ETH_TYPE_IPV6 0x86dd
 #define IPV6_NEXT_ICMP 58

@@ -4,6 +4,9 @@
 #include "../drivers/timer/hpet.h"
 #include <ascension/io/io.h>
 #include "../console/klog.h"
+#include "../lib/string.h"
+#include "../lock/spinlock.h"
+#include <ascension/mm/heap.h>
 
 #define PIT_CMD_PORT   0x43
 #define PIT_DATA_PORT0 0x40
@@ -21,6 +24,9 @@
 
 static uint64_t tsc_freq_khz = 0;
 static bool tsc_known_from_cpuid = false;
+static tsc_probe_t g_probes[TSC_PROBE_MAX];
+static int g_probe_count = 0;
+static spinlock_t g_probe_lock = SPINLOCK_INIT;
 
 static inline void tsc_cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
                              uint32_t *ecx, uint32_t *edx) {
@@ -91,7 +97,6 @@ void tsc_init(void) {
     if (cpuid_khz != 0) {
         tsc_freq_khz = cpuid_khz;
         tsc_known_from_cpuid = true;
-        tsc_set_mhz(tsc_freq_khz / 1000);
         kprintf("[CPU] TSC frequency from CPUID: %llu.%03llu MHz (%llu kHz)\n",
                 (unsigned long long)(tsc_freq_khz / 1000),
                 (unsigned long long)(tsc_freq_khz % 1000),
@@ -107,10 +112,6 @@ void tsc_init(void) {
 
     uint64_t tsc_elapsed = tsc_end - tsc_start;
     tsc_freq_khz = tsc_elapsed / CALIBRATION_MS;
-
-    /* Feed the calibrated MHz into the probe library so tsc_cycles_to_ns()
-     * works correctly throughout the rest of boot. */
-    tsc_set_mhz(tsc_freq_khz / 1000);
 
     kprintf("%s", ("     TSC Frequency: "));
     kprintf("%llu", (unsigned long long)(tsc_freq_khz / 1000));
@@ -174,7 +175,6 @@ void tsc_recalibrate_hpet(void) {
         return;
 
     tsc_freq_khz = khz;
-    tsc_set_mhz(khz / 1000);
 
     kprintf("%s", ("[CPU] TSC re-calibrated against HPET: "));
     kprintf("%llu", (unsigned long long)(khz / 1000));
@@ -188,4 +188,141 @@ void tsc_recalibrate_hpet(void) {
 
 uint64_t tsc_get_freq_khz(void) {
     return tsc_freq_khz;
+}
+
+uint64_t tsc_get_mhz(void) {
+    return tsc_freq_khz / 1000;
+}
+
+void tsc_set_mhz(uint64_t mhz) {
+    if (mhz)
+        tsc_freq_khz = mhz * 1000;
+}
+
+int tsc_probe_register(const char *name) {
+    spinlock_acquire(&g_probe_lock);
+    for (int i = 0; i < g_probe_count; i++) {
+        if (g_probes[i].name == name) {
+            spinlock_release(&g_probe_lock);
+            return i;
+        }
+        const char *a = g_probes[i].name;
+        const char *b = name;
+        int same = 1;
+        while (*a && *b) {
+            if (*a++ != *b++) { same = 0; break; }
+        }
+        if (same && *a == '\0' && *b == '\0') {
+            spinlock_release(&g_probe_lock);
+            return i;
+        }
+    }
+
+    if (g_probe_count >= TSC_PROBE_MAX) {
+        spinlock_release(&g_probe_lock);
+        return -1;
+    }
+
+    int idx = g_probe_count++;
+    g_probes[idx].name = name;
+    g_probes[idx].total_cycles = 0;
+    g_probes[idx].count = 0;
+    g_probes[idx].min_cycles = (uint64_t)-1;
+    g_probes[idx].max_cycles = 0;
+    spinlock_release(&g_probe_lock);
+    return idx;
+}
+
+void tsc_probe_record(int idx, uint64_t cycles) {
+    if (idx < 0)
+        return;
+    spinlock_acquire(&g_probe_lock);
+    if (idx >= g_probe_count) {
+        spinlock_release(&g_probe_lock);
+        return;
+    }
+    tsc_probe_t *probe = &g_probes[idx];
+    probe->total_cycles += cycles;
+    probe->count++;
+    if (cycles < probe->min_cycles) probe->min_cycles = cycles;
+    if (cycles > probe->max_cycles) probe->max_cycles = cycles;
+    spinlock_release(&g_probe_lock);
+}
+
+void tsc_probe_reset(void) {
+    spinlock_acquire(&g_probe_lock);
+    for (int i = 0; i < g_probe_count; i++) {
+        g_probes[i].total_cycles = 0;
+        g_probes[i].count = 0;
+        g_probes[i].min_cycles = (uint64_t)-1;
+        g_probes[i].max_cycles = 0;
+    }
+    spinlock_release(&g_probe_lock);
+}
+
+static void tsc_probe_sort_by_total(const tsc_probe_t *probes, int *order,
+                                    int count) {
+    for (int i = 1; i < count; i++) {
+        int key = order[i];
+        int j = i - 1;
+        while (j >= 0 &&
+               probes[order[j]].total_cycles < probes[key].total_cycles) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = key;
+    }
+}
+
+void tsc_probe_dump(void) {
+    struct dump_buffers {
+        tsc_probe_t probes[TSC_PROBE_MAX];
+        int order[TSC_PROBE_MAX];
+        char report[640 + TSC_PROBE_MAX * 144];
+    } *buffers = kmalloc(sizeof(*buffers));
+    if (!buffers) return;
+    tsc_probe_t *probes = buffers->probes;
+    int *order = buffers->order;
+    char *report = buffers->report;
+    spinlock_acquire(&g_probe_lock);
+    int count = g_probe_count;
+    memcpy(probes, g_probes, (size_t)count * sizeof(*probes));
+    uint64_t mhz = tsc_get_mhz();
+    spinlock_release(&g_probe_lock);
+    if (count == 0) {
+        kprintf("%s", ("[TSC] No probes recorded.\n"));
+        kfree(buffers);
+        return;
+    }
+
+    for (int i = 0; i < count; i++)
+        order[i] = i;
+    tsc_probe_sort_by_total(probes, order, count);
+
+    size_t used = (size_t)snprintf(report, sizeof(buffers->report),
+        "\n[TSC] ===== Execution Time Summary =====\n"
+        "[TSC]  MHz: %llu (calibrated)\n"
+        "[TSC] -------------------------------------------------------\n"
+        "[TSC]  Probe                    count  total(ns)  avg(ns)  min(ns)  max(ns)\n"
+        "[TSC] -------------------------------------------------------\n",
+        (unsigned long long)mhz);
+    for (int si = 0; si < count; si++) {
+        const tsc_probe_t *probe = &probes[order[si]];
+        if (probe->count == 0)
+            continue;
+        uint64_t total_ns = mhz ? probe->total_cycles * 1000ULL / mhz : 0;
+        uint64_t min_ns = mhz ? probe->min_cycles * 1000ULL / mhz : 0;
+        uint64_t max_ns = mhz ? probe->max_cycles * 1000ULL / mhz : 0;
+        used += (size_t)snprintf(report + used, sizeof(buffers->report) - used,
+            "[TSC]  %-24.24s %llu  %llu  %llu  %llu  %llu\n", probe->name,
+            (unsigned long long)probe->count,
+            (unsigned long long)total_ns,
+            (unsigned long long)(total_ns / probe->count),
+            (unsigned long long)min_ns,
+            (unsigned long long)max_ns);
+    }
+    snprintf(report + used, sizeof(buffers->report) - used,
+             "[TSC] ========================================\n\n");
+    kprintf("%s", (report));
+    kfree(buffers);
 }

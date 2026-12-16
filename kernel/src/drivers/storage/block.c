@@ -17,8 +17,8 @@ static spinlock_t block_table_lock = SPINLOCK_INIT;
 #include <ascension/fs/ramfs.h>
 #include <ascension/fs/vfs.h>
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "mm/vmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/vmm.h>
 #include "arch/uaccess.h"
 
 /* Copy between the caller's buffer, which may be user memory, and a kernel
@@ -477,7 +477,7 @@ struct block_device *block_find_partition(struct block_device *disk, int pno) {
 }
 
 /* True when the global mount table uses `dev` as a mount source. */
-static bool block_is_mounted(const struct block_device *dev) {
+bool block_is_mounted(const struct block_device *dev) {
   vfs_mount_info_t *mounts = kmalloc(sizeof(vfs_mount_info_t) * 64);
   if (!mounts)
     return true; /* cannot tell: refuse rather than yank a live mount */
@@ -769,6 +769,8 @@ static int block_vfs_ioctl(struct vfs_node *node, uint32_t cmd, uint64_t arg) {
   }
 
   default:
+    if (dev->ioctl)
+      return dev->ioctl(dev, cmd, arg);
     return -25; // -ENOTTY
   }
 }
@@ -1083,4 +1085,14 @@ void block_repopulate_devices(void) {
     block_publish_node(dev);
     block_put(dev);
   }
+}
+
+void block_update_capacity(struct block_device *dev) {
+  if (!dev || !fs_root)
+    return;
+  vfs_node_t *node = devfs_lookup(dev->name);
+  if (!node || node->device != dev)
+    return;
+  uint32_t ss = dev->sector_size ? dev->sector_size : 512;
+  node->length = (uint32_t)(dev->total_sectors * ss);
 }

@@ -18,10 +18,10 @@
 #include "../cpu/isr.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"
-#include "../mm/pmm.h"
-#include "../mm/vma.h"
-#include "../mm/vmm.h"
-#include "../sched/sched.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vma.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
 
 /* NPT entries use the x86-64 PTE layout: P, RW and U/S set on every level. */
 #define NPT_PRESENT 0x7ull

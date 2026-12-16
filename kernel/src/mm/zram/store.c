@@ -2,9 +2,9 @@
 #include "lib/string.h"
 #include "lock/spinlock.h"
 #include "lz4.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
-#include "mm/zram.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/zram.h>
 
 struct packed_page {
   void *phys;

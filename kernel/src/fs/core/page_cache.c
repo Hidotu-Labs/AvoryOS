@@ -4,12 +4,12 @@
 #include "cpu/tsc.h"
 #include "lib/string.h"
 #include "lib/tsc.h"
-#include "mm/heap.h"
-#include "mm/page_ops.h"
-#include "mm/pmm.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "smp/cpu.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/page_ops.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include "smp/smp.h"
 #include "arch/uaccess.h"
 
 #define PHYS_TO_VIRT(p) ((void *)((uint64_t)(p) + pmm_get_hhdm_offset()))

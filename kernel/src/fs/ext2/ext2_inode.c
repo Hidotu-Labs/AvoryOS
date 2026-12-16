@@ -1,6 +1,6 @@
 #include "ext2_internal.h"
 #include <ascension/fs/ext4/ext4.h>
-#include "syscalls/syscall.h"
+#include <ascension/syscalls/syscall.h>
 
 extern uint32_t      ext2_read_impl(vfs_node_t *, uint32_t, uint32_t, uint8_t *);
 extern uint32_t      ext2_write_impl(vfs_node_t *, uint32_t, uint32_t, uint8_t *);

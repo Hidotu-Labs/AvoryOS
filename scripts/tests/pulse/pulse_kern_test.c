@@ -1,5 +1,5 @@
-#include "sched/pulse.h"
-#include "sched/eevfd.h"
+#include <ascension/sched/pulse.h>
+#include <ascension/sched/eevdf.h>
 #include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -17,12 +17,12 @@ static uint64_t rng_next(uint64_t *s) {
     return x * 0x2545F4914F6CDD1DULL;
 }
 
-/* 1. Fix D: cgroup weight [1, 1000000] in BOTH eevfd_math.h and pulse.c */
+/* 1. Fix D: cgroup weight [1, 1000000] in BOTH eevdf_math.h and pulse.c */
 static void test_kern_fix_d_weights(void) {
     static const uint32_t weights[] = {1, 2, 3, 7, 15, 100, 1024, 88761, 1000000};
     for (size_t i = 0; i < sizeof(weights) / sizeof(weights[0]); i++) {
         uint32_t w = weights[i];
-        uint32_t wmult = eevfd_calc_wmult(w);
+        uint32_t wmult = eevdf_calc_wmult(w);
         uint64_t dv = calc_delta_vruntime(1000000ULL, w, wmult);
         assert(dv > 0);
         if (w == 1) {
@@ -44,7 +44,7 @@ static void test_kern_fix_d_weights(void) {
         assert(total_s == expected_s);
         assert(rem == expected_rem);
     }
-    printf("[PASS] test_kern_fix_d_weights (eevfd_math.h + pulse.c [1..1000000])\n");
+    printf("[PASS] test_kern_fix_d_weights (eevdf_math.h + pulse.c [1..1000000])\n");
 }
 
 /* 2. Remainder preservation across reweight & migration in real pulse.c */
@@ -104,13 +104,13 @@ static void test_kern_pulse_remainder_reweight_migrate(void) {
 
 /* 3. Fix F: block-time lag/debt capture even when now_ns == exec_start_ns */
 static void test_kern_fix_f_block_capture(void) {
-    struct eevfd_rq erq;
-    eevfd_rq_init(&erq);
+    struct eevdf_rq erq;
+    eevdf_rq_init(&erq);
     erq.vtime = 50000000ULL;
     struct sched_entity ese;
-    eevfd_entity_init(&ese, 0, 0);
+    eevdf_entity_init(&ese, 0, 0);
     ese.vruntime = 55000000ULL; /* behind vtime by -5ms */
-    eevfd_note_block(&erq, &ese);
+    eevdf_note_block(&erq, &ese);
     assert(ese.lag == -5000000LL);
 
     struct pulse_rq prq;
@@ -122,25 +122,25 @@ static void test_kern_fix_f_block_capture(void) {
     pse.service = 55000000ULL;
     pulse_note_block(&prq, &pse);
     assert(pse.block_debt == 5000000ULL);
-    printf("[PASS] test_kern_fix_f_block_capture (eevfd_note_block + pulse_note_block)\n");
+    printf("[PASS] test_kern_fix_f_block_capture (eevdf_note_block + pulse_note_block)\n");
 }
 
 /* 4. Fix G: nice=19 weight=15 is NOT unconditionally preempted */
 static void test_kern_fix_g_nice19_preempt(void) {
     host_mock_now_ns = 1000000ULL;
-    struct eevfd_rq erq;
-    eevfd_rq_init(&erq);
+    struct eevdf_rq erq;
+    eevdf_rq_init(&erq);
     struct sched_entity ecurr, ewoken;
-    eevfd_entity_init(&ecurr, 19, 0);
-    eevfd_entity_init(&ewoken, 19, 0);
-    eevfd_place_entity(&erq, &ecurr, true);
-    eevfd_enqueue_entity(&erq, &ecurr);
-    eevfd_set_next_entity(&erq, &ecurr);
+    eevdf_entity_init(&ecurr, 19, 0);
+    eevdf_entity_init(&ewoken, 19, 0);
+    eevdf_place_entity(&erq, &ecurr, true);
+    eevdf_enqueue_entity(&erq, &ecurr);
+    eevdf_set_next_entity(&erq, &ecurr);
     ecurr.exec_start_ns = 1000000ULL;
     /* Only 10us elapsed (< 500us min_gran): must NOT preempt */
     host_mock_now_ns = 1010000ULL;
-    eevfd_place_entity(&erq, &ewoken, true);
-    assert(eevfd_check_preempt(&erq, &ecurr, &ewoken) == false);
+    eevdf_place_entity(&erq, &ewoken, true);
+    assert(eevdf_check_preempt(&erq, &ecurr, &ewoken) == false);
 
     struct pulse_rq prq;
     pulse_rq_init(&prq);

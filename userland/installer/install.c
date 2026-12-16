@@ -896,9 +896,8 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
     chmod(TARGET_MOUNT "/var/tmp", 01777);
 
     /* Bootloader & Kernel: everything is staged on the root's /boot first,
-     * then the (unmounted) ESP is written from userspace with mtools. The
-     * kernel's FAT32 driver is not trusted with this: its writes do not yet
-     * update directory entries outside the volume root. */
+     * then the (unmounted) ESP is written from userspace with mtools so the
+     * ESP staging stays independent of the kernel's mounted FAT instance. */
     if (cb) cb(80, "Installing kernel and Limine bootloader...", NULL, ctx);
     ensure_dir(TARGET_MOUNT "/boot/limine", 0755);
     ensure_dir(TARGET_MOUNT "/boot/efi", 0755);
@@ -910,6 +909,25 @@ int install_system(const installer_cfg_t *cfg, const disk_t *disk,
         snprintf(err_buf, err_sz, "Failed to copy the kernel (%s) to the target", kernel_src);
         install_unmount_target();
         return -1;
+    }
+    /* A copied kernel that is not an ELF image bricks the installed
+     * system (Limine: "Unknown kernel executable format"), so verify
+     * the magic here and fail the install loudly instead. */
+    {
+        int kfd = open(TARGET_MOUNT "/boot/kernel", O_RDONLY);
+        unsigned char magic[4] = {0, 0, 0, 0};
+        bool kernel_ok = kfd >= 0 && read(kfd, magic, sizeof(magic)) == 4 &&
+                         magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' &&
+                         magic[3] == 'F';
+        if (kfd >= 0)
+            close(kfd);
+        if (!kernel_ok) {
+            snprintf(err_buf, err_sz,
+                     "Copied kernel (%s) is not a valid ELF image (magic %02x %02x %02x %02x); refusing to install an unbootable system",
+                     kernel_src, magic[0], magic[1], magic[2], magic[3]);
+            install_unmount_target();
+            return -1;
+        }
     }
     if (access("/usr/share/limine/BOOTX64.EFI", R_OK) != 0) {
         snprintf(err_buf, err_sz, "/usr/share/limine/BOOTX64.EFI is missing (is limine installed?)");

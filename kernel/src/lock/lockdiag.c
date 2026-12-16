@@ -31,7 +31,7 @@
  * =========================================================================== */
 
 #include "lockdiag.h"
-#include "../mm/vmm.h"
+#include <ascension/mm/vmm.h>
 
 #if LOCKDIAG
 
@@ -47,9 +47,9 @@
 #include "../hal/hal.h"
 #include "linuxkpi/drm_console.h"
 #include "../lib/tsc.h"
-#include "../mm/pmm.h"
-#include "../sched/sched.h"
-#include "../smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/sched/sched.h>
+#include "../smp/smp.h"
 #include "spinlock.h"
 #include <stddef.h>
 

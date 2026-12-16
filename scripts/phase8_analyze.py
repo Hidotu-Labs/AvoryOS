@@ -16,10 +16,10 @@ P8 = ROOT / "build/phase8/final"
 REPORT = ROOT / "docs/architecture/pulse-phase8-optimization-report.md"
 
 # final guest labels -> display
-FIN_LABELS = ["A-eevfd", "B7-pulse-rb-orig", "B8-pulse-rb-opt",
+FIN_LABELS = ["A-eevdf", "B7-pulse-rb-orig", "B8-pulse-rb-opt",
               "C7-pulse-bucket-orig", "C8-pulse-bucket-opt", "G8-pulse-rb-win0"]
 # phase7 labels for reference values
-P7_LABELS = ["A-eevfd", "B-pulse-rb", "C-pulse-bucket", "G-pulse-rb-win0"]
+P7_LABELS = ["A-eevdf", "B-pulse-rb", "C-pulse-bucket", "G-pulse-rb-win0"]
 
 GUEST_BENCHES = [
     ("cpu_bound", "wall_ms", "low"),
@@ -147,7 +147,7 @@ def main():
     L.append("# PULSE Phase 8 — Refinement & Optimization Report\n")
     L.append("Phase 8 fixes the Phase 7 yield-fairness violation, optimizes runtime accounting, "
              "small-runqueue and Window selection costs, investigates Bucket bistability, the futex "
-             "p99 report, and the shared nanosleep overshoot. EEVFD remains the default scheduler; "
+             "p99 report, and the shared nanosleep overshoot. EEVDF remains the default scheduler; "
              "RB-tree remains the default PULSE runqueue. All percentages computed by "
              "`scripts/phase8_analyze.py` from raw results in `build/phase7/` (reference) and "
              "`build/phase8/final/` (optimized), mirrored in `docs/benchmarks/phase7/raw/`.\n")
@@ -163,7 +163,7 @@ def main():
              "forgiveness, no wake token. `yield_skip` field retained (always NULL) for rq layout stability.")
     L.append("- **Result (host sim):** ratio 3.995–3.998 at all yield frequencies, both backends. "
              "**Guest:** all cgroup 100:400 yield scenarios within 4.5% of ideal 4.0; equal-weight 0.999; "
-             "nice10:nice0 both-yield err +0.08%/−3.0%. EEVFD (unchanged) scores ~1.0 under the same yielding "
+             "nice10:nice0 both-yield err +0.08%/−3.0%. EEVDF (unchanged) scores ~1.0 under the same yielding "
              "workloads because its yield path charges the yielder — PULSE Phase 8 yield behaviour is strictly "
              "more faithful to weights. Open item: extreme 100:1 cgroup weights in guest pure-spin mode remain "
              "variable (17–99 across runs; host core sim exact at 99) — see Limitations.")
@@ -176,7 +176,7 @@ def main():
              "even with an overdue sleeper queued on that CPU.")
     L.append("- **Fix (shared infra, `kernel/src/smp/cpu.c` AP idle loop + `kernel/src/kernel.c` BSP idle loop):** "
              "arm at the earliest queued sleeper deadline on this CPU when sooner than the slow tick. "
-             "No scheduler-policy change; applies identically to EEVFD and PULSE.")
+             "No scheduler-policy change; applies identically to EEVDF and PULSE.")
     L.append("- **Result:** 0 overshoots >1.3 ms in 10,000 post-fix sleeps (was 2–7 × 2000 ms per 5000).")
     L.append("")
     L.append("### 8B — Runtime accounting (optimized)")
@@ -184,7 +184,7 @@ def main():
              "non-custom entities) plus one calc, and an exact nice-0 skip when `slice_ns == base` (restore would "
              "be a no-op). Bucket floor/promote forced inline; promote skipped in its exact no-op case "
              "(win_idx at floor bucket && no overflow); rebase guarded at the call site.")
-    L.append("- Host `update_curr` (N=16 median): RB-tree 16→13 cy, Bucket 24→16 cy, EEVFD 12 cy. "
+    L.append("- Host `update_curr` (N=16 median): RB-tree 16→13 cy, Bucket 24→16 cy, EEVDF 12 cy. "
              "Bucket target (≤16) met; RB target (≤12) missed by ~1 cy (within run noise). No precision change: "
              "remainder carry, budget debt, and floor semantics untouched (host exactness tests pass).")
     L.append("")
@@ -195,7 +195,7 @@ def main():
     L.append("- Host pick (window on): RB-tree 36–42 cy → 5 cy at all N; Bucket 19–21 cy → 6 cy. "
              "Window overhead effectively eliminated when no token exists; K=4 lookahead, one-shot tokens, "
              "budget/debt and non-consuming peek preserved (kernel window test asserts token counts).")
-    L.append("- Full dispatch cycle RB-tree: N=2 71 cy, N=4 83 cy, N=16 107 cy vs EEVFD 74/95/153 (same runs) — "
+    L.append("- Full dispatch cycle RB-tree: N=2 71 cy, N=4 83 cy, N=16 107 cy vs EEVDF 74/95/153 (same runs) — "
              "small-N target met at N=2,4; N=1 remains ~63–67 vs ~59–61 cy (~5 cy gap, documented).")
     L.append("")
     L.append("### 8E — Bucket bistability (investigated, contained)")
@@ -211,7 +211,7 @@ def main():
     L.append("")
     L.append("### 8F — Futex p99 / create-join (measurement-resolved)")
     L.append("- Re-measured with in-guest calibrated TSC timestamps (3 boots × 3 trials × 20000 samples per "
-             "kernel): futex wake p99 medians EEVFD 0.613 µs, optimized RB 0.563 µs, optimized Bucket 0.542 µs "
+             "kernel): futex wake p99 medians EEVDF 0.613 µs, optimized RB 0.563 µs, optimized Bucket 0.542 µs "
              "(ranges overlap). The Phase 7 p99 regression (−21…−73% relative, 0.08–0.27 µs absolute) does not "
              "reproduce — it was at/below the CLOCK_MONOTONIC quantization floor of the Phase 7 bench. "
              "No meaningful regression; a ≥15% p99 improvement is *not* established (medians suggest ~8–12%). "
@@ -221,21 +221,21 @@ def main():
     L.append("")
 
     L.append("## 2. Changed files\n")
-    L.append("- `kernel/src/sched/pulse.c` — 8A yield-bypass removal; 8B accounting guards/inlining; 8D token counting + selection early-exit.")
-    L.append("- `kernel/src/sched/pulse.h` — `wake_tokens` field in existing tail padding (size unchanged); `yield_skip` documented deprecated.")
+    L.append("- `kernel/src/sched/pulse/pulse.c` — 8A yield-bypass removal; 8B accounting guards/inlining; 8D token counting + selection early-exit.")
+    L.append("- `kernel/include/ascension/sched/pulse.h` — `wake_tokens` field in existing tail padding (size unchanged); `yield_skip` documented deprecated.")
     L.append("- `kernel/src/smp/cpu.c`, `kernel/src/kernel.c` — 8G idle-loop recovery arm at earliest sleeper deadline (shared timer fix).")
     L.append("- `scripts/tests/pulse/pulse_model.h`, `pulse_sim.c`, `pulse_kern_test.c` — Phase 8A semantics + token-count assertions.")
     L.append("- `scripts/tests/test_pulse8_yield_boot.py`, `test_pulse8_mixed_boot.py`, `test_pulse8_futex_timer_boot.py` — Phase 8 gates/probes.")
     L.append("- `scripts/phase8_run.py`, `scripts/phase8_analyze.py` — final validation driver/analyzer.")
-    L.append("- No changes to EEVFD policy, futex internals, assembly, or struct layouts (`sizeof(pulse_rq)` verified unchanged).")
+    L.append("- No changes to EEVDF policy, futex internals, assembly, or struct layouts (`sizeof(pulse_rq)` verified unchanged).")
     L.append("")
 
     L.append("## 3. Host before/after (cycles, median)\n")
     L.append("| Op (N=16, spread8ms unless noted) | Phase 7 | Phase 8 |")
     L.append("|---|---|---|")
     rows = [
-        ("eevfd update_curr", hm(p7_host, "eevfd", "pulse7_bench_rb", "spread8ms", 16, "update_curr"),
-         hm(fin_host, "eevfd", "pulse7_bench_rb", "spread8ms", 16, "update_curr")),
+        ("eevdf update_curr", hm(p7_host, "eevdf", "pulse7_bench_rb", "spread8ms", 16, "update_curr"),
+         hm(fin_host, "eevdf", "pulse7_bench_rb", "spread8ms", 16, "update_curr")),
         ("pulse-rb update_curr", hm(p7_host, "pulse-rbtree", "pulse7_bench_rb", "spread8ms", 16, "update_curr"),
          hm(fin_host, "pulse-rbtree", "pulse7_bench_rb", "spread8ms", 16, "update_curr")),
         ("pulse-bucket update_curr", hm(p7_host, "pulse-bucket", "pulse7_bench_bucket", "spread8ms", 16, "update_curr"),
@@ -246,8 +246,8 @@ def main():
          hm(fin_host, "pulse-bucket", "pulse7_bench_bucket", "spread8ms", 16, "pick")),
         ("pulse-rb full_cycle N=1", hm(p7_host, "pulse-rbtree", "pulse7_bench_rb", "spread8ms", 1, "full_cycle"),
          hm(fin_host, "pulse-rbtree", "pulse7_bench_rb", "spread8ms", 1, "full_cycle")),
-        ("eevfd full_cycle N=1", hm(p7_host, "eevfd", "pulse7_bench_rb", "spread8ms", 1, "full_cycle"),
-         hm(fin_host, "eevfd", "pulse7_bench_rb", "spread8ms", 1, "full_cycle")),
+        ("eevdf full_cycle N=1", hm(p7_host, "eevdf", "pulse7_bench_rb", "spread8ms", 1, "full_cycle"),
+         hm(fin_host, "eevdf", "pulse7_bench_rb", "spread8ms", 1, "full_cycle")),
         ("pulse-rb full_cycle N=16", hm(p7_host, "pulse-rbtree", "pulse7_bench_rb", "spread8ms", 16, "full_cycle"),
          hm(fin_host, "pulse-rbtree", "pulse7_bench_rb", "spread8ms", 16, "full_cycle")),
         ("pulse-bucket full_cycle N=16", hm(p7_host, "pulse-bucket", "pulse7_bench_bucket", "spread8ms", 16, "full_cycle"),
@@ -259,15 +259,15 @@ def main():
         L.append(f"| {name} | {fmt(a,0)} | {fmt(b,0)} |")
     L.append("")
 
-    L.append("## 4. Guest final comparison (Phase 7 suite, medians, % vs A-eevfd)\n")
-    L.append("| Bench | A-eevfd (P8) | B7 RB orig | B8 RB opt | C7 Bucket orig | C8 Bucket opt | G8 RB win0 |")
+    L.append("## 4. Guest final comparison (Phase 7 suite, medians, % vs A-eevdf)\n")
+    L.append("| Bench | A-eevdf (P8) | B7 RB orig | B8 RB opt | C7 Bucket orig | C8 Bucket opt | G8 RB win0 |")
     L.append("|---|---|---|---|---|---|---|")
     for bench, key, direction in GUEST_BENCHES:
         fin = fin_med[(bench, key)]
-        base = fin["A-eevfd"]
+        base = fin["A-eevdf"]
         cells = []
         for l in FIN_LABELS:
-            if l == "A-eevfd":
+            if l == "A-eevdf":
                 cells.append(fmt(fin[l]))
             else:
                 cells.append(f"{fmt(fin[l])} ({fmt(pct_diff(base, fin[l], direction),1)}%)")
@@ -279,12 +279,12 @@ def main():
         L.append("|---|" + "---|" * len(FIN_LABELS))
         for key in keys:
             fin = fin_med[(bench, key)]
-            base = fin["A-eevfd"]
-            cells = [fmt(fin[l]) if l == "A-eevfd" else f"{fmt(fin[l])} ({fmt(pct_diff(base, fin[l]),1)}%)" for l in FIN_LABELS]
+            base = fin["A-eevdf"]
+            cells = [fmt(fin[l]) if l == "A-eevdf" else f"{fmt(fin[l])} ({fmt(pct_diff(base, fin[l]),1)}%)" for l in FIN_LABELS]
             L.append(f"| {key} | " + " | ".join(cells) + " |")
         L.append("")
     L.append("Phase 7 reference medians for A/B/C are in the Phase 7 report "
-             "(`docs/architecture/pulse-vs-eevfd-phase7-report.md` §3/§4); B7/C7 above are the *same binaries* "
+             "(`docs/architecture/pulse-vs-eevdf-phase7-report.md` §3/§4); B7/C7 above are the *same binaries* "
              "re-measured in the final run for paired comparison.\n")
 
     narrative = ("<!-- NARRATIVE: remaining regressions, recommendations, production readiness. -->\n")

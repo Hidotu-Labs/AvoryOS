@@ -3,8 +3,8 @@
 #include "console/klog.h"
 #include "lock/spinlock.h"
 #include "net/ipv4.h"
-#include "sched/sched.h"
-#include "socket/epoll.h"
+#include <ascension/sched/sched.h>
+#include <ascension/socket/epoll.h>
 static struct raw_icmp_socket sockets[RAW_ICMP_MAX_SOCKETS];
 static spinlock_t lock=SPINLOCK_INIT;
 

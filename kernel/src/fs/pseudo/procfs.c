@@ -1,9 +1,9 @@
-#include "mm/zram.h"
+#include <ascension/mm/zram.h>
 #include "build_info.h"
-#include "sched/capability.h"
-#include "sched/net_namespace.h"
-#include "sched/pid_namespace.h"
-#include "sched/user_namespace.h"
+#include <ascension/sched/capability.h>
+#include <ascension/sched/net_namespace.h>
+#include <ascension/sched/pid_namespace.h>
+#include <ascension/sched/user_namespace.h>
 #include <ascension/fs/inotify_limits.h>
 #include <ascension/fs/cgroupfs.h>
 #include <ascension/fs/procfs.h>
@@ -23,19 +23,19 @@
 #include <ascension/fs/vfs.h>
 #include <ascension/fs/ext3/ext3.h>
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
-#include "mm/numa.h"
-#include "mm/mempolicy.h"
-#include "mm/vmm.h"
-#include "mm/vmm_internal.h"
-#include "mm/tlb_shootdown.h"
-#include "mm/ksm.h"
-#include "sched/sched.h"
-#include "sched/namespace.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/numa.h>
+#include <ascension/mm/mempolicy.h>
+#include <ascension/mm/vmm.h>
+#include "mm/vmm/vmm_internal.h"
+#include <ascension/mm/tlb_shootdown.h>
+#include <ascension/mm/ksm.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/namespace.h>
 #include "hal/hal.h"
-#include "smp/cpu.h"
-#include "syscalls/syscall.h"
+#include "smp/smp.h"
+#include <ascension/syscalls/syscall.h>
 #include <stdint.h>
 #include <linuxkpi/gpu_diag.h>
 
@@ -140,17 +140,10 @@ uint32_t procfs_meminfo_read(vfs_node_t *node, uint32_t offset, uint32_t size,
   if (available_kb > total_kb)
     available_kb = total_kb;
 
-  uint64_t active_file_kb = file_cached_kb / 2;
-  uint64_t inactive_file_kb = file_cached_kb - active_file_kb;
-
-  uint64_t used_approx_kb = (total_kb > free_kb) ? (total_kb - free_kb) : 0;
-  uint64_t non_anon_kb = cached_kb + buffers_kb + slab_kb + kstack_kb;
-  uint64_t anon_kb = (used_approx_kb > non_anon_kb) ? (used_approx_kb - non_anon_kb) : 0;
-  uint64_t active_anon_kb = anon_kb / 2;
-  uint64_t inactive_anon_kb = anon_kb - active_anon_kb;
-
-  uint64_t active_kb = active_file_kb + active_anon_kb;
-  uint64_t inactive_kb = inactive_file_kb + inactive_anon_kb;
+  /* AnonPages counts only frames the fault, CoW, copy and swap-in paths tagged
+   * with pmm_mark_anon(); the kernel does not track LRU state, so there is no
+   * honest Active/Inactive split and those lines are not reported. */
+  uint64_t anon_kb = pmm_get_anon_pages() * 4;
 
   struct ksm_stats kst;
   ksm_get_stats(&kst);
@@ -165,12 +158,6 @@ uint32_t procfs_meminfo_read(vfs_node_t *node, uint32_t offset, uint32_t size,
       "Buffers:        %llu kB\n"
       "Cached:         %llu kB\n"
       "SwapCached:            0 kB\n"
-      "Active:         %llu kB\n"
-      "Inactive:       %llu kB\n"
-      "Active(anon):   %llu kB\n"
-      "Inactive(anon): %llu kB\n"
-      "Active(file):   %llu kB\n"
-      "Inactive(file): %llu kB\n"
       "Unevictable:           0 kB\n"
       "Mlocked:               0 kB\n"
       "SwapTotal:      %llu kB\n"
@@ -178,14 +165,12 @@ uint32_t procfs_meminfo_read(vfs_node_t *node, uint32_t offset, uint32_t size,
       "Dirty:                 0 kB\n"
       "Writeback:             0 kB\n"
       "AnonPages:      %llu kB\n"
-      "Mapped:         %llu kB\n"
       "Shmem:          %llu kB\n"
       "KReclaimable:   %llu kB\n"
       "Slab:           %llu kB\n"
       "SReclaimable:   %llu kB\n"
       "SUnreclaim:     %llu kB\n"
       "KernelStack:    %llu kB\n"
-      "PageTables:     %llu kB\n"
       "KsmShared:      %llu kB\n"
       "KsmSharing:     %llu kB\n"
       "MemUsable:      %llu kB\n",
@@ -194,23 +179,15 @@ uint32_t procfs_meminfo_read(vfs_node_t *node, uint32_t offset, uint32_t size,
       (unsigned long long)available_kb,
       (unsigned long long)buffers_kb,
       (unsigned long long)cached_kb,
-      (unsigned long long)active_kb,
-      (unsigned long long)inactive_kb,
-      (unsigned long long)active_anon_kb,
-      (unsigned long long)inactive_anon_kb,
-      (unsigned long long)active_file_kb,
-      (unsigned long long)inactive_file_kb,
       (unsigned long long)(zst.enabled ? zst.capacity_pages * 4 : 0),
       (unsigned long long)(zst.enabled ? (zst.capacity_pages - zst.stored_pages) * 4 : 0),
       (unsigned long long)anon_kb,
-      (unsigned long long)(file_cached_kb + shmem_kb),
       (unsigned long long)shmem_kb,
       (unsigned long long)sreclaimable_kb,
       (unsigned long long)slab_kb,
       (unsigned long long)sreclaimable_kb,
       (unsigned long long)sunreclaim_kb,
       (unsigned long long)kstack_kb,
-      (unsigned long long)(global_thread_count * 16),
       (unsigned long long)ksm_shared_kb,
       (unsigned long long)ksm_sharing_kb,
       (unsigned long long)total_kb);
@@ -752,7 +729,7 @@ uint32_t procfs_sched_debug_read(vfs_node_t *node, uint32_t offset,
 #elif defined(SCHED_POLICY_BACKEND_PULSE)
                   "Sched Debug: PULSE (rbtree runqueue)\n"
 #else
-                  "Sched Debug: EEVFD (Earliest Eligible Virtual Deadline First)\n"
+                  "Sched Debug: EEVDF (Earliest Eligible Virtual Deadline First)\n"
 #endif
                   "============================================================\n");
 
@@ -1148,8 +1125,9 @@ uint32_t procfs_mounts_read(vfs_node_t *node, uint32_t offset, uint32_t size,
     const char *src = procfs_mount_src(rawsrc, srcbuf, sizeof(srcbuf));
     char options[80]; procfs_mount_options(mounts[i].flags, options);
     int w = snprintf(buf + pos, cap - pos,
-        "%s %s %s %s 0 0\n",
-        src, mounts[i].mountpoint, mounts[i].fs_type, options);
+        "%s %s %s %s%s 0 0\n",
+        src, mounts[i].mountpoint, mounts[i].fs_type, options,
+        mounts[i].fs_opts);
     if (w < 0 || (size_t)w >= cap - pos)
       break;
     pos += (size_t)w;
@@ -1632,7 +1610,7 @@ static uint32_t procfs_pid_stat_read(vfs_node_t *node, uint32_t offset,
   // 23..38: 16 zeroes
   // 39:processor 40..52: 13 zeroes
   int len = snprintf(buf, sizeof(buf),
-      "%u (%s) %c %u %u %u 0 0 0 %llu 0 %llu 0 %llu %llu "
+      "%u (%s) %c %u %u %u 0 0 %u %llu 0 %llu 0 %llu %llu "
       "0 0 20 0 1 0 %llu "
       "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %u "
       "0 0 0 0 0 0 0 0 0 0 0 0 0\n",
@@ -1642,6 +1620,7 @@ static uint32_t procfs_pid_stat_read(vfs_node_t *node, uint32_t offset,
       pid_namespace_visible(sched_get_current(), t.parent_tid),
       pid_namespace_visible(sched_get_current(), t.pgid),
       pid_namespace_visible(sched_get_current(), t.sid ? t.sid : t.pgid),
+      t.is_kthread ? 0x00200000u /* PF_KTHREAD */ : 0u,
       (unsigned long long)(t.nr_faults - t.maj_flt),
       (unsigned long long)t.maj_flt,
       (unsigned long long)user_jiffies,
@@ -3024,10 +3003,10 @@ static uint32_t procfs_pid_mountinfo_read(vfs_node_t *node, uint32_t offset,
     /* id parent major:minor root mountpoint opts optional - fstype src super */
     char options[80]; procfs_mount_options(mounts[i].flags, options);
     int w = snprintf(buf + pos, cap - pos,
-        "%llu %llu %u:%u %s %s %s - %s %s %s\n",
+        "%llu %llu %u:%u %s %s %s - %s %s %s%s\n",
         (unsigned long long)mounts[i].mount_id,
         (unsigned long long)mounts[i].parent_id, major, minor, root, mnt, options, fst, dev,
-        mounts[i].flags & 1 ? "ro" : "rw");
+        mounts[i].flags & 1 ? "ro" : "rw", mounts[i].fs_opts);
     if (w < 0 || (size_t)w >= cap - pos)
       break;
     pos += (size_t)w;

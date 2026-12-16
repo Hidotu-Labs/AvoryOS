@@ -3,12 +3,12 @@
  * Checksums are explicitly armed and bounded to 64 copies. */
 #include <linuxkpi/gpu_diag.h>
 #include "lock/spinlock.h"
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 #include "apic/lapic_timer.h"
 #include "console/klog.h"
 #include "lib/string.h"
-#include "mm/vmm.h"
-#include "mm/pmm.h"
+#include <ascension/mm/vmm.h>
+#include <ascension/mm/pmm.h>
 #include "drivers/serial.h"
 
 #define GPU_DIAG_CAPACITY 2048

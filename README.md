@@ -160,6 +160,10 @@ To enable kernel self-tests:
 make KERNEL_CMDLINE='init=/sbin/init boot_selftest=1 screenlog'
 ```
 
+<p align="center">
+  <img src="assets/benchmark.png" alt="AvoryOS benchmark results" width="80%">
+</p>
+
 See [testing, diagnostics, and benchmarks](docs/development/testing-diagnostics-and-benchmarks.md)
 for available tests and diagnostic workflows.
 

@@ -8,15 +8,15 @@
 #include <ascension/fs/sysfs_pci.h>
 #include "hal/hal.h"
 #include "lib/string.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
-#include "mm/dma_alloc.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/mm/dma_alloc.h>
 #include "net/core.h"
 #include "apic/lapic_timer.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "smp/cpu.h"
-#include "socket/af_netlink.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include "smp/smp.h"
+#include <ascension/socket/af_netlink.h>
 
 #define PCI_COMMAND_MEMORY (1u << 1)
 #define PCI_COMMAND_MASTER (1u << 2)

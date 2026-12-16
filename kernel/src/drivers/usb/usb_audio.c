@@ -6,11 +6,11 @@
 #include <ascension/io/io.h>
 #include "../../lock/spinlock.h"
 #include "../../lib/string.h"
-#include "../../mm/dma_alloc.h"
-#include "../../mm/heap.h"
-#include "../../sched/sched.h"
-#include "../../sched/wait.h"
-#include "../../smp/cpu.h"
+#include <ascension/mm/dma_alloc.h>
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include "../../smp/smp.h"
 #include "xhci.h"
 
 #define USB_AUDIO_CONFIG_MAX 512

@@ -13,7 +13,7 @@
 #include "drivers/pci/pci.h"
 #include "drivers/pci/pci_irq.h"
 #include "apic/lapic.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 
 #include <stddef.h>
 

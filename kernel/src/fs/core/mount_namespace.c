@@ -6,10 +6,10 @@
 #include <ascension/fs/devfs.h>
 #include <ascension/fs/fuse.h>
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "sched/namespace.h"
-#include "sched/sched.h"
-#include "sched/sched_internal.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/namespace.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/sched_internal.h>
 
 struct mount_link {
   uint64_t id, parent_id, flags;
@@ -1051,6 +1051,7 @@ int vfs_get_mounts_task(struct thread *task, vfs_mount_info_t *b, int max) {
     b[i].parent_id = m->id == rootid ? rootid : m->parent_id;
     vfs_node_t *backing = vfs_backing_node(m->target);
     b[i].anonymous_minor = fuse_device_minor(backing);
+    fuse_mount_options(backing, b[i].fs_opts, sizeof(b[i].fs_opts));
     b[i].flags = m->flags |
                  ((backing && (backing->flags & FS_READONLY)) ? 1ULL : 0ULL);
     const char *path = m->path;

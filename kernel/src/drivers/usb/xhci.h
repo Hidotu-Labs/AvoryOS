@@ -4,7 +4,7 @@
 #include "../pci/pci.h"
 #include "usb.h"
 #include "../../lock/spinlock.h"
-#include "../../sched/wait.h"
+#include <ascension/sched/wait.h>
 #include <stdbool.h>
 #include <stdint.h>
 

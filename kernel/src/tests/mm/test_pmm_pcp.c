@@ -2,9 +2,9 @@
 #include "console/klog.h"
 #include "lib/string.h"
 #include "lib/tsc.h"
-#include "mm/pmm.h"
-#include "mm/pmm_internal.h"
-#include "smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include "mm/pmm/pmm_internal.h"
+#include "smp/smp.h"
 #include <stdbool.h>
 #include <stdint.h>
 

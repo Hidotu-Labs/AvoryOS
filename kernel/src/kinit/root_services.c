@@ -2,13 +2,14 @@
 #include "kinit.h"
 
 #include "console/klog.h"
-#include "cpu/fault.h"
+#include <ascension/fault/fault.h>
 #include "drivers/gpu/drm/drm.h"
 #include "drivers/gpu/virtio_gpu/virtio_gpu.h"
 #include "drivers/input/evdev.h"
 #include "drivers/input/mouse.h"
 #include "drivers/manager/udriver.h"
 #include "drivers/storage/block.h"
+#include "drivers/storage/loop.h"
 #include "fb/framebuffer.h"
 #include <ascension/fs/procfs.h>
 #include <ascension/fs/ramfs.h>
@@ -16,7 +17,7 @@
 #include <ascension/fs/sysfs.h>
 #include <ascension/fs/tmpfs.h>
 #include <ascension/fs/vfs.h>
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 #include "net/core.h"
 
 extern void devfs_init(void);
@@ -76,6 +77,7 @@ void kinit_root_services(bool run_selftests) {
   evdev_init();
 
   block_repopulate_devices();
+  loop_init();
   fb_register_vfs();
   boot_prof_mark("root_devfs_sysfs_evdev_done");
   ascentdrm_init();

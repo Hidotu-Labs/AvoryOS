@@ -15,11 +15,11 @@
 #include "../drivers/manager/device.h"
 #include "../drivers/pci/pci.h"
 #include "../drivers/serial.h"
-#include "../mm/vmm.h"
-#include "../smp/cpu.h"
-#include "../syscalls/syscall.h"
+#include <ascension/mm/vmm.h>
+#include "../smp/smp.h"
+#include <ascension/syscalls/syscall.h>
 #include "../console/klog.h"
-#include "../sched/sched.h"
+#include <ascension/sched/sched.h>
 #include "../hal/hal.h"
 
 /* Implemented by the fd syscall layer; syncs this shared file table before

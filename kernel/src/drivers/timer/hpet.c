@@ -5,7 +5,7 @@
 #include "console/klog.h"
 #include "cpu/isr.h"
 #include "cpu/irq.h"
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 #include <ascension/io/io.h>
 #include <stdbool.h>
 #include <stdint.h>

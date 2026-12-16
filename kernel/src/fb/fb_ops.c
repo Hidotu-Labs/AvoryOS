@@ -3,7 +3,7 @@
 #include "terminal.h"
 #include "vblank.h"
 #include <ascension/fs/vfs.h>
-#include "../mm/vmm.h"
+#include <ascension/mm/vmm.h>
 #include "../lib/string.h"
 #include "../console/klog.h"
 

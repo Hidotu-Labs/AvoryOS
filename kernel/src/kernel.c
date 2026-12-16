@@ -2,9 +2,9 @@
 #include "apic/lapic_timer.h"
 #include "console/console.h"
 #include "console/klog.h"
-#include "cpu/fault.h"
+#include <ascension/fault/fault.h>
 #include <ascension/arch/x86_64/gdt.h>
-#include "cpu/panic_screen.h"
+#include <ascension/fault/panic_screen.h>
 #include "drivers/audio/sb16.h"
 #include "drivers/serial.h"
 #include "fb/framebuffer.h"
@@ -14,12 +14,12 @@
 #include "kinit/boot_prof.h"
 #include "kinit/kinit.h"
 #include "lib/string.h"
-#include "mm/dma_alloc.h"
-#include "mm/numa.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
-#include "sched/sched.h"
-#include "smp/cpu.h"
+#include <ascension/mm/dma_alloc.h>
+#include <ascension/mm/numa.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
+#include "smp/smp.h"
 #include <limine.h>
 
 #include <stdbool.h>
@@ -103,6 +103,14 @@ __attribute__((used, section(".limine_requests"))) static volatile struct
  * serves it so the installer can copy the running kernel to the target. */
 const uint8_t *kernel_boot_image;
 uint64_t kernel_boot_image_size;
+/* Physical base of the same copy. Limine may place the executable-file
+ * copy in BOOTLOADER_RECLAIMABLE memory (not EXECUTABLE_AND_MODULES), so
+ * pmm_init() registers this range as protected: without that,
+ * pmm_reclaim_bootloader() frees the pages and the copy is overwritten
+ * long before /proc/boot_kernel can serve it to the installer, which
+ * then installs a garbage kernel that Limine rejects as an unknown
+ * executable format. */
+uint64_t kernel_boot_image_phys;
 
 /* Kernel command line, exposed to the LinuxKPI module-parameter parser via
  * linuxkpi_boot_cmdline() (kernel/src/linuxkpi/native.c). */
@@ -351,6 +359,11 @@ __attribute__((no_stack_protector)) void kmain(void) {
     struct limine_file *f = executable_file_request.response->executable_file;
     kernel_boot_image = (const uint8_t *)f->address;
     kernel_boot_image_size = f->size;
+    {
+      uint64_t img = (uint64_t)(uintptr_t)f->address;
+      uint64_t off = hhdm_request.response ? hhdm_request.response->offset : 0;
+      kernel_boot_image_phys = (off && img >= off) ? img - off : img;
+    }
   }
 
   if (framebuffer_request.response == NULL ||
@@ -538,7 +551,7 @@ mount_fail:
          console_has_pending_swap())
             ? 1
             : 2000;
-    /* Phase 8G: same recovery fix as the AP idle loop (smp/cpu.c) - when
+    /* Phase 8G: same recovery fix as the AP idle loop (smp/smp.c) - when
      * the timer deadline is stale after a dropped tick, rearming at
      * now+2000 would stall an overdue sleeper for the full slow tick. */
     uint64_t arm_ms = lapic_timer_get_ms() + idle_ms;

@@ -9,9 +9,9 @@
 #include <ascension/io/io.h>
 #include "../../include/arch/uaccess.h"
 #include "../../lib/string.h"
-#include "../../mm/heap.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
 #include "lock/spinlock.h"
 #include <stdbool.h>
 #include <stdint.h>

@@ -4,11 +4,11 @@
 #include <ascension/fs/mount_namespace.h>
 #include "arch/uaccess.h"
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "socket/epoll.h"
-#include "syscalls/sys_io_shared.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include <ascension/socket/epoll.h>
+#include <ascension/syscalls/sys_io_shared.h>
 
 /* Native FUSE: lookup/read plus write-through data and namespace operations
  * (WRITE, CREATE, MKNOD, MKDIR, UNLINK, RMDIR, RENAME, LINK, SYMLINK, SETATTR).
@@ -113,6 +113,12 @@ static void notify(struct fuse_connection *c) {
 static void disconnect(struct fuse_connection *c) {
   struct fuse_request *garbage = NULL;
   spinlock_acquire(&c->lock);
+  if (!c->disconnected) {
+    extern int kprintf(const char *fmt, ...);
+    kprintf("[FUSE] disconnect slot=%u mounted=%d detached=%d nodes=%u dev_refs=%u\n",
+            c->device_slot, c->mounted, c->detached,
+            __atomic_load_n(&c->nodes, __ATOMIC_RELAXED), c->dev_refs);
+  }
   c->disconnected = true;
   for (struct fuse_request *r = c->requests, *next; r; r = next) {
     next = r->next; r->error = -107; r->done = true;
@@ -798,6 +804,15 @@ uint32_t fuse_device_minor(vfs_node_t *node) {
   node = vfs_backing_node(node);
   if (!node || node->close != inode_close) return 0;
   return FUSE_FIRST_DEVICE_MINOR + inode_data(node)->conn->device_slot;
+}
+void fuse_mount_options(vfs_node_t *node, char *out, size_t size) {
+  if (!out || !size) return;
+  out[0] = '\0';
+  node = vfs_backing_node(node);
+  if (!node || node->close != inode_close || !inode_data(node)) return;
+  struct fuse_connection *c = inode_data(node)->conn;
+  snprintf(out, size, ",user_id=%u,group_id=%u%s", c->uid, c->gid,
+           c->allow_other ? ",allow_other" : "");
 }
 int fuse_set_times(vfs_node_t *node, uint32_t atime, uint32_t mtime) {
   node = vfs_backing_node(node);

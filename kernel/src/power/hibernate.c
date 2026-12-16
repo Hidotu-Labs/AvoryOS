@@ -11,11 +11,11 @@
 #include "../drivers/storage/nvme.h"
 #include "../hal/hal.h"
 #include "../lib/string.h"
-#include "../mm/pmm.h"
-#include "../mm/pmm_internal.h"
-#include "../mm/vmm.h"
-#include "../sched/sched.h"
-#include "../smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include "../mm/pmm/pmm_internal.h"
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
+#include "../smp/smp.h"
 
 extern const char *kernel_boot_cmdline;
 extern void sys_sync_all_open_files(void);
@@ -367,7 +367,7 @@ int power_s4_snapshot_and_sleep(uint64_t resume_rsp, uint64_t resume_rip) {
   }
 
   /* Quiesce BSP interrupts and LAPIC timer before scanning/snapshotting memory
-   * so timer ticks (sched_tick / eevfd) cannot mutate pages mid-snapshot. */
+   * so timer ticks (sched_tick / eevdf) cannot mutate pages mid-snapshot. */
   hal_irq_disable();
   lapic_timer_suspend_for_s3();
 

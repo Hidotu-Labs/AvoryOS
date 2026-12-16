@@ -1,6 +1,6 @@
 #include "lib/rave_tree.h"
 #include "console/klog.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 #include <stdint.h>
 
 #define RAVE_TEST_KEYS 256u

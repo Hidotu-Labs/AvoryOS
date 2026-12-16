@@ -2,7 +2,7 @@
 
 #include "lib/string.h"
 #include "lock/spinlock.h"
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 
 #define TABLE_ENTRIES 512
 #define ADDRESS_MASK 0x0000fffffffff000UL

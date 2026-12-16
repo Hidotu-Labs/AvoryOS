@@ -9,7 +9,7 @@
 #include "../include/linux/errno.h"
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
-#include "../smp/cpu.h"
+#include "../smp/smp.h"
 
 #define PIC_MASTER_CMD 0x20
 #define PIC_MASTER_DATA 0x21

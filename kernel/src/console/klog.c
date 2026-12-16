@@ -6,7 +6,7 @@
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
 #include "console.h"
-#include "../smp/cpu.h"
+#include "../smp/smp.h"
 #include <stdarg.h>
 
 static spinlock_t klog_lock = SPINLOCK_INIT;

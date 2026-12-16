@@ -5,7 +5,6 @@
 #include <ascension/apic/ioapic.h>
 #include "apic/lapic.h"
 #include "apic/lapic_timer.h"
-#include "console/debug.h"
 #include "console/klog.h"
 #include "cpu/features.h"
 #include "cpu/irq.h"
@@ -14,9 +13,9 @@
 #include "drivers/timer/hpet.h"
 #include "hal/hal.h"
 #include "lock/lockdiag.h"
-#include "mm/tlb_shootdown.h"
-#include "sched/sched.h"
-#include "smp/cpu.h"
+#include <ascension/mm/tlb_shootdown.h>
+#include <ascension/sched/sched.h>
+#include "smp/smp.h"
 #include <ascension/cpu/pic.h>
 
 extern void test_smep_smap(void);
@@ -60,19 +59,19 @@ void kinit_scheduler_and_apic(uint32_t lapic_base, uint32_t ioapic_base,
   boot_prof_mark("tsc_recalibrate_hpet_done");
   lapic_timer_init();
   boot_prof_mark("lapic_timer_init_done");
-  DBG("[BOOT] LAPIC timer init done\n");
+  kprintf("%s", "[BOOT] LAPIC timer init done\n");
 
   if (hpet_is_backup_available())
     kprintf("%s", (KLOG_CLR_BLUE "[ INFO ]" KLOG_CLR_RESET
                             " HPET available as backup timer.\n"));
 
   tlb_shootdown_init();
-  DBG("[BOOT] TLB shootdown init done\n");
+  kprintf("%s", "[BOOT] TLB shootdown init done\n");
 
   lockdiag_init();
-  DBG("[BOOT] lockdiag init done\n");
+  kprintf("%s", "[BOOT] lockdiag init done\n");
 
   cpu_init_aps();
   boot_prof_mark("cpu_init_aps_done");
-  DBG("[BOOT] cpu_init_aps done\n");
+  kprintf("%s", "[BOOT] cpu_init_aps done\n");
 }

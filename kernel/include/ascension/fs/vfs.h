@@ -536,7 +536,7 @@ int vfs_statfs(vfs_node_t *node, void *buf);
  * EOPNOTSUPP. Returns 0 on success or a negative errno (-61 ENODATA, -17
  * EEXIST, -34 ERANGE, -7 E2BIG, -12 ENOMEM, -95 EOPNOTSUPP). get/list follow
  * Linux sizing semantics: a NULL/zero-size buffer returns the required size.
- * NOTE: ext2/ext4/fat32 hand out ephemeral nodes per lookup (dentry-cached),
+ * NOTE: ext2/ext4/fat hand out ephemeral nodes per lookup (dentry-cached),
  * so attributes there live for the cache lifetime, not across reboot. tmpfs
  * and ramfs nodes are persistent and fully correct. On-disk xattr blocks are
  * future work. */
@@ -559,6 +559,8 @@ typedef struct vfs_mount_info {
   char target[128];
   char dev_name[64];
   char fs_type[32];
+  /* Filesystem-specific options, comma-led (",user_id=1000,..."), or "". */
+  char fs_opts[64];
 } vfs_mount_info_t;
 
 int vfs_get_mounts(vfs_mount_info_t *buffer, int max_count);

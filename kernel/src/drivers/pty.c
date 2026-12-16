@@ -7,15 +7,15 @@
 #include "../fb/framebuffer.h"
 #include <ascension/fs/vfs.h>
 #include "../lib/string.h"
-#include "../mm/heap.h"
-#include "../mm/pmm.h"
-#include "../mm/vmm.h"
-#include "../sched/sched.h"
-#include "../sched/jobctl.h"
-#include "../sched/pid_namespace.h"
-#include "../sched/wait.h"
-#include "../socket/epoll.h"
-#include "../syscalls/syscall.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/jobctl.h>
+#include <ascension/sched/pid_namespace.h>
+#include <ascension/sched/wait.h>
+#include <ascension/socket/epoll.h>
+#include <ascension/syscalls/syscall.h>
 #include "arch/uaccess.h"
 
 // Dynamic PTY pair table

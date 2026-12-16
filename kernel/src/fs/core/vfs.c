@@ -1,7 +1,7 @@
 #include <ascension/fs/vfs.h>
 #include <ascension/fs/mount_namespace.h>
 #include <ascension/fs/devfs.h>
-#include "sched/capability.h"
+#include <ascension/sched/capability.h>
 #include <ascension/fs/vfs_rcu.h>
 #include "drivers/storage/block.h"
 #include <ascension/fs/dirindex.h>
@@ -13,11 +13,11 @@
 #include "cpu/tsc.h"
 #include "lib/string.h"
 #include "lib/tsc.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
-#include "sched/sched.h"
-#include "smp/cpu.h"
-#include "syscalls/sysdiag.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/sched/sched.h>
+#include "smp/smp.h"
+#include <ascension/syscalls/sysdiag.h>
 #include "hal/hal.h"
 
 #define PHYS_TO_VIRT(p) ((void *)((uint64_t)(p) + pmm_get_hhdm_offset()))
@@ -2750,7 +2750,7 @@ int vfs_initial_unmount(vfs_node_t *root, unsigned flags) {
 }
 
 /* Pins that keep an in-place block mount busy:
- *  - live filesystem nodes (fs_busy, fat32): every node the filesystem made
+ *  - live filesystem nodes (fs_busy, fat): every node the filesystem made
  *    and has not released, including open files and directories;
  *  - the adopted root's own references (open directory fd, dentry parent);
  *  - a thread whose cwd or root node is the mount root or inside the mount.
@@ -3009,6 +3009,8 @@ int vfs_initial_mounts_get(vfs_mount_info_t *buffer, int max_count) {
       buffer[count].parent_id = buffer[count].mount_id;
       vfs_node_t *backing = vfs_backing_node(fs_root);
       buffer[count].anonymous_minor = fuse_device_minor(backing);
+      fuse_mount_options(backing, buffer[count].fs_opts,
+                         sizeof(buffer[count].fs_opts));
       buffer[count].flags =
           (backing ? backing->filesystem_mount_flags & 15 : 0) |
           ((backing && (backing->flags & FS_READONLY)) ? 1 : 0);
@@ -3026,6 +3028,8 @@ int vfs_initial_mounts_get(vfs_mount_info_t *buffer, int max_count) {
     buffer[count].parent_id = fs_root && fs_root->mount_id ? fs_root->mount_id : 1;
     vfs_node_t *backing = vfs_backing_node(curr->target);
     buffer[count].anonymous_minor = fuse_device_minor(backing);
+    fuse_mount_options(backing, buffer[count].fs_opts,
+                       sizeof(buffer[count].fs_opts));
     buffer[count].flags =
         (backing ? backing->filesystem_mount_flags & 15 : 0) |
           ((backing && (backing->flags & FS_READONLY)) ? 1 : 0);

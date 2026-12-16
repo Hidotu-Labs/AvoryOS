@@ -3,7 +3,7 @@
 #include "drivers/gpu/virtio_gpu/virtio_gpu_proto.h"
 #include <ascension/drivers/virtio/virtio.h>
 #include "drivers/virtio/virtio_pci.h"
-#include "mm/dma_alloc.h"
+#include <ascension/mm/dma_alloc.h>
 #include <stdbool.h>
 #include <stdint.h>
 struct drm_file;

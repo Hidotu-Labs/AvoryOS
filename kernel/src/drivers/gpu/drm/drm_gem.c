@@ -1,11 +1,11 @@
 #include "drm.h"
-#include "../../../mm/pmm.h"
-#include "../../../mm/heap.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/heap.h>
 #include "../../../lib/string.h"
 #include "../../../console/klog.h"
 #include <ascension/fs/vfs.h>
-#include "../../../mm/zram.h"
-#include "../../../sched/sched.h"
+#include <ascension/mm/zram.h>
+#include <ascension/sched/sched.h>
 
 /* Same recovery heap_big_alloc() uses: shrink slab, buffer and file caches so
  * a large contiguous request has a chance after fragmentation. */

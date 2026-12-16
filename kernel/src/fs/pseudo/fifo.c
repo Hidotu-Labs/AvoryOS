@@ -2,12 +2,12 @@
 
 #include <ascension/fs/fifo.h>
 #include <ascension/fs/vfs.h>
-#include "mm/heap.h"
-#include "mm/vmm.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "socket/epoll.h"
-#include "syscalls/sys_io_shared.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include <ascension/socket/epoll.h>
+#include <ascension/syscalls/sys_io_shared.h>
 #include "console/klog.h"
 #include <stdbool.h>
 #include <stdint.h>

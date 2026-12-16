@@ -18,7 +18,7 @@
 #include "../include/arch/uaccess.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"
-#include "../mm/pmm.h"
+#include <ascension/mm/pmm.h>
 
 /* FXSAVE byte offsets inside the XSAVE area's legacy region. */
 #define FX_FCW 0

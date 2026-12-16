@@ -20,7 +20,7 @@
 #include "drivers/usb/xhci.h"
 #include "lib/string.h"
 #include "power/hibernate.h"
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 #include <stddef.h>
 #include <stdint.h>
 

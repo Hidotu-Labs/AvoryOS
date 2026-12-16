@@ -6,10 +6,10 @@
 #include <ascension/fs/ramfs.h>
 #include <ascension/fs/vfs.h>
 #include <ascension/fs/vfs_rcu.h>
-#include "mm/pmm.h"
-#include "mm/slab_cache.h"
-#include "mm/shm.h"
-#include "mm/tlb_shootdown.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/slab_cache.h>
+#include <ascension/mm/shm.h>
+#include <ascension/mm/tlb_shootdown.h>
 #include <limine.h>
 
 extern kmem_cache_t *vfs_node_cache;

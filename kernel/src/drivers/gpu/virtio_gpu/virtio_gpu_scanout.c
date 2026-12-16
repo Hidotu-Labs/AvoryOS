@@ -1,7 +1,7 @@
 /* Native 2D presentation engine. Scanouts, rather than producer GEMs, own
  * distinct front/back resources and coherent staging allocations. */
 #include "drivers/gpu/virtio_gpu/virtio_gpu_scanout.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 #include "lib/string.h"
 #include <linuxkpi/gpu_diag.h>
 #include <linux/vmalloc.h>

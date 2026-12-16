@@ -3,7 +3,7 @@
 
 Compares 5 configurations sequentially (never concurrently) in balanced/reversed
 boot order using the preserved Phase 8 reference binaries and Phase 9 builds:
-  - A9-eevfd (Corrected EEVFD)
+  - A9-eevdf (Corrected EEVDF)
   - B8-pulse-rb-opt (Phase 8 PULSE RB-tree)
   - B9-pulse-rb (Phase 9 PULSE RB-tree)
   - C8-pulse-bucket-opt (Phase 8 PULSE Bucket)
@@ -24,7 +24,7 @@ OUT = ROOT / "build" / "phase9" / "final"
 KDIR = OUT / "kernels"
 
 LABELS = [
-    "A9-eevfd",
+    "A9-eevdf",
     "B8-pulse-rb-opt",
     "B9-pulse-rb",
     "C8-pulse-bucket-opt",

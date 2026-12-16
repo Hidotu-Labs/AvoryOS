@@ -1,7 +1,6 @@
 #include "lapic_timer.h"
 #include "hal/hal.h"
 #include "lapic.h"
-#include "../console/debug.h"
 #include "../cpu/isr.h"
 #include "../console/console.h"
 #include "../console/klog.h"
@@ -15,9 +14,9 @@
 #include "../drivers/usb/xhci.h"
 #include <ascension/io/io.h>
 #include "../lock/lockdiag.h"
-#include "../sched/sched.h"
-#include "../smp/cpu.h"
-#include "../mm/vmm.h"
+#include <ascension/sched/sched.h>
+#include "../smp/smp.h"
+#include <ascension/mm/vmm.h>
 #include "../drivers/serial.h"
 
 
@@ -84,16 +83,6 @@ static uint32_t deadline_to_initial_count(uint64_t deadline_ms) {
 
 // Timer ISR
 void lapic_timer_handler(struct registers *regs) {
-    /* First-tick breadcrumb: this is the first time the timer ISR has ever
-     * run on a machine booted with a broken PIT calibration, and if the box
-     * wedges in here the on-screen log has to say the tick was reached. */
-    static bool first_tick_reported;
-    if (!first_tick_reported) {
-        first_tick_reported = true;
-        struct cpu_info *c = cpu_get_current();
-        DBG("[TMR] first LAPIC tick on CPU %u\n", c ? c->cpu_id : 0U);
-    }
-
     struct cpu_info *cpu = cpu_get_current();
     if (cpu) {
         cpu->timer_deadline_ms = 0;
@@ -182,8 +171,8 @@ static uint32_t calibrate_lapic_timer(void) {
     uint32_t current = lapic_read(LAPIC_TIMER_CURRENT);
     uint32_t elapsed = 0xFFFFFFFF - current;
 
-    DBG("[TMR] PIT reference: lapic current=0x%x elapsed=%u over %u ms\n",
-        current, elapsed, CALIBRATION_MS);
+    kprintf("[TMR] PIT reference: lapic current=0x%x elapsed=%u over %u ms\n",
+            current, elapsed, CALIBRATION_MS);
 
     // ticks_per_ms = elapsed / CALIBRATION_MS
     return elapsed / CALIBRATION_MS;
@@ -221,8 +210,8 @@ static uint32_t calibrate_lapic_timer_hpet(void) {
     uint32_t current = lapic_read(LAPIC_TIMER_CURRENT);
     uint32_t elapsed = 0xFFFFFFFF - current;
 
-    DBG("[TMR] HPET reference: lapic current=0x%x elapsed=%u over %u ms\n",
-        current, elapsed, CALIBRATION_MS);
+    kprintf("[TMR] HPET reference: lapic current=0x%x elapsed=%u over %u ms\n",
+            current, elapsed, CALIBRATION_MS);
 
     return elapsed / CALIBRATION_MS;
 }
@@ -254,7 +243,9 @@ void lapic_timer_init(void) {
         kprintf("[OK] LAPIC Timer started: TSC-deadline (vector %llu)\n",
                 (unsigned long long)LAPIC_TIMER_VECTOR);
         lapic_timer_arm_at(monotonic_ms() + LAPIC_SCHED_QUANTUM_MS);
+        kprintf("[TMR] timer armed: ticks/ms=%u\n", ticks_per_ms);
         vmm_update_vdso_data();
+        kprintf("%s", "[TMR] vdso data updated\n");
         return;
     }
 
@@ -323,9 +314,9 @@ void lapic_timer_init(void) {
     kprintf("%llu", (unsigned long long)(LAPIC_TIMER_VECTOR));
     kprintf("%s", (")\n"));
     lapic_timer_arm_at(monotonic_ms() + LAPIC_SCHED_QUANTUM_MS);
-    DBG("[TMR] timer armed: ticks/ms=%u\n", ticks_per_ms);
+    kprintf("[TMR] timer armed: ticks/ms=%u\n", ticks_per_ms);
     vmm_update_vdso_data();
-    DBG("[TMR] vdso data updated\n");
+    kprintf("%s", "[TMR] vdso data updated\n");
 }
 
 

@@ -2,10 +2,10 @@
 #include "../../console/klog.h"
 #include "../../cpu/features.h"
 #include "../../lib/tsc.h"
-#include "../../mm/pcid.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vmm.h"
-#include "../../smp/cpu.h"
+#include <ascension/mm/pcid.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include "../../smp/smp.h"
 #include <stdbool.h>
 #include <stdint.h>
 

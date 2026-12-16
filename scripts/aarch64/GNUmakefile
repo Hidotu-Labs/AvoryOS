@@ -56,9 +56,9 @@ build/aarch64/dynamic-hello.elf: userland/aarch64/hello.S userland/aarch64/dynam
 	$(AARCH64_CC) --target=aarch64-none-elf -DAVORY_DYNAMIC_PROBE -c "$<" -o "$(@D)/dynamic-hello.o"
 	$(AARCH64_LD) -m aarch64elf -pie -z max-page-size=4096 --dynamic-linker /lib/ld-avory-aarch64.so -T userland/aarch64/dynamic.lds "$(@D)/dynamic-hello.o" -o "$@"
 
-build/aarch64/interpreter.elf: userland/aarch64/interpreter.c userland/aarch64/interpreter.lds kernel/src/sched/elf.h kernel/src/arch/aarch64/elf_auxv.h scripts/aarch64/GNUmakefile
+build/aarch64/interpreter.elf: userland/aarch64/interpreter.c userland/aarch64/interpreter.lds kernel/include/ascension/sched/elf.h kernel/src/arch/aarch64/elf_auxv.h scripts/aarch64/GNUmakefile
 	@mkdir -p "$(@D)"
-	$(AARCH64_CC) --target=aarch64-none-elf -I kernel/src -ffreestanding -fpie -fno-stack-protector -mgeneral-regs-only -O2 -Wall -Wextra -Werror -c "$<" -o "$(@D)/interpreter.o"
+	$(AARCH64_CC) --target=aarch64-none-elf -I kernel/src -I kernel/include -ffreestanding -fpie -fno-stack-protector -mgeneral-regs-only -O2 -Wall -Wextra -Werror -c "$<" -o "$(@D)/interpreter.o"
 	$(AARCH64_LD) -m aarch64elf -pie -z max-page-size=4096 --no-dynamic-linker -T userland/aarch64/interpreter.lds "$(@D)/interpreter.o" -o "$@"
 
 build/aarch64/libavory-probe.so: userland/aarch64/dynamic-lib.S userland/aarch64/interpreter.lds scripts/aarch64/GNUmakefile

@@ -640,9 +640,9 @@ NOUVEAU_CHIPS ?=
 export NOUVEAU_CHIPS
 DISK_PARTITION_CACHE := build/arch/disk-partition.img
 DISK_APP_MANIFEST := build/arch/disk-apps.json
-# Keep an immutable build output separate from guest/incremental writes.
-# DISK_CACHE=0 forces population from scratch; cache checks run after prerequisites.
-DISK_CACHE ?= 1
+# Opt in to keeping a pristine disk and an incremental partition on disk.
+# Without persistent caches, incremental updates use a temporary partition.
+DISK_CACHE ?= 0
 DISK_CACHE_RESTORE ?= $(DISK_CACHE)
 DISK_PRISTINE_CACHE := build/arch/disk-pristine.img
 DISK_PRISTINE_METADATA := build/arch/disk-pristine.json
@@ -675,13 +675,13 @@ DISK_NON_APP_DEPS := GNUmakefile \
 	userland/texpacks/classicube.zip initrd/weston.ini \
 	initrd/avory-drm.sh
 
-# Userland app edits update only their installed files in the cached ext4
-# partition. Changes to rootfs/config/assets still take the safe full-build
-# path. A clean checkout also takes the full path to create the cache.
+# Userland app edits update only their installed files in an ext4 partition.
+# Changes to rootfs/config/assets and clean checkouts take the full-build path.
 # Guest writes and firmware copies can advance disk.img's timestamp without
 # installing changed startup files. Compare with the last build snapshot.
 DISK_REBUILD ?= $(shell \
-	if [ ! -f disk.img ] || [ ! -f $(DISK_PARTITION_CACHE) ] || [ ! -f $(DISK_APP_MANIFEST) ]; then echo 1; exit; fi; \
+	if [ ! -f disk.img ] || [ ! -f $(DISK_APP_MANIFEST) ]; then echo 1; exit; fi; \
+	if [ "$(DISK_CACHE)" = 1 ] && [ ! -f $(DISK_PARTITION_CACHE) ]; then echo 1; exit; fi; \
 	for path in $(DISK_NON_APP_DEPS); do \
 		if [ ! -e "$$path" ] || [ "$$path" -nt $(DISK_APP_MANIFEST) ]; then echo 1; exit; fi; \
 	done; echo 0)
@@ -714,7 +714,7 @@ disk-rebuild:
 	$(MAKE) --no-print-directory DISK_REBUILD=1 disk.img
 
 ifeq ($(DISK_REBUILD),1)
-ifeq ($(DISK_CACHE_RESTORE),1)
+ifeq ($(DISK_CACHE):$(DISK_CACHE_RESTORE),1:1)
 disk.img: disk-full-force
 	@case "$${MAKEFLAGS%% *}" in *[ntq]*) exit 0;; esac; \
 	python3 scripts/disk-build-cache.py restore $(DISK_CACHE_ARGS); result=$$?; \
@@ -1169,18 +1169,23 @@ disk.img: disk-full-force
 		echo "set_inode_field .cache mode 040777"; \
 	} | debugfs -w ./part.img >/dev/null 2>&1 || true
 
-	@echo "Finalizing partition image and incremental cache..."
-	@mkdir -p $(dir $(DISK_PARTITION_CACHE))
-	@rm -f $(DISK_PARTITION_CACHE)
-	@if [ -L ./part.img ]; then \
+	@echo "Finalizing partition image..."
+	@set -e; if [ -L ./part.img ]; then \
 		loop=$$(readlink ./part.img); \
 		rm -f ./part.img; \
 		losetup -d "$$loop"; \
-		python3 scripts/incremental-disk-apps.py --cache-from-disk \
-			--disk disk.img --partition-cache $(DISK_PARTITION_CACHE); \
+		if [ "$(DISK_CACHE)" = 1 ]; then \
+			python3 scripts/incremental-disk-apps.py --cache-from-disk \
+				--disk disk.img --partition-cache $(DISK_PARTITION_CACHE); \
+		fi; \
 	else \
-		python3 scripts/incremental-disk-apps.py --install-partition ./part.img --disk disk.img && \
-		mv ./part.img $(DISK_PARTITION_CACHE); \
+		python3 scripts/incremental-disk-apps.py --install-partition ./part.img --disk disk.img; \
+		if [ "$(DISK_CACHE)" = 1 ]; then \
+			mkdir -p $(dir $(DISK_PARTITION_CACHE)); \
+			mv -f ./part.img $(DISK_PARTITION_CACHE); \
+		else \
+			rm -f ./part.img; \
+		fi; \
 	fi
 	@touch disk.img
 	@echo "Saving incremental app manifest..."
@@ -1195,8 +1200,17 @@ disk.img: disk-full-force
 endif
 else
 disk.img:
-	@python3 scripts/incremental-disk-apps.py --update \
-		--disk disk.img --partition-cache $(DISK_PARTITION_CACHE) \
+	@set -e; cache=$(DISK_PARTITION_CACHE); \
+	if [ "$(DISK_CACHE)" != 1 ]; then \
+		temp=$$(mktemp -d "$(dir $(DISK_APP_MANIFEST))disk-update.XXXXXX"); \
+		trap 'rm -rf -- "$$temp"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		cache="$$temp/partition.img"; \
+		python3 scripts/incremental-disk-apps.py --cache-from-disk \
+			--disk disk.img --partition-cache "$$cache"; \
+	fi; \
+	python3 scripts/incremental-disk-apps.py --update \
+		--disk disk.img --partition-cache "$$cache" \
 		--manifest $(DISK_APP_MANIFEST) --makefile GNUmakefile \
 		--apps $(USERLAND_DISK_APPS)
 endif

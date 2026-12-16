@@ -1,5 +1,5 @@
 /*
- * Phase 7 host microbenchmark: EEVFD vs PULSE (RB-tree or Bucket backend,
+ * Phase 7 host microbenchmark: EEVDF vs PULSE (RB-tree or Bucket backend,
  * selected at compile time, matching scripts/tests/pulse/Makefile).
  *
  * Measures, per runqueue population N and service spread:
@@ -18,8 +18,8 @@
  * order must be nondecreasing in service/vruntime; the result is emitted
  * as a validation line (bucket overflow_tree is exercised at N>=64 there).
  */
-#include "sched/pulse.h"
-#include "sched/eevfd.h"
+#include <ascension/sched/pulse.h>
+#include <ascension/sched/eevdf.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,43 +73,43 @@ static void emit(const char *backend, const char *scenario, uint32_t n,
     fflush(stdout);
 }
 
-/* ---------------- EEVFD ---------------- */
+/* ---------------- EEVDF ---------------- */
 struct ee_ctx {
-    struct eevfd_rq rq;
+    struct eevdf_rq rq;
     struct sched_entity *ents;
     uint64_t now;
 };
 static void ee_populate(struct ee_ctx *c, uint32_t n, uint64_t spread, uint64_t base) {
-    eevfd_rq_init(&c->rq);
+    eevdf_rq_init(&c->rq);
     c->rq.vtime = base + spread + 1000000ULL; /* everyone eligible */
     for (uint32_t i = 0; i < n; i++) {
-        eevfd_entity_init(&c->ents[i], 0, 0);
-        eevfd_place_entity(&c->rq, &c->ents[i], true);
+        eevdf_entity_init(&c->ents[i], 0, 0);
+        eevdf_place_entity(&c->rq, &c->ents[i], true);
         c->ents[i].vruntime = base + (spread ? rng_next() % spread : 0);
         c->ents[i].deadline = calc_deadline(c->ents[i].vruntime, c->ents[i].slice_ns,
                                             c->ents[i].weight, c->ents[i].wmult);
         c->ents[i].min_deadline = c->ents[i].deadline;
-        eevfd_enqueue_entity(&c->rq, &c->ents[i]);
+        eevdf_enqueue_entity(&c->rq, &c->ents[i]);
     }
     c->now = base + spread + 2000000ULL;
 }
 static void ee_full_cycle(struct ee_ctx *c) {
-    struct sched_entity *p = eevfd_pick_next_entity(&c->rq);
+    struct sched_entity *p = eevdf_pick_next_entity(&c->rq);
     if (!p) return;
-    eevfd_set_next_entity(&c->rq, p);
+    eevdf_set_next_entity(&c->rq, p);
     p->exec_start_ns = c->now;
     host_mock_now_ns = c->now + 250000ULL;
-    eevfd_update_curr(&c->rq, host_mock_now_ns);
-    eevfd_put_prev_entity(&c->rq, p);
+    eevdf_update_curr(&c->rq, host_mock_now_ns);
+    eevdf_put_prev_entity(&c->rq, p);
     /* sched_policy requeue prep (non-yield): renew expired deadline */
     if (p->deadline <= p->vruntime) {
         p->deadline = calc_deadline(p->vruntime, p->slice_ns, p->weight, p->wmult);
         p->min_deadline = p->deadline;
     }
-    eevfd_enqueue_entity(&c->rq, p);
+    eevdf_enqueue_entity(&c->rq, p);
     c->now += 250000ULL;
 }
-static void bench_eevfd(uint32_t n, const char *scenario, uint64_t spread) {
+static void bench_eevdf(uint32_t n, const char *scenario, uint64_t spread) {
     struct ee_ctx c;
     c.ents = calloc(n, sizeof(struct sched_entity));
     enum { BATCH = 2000, WARM = 200 };
@@ -121,32 +121,32 @@ static void bench_eevfd(uint32_t n, const char *scenario, uint64_t spread) {
         uint64_t t0 = rdtsc_begin();
         for (int i = 0; i < iters; i++) ee_full_cycle(&c);
         uint64_t t1 = rdtsc_end();
-        if (trial >= 0) emit("eevfd", scenario, n, "full_cycle", trial, (t1 - t0) / (uint64_t)iters);
+        if (trial >= 0) emit("eevdf", scenario, n, "full_cycle", trial, (t1 - t0) / (uint64_t)iters);
         /* pick batch (queue unchanged by pick) */
         t0 = rdtsc_begin();
-        for (int i = 0; i < iters; i++) { struct sched_entity *p = eevfd_pick_next_entity(&c.rq); (void)p; }
+        for (int i = 0; i < iters; i++) { struct sched_entity *p = eevdf_pick_next_entity(&c.rq); (void)p; }
         t1 = rdtsc_end();
-        if (trial >= 0) emit("eevfd", scenario, n, "pick", trial, (t1 - t0) / (uint64_t)iters);
+        if (trial >= 0) emit("eevdf", scenario, n, "pick", trial, (t1 - t0) / (uint64_t)iters);
         /* enq+deq pair batch on one entity */
         struct sched_entity *e = &c.ents[0];
         t0 = rdtsc_begin();
-        for (int i = 0; i < iters; i++) { eevfd_dequeue_entity(&c.rq, e); eevfd_enqueue_entity(&c.rq, e); }
+        for (int i = 0; i < iters; i++) { eevdf_dequeue_entity(&c.rq, e); eevdf_enqueue_entity(&c.rq, e); }
         t1 = rdtsc_end();
-        if (trial >= 0) emit("eevfd", scenario, n, "enq_deq_pair", trial, (t1 - t0) / (uint64_t)iters);
+        if (trial >= 0) emit("eevdf", scenario, n, "enq_deq_pair", trial, (t1 - t0) / (uint64_t)iters);
         /* update_curr batch on running entity */
-        eevfd_dequeue_entity(&c.rq, e);
-        eevfd_set_next_entity(&c.rq, e);
+        eevdf_dequeue_entity(&c.rq, e);
+        eevdf_set_next_entity(&c.rq, e);
         e->exec_start_ns = now0;
         uint64_t base_now = now0;
         t0 = rdtsc_begin();
-        for (int i = 0; i < iters; i++) eevfd_update_curr(&c.rq, base_now + 1000ULL * (uint64_t)i);
+        for (int i = 0; i < iters; i++) eevdf_update_curr(&c.rq, base_now + 1000ULL * (uint64_t)i);
         t1 = rdtsc_end();
-        if (trial >= 0) emit("eevfd", scenario, n, "update_curr", trial, (t1 - t0) / (uint64_t)iters);
+        if (trial >= 0) emit("eevdf", scenario, n, "update_curr", trial, (t1 - t0) / (uint64_t)iters);
         (void)host_mock_now_ns;
     }
     ee_populate(&c, n, spread, 100000000ULL);
-    if (!eevfd_validate_rq(&c.rq))
-        printf("{\"bench\":\"host_validate\",\"backend\":\"eevfd\",\"scenario\":\"%s\",\"n\":%u,\"valid\":0}\n", scenario, n);
+    if (!eevdf_validate_rq(&c.rq))
+        printf("{\"bench\":\"host_validate\",\"backend\":\"eevdf\",\"scenario\":\"%s\",\"n\":%u,\"valid\":0}\n", scenario, n);
     free(c.ents);
     fflush(stdout);
 }
@@ -229,20 +229,20 @@ static void bench_pulse(uint32_t n, const char *scenario, uint64_t spread) {
 
 int main(void) {
     calibrate_tsc();
-    printf("{\"bench\":\"host_meta\",\"tsc_hz\":%.1f,\"sizeof_eevfd_entity\":%zu,\"sizeof_eevfd_rq\":%zu,"
+    printf("{\"bench\":\"host_meta\",\"tsc_hz\":%.1f,\"sizeof_eevdf_entity\":%zu,\"sizeof_eevdf_rq\":%zu,"
            "\"sizeof_pulse_entity\":%zu,\"sizeof_pulse_rq\":%zu,\"pulse_backend\":\"%s\",\"pulse_window\":%d}\n",
-           tsc_hz, sizeof(struct sched_entity), sizeof(struct eevfd_rq),
+           tsc_hz, sizeof(struct sched_entity), sizeof(struct eevdf_rq),
            sizeof(struct pulse_entity), sizeof(struct pulse_rq),
            pulse_backend_name(), PULSE_WINDOW_ENABLED);
     const uint32_t ns[] = {1, 2, 4, 8, 16, 64, 256, 1024};
     for (size_t i = 0; i < sizeof(ns) / sizeof(ns[0]); i++) {
-        bench_eevfd(ns[i], "spread8ms", 8000000ULL);
+        bench_eevdf(ns[i], "spread8ms", 8000000ULL);
         bench_pulse(ns[i], "spread8ms", 8000000ULL);
     }
     /* Bucket overflow scenario: 200ms spread >> 64 buckets * 256us */
     const uint32_t nso[] = {64, 256, 1024};
     for (size_t i = 0; i < sizeof(nso) / sizeof(nso[0]); i++) {
-        bench_eevfd(nso[i], "spread200ms", 200000000ULL);
+        bench_eevdf(nso[i], "spread200ms", 200000000ULL);
         bench_pulse(nso[i], "spread200ms", 200000000ULL);
     }
     return 0;

@@ -1,13 +1,13 @@
-#include "mm/zram.h"
+#include <ascension/mm/zram.h>
 #include "apic/lapic_timer.h"
 #include "console/klog.h"
 #include "drivers/storage/block.h"
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "mm/tlb_shootdown.h"
-#include "mm/vma.h"
-#include "mm/vmm_internal.h"
-#include "sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/tlb_shootdown.h>
+#include <ascension/mm/vma.h>
+#include "mm/vmm/vmm_internal.h"
+#include <ascension/sched/sched.h>
 
 static bool enabled;
 static uint64_t low_pages, swapouts, swapins, scans, pressure_yields;
@@ -400,6 +400,7 @@ static void zram_readahead(struct mm_struct *mm, uint64_t cr3,
       zram_slot_put(slot);
       return;
     }
+    pmm_mark_anon(frame, 1);
     if (zram_slot_read(slot, PHYS_TO_VIRT((uint64_t)frame))) {
       pmm_free_page(frame);
       zram_slot_put(slot);
@@ -473,6 +474,7 @@ int zram_fault(struct mm_struct *mm, uint64_t cr3, uint64_t va, bool write,
     zram_slot_put(slot);
     return -12;
   }
+  pmm_mark_anon(frame, 1);
   if (zram_slot_read(slot, PHYS_TO_VIRT((uint64_t)frame))) {
     pmm_free_page(frame);
     zram_slot_put(slot);

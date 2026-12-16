@@ -12,10 +12,10 @@
 #include "lib/tsc.h"
 #include "lib/rave_tree.h"
 #include "lock/spinlock.h"
-#include "mm/heap.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "smp/cpu.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include "smp/smp.h"
 #include "hal/hal.h"
 
 /* Hold a fresh batch this long before reclaiming it, so a burst of frees pays

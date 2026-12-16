@@ -16,8 +16,8 @@
 
 #include "../../lock/lockdiag.h"
 #include "../../console/klog.h"
-#include "../../mm/vmm.h"
-#include "../../sched/sched.h"
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
 
 #if LOCKDIAG
 

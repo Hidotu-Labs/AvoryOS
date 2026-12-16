@@ -10,7 +10,7 @@
 #include "../include/arch/uaccess.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"
-#include "../mm/heap.h"
+#include <ascension/mm/heap.h>
 
 static int set_gsi_routing(struct avm_vm *vm, uint64_t arg) {
   struct kvm_irq_routing hdr;

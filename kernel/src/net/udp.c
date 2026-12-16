@@ -3,12 +3,12 @@
 #include "console/klog.h"
 #include <ascension/fs/vfs.h>
 #include "lib/string.h"
-#include "mm/heap.h"
+#include <ascension/mm/heap.h>
 #include "net/core.h"
 #include "net/ipv4.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "socket/epoll.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include <ascension/socket/epoll.h>
 
 #include <stdbool.h>
 #include <stddef.h>

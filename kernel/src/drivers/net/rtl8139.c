@@ -6,7 +6,7 @@
 #include <ascension/fs/sysfs_pci.h>
 #include <ascension/io/io.h>
 #include "lib/string.h"
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 #include "net/core.h"
 #include <stddef.h>
 #include <stdint.h>

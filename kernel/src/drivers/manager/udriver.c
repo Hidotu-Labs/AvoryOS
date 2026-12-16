@@ -10,16 +10,16 @@
 #include <ascension/fs/vfs.h>
 #include <ascension/io/io.h>
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "mm/dma_alloc.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/dma_alloc.h>
 #include "arch/uaccess.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
 #include "net/core.h"
-#include "sched/capability.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "socket/epoll.h"
+#include <ascension/sched/capability.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include <ascension/socket/epoll.h>
 
 #define UDRIVER_MAX_CLAIMS 16U
 #define UDRIVER_MAX_MAPPINGS 32U

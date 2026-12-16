@@ -4,8 +4,8 @@
 #include <string.h>
 #else
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
 #endif
 
 #define RAVE_ENOMEM 12

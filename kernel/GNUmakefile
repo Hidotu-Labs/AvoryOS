@@ -219,15 +219,15 @@ ifeq ($(NVME_BATCH_IO),1)
 override CPPFLAGS += -DNVME_BATCH_IO=1
 endif
 
-# Scheduler policy backend selector: pulse (default) | eevfd
+# Scheduler policy backend selector: pulse (default) | eevdf
 SCHED_POLICY_BACKEND ?= pulse
-ifeq ($(filter $(SCHED_POLICY_BACKEND),eevfd pulse),)
-$(error Invalid SCHED_POLICY_BACKEND='$(SCHED_POLICY_BACKEND)' (expected eevfd or pulse))
+ifeq ($(filter $(SCHED_POLICY_BACKEND),eevdf pulse),)
+$(error Invalid SCHED_POLICY_BACKEND='$(SCHED_POLICY_BACKEND)' (expected eevdf or pulse))
 endif
 ifeq ($(SCHED_POLICY_BACKEND),pulse)
 override CPPFLAGS += -DSCHED_POLICY_BACKEND_PULSE=1
 else
-override CPPFLAGS += -DSCHED_POLICY_BACKEND_EEVFD=1
+override CPPFLAGS += -DSCHED_POLICY_BACKEND_EEVDF=1
 endif
 
 # PULSE runqueue backend selector: rbtree (default) | bucket
@@ -578,7 +578,7 @@ ifeq ($(USE_RUST),1)
     obj-$(ARCH)/src/net/ipv6.c.o: override CPPFLAGS += -DUSE_RUST_NET=1
     obj-$(ARCH)/src/drivers/storage/mbr.c.o: override CPPFLAGS += -DUSE_RUST_STORAGE=1
     obj-$(ARCH)/src/drivers/storage/gpt.c.o: override CPPFLAGS += -DUSE_RUST_STORAGE=1
-    obj-$(ARCH)/src/sched/process.c.o: override CPPFLAGS += -DUSE_RUST_ELF=1
+    obj-$(ARCH)/src/sched/core/process.c.o: override CPPFLAGS += -DUSE_RUST_ELF=1
     obj-$(ARCH)/src/fs/ext4/ext4_mount.c.o: override CPPFLAGS += -DUSE_RUST_EXT4=1
     obj-$(ARCH)/src/fs/ext4/ext4_extent.c.o: override CPPFLAGS += -DUSE_RUST_EXT4=1
     obj-$(ARCH)/src/drivers/usb/usb.c.o: override CPPFLAGS += -DUSE_RUST_USB=1
@@ -620,10 +620,10 @@ $(BUILD_ID_STAMP): build-id-force
 	@mkdir -p "$(dir $@)"
 	@printf '%s\n' 'BUILD_NAME=$(BUILD_NAME) BUILD_VERSION=$(BUILD_VERSION) BUILD_TAG=$(BUILD_TAG)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
-obj-$(ARCH)/src/cpu/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
-    obj-$(ARCH)/src/syscalls/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o: override CPPFLAGS += $(BUILD_ID_CPPFLAGS)
-obj-$(ARCH)/src/cpu/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
-    obj-$(ARCH)/src/syscalls/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o: $(BUILD_ID_STAMP)
+obj-$(ARCH)/src/cpu/fault/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
+    obj-$(ARCH)/src/syscalls/process/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o: override CPPFLAGS += $(BUILD_ID_CPPFLAGS)
+obj-$(ARCH)/src/cpu/fault/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
+    obj-$(ARCH)/src/syscalls/process/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o: $(BUILD_ID_STAMP)
 
 # NVME_BATCH_IO changes only the NVMe driver's registered block operations.
 # Track it separately so enabling or disabling the path rebuilds that object
@@ -654,6 +654,11 @@ obj-$(ARCH)/src/syscalls/vdso_blob.asm.o: src/syscalls/vdso_blob.asm src/syscall
 	@mkdir -p "$(dir $@)"
 	@$(if $(filter 1,$(V)),:,printf '  AS      %s\n' '$<')
 	$(Q)nasm -I src/syscalls/ $(NASMFLAGS) $< -o $@
+
+obj-$(ARCH)/%.asm.o: %.asm GNUmakefile
+	@mkdir -p "$(dir $@)"
+	@$(if $(filter 1,$(V)),:,printf '  AS      %s\n' '$<')
+	$(Q)nasm $(NASMFLAGS) $< -o $@
 
 ifneq ($(RUST_LIB),)
 $(RUST_LIB): rust/Cargo.toml rust/.cargo/config.toml $(RUST_SRCS)
@@ -714,7 +719,7 @@ ifneq ($(linux-obj-y),)
 obj-$(ARCH)/linuxkpi/src/%.c.o: linuxkpi/src/%.c GNUmakefile
 	@mkdir -p "$(dir $@)"
 	@$(if $(filter 1,$(V)),:,printf '  CC      %s\n' '$<')
-	$(Q)$(CC) $(CFLAGS) $(LINUX_CPPFLAGS) $(LINUX_CFLAGS) $(WARNING_FLAGS) -I src -I src/include -c $< -o $@
+	$(Q)$(CC) $(CFLAGS) $(LINUX_CPPFLAGS) $(LINUX_CFLAGS) $(WARNING_FLAGS) -I include -I src -I src/include -c $< -o $@
 
 # Linux-API boot tests need the same real-Linux include paths as imported code.
 obj-$(ARCH)/src/tests/linuxkpi/linux/%.c.o: src/tests/linuxkpi/linux/%.c GNUmakefile

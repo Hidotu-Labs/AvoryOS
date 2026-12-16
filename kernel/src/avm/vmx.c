@@ -5,10 +5,10 @@
 #include "../hal/hal.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"
-#include "../mm/pmm.h"
-#include "../mm/vmm.h"
-#include "../smp/cpu.h"
-#include "../sched/sched.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include "../smp/smp.h"
+#include <ascension/sched/sched.h>
 #include "../apic/lapic_timer.h"
 #include "avm_internal.h"
 #include "avm_cpuid.h"

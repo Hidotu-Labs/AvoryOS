@@ -10,10 +10,10 @@
 #include "hal/hal.h"
 #include "lib/string.h"
 #include "lock/lockdiag.h"
-#include "mm/heap.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
-#include "smp/cpu.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
+#include "smp/smp.h"
 
 struct linuxkpi_kthread_boot {
   void (*fn)(void *);

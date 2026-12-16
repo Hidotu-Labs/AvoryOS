@@ -2,8 +2,8 @@
 #include "../../console/klog.h"
 #include "../../cpu/features.h"
 #include "../../lib/string.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vmm.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
 #include <stdbool.h>
 #include <stdint.h>
 

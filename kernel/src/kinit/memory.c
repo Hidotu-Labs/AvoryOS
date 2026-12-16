@@ -3,11 +3,11 @@
 #include "console/klog.h"
 #include "fb/framebuffer.h"
 #include <ascension/fs/tmpfs.h>
-#include "mm/heap.h"
-#include "mm/pcid.h"
-#include "mm/slab_cache.h"
-#include "mm/vma.h"
-#include "mm/vmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pcid.h>
+#include <ascension/mm/slab_cache.h>
+#include <ascension/mm/vma.h>
+#include <ascension/mm/vmm.h>
 
 extern kmem_cache_t *vma_cache;
 extern void linuxkpi_test_1a(void);

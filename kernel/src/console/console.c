@@ -1,7 +1,7 @@
 #include "console.h"
 #include "../apic/lapic.h"
 #include "../apic/lapic_timer.h"
-#include "../smp/cpu.h"
+#include "../smp/smp.h"
 #include "../cpu/tsc.h"
 #include "../drivers/input/keyboard.h"
 #include "../drivers/serial.h"
@@ -10,8 +10,8 @@
 #include "klog.h"
 #include "lib/string.h"
 #include "lock/spinlock.h"
-#include "../mm/heap.h"
-#include "../mm/pmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
 #include <stddef.h>
 #include <stdint.h>
 

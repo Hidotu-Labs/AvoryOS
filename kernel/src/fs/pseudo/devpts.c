@@ -3,8 +3,8 @@
  */
 #include "drivers/pty.h"
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
 #include <ascension/fs/vfs.h>
 struct devpts_instance {
   uint64_t id;

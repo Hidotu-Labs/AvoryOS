@@ -15,11 +15,11 @@
 #include <ascension/fs/sysfs_pci.h>
 #include <ascension/io/io.h>
 #include "../../lib/string.h"
-#include "../../mm/heap.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vmm.h"
-#include "../../sched/sched.h"
-#include "../../sched/wait.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
 #include "../manager/device.h"
 #include "../pci/pci.h"
 

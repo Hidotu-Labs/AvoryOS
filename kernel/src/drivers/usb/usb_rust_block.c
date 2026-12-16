@@ -14,8 +14,8 @@
 #include "arch/uaccess.h"
 #include "drivers/storage/block.h"
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
 #include "usb_rust_glue.h"
 
 struct usb_rust_disk {

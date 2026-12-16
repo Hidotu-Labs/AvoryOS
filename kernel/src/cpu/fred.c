@@ -1,6 +1,6 @@
 #include "fred.h"
 #include "../console/klog.h"
-#include "../smp/cpu.h"
+#include "../smp/smp.h"
 #include "features.h"
 #include <ascension/arch/x86_64/gdt.h>
 #include "msr.h"

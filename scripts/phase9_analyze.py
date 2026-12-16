@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 P9 = ROOT / "build/phase9/final"
 
 LABELS = [
-    "A9-eevfd",
+    "A9-eevdf",
     "B8-pulse-rb-opt",
     "B9-pulse-rb",
     "C8-pulse-bucket-opt",
@@ -104,7 +104,7 @@ def main():
 
     summary = {"labels": LABELS, "guest": {}, "pct": {}, "boots": {}, "host": {}, "fails": fails}
 
-    print("### Guest Benchmarks (medians, % vs A9-eevfd)")
+    print("### Guest Benchmarks (medians, % vs A9-eevdf)")
     print("| Bench | " + " | ".join(LABELS) + " |")
     print("|---|" + "|".join(["---"] * len(LABELS)) + "|")
     for bench, field, direction in GUEST_BENCHES:
@@ -158,14 +158,14 @@ def main():
         summary["boots"][l] = b_info
 
     print("\n### Host Microbenchmark (spread8ms, cycles median)")
-    print("| N | op | EEVFD | PULSE-RB | PULSE-Bucket |")
+    print("| N | op | EEVDF | PULSE-RB | PULSE-Bucket |")
     print("|---|---|---|---|---|")
     for n in (1, 2, 4, 16, 64, 256, 1024):
         for op in ("full_cycle", "pick", "enq_deq_pair", "update_curr"):
-            e = med(host.get(("spread8ms", n, op, "eevfd"), []))
+            e = med(host.get(("spread8ms", n, op, "eevdf"), []))
             rb = med(host.get(("spread8ms", n, op, "pulse-rbtree"), []))
             bk = med(host.get(("spread8ms", n, op, "pulse-bucket"), []))
-            summary["host"][f"{n}.{op}"] = {"eevfd": e, "pulse-rbtree": rb, "pulse-bucket": bk}
+            summary["host"][f"{n}.{op}"] = {"eevdf": e, "pulse-rbtree": rb, "pulse-bucket": bk}
             print(f"| {n} | {op} | {fmt(e, 1)} | {fmt(rb, 1)} | {fmt(bk, 1)} |")
 
     print("\n### Stress P7FAIL counts:", fails)

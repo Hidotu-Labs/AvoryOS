@@ -1,9 +1,9 @@
 #include "test_vmm_clone.h"
 #include "../../console/klog.h"
 #include "../../lib/tsc.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vma.h"
-#include "../../mm/vmm.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vma.h>
+#include <ascension/mm/vmm.h>
 #include <stdbool.h>
 #include <stdint.h>
 

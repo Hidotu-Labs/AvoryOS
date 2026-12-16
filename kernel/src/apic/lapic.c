@@ -2,8 +2,8 @@
 #include "../console/console.h"
 #include "../cpu/features.h"
 #include "../cpu/isr.h"
-#include "../mm/vmm.h"
-#include "../mm/pmm.h"
+#include <ascension/mm/vmm.h>
+#include <ascension/mm/pmm.h>
 #include "../hal/hal.h"
 #include <stddef.h>
 #include <stdint.h>

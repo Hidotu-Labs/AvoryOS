@@ -5,7 +5,7 @@
 #include "lock/spinlock.h"
 #include "net/core.h"
 #include "net/ipv4.h"
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 
 #include <stdbool.h>
 #include <stddef.h>

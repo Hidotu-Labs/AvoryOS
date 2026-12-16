@@ -10,7 +10,7 @@
 #include <uapi/linux/genetlink.h>
 #include <uapi/linux/nl80211.h>
 
-#include "socket/genl_bridge.h"
+#include <ascension/socket/genl_bridge.h>
 
 /* AvoryOS LinuxKPI cfg80211/wiphy + nl80211 bridge for LINUXKPI_NET_FRONTEND.
  * Connects wiphy/cfg80211_ops drivers (such as Broadcom wl) to userspace

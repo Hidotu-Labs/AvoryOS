@@ -3,7 +3,7 @@
 #include "fred.h"
 #include "msr.h"
 #include "../lib/string.h"
-#include "../smp/cpu.h"
+#include "../smp/smp.h"
 
 struct gdt_entry {
   uint16_t limit_low;

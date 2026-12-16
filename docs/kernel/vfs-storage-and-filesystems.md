@@ -19,7 +19,10 @@ for the exact precedence.
 - ext4 and ext2 are the root-mount candidates in the kernel boot path.
 - ext3 journal code shares parts of the ext2 implementation; do not infer
   root-mount support from the presence of the source file alone.
-- exFAT and FAT32 have native filesystem implementations.
+- exFAT and FAT12/FAT16/FAT32 have native filesystem implementations.
+  The FAT driver is unified: shared mount, directory, file and allocation
+  modules under `kernel/src/fs/fat/` dispatch through per-variant
+  `fat12.c`, `fat16.c`, and `fat32.c` modules.
 - tmpfs, ramfs, devfs, procfs, sysfs, devpts, and cgroupfs provide in-memory
   or kernel-generated filesystems.
 
@@ -30,13 +33,20 @@ read-only. Current VFS limits include 127 UTF-8 bytes per path component and
 file-backed mapping offsets within the 32-bit page cache. Mount support and
 the syscall surface can have limits beyond those of the on-disk format.
 
-Use the QEMU regression script after building the ISO and OVMF:
+The FAT12/FAT16/FAT32 driver supports read/write mounts with short and long
+file names, fixed FAT12/16 root directories, subdirectories, allocation and
+truncation. It can be mounted as `vfat`, `fat12`, `fat16`, `fat32`, or
+`msdos`; the on-disk variant is selected from the BPB geometry.
+
+Use the QEMU regression scripts after building the ISO and OVMF:
 
 ```sh
 python3 scripts/tests/test_exfat_read_boot.py
+python3 scripts/tests/test_fat_boot.py
 ```
 
 Sources: [VFS and filesystem code](../../kernel/src/fs/),
 [block/storage drivers](../../kernel/src/drivers/storage/),
 [root mount sequence](../../kernel/src/kernel.c),
-[exFAT boot test](../../scripts/tests/test_exfat_read_boot.py).
+[exFAT boot test](../../scripts/tests/test_exfat_read_boot.py),
+[FAT boot test](../../scripts/tests/test_fat_boot.py).

@@ -1,12 +1,12 @@
 #include "test_numa.h"
 #include "console/klog.h"
-#include "mm/numa.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
-#include "mm/vmm_internal.h"
-#include "mm/mempolicy.h"
-#include "mm/numa_migrate.h"
-#include "sched/sched.h"
+#include <ascension/mm/numa.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include "mm/vmm/vmm_internal.h"
+#include <ascension/mm/mempolicy.h>
+#include <ascension/mm/numa_migrate.h>
+#include <ascension/sched/sched.h>
 #include "lib/string.h"
 
 void test_numa(void) {

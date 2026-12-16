@@ -51,7 +51,7 @@ run_guest() {
     fi
     if [[ ${AARCH64_CPUS:-1} == 4 ]]; then
         grep -Fxq 'AArch64 secondary CPUs online: PASS' "$work/serial.log"
-        grep -Fxq 'AArch64 secondary CPU EEVFD scheduling: PASS' "$work/serial.log"
+        grep -Fxq 'AArch64 secondary CPU EEVDF scheduling: PASS' "$work/serial.log"
         grep -Fxq 'AArch64 automatic kernel thread placement: PASS' "$work/serial.log"
         grep -Fxq 'AArch64 EL0 on secondary CPU: PASS' "$work/serial.log"
         grep -Fxq 'AArch64 idle CPU work stealing: PASS' "$work/serial.log"

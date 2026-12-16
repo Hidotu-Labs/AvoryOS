@@ -12,9 +12,9 @@
 #include <ascension/fs/vfs.h>
 #include <ascension/io/io.h>
 #include "../../lib/string.h"
-#include "../../mm/heap.h"
-#include "../../mm/pmm.h"
-#include "../../sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/sched/sched.h>
 
 #define SNDCTL_DSP_SPEED 0xC0045002
 #define SNDCTL_DSP_STEREO 0xC0045003

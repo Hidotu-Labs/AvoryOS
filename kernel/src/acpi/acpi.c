@@ -16,7 +16,7 @@
 #include "hal/hal.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
-#include "mm/pmm.h"
+#include <ascension/mm/pmm.h>
 
 extern const char *kernel_boot_cmdline;
 
@@ -318,12 +318,25 @@ void acpi_subsystem_init(void) {
     return;
   core_ready = true;
   kprintf("[ACPI] loading AML namespace...\n");
-  if (!acpi_step(uacpi_namespace_load(), "namespace load") ||
-      !acpi_step(uacpi_namespace_initialize(), "namespace initialize"))
+  if (!acpi_step(uacpi_namespace_load(), "namespace load"))
+    return;
+  /* The EC handler must exist before _INI/_STA run: firmware methods
+   * routinely read EC registers during device init, and an unhandled EC
+   * space leaves EC queries (and the level SCI announcing them) stuck
+   * asserted on real hardware. */
+  (void)acpi_host_install_ec_handler();
+  if (!acpi_step(uacpi_namespace_initialize(), "namespace initialize"))
     return;
   aml_ready = true;
+  /* Service EC queries before the EC GPE is enabled below: a query
+   * already pending must be cleared by the 0x84 query command, or the
+   * level SCI stays asserted and storms. The poller also handles
+   * queries for the rest of the boot. */
+  (void)acpi_host_start_ec_query();
+  kprintf("[ACPI] enabling GPEs...\n");
   (void)acpi_step(uacpi_finalize_gpe_initialization(),
                   "GPE initialization");
+  kprintf("[ACPI] GPEs enabled\n");
   struct acpi_fadt *fadt = acpi_get_fadt();
   if (fadt && !(fadt->flags & ACPI_HW_REDUCED_ACPI))
     (void)acpi_step(uacpi_install_fixed_event_handler(

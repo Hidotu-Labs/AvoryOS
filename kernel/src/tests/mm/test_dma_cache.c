@@ -1,10 +1,10 @@
 /* DMA RAM must return to the PMM with a WB direct mapping. */
-#include "mm/dma_alloc.h"
-#include "mm/pmm.h"
-#include "mm/vmm.h"
-#include "mm/tlb_shootdown.h"
+#include <ascension/mm/dma_alloc.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/mm/tlb_shootdown.h>
 #include "hal/hal.h"
-#include "smp/cpu.h"
+#include "smp/smp.h"
 #include "console/klog.h"
 #include <stdbool.h>
 #include <stdint.h>

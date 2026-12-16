@@ -25,12 +25,12 @@
 #include "../include/linux/errno.h"
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
-#include "../mm/heap.h"
-#include "../mm/pmm.h"
-#include "../mm/vmm.h"
-#include "../sched/capability.h"
-#include "../sched/sched.h"
-#include "../syscalls/sys_io_shared.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include <ascension/sched/capability.h>
+#include <ascension/sched/sched.h>
+#include <ascension/syscalls/sys_io_shared.h>
 
 static vfs_node_t g_avm_node;
 static bool g_svm_backend_ready;

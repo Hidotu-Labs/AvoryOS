@@ -5,10 +5,10 @@
 
 #include "cpu/features.h"
 #include "cpu/fpu.h"
-#include "sched/sched.h"
+#include <ascension/sched/sched.h>
 #include "hal/hal.h"
 #include "linuxkpi/fpu.h"
-#include "smp/cpu.h"
+#include "smp/smp.h"
 
 #define FPU_AREA_SIZE  4096
 #define FPU_AREA_ALIGN 64

@@ -4,6 +4,7 @@
 #include "../../cpu/fred.h"
 #include "../../cpu/isr.h"
 #include "../../cpu/msr.h"
+#include <ascension/fault/fault.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -90,7 +91,7 @@ void test_fred(void) {
   for (volatile int i = 0; i < 1000000 && !g_fred_nmi_hits; i++) {
     __asm__ volatile("pause");
   }
-  isr_init_exceptions();
+  fault_init_exceptions();
 
   if (g_fred_nmi_hits != 1) {
     kprintf("%s", (KLOG_CLR_RED

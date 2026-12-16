@@ -1,9 +1,9 @@
 #include <ascension/fs/ramfs.h>
 #include "console/klog.h"
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "mm/pmm.h"
-#include "sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/sched/sched.h>
 #include "arch/uaccess.h"
 
 static uint32_t next_inode = 1;

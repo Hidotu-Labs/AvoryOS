@@ -56,19 +56,14 @@ static inline uint64_t rdtsc_fence(void) {
 
 /* ── TSC frequency calibration ───────────────────────────────────────────── */
 
-/* Returns approximate TSC frequency in MHz.  Returns 0 before calibration. */
+/* Returns the detected TSC frequency in MHz.  Returns 0 before tsc_init(). */
 uint64_t tsc_get_mhz(void);
 
-/* Run a brief busy-wait calibration (~10 ms).  Call from kernel init.
- * tsc_get_mhz() returns 0 until this is called. */
-void tsc_calibrate(void);
-
-/* Override the cached MHz value with a measurement from a more precise source
- * (e.g. LAPIC timer, HPET, CPUID 0x15). */
+/* Override the TSC frequency when a caller has an independent measurement. */
 void tsc_set_mhz(uint64_t mhz);
 
 /* Convert a raw cycle delta to nanoseconds using the cached MHz value.
- * Returns 0 if tsc_calibrate() has not been called yet. */
+ * Returns 0 if tsc_init() has not established a frequency yet. */
 static inline uint64_t tsc_cycles_to_ns(uint64_t cycles) {
     uint64_t mhz = tsc_get_mhz();
     if (!mhz)

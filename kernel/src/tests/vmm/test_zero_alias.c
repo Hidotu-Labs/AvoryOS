@@ -18,9 +18,9 @@
 // sentinel word intact. Deterministic: no timing or cross-CPU racing
 // involved, so a FAIL here means the installer itself is broken.
 #include "../../console/klog.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vma.h"
-#include "../../mm/vmm.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vma.h>
+#include <ascension/mm/vmm.h>
 #include <stdbool.h>
 #include <stdint.h>
 

@@ -7,7 +7,7 @@
 #include "drivers/manager/dtb.h"
 #include "drivers/timer/hpet.h"
 #include "fb/framebuffer.h"
-#include "smp/cpu.h"
+#include "smp/smp.h"
 
 extern void fb_bench_maybe_run(void);
 extern void serial_bench_maybe_run(void);

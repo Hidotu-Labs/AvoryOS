@@ -7,9 +7,9 @@
 #include <ascension/fs/vfs.h>
 #include "../../lib/string.h"
 #include "../../lock/spinlock.h"
-#include "../../mm/heap.h"
-#include "../../sched/sched.h"
-#include "../../syscalls/sys_io_shared.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
+#include <ascension/syscalls/sys_io_shared.h>
 #include "arch/uaccess.h"
 #include <stdbool.h>
 #include <stddef.h>

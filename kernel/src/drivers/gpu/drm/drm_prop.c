@@ -3,7 +3,7 @@
 #include "../../../fb/vblank.h"
 #include "../../../apic/lapic_timer.h"
 #include "../../../lib/string.h"
-#include "../../../mm/heap.h"
+#include <ascension/mm/heap.h>
 #include "drm.h"
 
 extern drm_pageflip_fn_t g_ascent_drm_pageflip_fn;

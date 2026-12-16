@@ -1,7 +1,7 @@
 #include <stdint.h>
 
 #include "arch/aarch64/elf_auxv.h"
-#include "sched/elf.h"
+#include <ascension/sched/elf.h>
 
 struct dynamic_entry { uint64_t tag, value; };
 struct rela { uint64_t offset, info; int64_t addend; };

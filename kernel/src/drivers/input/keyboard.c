@@ -6,7 +6,7 @@
 #include "../../cpu/irq.h"
 #include "../../cpu/isr.h"
 #include <ascension/io/io.h>
-#include "../../sched/sched.h"
+#include <ascension/sched/sched.h>
 #include "drivers/input/evdev.h"
 #include "drivers/input/scancode.h"
 #include <stdbool.h>

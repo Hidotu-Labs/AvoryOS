@@ -1,9 +1,9 @@
 #include "net/linuxkpi_bridge.h"
 #include "console/klog.h"
-#include "socket/af_netlink.h"
+#include <ascension/socket/af_netlink.h>
 #include "lib/string.h"
-#include "mm/heap.h"
-#include "sched/sched.h"
+#include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
 #include <linuxkpi/native_net.h>
 
 #define LKPI_SKB_HEADROOM 64
@@ -103,10 +103,18 @@ static bool napi_deferred_run(struct net_deferred_work *work) {
 
   spinlock_acquire(&napi->lock);
   napi->running = false;
+  /* Linux contract: repoll immediately only when the driver consumed the
+   * whole budget, or when a producer schedules again during the poll
+   * (missed). A poll that returns less than budget must have completed via
+   * napi_complete_done (or deferred it through the GRO defer timer, which
+   * reschedules above-board); repolling that case here just calls poll()
+   * again at once, and a driver that keeps returning nonzero work without
+   * consuming RX (TX-only completions, a stuck descriptor on real
+   * hardware) turns net-worker into a 100% polling spin. QEMU never
+   * showed this because its NICs are native drivers that do not go
+   * through this bridge at all. */
   bool again = napi->enabled &&
-      (napi->missed || work_done >= budget ||
-       (work_done < budget && !napi->completed && !napi->deferred &&
-        work_done > 0));
+      (napi->missed || work_done >= budget);
   if (!napi->enabled) {
     napi->scheduled = false;
     napi->missed = false;

@@ -5,9 +5,9 @@
 #include "../../console/klog.h"
 #include "../../cpu/irq.h"
 #include <ascension/io/io.h>
-#include "../../mm/dma_alloc.h"
-#include "../../mm/pmm.h"
-#include "../../mm/vmm.h"
+#include <ascension/mm/dma_alloc.h>
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
 #include "../pci/pci.h"
 #include "usb.h"
 #include "usb_kbd.h"

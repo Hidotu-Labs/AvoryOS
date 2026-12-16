@@ -3,15 +3,15 @@
  * Blob resources, Venus and context-init are deliberately not advertised. */
 #include "virtio_gpu.h"
 #include "drivers/gpu/drm/drm.h"
-#include "mm/heap.h"
-#include "mm/vmm.h"
+#include <ascension/mm/heap.h>
+#include <ascension/mm/vmm.h>
 #include "lib/string.h"
-#include "sched/sched.h"
-#include "sched/wait.h"
+#include <ascension/sched/sched.h>
+#include <ascension/sched/wait.h>
 #include "console/klog.h"
 #include <linuxkpi/native_vfs.h>
-#include "mm/devframe.h"
-#include "mm/tlb_shootdown.h"
+#include <ascension/mm/devframe.h>
+#include <ascension/mm/tlb_shootdown.h>
 #include "apic/lapic_timer.h"
 
 #define MAX_CAP_SIZE (64U * 1024U - 24U)

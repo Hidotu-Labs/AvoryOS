@@ -3,8 +3,8 @@
 #include "acpi/acpi.h"
 #include "hal/hal.h"
 #include "lib/string.h"
-#include "mm/pmm_internal.h"
-#include "smp/cpu.h"
+#include "mm/pmm/pmm_internal.h"
+#include "smp/smp.h"
 
 static struct cpu_info bsp;
 

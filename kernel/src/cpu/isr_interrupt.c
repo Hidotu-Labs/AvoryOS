@@ -1,8 +1,8 @@
 #include "isr.h"
 #include "isr_internal.h"
-#include "../mm/pmm.h"
-#include "../mm/vmm.h"
-#include "../smp/cpu.h"
+#include <ascension/mm/pmm.h>
+#include <ascension/mm/vmm.h>
+#include "../smp/smp.h"
 #include <ascension/apic/lapic.h>
 #include <ascension/cpu/pic.h> 
 
