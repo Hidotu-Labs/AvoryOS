@@ -1,6 +1,6 @@
 #include "drivers/storage/ahci.h"
 #include "arch/uaccess.h"
-#include "cpu/irq.h"
+#include <ascension/cpu/irq.h>
 #include "hal/hal.h"
 #include "apic/lapic_timer.h"
 #include "console/console.h"

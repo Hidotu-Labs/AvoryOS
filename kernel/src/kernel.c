@@ -1,4 +1,4 @@
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include "apic/lapic_timer.h"
 #include "console/console.h"
 #include "console/klog.h"
@@ -205,6 +205,9 @@ static void init_thread_entry(void) {
   extern void test_numa(void);
   if (boot_selftests_enabled())
     test_numa();
+  extern void test_cpu_drivers(void);
+  if (boot_selftests_enabled() || cmdline_has("cpu_driver_selftest=1"))
+    test_cpu_drivers();
 
   // Clear console only once when userland starts (when screenlog was off,
   // console_init already cleared the framebuffer and kernel output stayed quiet).
@@ -478,7 +481,9 @@ void kmain_high_half(void) {
 mount_fail:
 
   kinit_late_devices(net_core_initialized, cmdline_has("kernel_dhcp=1"),
-                     !cmdline_has("kpi_r2_bridge=1") && !boot_selftests_enabled());
+                     !cmdline_has("kpi_r2_bridge=1") &&
+                         !boot_selftests_enabled() &&
+                         !cmdline_has("cpu_driver_selftest=1"));
 
 #if LOCKDIAG_SELFTEST
   /* Renders a full hang report on a healthy machine, so the report itself is

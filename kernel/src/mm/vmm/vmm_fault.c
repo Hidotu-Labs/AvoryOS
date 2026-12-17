@@ -7,7 +7,7 @@
 #include "../arch/x86_64/extable.h"
 #include "../console/klog.h"
 #include <ascension/fault/kpf_dump.h>
-#include "../cpu/msr.h"
+#include <ascension/cpu/msr.h>
 #include <ascension/fs/vfs.h>
 #include "../hal/hal.h"
 #include "../lib/string.h"
@@ -22,7 +22,7 @@
 #include <ascension/mm/numa.h>
 #include <ascension/mm/mempolicy.h>
 #include <ascension/mm/page_ops.h>
-#include "../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include "../linuxkpi/fpu.h"
 #include <ascension/mm/tlb_shootdown.h>
 #include <ascension/mm/vma.h>

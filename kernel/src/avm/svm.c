@@ -11,8 +11,8 @@
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
 #include <ascension/sched/sched.h>
-#include "../cpu/features.h"
-#include "../cpu/msr.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/msr.h>
 #include "../hal/hal.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"

@@ -12,10 +12,10 @@
  * lives in .rodata and is not written to.  The message format mirrors the
  * native stub's "WARNING at file:line" so existing log greps keep working. */
 
-#include "cpu/bug_table.h"
+#include <ascension/cpu/bug_table.h>
 
 #include "console/klog.h"
-#include "cpu/isr.h"
+#include <ascension/cpu/isr.h>
 
 /* Layout must match <asm-generic/bug.h> (see cpu/bug_table.h). */
 struct asc_bug_entry {

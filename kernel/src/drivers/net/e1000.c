@@ -1,7 +1,7 @@
 #include "drivers/net/e1000.h"
 #include "drivers/net/e1000_regs.h"
 #include "console/klog.h"
-#include "cpu/tsc.h"
+#include <ascension/cpu/tsc.h>
 #include "drivers/manager/device.h"
 #include "drivers/pci/pci.h"
 #include "drivers/pci/pci_irq.h"

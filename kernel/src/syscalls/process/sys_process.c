@@ -6,8 +6,8 @@
 #include "../../build_info.h"
 #include "../../console/klog.h"
 #include <ascension/arch/x86_64/gdt.h>
-#include "../../cpu/fpu.h"
-#include "../../cpu/msr.h"
+#include <ascension/cpu/fpu.h>
+#include <ascension/cpu/msr.h>
 #include "../../drivers/storage/ahci.h"
 #include "../../drivers/storage/nvme.h"
 #include "../../drivers/net/e1000.h"

@@ -1,6 +1,6 @@
 #include "early.h"
 
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include "hal/hal.h"
 #include "lib/string.h"
 #include "mm/pmm/pmm_internal.h"

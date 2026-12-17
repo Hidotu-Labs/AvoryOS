@@ -6,7 +6,7 @@
 #include "lib/string.h"
 #include "smp/smp.h"
 #include <ascension/sched/sched.h>
-#include "cpu/features.h"
+#include <ascension/cpu/features.h>
 #include "linuxkpi/fpu.h"
 
 #define PHYS_TO_VIRT(p) ((void *)((uint64_t)(p) + pmm_get_hhdm_offset()))

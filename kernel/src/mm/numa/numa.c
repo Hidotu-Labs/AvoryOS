@@ -1,5 +1,5 @@
 #include <ascension/mm/numa.h>
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include "console/klog.h"
 #include "lib/string.h"
 #include "smp/smp.h"

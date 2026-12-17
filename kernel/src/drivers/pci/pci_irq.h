@@ -1,7 +1,7 @@
 #ifndef PCI_IRQ_H
 #define PCI_IRQ_H
 
-#include "cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include "drivers/pci/pci.h"
 
 #define PCI_IRQ_MAX_VECTORS 32

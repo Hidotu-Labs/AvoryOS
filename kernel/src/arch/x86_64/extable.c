@@ -1,5 +1,5 @@
 #include "arch/x86_64/extable.h"
-#include "../../cpu/ktrack.h"
+#include <ascension/cpu/ktrack.h>
 #include <stddef.h>
 
 extern const struct exception_table_entry __start___ex_table[];

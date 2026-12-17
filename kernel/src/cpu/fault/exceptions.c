@@ -1,5 +1,5 @@
-#include "../isr.h"
-#include "../isr_internal.h"
+#include <ascension/cpu/isr.h>
+#include "../isr/isr_internal.h"
 #include <ascension/fault/fault.h>
 #include <ascension/fault/kpf_dump.h>
 #include <ascension/fault/panic_screen.h>
@@ -8,11 +8,11 @@
 #include <ascension/syscalls/syscall.h>
 #include "../../smp/smp.h"
 #include "arch/x86_64/extable.h"
-#include "../bug_table.h"
-#include "../features.h"
-#include "../fpu.h"
-#include "../ktrack.h"
-#include "../msr.h"
+#include <ascension/cpu/bug_table.h>
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/fpu.h>
+#include <ascension/cpu/ktrack.h>
+#include <ascension/cpu/msr.h>
 #include "../../drivers/serial.h"
 
 const char *exception_messages[] = {"Division By Zero",

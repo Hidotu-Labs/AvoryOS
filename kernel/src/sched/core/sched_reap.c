@@ -14,7 +14,7 @@
 #include "../../apic/lapic.h"
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
-#include "../../cpu/fpu.h"
+#include <ascension/cpu/fpu.h>
 #include "../../drivers/storage/ahci.h"
 #include <ascension/fs/procfs.h>
 #include <ascension/fs/vfs.h>

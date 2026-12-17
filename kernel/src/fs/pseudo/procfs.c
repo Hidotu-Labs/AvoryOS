@@ -16,9 +16,9 @@
 #include "drivers/gpu/virtio_gpu/virtio_gpu.h"
 #include "drivers/timer/rtc.h"
 #include "drivers/usb/usb.h"
-#include "cpu/tsc.h"
+#include <ascension/cpu/tsc.h>
 #include "lib/tsc.h"
-#include "cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include <ascension/fs/ramfs.h>
 #include <ascension/fs/vfs.h>
 #include <ascension/fs/ext3/ext3.h>

@@ -1,8 +1,8 @@
 #include <ascension/syscalls/sys_ptrace.h>
 
 #include <ascension/syscalls/syscall.h>
-#include "../../cpu/features.h"
-#include "../../cpu/fpu.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/fpu.h>
 #include "../../include/arch/uaccess.h"
 #include "../../include/linux/errno.h"
 #include "../../lib/string.h"

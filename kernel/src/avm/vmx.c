@@ -1,7 +1,7 @@
 #include "vmx.h"
 
 #include "../console/klog.h"
-#include "../cpu/msr.h"
+#include <ascension/cpu/msr.h>
 #include "../hal/hal.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"

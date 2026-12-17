@@ -1,9 +1,9 @@
 #include "../../apic/lapic.h"
 #include "../../console/klog.h"
-#include "../../cpu/features.h"
-#include "../../cpu/fred.h"
-#include "../../cpu/isr.h"
-#include "../../cpu/msr.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/fred.h>
+#include <ascension/cpu/isr.h>
+#include <ascension/cpu/msr.h>
 #include <ascension/fault/fault.h>
 #include <stdbool.h>
 #include <stdint.h>

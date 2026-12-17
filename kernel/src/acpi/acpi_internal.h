@@ -3,7 +3,7 @@
 
 /* Shared between acpi.c and the uACPI host glue (uacpi_host.c). */
 
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 
 void acpi_host_set_rsdp(uint64_t phys);
 /* Kernel page tables are live: uacpi_kernel_map may add MMIO pages. */

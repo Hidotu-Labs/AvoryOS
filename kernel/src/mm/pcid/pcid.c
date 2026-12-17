@@ -1,6 +1,6 @@
 #include <ascension/mm/pcid.h>
 #include "../console/klog.h"
-#include "../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include "../lock/spinlock.h"
 #include "../smp/smp.h"
 #include <stdbool.h>

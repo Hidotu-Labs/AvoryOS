@@ -18,7 +18,7 @@
 #include "vmx.h"
 
 #include "../console/klog.h"
-#include "../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include <ascension/fs/devfs.h>
 #include <ascension/fs/vfs.h>
 #include "../include/arch/uaccess.h"

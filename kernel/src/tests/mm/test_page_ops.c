@@ -6,7 +6,7 @@
 #include <ascension/mm/pmm.h>
 #include <ascension/mm/vmm.h>
 #include "mm/vmm/vmm_internal.h"
-#include "cpu/features.h"
+#include <ascension/cpu/features.h>
 #include <stdint.h>
 #include <stdbool.h>
 

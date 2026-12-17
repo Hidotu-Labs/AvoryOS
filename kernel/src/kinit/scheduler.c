@@ -1,15 +1,15 @@
 #include "boot_prof.h"
 #include "kinit.h"
 
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include <ascension/apic/ioapic.h>
 #include "apic/lapic.h"
 #include "apic/lapic_timer.h"
 #include "console/klog.h"
-#include "cpu/features.h"
-#include "cpu/irq.h"
-#include "cpu/isr.h"
-#include "cpu/tsc.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/irq.h>
+#include <ascension/cpu/isr.h>
+#include <ascension/cpu/tsc.h>
 #include "drivers/timer/hpet.h"
 #include "hal/hal.h"
 #include "lock/lockdiag.h"

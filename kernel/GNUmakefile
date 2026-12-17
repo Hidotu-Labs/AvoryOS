@@ -655,6 +655,11 @@ obj-$(ARCH)/src/syscalls/vdso_blob.asm.o: src/syscalls/vdso_blob.asm src/syscall
 	@$(if $(filter 1,$(V)),:,printf '  AS      %s\n' '$<')
 	$(Q)nasm -I src/syscalls/ $(NASMFLAGS) $< -o $@
 
+obj-$(ARCH)/%.S.o: %.S GNUmakefile
+	@mkdir -p "$(dir $@)"
+	@$(if $(filter 1,$(V)),:,printf '  AS      %s\n' '$<')
+	$(Q)$(CC) $(CFLAGS) $(CPPFLAGS) $(WARNING_FLAGS) -c $< -o $@
+
 obj-$(ARCH)/%.asm.o: %.asm GNUmakefile
 	@mkdir -p "$(dir $@)"
 	@$(if $(filter 1,$(V)),:,printf '  AS      %s\n' '$<')
@@ -727,4 +732,13 @@ obj-$(ARCH)/src/tests/linuxkpi/linux/%.c.o: src/tests/linuxkpi/linux/%.c GNUmake
 	@$(if $(filter 1,$(V)),:,printf '  CC      %s\n' '$<')
 	$(Q)$(CC) $(CFLAGS) $(LINUX_CPPFLAGS) $(LINUX_CFLAGS) $(WARNING_FLAGS) -I src -I src/include -c $< -o $@
 endif
-endif
+
+.PHONY: clean
+clean:
+	rm -rf bin-$(ARCH) obj-$(ARCH)
+
+.PHONY: distclean
+distclean:
+	rm -rf bin-* obj-* .cache compile_commands.json
+
+endif # ARCH=aarch64

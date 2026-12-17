@@ -25,6 +25,17 @@ for the exact precedence.
   `fat12.c`, `fat16.c`, and `fat32.c` modules.
 - tmpfs, ramfs, devfs, procfs, sysfs, devpts, and cgroupfs provide in-memory
   or kernel-generated filesystems.
+- overlayfs (`kernel/src/fs/overlay/overlayfs.c`) presents a writable upper
+  layer over one or more read-only lower layers. It is mounted with
+  `mount(2)` as type `overlay` with `lowerdir=`, `upperdir=` and `workdir=`
+  options (`lowerdir` accepts up to 8 colon-separated layers, leftmost
+  highest). Writes and metadata changes copy the file up into the upper
+  layer; deletions leave `.wh.<name>` whiteouts, recreated directories are
+  marked opaque with `.wh..wh..opq`, and names beginning with `.wh.` are
+  reserved and hidden from the merged view. The work directory must exist,
+  be empty and live on the upper filesystem. The upper and lower layers may
+  be ext2/ext4, tmpfs or ramfs (nested overlays and FUSE-backed layers are
+  rejected). There is no new-API (`fsopen`) support yet; use `mount(2)`.
 
 The exFAT driver supports read/write mounts and operations including directory
 and file creation, resize, move, remove, Unicode lookup, and files larger than
@@ -43,10 +54,22 @@ Use the QEMU regression scripts after building the ISO and OVMF:
 ```sh
 python3 scripts/tests/test_exfat_read_boot.py
 python3 scripts/tests/test_fat_boot.py
+python3 scripts/tests/test_overlay_boot.py
+# Live-root style check against the full Arch rootfs image (disk.img)
+python3 scripts/tests/test_overlay_arch_boot.py
 ```
+
+The overlay Arch test boots the probe kernel with `disk.img` attached through
+a QEMU snapshot, mounts its ext4 root read-only as the overlay lower layer
+over a tmpfs upper layer, then runs the Arch userland (glibc dynamic
+binaries, bash, `systemd --version`) from the merged root via `chroot` and
+checks copy-up, whiteouts, rename and remount persistence without modifying
+the lower layer.
 
 Sources: [VFS and filesystem code](../../kernel/src/fs/),
 [block/storage drivers](../../kernel/src/drivers/storage/),
 [root mount sequence](../../kernel/src/kernel.c),
 [exFAT boot test](../../scripts/tests/test_exfat_read_boot.py),
-[FAT boot test](../../scripts/tests/test_fat_boot.py).
+[FAT boot test](../../scripts/tests/test_fat_boot.py),
+[overlayfs boot test](../../scripts/tests/test_overlay_boot.py),
+[overlayfs Arch live-root test](../../scripts/tests/test_overlay_arch_boot.py).

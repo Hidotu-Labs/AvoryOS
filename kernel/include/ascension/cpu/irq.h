@@ -1,7 +1,7 @@
 #ifndef CPU_IRQ_H
 #define CPU_IRQ_H
 
-#include "isr.h"
+#include <ascension/cpu/isr.h>
 #include <stdint.h>
 
 /**

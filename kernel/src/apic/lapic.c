@@ -1,7 +1,7 @@
 #include "lapic.h"
 #include "../console/console.h"
-#include "../cpu/features.h"
-#include "../cpu/isr.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/isr.h>
 #include <ascension/mm/vmm.h>
 #include <ascension/mm/pmm.h>
 #include "../hal/hal.h"

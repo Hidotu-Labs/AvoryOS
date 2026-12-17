@@ -1,6 +1,8 @@
 #include "boot_prof.h"
 #include "kinit.h"
 
+#include <ascension/acpi/thermal_zone.h>
+#include <ascension/drivers/cpu/cpu_drivers.h>
 #include "console/klog.h"
 #include <ascension/fault/fault.h>
 #include "drivers/gpu/drm/drm.h"
@@ -71,8 +73,12 @@ void kinit_root_services(bool run_selftests) {
   tmpfs_mount_at_sized("/dev/shm", shm_bytes, TMPFS_SHM_MAX_INODES);
 
   devfs_init();
+  cpu_devfs_init();
   fault_init();
   sysfs_init();
+  /* Zones were probed during ACPI bring-up, before /sys existed. */
+  acpi_thermal_publish_sysfs();
+  cpu_temp_init();
   udriver_init();
   evdev_init();
 

@@ -2,8 +2,8 @@
 #include "hal/hal.h"
 #include "console/console.h"
 #include "console/klog.h"
-#include "cpu/irq.h"
-#include "cpu/isr.h"
+#include <ascension/cpu/irq.h>
+#include <ascension/cpu/isr.h>
 #include <ascension/io/io.h>
 #include <stdbool.h>
 #include <stdint.h>

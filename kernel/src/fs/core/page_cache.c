@@ -1,7 +1,7 @@
 #include <ascension/fs/vfs.h>
 #include "apic/lapic_timer.h"
 #include "console/klog.h"
-#include "cpu/tsc.h"
+#include <ascension/cpu/tsc.h>
 #include "lib/string.h"
 #include "lib/tsc.h"
 #include <ascension/mm/heap.h>

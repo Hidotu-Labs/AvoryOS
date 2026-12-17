@@ -20,7 +20,7 @@
 #include <ascension/mm/pmm.h>
 #include <ascension/mm/vmm.h>
 #include <ascension/fault/fault.h>
-#include "../../cpu/fpu.h"
+#include <ascension/cpu/fpu.h>
 #include "smp/smp.h"
 #include <ascension/syscalls/syscall.h>
 

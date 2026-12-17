@@ -1,6 +1,6 @@
 #include <ascension/fault/panic_screen.h>
 
-#include "../isr.h"
+#include <ascension/cpu/isr.h>
 #include <ascension/fault/kpf_dump.h>
 #include "../../build_info.h"
 #include "../../apic/lapic.h"

@@ -1,6 +1,6 @@
 #include "test_pcid.h"
 #include "../../console/klog.h"
-#include "../../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include "../../lib/tsc.h"
 #include <ascension/mm/pcid.h>
 #include <ascension/mm/pmm.h>

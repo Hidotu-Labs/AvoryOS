@@ -1,7 +1,7 @@
 #include "ehci.h"
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
-#include "../../cpu/irq.h"
+#include <ascension/cpu/irq.h>
 #include <ascension/sched/sched.h>
 #include <ascension/io/io.h>
 #include "../../lib/string.h"

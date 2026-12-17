@@ -1,4 +1,4 @@
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include "console/klog.h"
 #include "hal/hal.h"
 #include <linuxkpi/native_power.h>

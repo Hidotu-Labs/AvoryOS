@@ -1,5 +1,5 @@
-#include "../isr.h"
-#include "../isr_internal.h"
+#include <ascension/cpu/isr.h>
+#include "../isr/isr_internal.h"
 #include "../../console/klog.h"
 #include <ascension/mm/pmm.h>
 #include <ascension/mm/vma.h>
@@ -9,8 +9,8 @@
 #include <ascension/syscalls/syscall.h>
 #include "../../apic/lapic_timer.h"
 #include <ascension/fault/fault.h>
-#include "../features.h"
-#include "../ktrack.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/ktrack.h>
 
 static void klog_print_yes_no(const char *name, bool value) {
   kprintf("%s", (name));

@@ -1,6 +1,6 @@
 #include "kinit.h"
 
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include "console/console.h"
 #include "console/klog.h"
 #include "drivers/manager/device.h"

@@ -1,6 +1,6 @@
 #include "serial.h"
 #include "../console/klog.h"
-#include "../cpu/tsc.h"
+#include <ascension/cpu/tsc.h>
 #include <ascension/io/io.h>
 #include "../lib/string.h"
 #include "../lib/tsc.h"

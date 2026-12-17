@@ -1,7 +1,7 @@
-#include "irq.h"
+#include <ascension/cpu/irq.h>
 #include "../console/klog.h"
 #include <ascension/mm/heap.h>
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include <ascension/apic/ioapic.h>
 #include <ascension/apic/lapic.h>
 #include "lib/string.h"

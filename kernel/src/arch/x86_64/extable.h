@@ -1,7 +1,7 @@
 #ifndef ARCH_X86_64_EXTABLE_H
 #define ARCH_X86_64_EXTABLE_H
 
-#include "cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include <stdbool.h>
 #include <stdint.h>
 

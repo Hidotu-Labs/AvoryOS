@@ -1,4 +1,4 @@
-#include "ktrack.h"
+#include <ascension/cpu/ktrack.h>
 #include <ascension/sched/sched.h>
 
 void ktrack_record(const char *subsys, const char *file, uint32_t line, const char *func, int64_t err) {

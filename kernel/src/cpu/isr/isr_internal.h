@@ -1,7 +1,7 @@
 #ifndef CPU_ISR_INTERNAL_H
 #define CPU_ISR_INTERNAL_H
 
-#include "isr.h"
+#include <ascension/cpu/isr.h>
 
 bool isr_interrupt_dispatch(struct registers *regs);
 void isr_record_vector_delivery(uint32_t cpu_id, uint32_t vector);

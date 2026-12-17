@@ -1,6 +1,6 @@
 #include <ascension/mm/vmm.h>
 #include "mm/vmm/vmm_internal.h"
-#include "cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include "console/klog.h"
 #include <ascension/sched/sched.h>
 #include "smp/smp.h"

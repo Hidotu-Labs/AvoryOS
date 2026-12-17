@@ -2,12 +2,12 @@
 
 #include "apic/lapic_timer.h"
 #include "console/klog.h"
-#include "cpu/features.h"
+#include <ascension/cpu/features.h>
 #include <ascension/fault/fault.h>
 #include <ascension/arch/x86_64/gdt.h>
 #include <ascension/arch/x86_64/idt.h>
-#include "cpu/isr.h"
-#include "cpu/tsc.h"
+#include <ascension/cpu/isr.h>
+#include <ascension/cpu/tsc.h>
 #include "drivers/input/keyboard.h"
 #include "drivers/input/mouse.h"
 #include "drivers/timer/pit.h"

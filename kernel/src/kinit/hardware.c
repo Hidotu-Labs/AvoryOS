@@ -1,7 +1,7 @@
 #include "boot_prof.h"
 #include "kinit.h"
 
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include "console/klog.h"
 #include "drivers/gpu/virtio_gpu/virtio_gpu.h"
 #include "drivers/i2c/smbus_piix4.h"

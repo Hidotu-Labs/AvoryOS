@@ -130,8 +130,11 @@ axon_rootfs_bootstrap() {
 
     # The current Axon CLI bootstraps an empty target with a small transaction,
     # then replays its deferred install scripts once bash is available.
+    # Include coreutils here: glibc's PostTransaction locale-gen hook runs
+    # inside this transaction and invokes rm/mkdir from coreutils before the
+    # full package list is installed.
     axon_rootfs_command "${rootfs_dir}" get --needed --noconfirm --keep-cache \
-        --no-scriptlets filesystem glibc bash readline ncurses
+        --no-scriptlets filesystem glibc bash readline ncurses coreutils
 
     install -D -m 0644 "${AXON_MIRRORLIST_FILE}" \
         "${rootfs_dir}/etc/axon/mirrorlist"

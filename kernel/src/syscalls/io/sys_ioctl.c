@@ -1,6 +1,6 @@
 // sys_ioctl.c — ioctl syscall
 #include "../../console/klog.h"
-#include "../../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include "../../fb/framebuffer.h"
 #include "../../drivers/pty.h"
 #include "../../font/font.h"

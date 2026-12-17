@@ -22,7 +22,7 @@
 #include <ascension/io/io.h>
 
 #include "console/console.h"
-#include "cpu/irq.h"
+#include <ascension/cpu/irq.h>
 #include "drivers/pci/pci.h"
 #include "hal/hal.h"
 #include "lib/kprintf.h"

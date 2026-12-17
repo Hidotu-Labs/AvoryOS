@@ -5,7 +5,7 @@
 
 #include "linuxkpi/native_acpi.h"
 
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 
 #include <stddef.h>
 

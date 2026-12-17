@@ -3,8 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "cpu/features.h"
-#include "cpu/fpu.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/fpu.h>
 #include <ascension/sched/sched.h>
 #include "hal/hal.h"
 #include "linuxkpi/fpu.h"

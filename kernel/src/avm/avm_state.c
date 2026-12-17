@@ -13,8 +13,8 @@
 #include "svm.h"
 
 #include "../apic/lapic_timer.h"
-#include "../cpu/features.h"
-#include "../cpu/tsc.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/tsc.h>
 #include "../include/arch/uaccess.h"
 #include "../include/linux/errno.h"
 #include "../lib/string.h"

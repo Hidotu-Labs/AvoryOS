@@ -2,7 +2,7 @@
 
 #include <ascension/drivers/ntsync/ntsync.h>
 #include "../../apic/lapic_timer.h"
-#include "../../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include <ascension/fs/devfs.h>
 #include <ascension/fs/vfs.h>
 #include "../../lib/string.h"

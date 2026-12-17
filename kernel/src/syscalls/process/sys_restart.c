@@ -2,7 +2,7 @@
  * Drivers can abort an interruptible operation with -ERESTARTSYS. That
  * number is a kernel protocol, not an errno that may escape to libc. */
 #include <ascension/syscalls/syscall.h>
-#include "cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include <ascension/sched/sched.h>
 
 void syscall_restart_return(struct registers *regs, uint64_t number,

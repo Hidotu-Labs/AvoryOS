@@ -1322,6 +1322,7 @@ clean:
 .PHONY: clean-all
 clean-all: clean-minimal
 	$(MAKE) -C kernel clean
+	[ ! -d build/arch ] || chmod -R u+w build/arch
 	rm -rf iso_root $(IMAGE_NAME).iso $(IMAGE_NAME).hdd build/arch
 
 .PHONY: clean-disk
@@ -1351,6 +1352,10 @@ test-phase6-login:
 .PHONY: test-benchmarks
 test-benchmarks:
 	python3 scripts/tests/test_benchmarks_boot.py
+
+.PHONY: test-cpu-drivers
+test-cpu-drivers:
+	python3 scripts/tests/test_cpu_drivers_boot.py
 
 .PHONY: test-systemd
 test-systemd:

@@ -1,5 +1,5 @@
 #include <ascension/fault/fault.h>
-#include "../isr.h"
+#include <ascension/cpu/isr.h>
 #include "../../console/klog.h"
 #include <ascension/fs/vfs.h>
 #include "../../lib/csprng.h"

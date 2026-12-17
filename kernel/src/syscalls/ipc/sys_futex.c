@@ -8,7 +8,7 @@
 
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
-#include "../../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include "../../lock/lockdiag.h"
 #include "../../lock/spinlock.h"
 #include <ascension/mm/vmm.h>

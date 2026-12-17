@@ -7,10 +7,11 @@
 #include <ascension/fs/dirindex.h>
 #include <ascension/fs/inotify.h>
 #include <ascension/fs/fuse.h>
+#include <ascension/fs/overlayfs.h>
 #include "apic/lapic_timer.h"
 #include "drivers/timer/rtc.h"
 #include "console/klog.h"
-#include "cpu/tsc.h"
+#include <ascension/cpu/tsc.h>
 #include "lib/string.h"
 #include "lib/tsc.h"
 #include <ascension/mm/heap.h>
@@ -2012,6 +2013,9 @@ int vfs_rename_cross(vfs_node_t *old_parent, char *old_name,
     extern int tmpfs_rename_cross(vfs_node_t *, char *, vfs_node_t *, char *);
     /* FUSE shares this bookkeeping; its backend re-checks one connection. */
     bool fuse = fuse_is_inode(old_parent) && fuse_is_inode(new_parent);
+    /* overlayfs directories share the rename slot too; its backend
+     * re-checks both parents belong to one overlay mount. */
+    bool overlay = overlay_is_inode(old_parent) && overlay_is_inode(new_parent);
     vfs_node_t *source = vfs_finddir(old_parent, old_name);
     vfs_node_t *replaced = vfs_finddir(new_parent, new_name);
     /* Pin event targets before invalidating. In particular, looking up an
@@ -2021,8 +2025,9 @@ int vfs_rename_cross(vfs_node_t *old_parent, char *old_name,
     vfs_dentry_invalidate(new_parent, new_name);
     vfs_readdir_generation_advance(old_parent);
     vfs_readdir_generation_advance(new_parent);
-    int rc = fuse ? fuse_rename_cross(old_parent, old_name, new_parent, new_name)
-                  : tmpfs_rename_cross(old_parent, old_name, new_parent, new_name);
+    int rc = overlay ? overlay_rename_cross(old_parent, old_name, new_parent, new_name)
+             : fuse ? fuse_rename_cross(old_parent, old_name, new_parent, new_name)
+                    : tmpfs_rename_cross(old_parent, old_name, new_parent, new_name);
     if (!rc) {
       vfs_dir_changed(old_parent);
       vfs_dir_changed(new_parent);

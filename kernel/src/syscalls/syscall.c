@@ -3,8 +3,8 @@
 #include <ascension/syscalls/sysdiag.h>
 #include <ascension/syscalls/sys_ptrace.h>
 #include "../console/klog.h"
-#include "../cpu/ktrack.h"
-#include "../cpu/msr.h"
+#include <ascension/cpu/ktrack.h>
+#include <ascension/cpu/msr.h>
 #include "../lib/string.h"
 #include "../lib/tsc.h"
 #include <ascension/sched/sched.h>

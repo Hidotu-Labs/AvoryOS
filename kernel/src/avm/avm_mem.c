@@ -15,7 +15,7 @@
 
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
-#include "../cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include "../include/linux/errno.h"
 #include "../lib/string.h"
 #include <ascension/mm/pmm.h>

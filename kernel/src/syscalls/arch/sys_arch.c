@@ -1,8 +1,8 @@
 // Architecture Syscalls: arch_prctl
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
-#include "../../cpu/isr.h"
-#include "../../cpu/msr.h"
+#include <ascension/cpu/isr.h>
+#include <ascension/cpu/msr.h>
 #include "../../drivers/timer/rtc.h"
 #include <ascension/mm/heap.h>
 #include <ascension/mm/pmm.h>

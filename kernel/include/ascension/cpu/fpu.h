@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "../cpu/isr.h"
+#include <ascension/cpu/isr.h>
 struct thread;
 
 void fpu_init(void);

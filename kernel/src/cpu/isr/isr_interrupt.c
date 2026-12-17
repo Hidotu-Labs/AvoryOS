@@ -1,4 +1,4 @@
-#include "isr.h"
+#include <ascension/cpu/isr.h>
 #include "isr_internal.h"
 #include <ascension/mm/pmm.h>
 #include <ascension/mm/vmm.h>

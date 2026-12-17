@@ -8,7 +8,7 @@
 #include "avm_cpuid.h"
 #include "svm.h"
 
-#include "../cpu/features.h"
+#include <ascension/cpu/features.h>
 
 #define LEAF_MAX_BASIC 0xDu
 #define LEAF_HV_BASE 0x40000000u

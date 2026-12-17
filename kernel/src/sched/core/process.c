@@ -1,9 +1,9 @@
 #include "../../console/console.h"
 #include "../../console/klog.h"
 #include <ascension/arch/x86_64/gdt.h>
-#include "../../cpu/fpu.h"
-#include "cpu/isr.h"
-#include "../../cpu/msr.h"
+#include <ascension/cpu/fpu.h>
+#include <ascension/cpu/isr.h>
+#include <ascension/cpu/msr.h>
 #include "../../fb/framebuffer.h"
 #include <ascension/fs/vfs.h>
 #include "../../lib/string.h"

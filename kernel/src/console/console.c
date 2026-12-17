@@ -2,7 +2,7 @@
 #include "../apic/lapic.h"
 #include "../apic/lapic_timer.h"
 #include "../smp/smp.h"
-#include "../cpu/tsc.h"
+#include <ascension/cpu/tsc.h>
 #include "../drivers/input/keyboard.h"
 #include "../drivers/serial.h"
 #include "fb/framebuffer.h"

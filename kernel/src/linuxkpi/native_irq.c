@@ -8,8 +8,8 @@
 
 #include "linuxkpi/native_irq.h"
 
-#include "cpu/isr.h"
-#include "cpu/irq.h"
+#include <ascension/cpu/isr.h>
+#include <ascension/cpu/irq.h>
 #include "drivers/pci/pci.h"
 #include "drivers/pci/pci_irq.h"
 #include "apic/lapic.h"

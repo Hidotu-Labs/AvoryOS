@@ -1,5 +1,5 @@
 #include <ascension/mm/page_ops.h>
-#include "cpu/features.h"
+#include <ascension/cpu/features.h>
 #include "console/klog.h"
 
 /* Default to safe ERMS implementation before dynamic dispatch probe */

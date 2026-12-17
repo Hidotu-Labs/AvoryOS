@@ -1,5 +1,5 @@
-#include "features.h"
-#include "msr.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/msr.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>

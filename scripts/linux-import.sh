@@ -16,12 +16,12 @@
 #
 # Environment:
 #   LINUX_VERSION     tag to import (default: scripts/linux/baseline.txt)
-#   LINUX_REPO        git remote (default: kernel.org stable tree)
+#   LINUX_REPO        git remote (default: GitHub stable mirror)
 #   LINUX_SRC_DIR     clone cache (default: build/linux-src)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LINUX_REPO="${LINUX_REPO:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}"
+LINUX_REPO="${LINUX_REPO:-https://github.com/gregkh/linux.git}"
 BASELINE_FILE="$ROOT/scripts/linux/baseline.txt"
 DEFAULT_TAG="$(sed -n 's/^tag=//p' "$BASELINE_FILE")"
 DEFAULT_COMMIT="$(sed -n 's/^commit=//p' "$BASELINE_FILE")"
@@ -118,6 +118,7 @@ else
     head_commit="$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
     if [ -z "$target_commit" ] || [ "$head_commit" != "$target_commit" ]; then
         log "fetching $TAG into existing checkout at $SRC_DIR"
+        git -C "$SRC_DIR" remote set-url origin "$LINUX_REPO"
         git -C "$SRC_DIR" fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
         git -C "$SRC_DIR" checkout --detach "$TAG"
     fi

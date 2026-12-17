@@ -17,7 +17,7 @@
 #   LINUX_FIRMWARE_SRC=/lib/firmware scripts/linux-firmware-install.sh
 #
 # Environment:
-#   LINUX_FIRMWARE_REPO  git remote (default: kernel.org linux-firmware)
+#   LINUX_FIRMWARE_REPO  git remote (default: GitLab linux-firmware mirror)
 #   LINUX_FIRMWARE_REF   commit/tag to check out (default: pinned below)
 #   LINUX_FIRMWARE_SRC   checkout cache (default: build/linux-firmware); a
 #                        plain directory without .git is used as-is, which is
@@ -27,7 +27,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REPO="${LINUX_FIRMWARE_REPO:-https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git}"
+REPO="${LINUX_FIRMWARE_REPO:-https://gitlab.com/kernel-firmware/linux-firmware.git}"
 # Pinned for reproducible builds (the Phase 6 C4 evidence names this ref).
 REF="${LINUX_FIRMWARE_REF:-20260916}"
 SRC="${LINUX_FIRMWARE_SRC:-$ROOT/build/linux-firmware}"
@@ -55,6 +55,7 @@ if [ -d "$SRC/.git" ]; then
         ref_sha="$(git -C "$SRC" rev-parse -q --verify "$REF^{commit}" 2>/dev/null || true)"
         if [ -z "$ref_sha" ] || [ "$head_sha" != "$ref_sha" ]; then
             log "fetching $REF"
+            git -C "$SRC" remote set-url origin "$REPO"
             git -C "$SRC" fetch --depth 1 origin "$REF"
             git -C "$SRC" checkout --detach FETCH_HEAD
         fi

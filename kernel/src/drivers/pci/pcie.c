@@ -1,4 +1,4 @@
-#include "acpi/acpi.h"
+#include <ascension/acpi/acpi.h>
 #include "drivers/manager/device.h"
 #include "lib/string.h"
 #include <ascension/mm/pmm.h>

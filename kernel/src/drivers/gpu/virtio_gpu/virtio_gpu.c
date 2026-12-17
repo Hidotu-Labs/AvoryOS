@@ -4,7 +4,7 @@
 #include "../../../fb/vblank.h"
 #include "../../../fb/framebuffer.h"
 #include "apic/lapic_timer.h"
-#include "cpu/irq.h"
+#include <ascension/cpu/irq.h>
 #include "smp/smp.h"
 #include <ascension/sched/sched.h>
 #include <ascension/sched/wait.h>

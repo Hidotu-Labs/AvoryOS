@@ -1,7 +1,7 @@
 #ifndef SCHED_H
 #define SCHED_H
 
-#include "cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include <ascension/fs/vfs.h>
 #include "lib/rbtree.h"
 #include <ascension/mm/vma.h>

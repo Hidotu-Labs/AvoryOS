@@ -4,9 +4,9 @@
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
 #include <ascension/arch/x86_64/gdt.h>
-#include "../../cpu/features.h"
-#include "../../cpu/fpu.h"
-#include "../../cpu/msr.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/fpu.h>
+#include <ascension/cpu/msr.h>
 #include "../../drivers/storage/nvme.h"
 #include "../../drivers/net/e1000.h"
 #include "../../drivers/timer/rtc.h"

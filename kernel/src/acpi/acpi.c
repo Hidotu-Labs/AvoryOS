@@ -10,6 +10,7 @@
 
 #include <ascension/io/io.h>
 
+#include <ascension/acpi/thermal_zone.h>
 #include "drivers/input/evdev.h"
 #include "drivers/manager/device.h"
 #include "drivers/serial.h"
@@ -343,6 +344,11 @@ void acpi_subsystem_init(void) {
                         UACPI_FIXED_EVENT_POWER_BUTTON, acpi_power_button,
                         UACPI_NULL),
                     "power button handler");
+
+  /* Namespace is initialized and the EC query service is running, so
+   * probing zones and their _TMP methods is safe. Sysfs publishing is
+   * deferred to kinit_root_services(), after sysfs_init(). */
+  acpi_thermal_init();
 
   char states[16];
   size_t pos = 0;

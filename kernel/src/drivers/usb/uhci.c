@@ -12,7 +12,7 @@
 #include "uhci.h"
 #include "../../console/console.h"
 #include "../../console/klog.h"
-#include "../../cpu/irq.h"
+#include <ascension/cpu/irq.h>
 #include <ascension/io/io.h>
 #include <ascension/mm/dma_alloc.h>
 #include "../pci/pci.h"

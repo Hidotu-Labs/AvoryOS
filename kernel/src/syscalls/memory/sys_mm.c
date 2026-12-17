@@ -6,7 +6,7 @@
 #include <ascension/mm/pmm.h>
 #include <ascension/mm/numa.h>
 #include <ascension/mm/mempolicy.h>
-#include "../../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include <ascension/mm/numa_migrate.h>
 #include <ascension/mm/vma.h>
 #include <ascension/mm/vmm.h>

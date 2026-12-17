@@ -12,6 +12,7 @@ device, firmware revision, or desktop workload works.
 | USB controllers, HID, storage, audio | `kernel/src/drivers/usb/`, Rust USB modules | `make run-usb-storage`, `make run-usb-hub`, USB tests |
 | Wired networking | Native RTL8139/e1000/e1000e and selected LinuxKPI imports | `RUN_NIC` QEMU profiles; systemd desktop test checks service startup, not network throughput |
 | Filesystems | VFS and filesystem implementations under `kernel/src/fs/` | exFAT QEMU test; root boot tests |
+| CPU devices and temperature sensors | `/dev/cpu/N/{cpuid,msr}`, native coretemp/k10temp under `kernel/src/drivers/cpu/` | `python3 scripts/tests/test_cpu_drivers_boot.py`; physical sensor exposure depends on CPU/firmware |
 | AMDGPU/Nouveau | Imported Linux DRM drivers through LinuxKPI | Dedicated VFIO/GPU targets; results are hardware-specific |
 
 The standard product build is x86_64. AMDGPU and NVIDIA paths are active

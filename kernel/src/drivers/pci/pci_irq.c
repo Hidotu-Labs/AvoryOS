@@ -1,5 +1,5 @@
 #include "drivers/pci/pci_irq.h"
-#include "cpu/irq.h"
+#include <ascension/cpu/irq.h>
 #include "lib/string.h"
 #include "lock/spinlock.h"
 

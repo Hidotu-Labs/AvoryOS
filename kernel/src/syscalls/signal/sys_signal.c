@@ -4,10 +4,10 @@
 #include "../../apic/lapic.h"
 #include "../../apic/lapic_timer.h"
 #include "../../console/klog.h"
-#include "../../cpu/features.h"
-#include "../../cpu/fpu.h"
-#include "../../cpu/isr.h"
-#include "../../cpu/msr.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/fpu.h>
+#include <ascension/cpu/isr.h>
+#include <ascension/cpu/msr.h>
 #include <ascension/fault/fault.h>
 #include "../../hal/hal.h"
 #include <ascension/sched/elf.h>

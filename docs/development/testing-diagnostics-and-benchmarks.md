@@ -13,6 +13,9 @@ targeted options include:
 - `vfs_selftest=1` and `vfs_bench=1` — exercise or measure VFS paths.
 - `fb_bench=1`, `tlb_bench=1`, and `rcu_bench=1` — run targeted benchmarks.
 - `usbdump` — print USB diagnostics during boot.
+- `cpu_driver_selftest=1` — run the CPU driver self-test (temperature
+  decoding, cross-CPU dispatch and hwmon sysfs plumbing); also included in
+  `boot_selftest=1`.
 
 Syscall tracing is a build-time option, not a boot argument. Build the kernel
 with one of the following settings:
@@ -40,6 +43,7 @@ Representative commands:
 
 ```sh
 python3 scripts/tests/test_exfat_read_boot.py
+python3 scripts/tests/test_cpu_drivers_boot.py
 make test-benchmarks
 make test-systemd
 ```
@@ -49,9 +53,11 @@ systemd test is an experimental boot check; it defaults to TCG and uses a
 snapshot of `disk.img`, so guest writes do not alter the source image.
 `make test-systemd` enables the test's desktop/network readiness checks. The
 benchmark test boots QEMU and verifies the userland benchmark suite. Other
-boot scripts cover tmpfs mounting and AVM/IPI behavior; the scripts test
-specific boot/service markers, not full network throughput or broad hardware
-compatibility.
+boot scripts cover tmpfs mounting and AVM/IPI behavior; the CPU-driver probe
+exercises `/dev/cpu/N/{cpuid,msr}`, per-CPU dispatch, permissions and the
+kernel temperature/hwmon self-test (defaults to KVM when `/dev/kvm` exists;
+pass `--accel tcg` for TCG). The scripts test specific boot/service markers,
+not full network throughput or broad hardware compatibility.
 
 Userland tests are individual targets in
 [`userland/GNUmakefile`](../../userland/GNUmakefile); the top-level makefile

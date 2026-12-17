@@ -1,7 +1,7 @@
 #include <ascension/arch/x86_64/gdt.h>
-#include "features.h"
-#include "fred.h"
-#include "msr.h"
+#include <ascension/cpu/features.h>
+#include <ascension/cpu/fred.h>
+#include <ascension/cpu/msr.h>
 #include "../lib/string.h"
 #include "../smp/smp.h"
 

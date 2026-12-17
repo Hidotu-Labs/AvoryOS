@@ -1,7 +1,7 @@
 #include "drivers/input/mouse.h"
 #include "../../console/klog.h"
-#include "../../cpu/irq.h"
-#include "../../cpu/isr.h"
+#include <ascension/cpu/irq.h>
+#include <ascension/cpu/isr.h>
 #include "../../fb/framebuffer.h"
 #include <ascension/fs/vfs.h>
 #include <ascension/io/io.h>

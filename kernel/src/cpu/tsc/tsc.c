@@ -1,4 +1,4 @@
-#include "tsc.h"
+#include <ascension/cpu/tsc.h>
 #include "../lib/tsc.h"
 #include "hal/hal.h"
 #include "../drivers/timer/hpet.h"

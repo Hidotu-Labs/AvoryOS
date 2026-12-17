@@ -2,7 +2,7 @@
 #include "hal/hal.h"
 #include "../apic/lapic.h"
 #include "../console/klog.h"
-#include "../cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include <ascension/sched/sched.h>
 #include "../smp/smp.h"
 #include <ascension/mm/pcid.h>
@@ -10,7 +10,7 @@
 #include <ascension/mm/vmm.h>
 #include "../lock/spinlock.h"
 #include "../lock/lockdiag.h"
-#include "../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include <ascension/fault/kpf_dump.h>
 #include "../drivers/serial.h"
 #include "../lib/string.h"

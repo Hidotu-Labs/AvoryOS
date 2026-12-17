@@ -24,7 +24,7 @@
  * entering this reporter, so peers cannot race another kernel logger on UART.
  */
 
-#include "../isr.h"
+#include <ascension/cpu/isr.h>
 #include <ascension/fault/kpf_dump.h>
 #include "../../drivers/serial.h"
 #include <ascension/mm/pmm.h>

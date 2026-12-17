@@ -27,6 +27,7 @@
 #include <ascension/fs/fat.h>
 #include <ascension/fs/iso9660.h>
 #include <ascension/fs/cgroupfs.h>
+#include <ascension/fs/overlayfs.h>
 #include <ascension/fs/tmpfs.h>
 #include "../../drivers/storage/block.h"
 #include "arch/uaccess.h"
@@ -3356,6 +3357,25 @@ static uint64_t sys_mount(uint64_t source_ptr, uint64_t target_ptr,
         vfs_close(point);
         return (uint64_t)result;
     }
+    if (fstype && !strcmp(fstype, "overlay")) {
+        char options[1024];
+        if (!data_ptr) return (uint64_t)-22;
+        long length = strncpy_from_user(options, (void *)data_ptr, sizeof(options));
+        if (length < 0) return (uint64_t)-14;
+        if ((uint64_t)length >= sizeof(options)) return (uint64_t)-36;
+        vfs_node_t *point = vfs_resolve_path_at(base, target);
+        if (!point) return (uint64_t)-2;
+        /* Absolute mountpoint path for /proc/self/mountinfo, as with FUSE. */
+        char reported_path[256];
+        const char *mount_path = target;
+        if (fd_make_path(reported_path, sizeof(reported_path),
+                         task ? task->cwd_path : NULL, target))
+            mount_path = reported_path;
+        int result = overlay_mount_at(point, mount_path, source, options,
+                                      flags, base);
+        vfs_close(point);
+        return (uint64_t)result;
+    }
     /* Namespace mount operations resolve relative to the actual directory
      * handle: after pivot_root the saved textual cwd is deliberately stale. */
     if (vfs_namespace_active()) {
@@ -3626,6 +3646,13 @@ static uint64_t sys_umount2(uint64_t target_ptr, uint64_t flags,
         if (!result) fuse_detach_mount(point);
         kprintf("[FUSE] umount2 path=%s flags=0x%llx comm=%s result=%d\n", path,
                 (unsigned long long)flags, task ? task->comm : "?", result);
+    } else if (overlay_is_mount_root(point) && !vfs_namespace_active()) {
+        /* Initial-namespace overlay roots are ordinary mount-table roots
+         * (not in-place block mounts): detach like FUSE roots. The
+         * refcount check inside vfs_initial_unmount() reports EBUSY
+         * while files below the mount are open. */
+        result = vfs_initial_unmount(vfs_backing_node(point),
+                                     (unsigned)flags);
     } else if (vfs_namespace_active()) result = vfs_namespace_umount(point, (unsigned)flags);
     else {
         if (!capability_has_init_ns(task, CAP_SYS_ADMIN)) result = -1;

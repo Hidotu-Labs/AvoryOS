@@ -2,10 +2,10 @@
  * unsupported compat structures return ENOSYS rather than corrupting memory.
  * Numbering: Linux arch/x86/entry/syscalls/syscall_32.tbl. */
 #include <ascension/syscalls/sys_io_shared.h>
-#include "../../cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include <ascension/arch/x86_64/gdt.h>
-#include "../../cpu/msr.h"
-#include "../../cpu/features.h"
+#include <ascension/cpu/msr.h>
+#include <ascension/cpu/features.h>
 #define PAGE_SIZE 4096
 extern void syscall_dispatcher(struct syscall_regs *regs);
 #include "../../hal/hal.h"

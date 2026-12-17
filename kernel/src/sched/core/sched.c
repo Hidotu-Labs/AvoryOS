@@ -22,11 +22,11 @@ static inline void sched_sync_cgroup_weight(struct thread *t) {
 #include "../../apic/lapic_timer.h"
 #include "../../console/console.h"
 #include "../../console/klog.h"
-#include "../../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include <ascension/arch/x86_64/gdt.h>
-#include "../../cpu/fpu.h"
+#include <ascension/cpu/fpu.h>
 #include <ascension/arch/x86_64/idt.h>
-#include "../../cpu/msr.h"
+#include <ascension/cpu/msr.h>
 #include <ascension/fs/procfs.h>
 #include <ascension/fs/vfs.h>
 #include "../../lib/string.h"

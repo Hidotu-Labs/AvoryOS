@@ -25,6 +25,22 @@ fi
 ensure_axon
 mkdir -p "${BUILD_DIR}" "${ROOTFS_DIR}"
 
+# Axon runs alpm hooks in a rootless chroot without /proc or a D-Bus system
+# bus, and fails the transaction if any PostTransaction hook returns nonzero.
+# Mask the hooks that cannot work there; systemd handles tmpfiles and catalog
+# updates at boot, and GNUmakefile prebuilds /etc/udev/hwdb.bin on the host.
+mkdir -p "${ROOTFS_DIR}/etc/pacman.d/hooks"
+for _hook in \
+    21-systemd-tmpfiles.hook \
+    25-systemd-catalog.hook \
+    25-systemd-hwdb.hook \
+    90-packagekit-refresh.hook; do
+    ln -sfn /dev/null "${ROOTFS_DIR}/etc/pacman.d/hooks/${_hook}"
+done
+unset _hook
+# Remove the empty database left by a previous unmasked 25-systemd-hwdb hook.
+rm -f "${ROOTFS_DIR}/usr/lib/udev/hwdb.bin"
+
 # Use and build the latest managed Axon checkout from main. AvoryOS provisions
 # the target root with Axon's supported --root/get interface.
 if [ "${AXON_BIN}" != "${AXON_SOURCE_DIR}/axon" ]; then

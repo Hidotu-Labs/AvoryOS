@@ -1,7 +1,7 @@
 #include "drivers/manager/udriver.h"
 #include "apic/lapic.h"
 #include "console/klog.h"
-#include "cpu/irq.h"
+#include <ascension/cpu/irq.h>
 #include "drivers/manager/device.h"
 #include "drivers/pci/pci.h"
 #include "drivers/pci/pci_irq.h"

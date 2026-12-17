@@ -1,7 +1,7 @@
 #include <ascension/mm/devframe.h>
 
 #include "console/klog.h"
-#include "cpu/irq.h"
+#include <ascension/cpu/irq.h>
 #include "hal/hal.h"
 #include "lib/string.h"
 #include "lock/spinlock.h"

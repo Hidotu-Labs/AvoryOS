@@ -1,9 +1,9 @@
-#include "fred.h"
+#include <ascension/cpu/fred.h>
 #include "../console/klog.h"
 #include "../smp/smp.h"
-#include "features.h"
+#include <ascension/cpu/features.h>
 #include <ascension/arch/x86_64/gdt.h>
-#include "msr.h"
+#include <ascension/cpu/msr.h>
 
 extern void fred_entry_user(void);
 

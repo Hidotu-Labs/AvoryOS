@@ -39,7 +39,7 @@
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
 #include "../lib/string.h"
-#include "../cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include "../drivers/serial.h"
 #include "../drivers/gpu/virtio_gpu/virtio_gpu.h"
 #include "../fb/framebuffer.h"

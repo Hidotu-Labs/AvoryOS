@@ -8,7 +8,7 @@
 #include "apic/lapic.h"
 #include "apic/lapic_timer.h"
 #include "console/klog.h"
-#include "cpu/isr.h"
+#include <ascension/cpu/isr.h>
 #include "lib/tsc.h"
 #include "lib/rave_tree.h"
 #include "lock/spinlock.h"

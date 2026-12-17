@@ -1,8 +1,8 @@
 /* Lazy restore with eager save of live owners. Never retain another task's
  * registers behind CR0.TS: scrub them before dispatch (LazyFP mitigation).
  * An off-CPU task's buffer is always authoritative, including on migration. */
-#include "fpu.h"
-#include "features.h"
+#include <ascension/cpu/fpu.h>
+#include <ascension/cpu/features.h>
 #include <ascension/sched/sched.h>
 #include "../smp/smp.h"
 #include "../hal/hal.h"

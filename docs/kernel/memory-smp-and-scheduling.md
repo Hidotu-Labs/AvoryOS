@@ -42,6 +42,29 @@ reaping are managed in `kernel/src/sched/`; `procfs` exposes runtime
 accounting. Lock diagnostics are available to report hangs and contention;
 their options are described in [testing and diagnostics](../development/testing-diagnostics-and-benchmarks.md).
 
+### Native CPU drivers
+
+- **`/dev/cpu/N/cpuid`** (`mode 0444`) exposes per-CPU CPUID records. The file
+  offset is `(subleaf << 32) | leaf`; reads return 16-byte
+  `{eax, ebx, ecx, edx}` records and require a 16-byte multiple.
+- **`/dev/cpu/N/msr`** (`mode 0600`) reads/writes 8-byte MSR values at file
+  offset equal to the MSR index. Access requires `CAP_SYS_RAWIO`; unsupported
+  MSRs fail with `EIO` through `rdmsr_safe()`/`wrmsr_safe()`.
+- Both devices dispatch each operation to logical CPU `N` with
+  `smp_call_single()`, so APIC IDs and per-CPU MSRs are read on the requested
+  core.
+- **coretemp/k10temp** publish read-only `/sys/class/hwmon/hwmonN` temperature
+  channels (`tempM_input`, `tempM_label`, and `tempM_crit` for coretemp) when
+  the CPU and platform expose the required Digital Thermal Sensor MSRs or
+  AMD SMN/PCI thermal register. ACPI thermal zones remain the fallback
+  (`acpitz`) on platforms without these interfaces.
+
+Sources: [CPU device drivers](../../kernel/src/drivers/cpu/cpu_devfs.c),
+[temperature drivers](../../kernel/src/drivers/cpu/cpu_temp_coretemp.c),
+[AMD temperature driver](../../kernel/src/drivers/cpu/cpu_temp_k10temp.c),
+[inter-CPU call helper](../../kernel/src/smp/smp_call.c),
+[MSR helpers](../../kernel/include/ascension/cpu/msr.h).
+
 ## Validation
 
 Boot-time tests are opt-in through `boot_selftest=1`; normal boots do not run

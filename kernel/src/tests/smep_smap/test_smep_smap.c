@@ -1,6 +1,6 @@
 #include "test_smep_smap.h"
 #include "../../console/klog.h"
-#include "../../cpu/features.h"
+#include <ascension/cpu/features.h>
 #include "../../lib/string.h"
 #include <ascension/mm/pmm.h>
 #include <ascension/mm/vmm.h>

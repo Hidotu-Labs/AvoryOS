@@ -3,7 +3,7 @@
 #include "drivers/gpu/virtio_gpu/virtio_gpu.h"
 #include "../../../apic/lapic_timer.h"
 #include "../../../console/klog.h"
-#include "../../../cpu/tsc.h"
+#include <ascension/cpu/tsc.h>
 #include "../../../fb/framebuffer.h"
 #include "../../../fb/vblank.h"
 #include <ascension/fs/ramfs.h>
