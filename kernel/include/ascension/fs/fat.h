@@ -131,7 +131,8 @@ typedef struct fat_mount {
   uint32_t bytes_per_sector;
   uint32_t sectors_per_cluster;
   uint32_t bytes_per_cluster;
-  uint32_t fat_start_sector;  // First sector of FAT
+  uint32_t fat_start_sector;  // First sector of the (active) FAT
+  uint32_t fat_copies;        // FATs to keep in step, from fat_start_sector
   uint32_t fat_size_sectors;  // Size of one FAT in sectors
   uint32_t data_start_sector; // First sector of data area
   uint32_t root_cluster;      // Root directory cluster (FAT32) or 0 (FAT12/16)
@@ -194,6 +195,9 @@ void fat_unmount(vfs_node_t *root);
 /* sync(2): FAT writes go straight to the device, so flushing its write cache
  * is what makes them durable. */
 void fat_sync_all(void);
+
+/* fsync(2) counterpart for one node.  0 for nodes of other filesystems. */
+int fat_sync_node(vfs_node_t *node);
 
 /* Number of fat nodes of this mount still alive (excludes the root node). */
 int fat_live_nodes(vfs_node_t *root);

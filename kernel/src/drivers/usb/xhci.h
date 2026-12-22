@@ -232,9 +232,13 @@ struct xhci_controller {
   uint64_t last_transfer_event_parameter;
   /* EP0 transfer events are tracked separately: the shared last_transfer_*
    * fields are overwritten by interrupt transfers on other endpoints, which
-   * made control transfers time out whenever a keyboard/mouse was active. */
-  volatile uint64_t last_ep0_event_trb;
-  volatile uint8_t last_ep0_event_code;
+   * made control transfers time out whenever a keyboard/mouse was active.
+   * The event lock protects this state, including the data-stage residual
+   * that must survive the following status-stage event. */
+  uint64_t last_ep0_event_trb;
+  uint64_t ep0_data_trb;
+  uint32_t ep0_data_residual;
+  uint8_t last_ep0_event_code;
   uint32_t ep0_events_logged;
   uint32_t transfer_events_logged;
   uint32_t debug_ep0_logs;

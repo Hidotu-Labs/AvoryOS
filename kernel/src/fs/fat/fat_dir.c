@@ -1,6 +1,11 @@
 #include <ascension/fs/fat_internal.h>
 #include "apic/lapic_timer.h"
 #include "drivers/timer/rtc.h"
+#include <ascension/sched/sched.h>
+
+/* FAT caps a directory at 65536 entries (2 MiB).  A chain that goes on past
+ * that is damaged, most likely a loop. */
+#define FAT_MAX_DIR_ENTRIES 65536u
 
 // Check if a directory entry is the end of the directory
 static bool is_end_of_directory(fat_dir_entry_t *entry) {
@@ -238,7 +243,7 @@ typedef struct {
   fat_dir_slot_t sfn_slot;
   fat_dir_slot_t lfn_slots[20];
   int lfn_count;
-  char lfn_name[261];
+  char lfn_name[128]; // empty when there is none or it does not fit a node
 } fat_lookup_t;
 
 static int fat_dir_lookup_raw(fat_mount_t *mnt, uint32_t dir_cluster,
@@ -248,8 +253,9 @@ static int fat_dir_mark_deleted(fat_mount_t *mnt,
                                 fat_dir_slot_t sfn_slot);
 static int fat_dir_insert_entry(fat_mount_t *mnt, uint32_t dir_cluster,
                                 const char *name, const fat_dir_entry_t *tpl,
+                                const fat_dir_slot_t *replaces,
                                 fat_dir_slot_t *slot_out);
-static bool fat_dir_is_empty(fat_mount_t *mnt, uint32_t dir_cluster);
+static int fat_dir_check_empty(fat_mount_t *mnt, uint32_t dir_cluster);
 
 int fat_update_dir_entry(vfs_node_t *node) {
   fat_node_t *fn = (fat_node_t *)node;
@@ -293,8 +299,12 @@ static int fat_removal_prepare(fat_mount_t *mnt, fat_dir_slot_t slot,
   rm->orphan = kmalloc(sizeof(*rm->orphan));
   if (!rm->orphan)
     return -12; // -ENOMEM
-  rm->live = fat_live_ref(mnt, slot);
-  return 0;
+  int rc = fat_live_ref(mnt, slot, &rm->live);
+  if (rc) {
+    kfree(rm->orphan);
+    rm->orphan = NULL;
+  }
+  return rc;
 }
 
 /* The name is gone: hand the chain to the live node, or free it now. */
@@ -331,14 +341,17 @@ static int fat_unlink_locked(vfs_node_t *parent, char *name,
     dir_cluster = mnt->root_cluster;
 
   fat_lookup_t found;
-  if (fat_dir_lookup_raw(mnt, dir_cluster, name, &found) != 0 || !found.found)
+  int rc = fat_dir_lookup_raw(mnt, dir_cluster, name, &found);
+  if (rc)
+    return rc;
+  if (!found.found)
     return -2; // -ENOENT
 
   if (found.sfn_entry.attr & FAT_ATTR_DIRECTORY)
     return -21; // -EISDIR
 
   uint32_t file_cluster = fat_entry_cluster(mnt, &found.sfn_entry);
-  int rc = fat_removal_prepare(mnt, found.sfn_slot, rm);
+  rc = fat_removal_prepare(mnt, found.sfn_slot, rm);
   if (rc)
     return rc;
   if (fat_dir_mark_deleted(mnt, found.lfn_slots, found.lfn_count,
@@ -366,19 +379,23 @@ static int fat_rmdir_locked(vfs_node_t *parent, char *name,
     parent_cluster = mnt->root_cluster;
 
   fat_lookup_t found;
-  if (fat_dir_lookup_raw(mnt, parent_cluster, name, &found) != 0 ||
-      !found.found)
+  int rc = fat_dir_lookup_raw(mnt, parent_cluster, name, &found);
+  if (rc)
+    return rc;
+  if (!found.found)
     return -2; // -ENOENT
 
   if (!(found.sfn_entry.attr & FAT_ATTR_DIRECTORY))
     return -20; // -ENOTDIR
 
   uint32_t dir_cluster = fat_entry_cluster(mnt, &found.sfn_entry);
-  if (fat_is_valid_cluster(mnt, dir_cluster) &&
-      !fat_dir_is_empty(mnt, dir_cluster))
-    return -39; // -ENOTEMPTY
+  if (fat_is_valid_cluster(mnt, dir_cluster)) {
+    rc = fat_dir_check_empty(mnt, dir_cluster);
+    if (rc)
+      return rc;
+  }
 
-  int rc = fat_removal_prepare(mnt, found.sfn_slot, rm);
+  rc = fat_removal_prepare(mnt, found.sfn_slot, rm);
   if (rc)
     return rc;
   if (fat_dir_mark_deleted(mnt, found.lfn_slots, found.lfn_count,
@@ -406,10 +423,11 @@ static int fat_create_locked(vfs_node_t *parent, char *name, uint8_t attr) {
     dir_cluster = mnt->root_cluster;
 
   fat_lookup_t existing;
-  if (fat_dir_lookup_raw(mnt, dir_cluster, name, &existing) == 0 &&
-      existing.found) {
+  int rc = fat_dir_lookup_raw(mnt, dir_cluster, name, &existing);
+  if (rc)
+    return rc; // unreadable is not the same as absent
+  if (existing.found)
     return -17; // -EEXIST
-  }
 
   fat_dir_entry_t tpl;
   memset(&tpl, 0, sizeof(tpl));
@@ -462,13 +480,10 @@ static int fat_create_locked(vfs_node_t *parent, char *name, uint8_t attr) {
     tpl.cluster_low = (uint16_t)(sub & 0xFFFF);
   }
 
-  if (fat_dir_insert_entry(mnt, dir_cluster, name, &tpl, NULL) != 0) {
-    if (sub)
-      fat_free_cluster_chain(mnt, sub);
-    return -28;
-  }
-
-  return 0;
+  rc = fat_dir_insert_entry(mnt, dir_cluster, name, &tpl, NULL, NULL);
+  if (rc && sub)
+    fat_free_cluster_chain(mnt, sub);
+  return rc;
 }
 
 
@@ -502,8 +517,10 @@ static int fat_rename_locked(vfs_node_t *dir, char *old_name, char *new_name,
     dir_cluster = mnt->root_cluster;
 
   fat_lookup_t old_res;
-  if (fat_dir_lookup_raw(mnt, dir_cluster, old_name, &old_res) != 0 ||
-      !old_res.found)
+  int rc = fat_dir_lookup_raw(mnt, dir_cluster, old_name, &old_res);
+  if (rc)
+    return rc;
+  if (!old_res.found)
     return -2; // -ENOENT
 
   fat_lookup_t new_res;
@@ -511,8 +528,10 @@ static int fat_rename_locked(vfs_node_t *dir, char *old_name, char *new_name,
   bool replace = false;
   bool same_entry = false;
 
-  if (fat_dir_lookup_raw(mnt, dir_cluster, new_name, &new_res) == 0 &&
-      new_res.found) {
+  rc = fat_dir_lookup_raw(mnt, dir_cluster, new_name, &new_res);
+  if (rc)
+    return rc;
+  if (new_res.found) {
     if (new_res.sfn_slot.valid && old_res.sfn_slot.valid &&
         new_res.sfn_slot.cluster == old_res.sfn_slot.cluster &&
         new_res.sfn_slot.index == old_res.sfn_slot.index) {
@@ -528,8 +547,9 @@ static int fat_rename_locked(vfs_node_t *dir, char *old_name, char *new_name,
         return -21; // -EISDIR
       if (new_is_dir) {
         uint32_t nc = fat_entry_cluster(mnt, &new_res.sfn_entry);
-        if (fat_is_valid_cluster(mnt, nc) && !fat_dir_is_empty(mnt, nc))
-          return -39; // -ENOTEMPTY
+        rc = fat_is_valid_cluster(mnt, nc) ? fat_dir_check_empty(mnt, nc) : 0;
+        if (rc)
+          return rc;
       }
       replaced_cluster = fat_entry_cluster(mnt, &new_res.sfn_entry);
       replace = true;
@@ -537,19 +557,8 @@ static int fat_rename_locked(vfs_node_t *dir, char *old_name, char *new_name,
   }
 
   fat_dir_slot_t slot;
-  if (same_entry) {
-    if (fat_dir_mark_deleted(mnt, old_res.lfn_slots, old_res.lfn_count,
-                             old_res.sfn_slot) != 0)
-      return -5;
-    if (fat_dir_insert_entry(mnt, dir_cluster, new_name,
-                             &old_res.sfn_entry, &slot) != 0)
-      return -28;
-    fat_node_moved(mnt, old_res.sfn_slot, slot, new_name);
-    return 0;
-  }
-
   if (replace) {
-    int rc = fat_removal_prepare(mnt, new_res.sfn_slot, rm);
+    rc = fat_removal_prepare(mnt, new_res.sfn_slot, rm);
     if (rc)
       return rc;
     /* Point the existing entry at the new contents with one sector write.
@@ -557,23 +566,43 @@ static int fat_rename_locked(vfs_node_t *dir, char *old_name, char *new_name,
      * kernel being replaced) if the machine stopped in between. */
     fat_dir_entry_t entry = old_res.sfn_entry;
     memcpy(entry.name, new_res.sfn_entry.name, sizeof(entry.name));
+    entry.reserved = new_res.sfn_entry.reserved; // case flags of that name
     slot = new_res.sfn_slot;
     if (fat_write_dir_slot(mnt, slot, &entry) != 0)
       return -5;
     fat_removal_commit(mnt, rm, replaced_cluster);
-  } else if (fat_dir_insert_entry(mnt, dir_cluster, new_name,
-                                  &old_res.sfn_entry, &slot) != 0) {
-    return -28;
+  } else {
+    /* Also for a case-only rename: the new entry can need more slots than
+     * the old one, and the directory may have no room for them.  The case
+     * flags describe the old short name. */
+    fat_dir_entry_t entry = old_res.sfn_entry;
+    entry.reserved = 0;
+    rc = fat_dir_insert_entry(mnt, dir_cluster, new_name, &entry,
+                              same_entry ? &old_res.sfn_slot : NULL, &slot);
+    if (rc)
+      return rc;
   }
   /* From here on the file lives at the new slot; its open node must stop
    * updating the old one, which the next create may reuse. */
   fat_node_moved(mnt, old_res.sfn_slot, slot, new_name);
 
   if (fat_dir_mark_deleted(mnt, old_res.lfn_slots, old_res.lfn_count,
-                           old_res.sfn_slot) != 0)
+                           old_res.sfn_slot) != 0) {
+    /* Two names now share one chain, and deleting either would free the
+     * other's data.  Take the new one back if the disk still allows it. */
+    if (!replace && fat_dir_mark_deleted(mnt, NULL, 0, slot) == 0)
+      fat_node_moved(mnt, slot, old_res.sfn_slot, old_name);
     return -5;
+  }
 
   return 0;
+}
+
+/* Let the last close of a node finish; see fat_live_ref(). */
+static void fat_relock(fat_mount_t *mnt) {
+  fat_unlock(mnt);
+  sched_yield();
+  fat_lock(mnt);
 }
 
 static int fat_create_entry(vfs_node_t *parent, char *name, uint8_t attr) {
@@ -590,7 +619,9 @@ int fat_unlink_impl(vfs_node_t *parent, char *name) {
   if (!mnt || !fat_lock(mnt))
     return -5;
   fat_removal_t rm = {0};
-  int rc = fat_unlink_locked(parent, name, &rm);
+  int rc;
+  while ((rc = fat_unlink_locked(parent, name, &rm)) == FAT_RETRY)
+    fat_relock(mnt);
   fat_unlock(mnt);
   fat_removal_finish(&rm);
   return rc;
@@ -601,7 +632,9 @@ int fat_rmdir_impl(vfs_node_t *parent, char *name) {
   if (!mnt || !fat_lock(mnt))
     return -5;
   fat_removal_t rm = {0};
-  int rc = fat_rmdir_locked(parent, name, &rm);
+  int rc;
+  while ((rc = fat_rmdir_locked(parent, name, &rm)) == FAT_RETRY)
+    fat_relock(mnt);
   fat_unlock(mnt);
   fat_removal_finish(&rm);
   return rc;
@@ -612,7 +645,9 @@ int fat_rename_impl(vfs_node_t *dir, char *old_name, char *new_name) {
   if (!mnt || !fat_lock(mnt))
     return -5;
   fat_removal_t rm = {0};
-  int rc = fat_rename_locked(dir, old_name, new_name, &rm);
+  int rc;
+  while ((rc = fat_rename_locked(dir, old_name, new_name, &rm)) == FAT_RETRY)
+    fat_relock(mnt);
   fat_unlock(mnt);
   fat_removal_finish(&rm);
   return rc;
@@ -643,59 +678,54 @@ static uint8_t lfn_checksum(uint8_t *sfn) {
   return sum;
 }
 
-// Decode LFN entries into a string
-static int decode_lfn(fat_lfn_entry_t *entries, int count, char *out,
-                      size_t out_cap, uint8_t *sfn) {
-  if (!out || out_cap == 0)
-    return -1;
-  uint8_t expected_checksum = lfn_checksum(sfn);
-  size_t out_pos = 0;
-  bool done = false;
-
-  // Entries are stored by sequence number: entries[0] = seq 1, entries[1] = seq
-  // 2, etc. Process in forward order (seq 1 first, then seq 2, etc.)
-  for (int i = 0; i < count && !done; i++) {
-    fat_lfn_entry_t *lfn = &entries[i];
-
-    // Verify checksum
-    if (lfn->checksum != expected_checksum) {
-      out[0] = '\0';
-      return -1;
-    }
-
-    for (int j = 0; j < 5 && !done; j++) {
-      uint16_t ch = lfn->name1[j];
-      if (ch == 0 || ch == 0xFFFF) {
-        done = true;
-        break;
-      }
-      if (out_pos + 1 < out_cap)
-        out[out_pos++] = (char)(ch & 0xFF);
-    }
-    for (int j = 0; j < 6 && !done; j++) {
-      uint16_t ch = lfn->name2[j];
-      if (ch == 0 || ch == 0xFFFF) {
-        done = true;
-        break;
-      }
-      if (out_pos + 1 < out_cap)
-        out[out_pos++] = (char)(ch & 0xFF);
-    }
-    for (int j = 0; j < 2 && !done; j++) {
-      uint16_t ch = lfn->name3[j];
-      if (ch == 0 || ch == 0xFFFF) {
-        done = true;
-        break;
-      }
-      if (out_pos + 1 < out_cap)
-        out[out_pos++] = (char)(ch & 0xFF);
-    }
+/* Long names are UTF-16 on disk and UTF-8 in the VFS.  Unpaired surrogates
+ * pass through as three bytes in both directions, so that two different names
+ * on disk never turn into the same string. */
+static bool fat_append_utf8(char *out, size_t cap, size_t *pos, uint32_t ch) {
+  size_t len = ch < 0x80 ? 1 : ch < 0x800 ? 2 : ch < 0x10000 ? 3 : 4;
+  static const uint8_t lead[] = {0, 0, 0xC0, 0xE0, 0xF0};
+  if (*pos + len >= cap)
+    return false;
+  for (size_t i = len - 1; i > 0; i--) {
+    out[*pos + i] = (char)(0x80 | (ch & 0x3F));
+    ch >>= 6;
   }
-
-  out[out_pos] = '\0';
-  return (int)out_pos;
+  out[*pos] = (char)(lead[len] | ch);
+  *pos += len;
+  return true;
 }
 
+/* Returns the number of UTF-16 units, or a negative errno. */
+static int fat_name_to_utf16(const char *name, uint16_t out[255]) {
+  const uint8_t *p = (const uint8_t *)name;
+  int count = 0;
+  while (*p) {
+    uint32_t ch = *p++;
+    if (ch >= 0x80) {
+      int extra = ch >= 0xF0 ? 3 : ch >= 0xE0 ? 2 : 1;
+      static const uint32_t minimum[] = {0, 0x80, 0x800, 0x10000};
+      if (ch < 0xC2 || ch > 0xF4)
+        return -22; // -EINVAL
+      ch &= 0x3Fu >> extra;
+      for (int i = 0; i < extra; i++) {
+        if ((*p & 0xC0) != 0x80)
+          return -22;
+        ch = (ch << 6) | (*p++ & 0x3F);
+      }
+      if (ch < minimum[extra] || ch > 0x10FFFF)
+        return -22;
+    }
+    if (count + (ch > 0xFFFF ? 2 : 1) > 255)
+      return -36; // -ENAMETOOLONG
+    if (ch > 0xFFFF) {
+      ch -= 0x10000;
+      out[count++] = (uint16_t)(0xD800 | (ch >> 10));
+      ch = 0xDC00 | (ch & 0x3FF);
+    }
+    out[count++] = (uint16_t)ch;
+  }
+  return count;
+}
 
 // Context for directory iteration
 typedef struct {
@@ -709,8 +739,11 @@ typedef struct {
   uint32_t cluster_offset;           // Offset within current buffer
   fat_dir_slot_t current_slot;       // Slot of the last returned entry
   uint8_t *cluster_buf;              // Buffer for current cluster/sector
-  fat_lfn_entry_t lfn_entries[20]; // Buffer for LFN entries
-  int lfn_count;                     // Number of LFN entries accumulated
+  fat_lfn_entry_t lfn_entries[20];   // Long name being read, by sequence
+  fat_dir_slot_t lfn_slots[20];      // Where those entries are
+  int lfn_count;                     // Entries in that name, 0 for none
+  int lfn_missing;                   // How many of them are yet to come
+  int error;                         // Why iteration stopped, 0 at the end
 } dir_iter_t;
 
 // Initialize a directory iterator
@@ -761,7 +794,8 @@ static void dir_iter_free(dir_iter_t *iter) {
   }
 }
 
-// Get the next directory entry
+/* Get the next directory entry.  NULL is the end of the directory only if
+ * iter->error is 0; taking a failed read for the end hides files. */
 static fat_dir_entry_t *dir_iter_next(dir_iter_t *iter) {
   while (true) {
     // Check if we need to move to next cluster/sector
@@ -770,22 +804,25 @@ static fat_dir_entry_t *dir_iter_next(dir_iter_t *iter) {
         if (iter->root_sectors_left == 0)
           return NULL;
         if (fat_rw_bpb_sectors(iter->mnt, iter->root_sector, 1,
-                               iter->cluster_buf, false) != 0)
+                               iter->cluster_buf, false) != 0) {
+          iter->error = -5; // -EIO
           return NULL;
+        }
         iter->root_sector++;
         iter->root_sectors_left--;
         iter->cluster_offset = 0;
       } else {
-        iter->cluster = fat_get_next_cluster(iter->mnt, iter->cluster);
-        if (!fat_is_valid_cluster(iter->mnt, iter->cluster)) {
-          return NULL; // End of directory or error
-        }
-        iter->cluster_offset = 0;
-
-        if (fat_read_cluster(iter->mnt, iter->cluster, iter->cluster_buf) !=
-            0) {
+        uint32_t next = 0;
+        int end = fat_follow(iter->mnt, iter->cluster, &next);
+        if (end > 0)
+          return NULL;
+        if (end < 0 || iter->entry_index >= FAT_MAX_DIR_ENTRIES ||
+            fat_read_cluster(iter->mnt, next, iter->cluster_buf) != 0) {
+          iter->error = -5; // -EIO
           return NULL;
         }
+        iter->cluster = next;
+        iter->cluster_offset = 0;
       }
     }
 
@@ -817,6 +854,85 @@ static fat_dir_entry_t *dir_iter_next(dir_iter_t *iter) {
   }
 }
 
+/* Collect one long name entry.  A name is stored last part first and must be
+ * complete; anything else is left over from a deleted file. */
+static void dir_iter_add_lfn(dir_iter_t *iter, const fat_dir_entry_t *entry) {
+  const fat_lfn_entry_t *lfn = (const fat_lfn_entry_t *)entry;
+  int seq = lfn->seq & 0x1F;
+  if ((lfn->seq & FAT_LFN_LAST_ENTRY) && seq >= 1 && seq <= 20) {
+    iter->lfn_count = seq;
+  } else if (iter->lfn_count == 0 || seq == 0 || seq != iter->lfn_missing) {
+    iter->lfn_count = 0;
+    return;
+  }
+  iter->lfn_missing = seq - 1;
+  iter->lfn_entries[seq - 1] = *lfn;
+  iter->lfn_slots[seq - 1] = iter->current_slot;
+}
+
+static uint16_t dir_iter_lfn_unit(const dir_iter_t *iter, int i) {
+  const fat_lfn_entry_t *lfn = &iter->lfn_entries[i / 13];
+  i %= 13;
+  return i < 5 ? lfn->name1[i] : i < 11 ? lfn->name2[i - 5] : lfn->name3[i - 11];
+}
+
+/* Length in UTF-16 units of the long name of the short entry just returned,
+ * or 0 when it has none. */
+static int dir_iter_lfn_len(const dir_iter_t *iter, uint8_t *sfn) {
+  if (iter->lfn_count == 0 || iter->lfn_missing != 0)
+    return 0;
+  uint8_t checksum = lfn_checksum(sfn);
+  for (int i = 0; i < iter->lfn_count; i++)
+    if (iter->lfn_entries[i].checksum != checksum)
+      return 0;
+  int len = 0;
+  while (len < iter->lfn_count * 13) {
+    uint16_t unit = dir_iter_lfn_unit(iter, len);
+    if (unit == 0 || unit == 0xFFFF)
+      break;
+    len++;
+  }
+  return len <= 255 ? len : 0;
+}
+
+/* The long name as UTF-8.  Returns its length in bytes, or 0 with `out` empty
+ * when it does not fit.  Callers then use the short name: a truncated one
+ * could not be opened, or would name some other file. */
+static int dir_iter_lfn_utf8(const dir_iter_t *iter, int len, char *out,
+                             size_t cap) {
+  size_t pos = 0;
+  for (int i = 0; i < len; i++) {
+    uint32_t ch = dir_iter_lfn_unit(iter, i);
+    if ((ch & 0xFC00) == 0xD800 && i + 1 < len) {
+      uint32_t low = dir_iter_lfn_unit(iter, i + 1);
+      if ((low & 0xFC00) == 0xDC00) {
+        ch = 0x10000 + ((ch & 0x3FF) << 10) + (low & 0x3FF);
+        i++;
+      }
+    }
+    if (ch == '/' || !fat_append_utf8(out, cap, &pos, ch)) {
+      pos = 0;
+      break;
+    }
+  }
+  out[pos] = '\0';
+  return (int)pos;
+}
+
+static uint16_t fat_fold_unit(uint16_t c) {
+  return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+static bool dir_iter_lfn_equal(const dir_iter_t *iter, int len,
+                               const uint16_t *name, int name_len) {
+  if (len == 0 || len != name_len)
+    return false;
+  for (int i = 0; i < len; i++)
+    if (fat_fold_unit(dir_iter_lfn_unit(iter, i)) != fat_fold_unit(name[i]))
+      return false;
+  return true;
+}
+
 // Read a directory entry
 static struct dirent *fat_readdir_locked(vfs_node_t *node, uint64_t index) {
   fat_mount_t *mnt = (fat_mount_t *)node->device;
@@ -844,16 +960,7 @@ static struct dirent *fat_readdir_locked(vfs_node_t *node, uint64_t index) {
 
     // Handle LFN entries
     if (is_lfn_entry(entry)) {
-      fat_lfn_entry_t *lfn = (fat_lfn_entry_t *)entry;
-      int seq = lfn->seq & 0x1F;
-
-      if (seq > 0 && seq <= 20) {
-        // Store in reverse order
-        iter.lfn_entries[seq - 1] = *lfn;
-        if (lfn->seq & FAT_LFN_LAST_ENTRY) {
-          iter.lfn_count = seq;
-        }
-      }
+      dir_iter_add_lfn(&iter, entry);
       continue;
     }
 
@@ -866,23 +973,9 @@ static struct dirent *fat_readdir_locked(vfs_node_t *node, uint64_t index) {
     if (current_index == index) {
       dirent = dre;
       {
-        // Decode LFN if present
-        char lfn_name[261] = {0};
-        if (iter.lfn_count > 0) {
-          decode_lfn(iter.lfn_entries, iter.lfn_count, lfn_name,
-                     sizeof(lfn_name), entry->name);
-        }
-
-        // Set name
-        if (lfn_name[0]) {
-          int _lfn_len = strlen(lfn_name);
-          if (_lfn_len > 127)
-            _lfn_len = 127;
-          memcpy(dirent->name, lfn_name, _lfn_len);
-          dirent->name[_lfn_len] = '\0';
-        } else {
+        if (!dir_iter_lfn_utf8(&iter, dir_iter_lfn_len(&iter, entry->name),
+                               dirent->name, sizeof(dirent->name)))
           fat_sfn_to_str(entry->name, dirent->name);
-        }
 
         uint32_t entry_cluster = fat_entry_cluster(mnt, entry);
         dirent->ino = entry_cluster ? entry_cluster : mnt->root_cluster;
@@ -930,13 +1023,7 @@ int fat_read_aliases(vfs_node_t *node, uint32_t index, bool short_only,
   fat_dir_entry_t *entry;
   while ((entry = dir_iter_next(&iter))) {
     if (is_lfn_entry(entry)) {
-      fat_lfn_entry_t *lfn = (void *)entry;
-      unsigned seq = lfn->seq & 0x1f;
-      if (seq && seq <= 20) {
-        iter.lfn_entries[seq - 1] = *lfn;
-        if (lfn->seq & FAT_LFN_LAST_ENTRY)
-          iter.lfn_count = seq;
-      }
+      dir_iter_add_lfn(&iter, entry);
       continue;
     }
     if (entry->attr & FAT_ATTR_VOLUME_ID) {
@@ -958,15 +1045,11 @@ int fat_read_aliases(vfs_node_t *node, uint32_t index, bool short_only,
       result[0].reclen = len;
       result[0].offset = (uint64_t)index + 1;
       result[0].ino = fat_entry_cluster(mnt, entry);
-      if (!short_only && iter.lfn_count) {
-        /* The legacy decoder can emit all 20*13 UTF-16 slots from a
-         * malformed chain. Keep that scratch space outside the ioctl ABI,
-         * and ignore invalid/checksum-failed names rather than overflowing. */
-        char decoded[20 * 13 + 1] = {0};
-        int length = decode_lfn(iter.lfn_entries, iter.lfn_count, decoded,
-                                sizeof(decoded), entry->name);
-        if (length > 0 && length < (int)sizeof(result[1].name)) {
-          memcpy(result[1].name, decoded, (size_t)length + 1);
+      if (!short_only) {
+        int length =
+            dir_iter_lfn_utf8(&iter, dir_iter_lfn_len(&iter, entry->name),
+                              result[1].name, sizeof(result[1].name));
+        if (length > 0) {
           result[1].reclen = (uint16_t)length;
           result[1].offset = result[0].offset;
           result[1].ino = result[0].ino;
@@ -977,23 +1060,28 @@ int fat_read_aliases(vfs_node_t *node, uint32_t index, bool short_only,
     }
     iter.lfn_count = 0;
   }
+  if (iter.error)
+    ret = iter.error;
   dir_iter_free(&iter);
   fat_unlock(mnt);
   return ret;
 }
 
+/* Look a name up.  0 with out->found set or clear, or a negative errno when
+ * the directory could not be read to a conclusion. */
 static int fat_dir_lookup_raw(fat_mount_t *mnt, uint32_t dir_cluster,
                                 const char *name, fat_lookup_t *out) {
   if (!mnt || !name || !out)
-    return -1;
+    return -22; // -EINVAL
   memset(out, 0, sizeof(*out));
+
+  /* An invalid sequence can still match a short name byte for byte. */
+  uint16_t name16[255];
+  int name_len = fat_name_to_utf16(name, name16);
 
   dir_iter_t iter;
   if (dir_iter_init(&iter, mnt, dir_cluster) != 0)
-    return -1;
-
-  fat_dir_slot_t lfn_slots[20];
-  memset(lfn_slots, 0, sizeof(lfn_slots));
+    return -5; // -EIO
 
   while (true) {
     fat_dir_entry_t *entry = dir_iter_next(&iter);
@@ -1001,16 +1089,7 @@ static int fat_dir_lookup_raw(fat_mount_t *mnt, uint32_t dir_cluster,
       break;
 
     if (is_lfn_entry(entry)) {
-      fat_lfn_entry_t *lfn = (fat_lfn_entry_t *)entry;
-      int seq = lfn->seq & 0x1F;
-      if (seq > 0 && seq <= 20) {
-        if (lfn->seq & FAT_LFN_LAST_ENTRY) {
-          memset(lfn_slots, 0, sizeof(lfn_slots));
-          iter.lfn_count = seq;
-        }
-        iter.lfn_entries[seq - 1] = *lfn;
-        lfn_slots[seq - 1] = iter.current_slot;
-      }
+      dir_iter_add_lfn(&iter, entry);
       continue;
     }
 
@@ -1019,33 +1098,21 @@ static int fat_dir_lookup_raw(fat_mount_t *mnt, uint32_t dir_cluster,
       continue;
     }
 
-    char lfn_name[261] = {0};
-    int lfn_len = 0;
-    if (iter.lfn_count > 0) {
-      lfn_len = decode_lfn(iter.lfn_entries, iter.lfn_count, lfn_name,
-                           sizeof(lfn_name), entry->name);
-      if (lfn_len < 0)
-        lfn_name[0] = '\0';
-    }
-
     char sfn_name[13];
     fat_sfn_to_str(entry->name, sfn_name);
+    int lfn_len = dir_iter_lfn_len(&iter, entry->name);
 
-    bool match = false;
-    if (lfn_name[0])
-      match = (strcasecmp(name, lfn_name) == 0);
-    if (!match)
-      match = (strcasecmp(name, sfn_name) == 0);
-
-    if (match) {
+    if (dir_iter_lfn_equal(&iter, lfn_len, name16, name_len) ||
+        strcasecmp(name, sfn_name) == 0) {
       out->found = true;
       out->sfn_entry = *entry;
       out->sfn_slot = iter.current_slot;
-      if (lfn_len > 0 && iter.lfn_count > 0 && iter.lfn_count <= 20) {
+      if (lfn_len > 0) {
         out->lfn_count = iter.lfn_count;
-        memcpy(out->lfn_slots, lfn_slots,
+        memcpy(out->lfn_slots, iter.lfn_slots,
                sizeof(fat_dir_slot_t) * (size_t)iter.lfn_count);
-        memcpy(out->lfn_name, lfn_name, (size_t)lfn_len + 1);
+        dir_iter_lfn_utf8(&iter, lfn_len, out->lfn_name,
+                          sizeof(out->lfn_name));
       }
       break;
     }
@@ -1054,15 +1121,16 @@ static int fat_dir_lookup_raw(fat_mount_t *mnt, uint32_t dir_cluster,
   }
 
   dir_iter_free(&iter);
-  return 0;
+  return iter.error;
 }
 
-static bool fat_dir_is_empty(fat_mount_t *mnt, uint32_t dir_cluster) {
+/* 0 when the directory is empty, -ENOTEMPTY when not, -EIO when unknown. */
+static int fat_dir_check_empty(fat_mount_t *mnt, uint32_t dir_cluster) {
   dir_iter_t iter;
   if (dir_iter_init(&iter, mnt, dir_cluster) != 0)
-    return false;
+    return -5; // -EIO
 
-  bool empty = true;
+  int rc = 0;
   fat_dir_entry_t *entry;
   while ((entry = dir_iter_next(&iter)) != NULL) {
     if (is_lfn_entry(entry) || (entry->attr & FAT_ATTR_VOLUME_ID))
@@ -1070,66 +1138,68 @@ static bool fat_dir_is_empty(fat_mount_t *mnt, uint32_t dir_cluster) {
     char sfn[13];
     fat_sfn_to_str(entry->name, sfn);
     if (strcmp(sfn, ".") != 0 && strcmp(sfn, "..") != 0) {
-      empty = false;
+      rc = -39; // -ENOTEMPTY
       break;
     }
   }
   dir_iter_free(&iter);
-  return empty;
+  return iter.error ? iter.error : rc;
 }
 
+/* Remove an entry.  The short entry goes first because it is the file: if its
+ * write fails nothing has changed, and once it is gone any long name entries
+ * left behind are ignored. */
 static int fat_dir_mark_deleted(fat_mount_t *mnt,
                                 const fat_dir_slot_t *lfn_slots, int lfn_count,
                                 fat_dir_slot_t sfn_slot) {
   if (!mnt || mnt->read_only || !sfn_slot.valid)
     return -1;
 
-  fat_dir_slot_t all_slots[21];
-  int total = 0;
-  for (int i = 0; i < lfn_count && i < 20; i++) {
-    if (lfn_slots[i].valid)
-      all_slots[total++] = lfn_slots[i];
-  }
-  all_slots[total++] = sfn_slot;
+  fat_dir_entry_t e;
+  if (fat_read_dir_slot(mnt, sfn_slot, &e) != 0)
+    return -1;
+  e.name[0] = 0xE5;
+  if (fat_write_dir_slot(mnt, sfn_slot, &e) != 0)
+    return -1;
 
-  int rc = 0;
-  for (int i = 0; i < total; i++) {
-    fat_dir_entry_t e;
-    if (fat_read_dir_slot(mnt, all_slots[i], &e) != 0) {
-      rc = -1;
-      break;
-    }
+  for (int i = 0; i < lfn_count; i++) {
+    if (!lfn_slots[i].valid || fat_read_dir_slot(mnt, lfn_slots[i], &e) != 0)
+      continue;
     e.name[0] = 0xE5;
-    if (fat_write_dir_slot(mnt, all_slots[i], &e) != 0) {
-      rc = -1;
-      break;
-    }
+    fat_write_dir_slot(mnt, lfn_slots[i], &e);
   }
-  return rc;
+  return 0;
 }
 
-static bool fat_sfn_exists(fat_mount_t *mnt, uint32_t dir_cluster,
-                             const uint8_t sfn[11]) {
+/* 1 when the short name is taken, 0 when free, negative when unknown.  The
+ * entry at `ignore` does not count: a rename is about to delete it. */
+static int fat_sfn_exists(fat_mount_t *mnt, uint32_t dir_cluster,
+                          const uint8_t sfn[11],
+                          const fat_dir_slot_t *ignore) {
   dir_iter_t iter;
   if (dir_iter_init(&iter, mnt, dir_cluster) != 0)
-    return false;
+    return -5; // -EIO
 
-  bool exists = false;
+  int exists = 0;
   fat_dir_entry_t *entry;
   while ((entry = dir_iter_next(&iter)) != NULL) {
     if (is_lfn_entry(entry) || (entry->attr & FAT_ATTR_VOLUME_ID))
       continue;
+    if (ignore && iter.current_slot.cluster == ignore->cluster &&
+        iter.current_slot.index == ignore->index)
+      continue;
     if (memcmp(entry->name, sfn, 11) == 0) {
-      exists = true;
+      exists = 1;
       break;
     }
   }
   dir_iter_free(&iter);
-  return exists;
+  return iter.error ? iter.error : exists;
 }
 
-static void fat_generate_sfn(fat_mount_t *mnt, uint32_t dir_cluster,
-                               const char *name, uint8_t sfn[11]) {
+static int fat_generate_sfn(fat_mount_t *mnt, uint32_t dir_cluster,
+                            const char *name, const fat_dir_slot_t *ignore,
+                            uint8_t sfn[11]) {
   memset(sfn, ' ', 11);
 
   if (fat_is_strict_8_3(name)) {
@@ -1142,7 +1212,7 @@ static void fat_generate_sfn(fat_mount_t *mnt, uint32_t dir_cluster,
       for (int i = 0; dot[i] && i < 3; i++)
         sfn[8 + i] = (uint8_t)dot[i];
     }
-    return;
+    return 0;
   }
 
   const char *last_dot = strrchr(name, '.');
@@ -1200,8 +1270,9 @@ static void fat_generate_sfn(fat_mount_t *mnt, uint32_t dir_cluster,
       sfn[i] = (uint8_t)base[i];
     for (int i = 0; i < ext_len; i++)
       sfn[8 + i] = (uint8_t)ext[i];
-    if (!fat_sfn_exists(mnt, dir_cluster, sfn))
-      return;
+    int taken = fat_sfn_exists(mnt, dir_cluster, sfn, ignore);
+    if (taken <= 0)
+      return taken;
   }
 
   for (uint32_t n = 1; n <= 999999; n++) {
@@ -1217,39 +1288,74 @@ static void fat_generate_sfn(fat_mount_t *mnt, uint32_t dir_cluster,
       sfn[keep + i] = (uint8_t)tail[i];
     for (int i = 0; i < ext_len; i++)
       sfn[8 + i] = (uint8_t)ext[i];
-    if (!fat_sfn_exists(mnt, dir_cluster, sfn))
-      return;
+    int taken = fat_sfn_exists(mnt, dir_cluster, sfn, ignore);
+    if (taken <= 0)
+      return taken;
   }
+  return -28; // -ENOSPC: every numbered alias is taken
 }
 
-static uint16_t fat_lfn_char(const char *name, int name_len, int idx) {
+static uint16_t fat_lfn_char(const uint16_t *name, int name_len, int idx) {
   if (idx < name_len)
-    return (uint16_t)(uint8_t)name[idx];
+    return name[idx];
   if (idx == name_len)
     return 0x0000;
   return 0xFFFF;
 }
 
+/* Search for a run of free slots. */
+typedef struct {
+  fat_dir_slot_t slots[21];
+  int run, needed;
+  bool ended;           // passed the 0x00 end marker
+  fat_dir_slot_t after; // slot after the run, valid if it must become the marker
+} fat_slot_search_t;
+
+/* Offer the next slot; true when the search is over.  Everything after the
+ * end marker is free but holds undefined bytes, so a run that takes the place
+ * of the marker needs a new one behind it. */
+static bool fat_slot_offer(fat_slot_search_t *s, fat_dir_slot_t slot,
+                           const fat_dir_entry_t *entry) {
+  if (s->run == s->needed) {
+    if (entry->name[0] != 0x00)
+      s->after = slot;
+    return true;
+  }
+  if (entry->name[0] == 0x00)
+    s->ended = true;
+  if (s->ended || entry->name[0] == 0xE5)
+    s->slots[s->run++] = slot;
+  else
+    s->run = 0;
+  return s->run == s->needed && !s->ended;
+}
+
+/* `replaces` is the slot of the same file's current entry when renaming it to
+ * another spelling of its own name. */
 static int fat_dir_insert_entry(fat_mount_t *mnt, uint32_t dir_cluster,
                                 const char *name,
                                 const fat_dir_entry_t *tpl,
+                                const fat_dir_slot_t *replaces,
                                 fat_dir_slot_t *slot_out) {
   if (!mnt || mnt->read_only || !name || !tpl)
-    return -1;
+    return -22; // -EINVAL
   bool fixed_root = fat_dir_is_fixed_root(mnt, dir_cluster);
   if (!fixed_root && !fat_is_valid_cluster(mnt, dir_cluster))
-    return -1;
+    return -5; // -EIO
 
-  int name_len = (int)strlen(name);
-  if (name_len <= 0 || name_len > 255)
-    return -1;
+  uint16_t name16[255];
+  int name_len = fat_name_to_utf16(name, name16);
+  if (name_len <= 0)
+    return name_len ? name_len : -22;
 
   bool need_lfn = !fat_is_strict_8_3(name);
   int num_lfn = need_lfn ? (name_len + 12) / 13 : 0;
   int slots_needed = num_lfn + 1;
 
   uint8_t sfn[11];
-  fat_generate_sfn(mnt, dir_cluster, name, sfn);
+  int rc = fat_generate_sfn(mnt, dir_cluster, name, replaces, sfn);
+  if (rc)
+    return rc;
 
   fat_dir_entry_t entries[21];
   memset(entries, 0, sizeof(entries));
@@ -1266,131 +1372,128 @@ static int fat_dir_insert_entry(fat_mount_t *mnt, uint32_t dir_cluster,
       lfn->reserved = 0;
       int base_idx = (seq - 1) * 13;
       for (int j = 0; j < 5; j++)
-        lfn->name1[j] = fat_lfn_char(name, name_len, base_idx + j);
+        lfn->name1[j] = fat_lfn_char(name16, name_len, base_idx + j);
       for (int j = 0; j < 6; j++)
-        lfn->name2[j] = fat_lfn_char(name, name_len, base_idx + 5 + j);
+        lfn->name2[j] = fat_lfn_char(name16, name_len, base_idx + 5 + j);
       for (int j = 0; j < 2; j++)
-        lfn->name3[j] = fat_lfn_char(name, name_len, base_idx + 11 + j);
+        lfn->name3[j] = fat_lfn_char(name16, name_len, base_idx + 11 + j);
     }
   }
   entries[num_lfn] = *tpl;
   memcpy(entries[num_lfn].name, sfn, 11);
 
-  fat_dir_slot_t slots[21];
-  int run = 0;
+  fat_slot_search_t search;
+  memset(&search, 0, sizeof(search));
+  search.needed = slots_needed;
+  uint8_t *dir_buf =
+      kmalloc(fixed_root ? mnt->bytes_per_sector : mnt->bytes_per_cluster);
+  if (!dir_buf)
+    return -12; // -ENOMEM
 
+  bool done = false;
   if (fixed_root) {
     uint32_t eps = mnt->bytes_per_sector / sizeof(fat_dir_entry_t);
     uint32_t max_entries = fat_fixed_root_entries(mnt);
-    uint8_t *sec_buf = kmalloc(mnt->bytes_per_sector);
-    if (!sec_buf)
-      return -1;
-    uint32_t sector = 0xFFFFFFFFu;
-    for (uint32_t global = 0;
-         global < max_entries && run < slots_needed; global++) {
-      uint32_t cur_sector = mnt->root_dir_start + global / eps;
-      uint32_t idx = global % eps;
-      if (cur_sector != sector) {
-        if (fat_rw_bpb_sectors(mnt, cur_sector, 1, sec_buf, false) != 0) {
-          kfree(sec_buf);
-          return -1;
-        }
-        sector = cur_sector;
-      }
-      fat_dir_entry_t *e = (fat_dir_entry_t *)sec_buf + idx;
-      if (e->name[0] == 0x00 || e->name[0] == 0xE5) {
-        slots[run].valid = true;
-        slots[run].cluster = 0;
-        slots[run].index = global;
-        run++;
-      } else {
-        run = 0;
-      }
-    }
-    kfree(sec_buf);
-  } else {
-    uint32_t entries_per_cluster =
-        mnt->bytes_per_cluster / sizeof(fat_dir_entry_t);
-    uint8_t *cluster_buf = kmalloc(mnt->bytes_per_cluster);
-    if (!cluster_buf)
-      return -1;
-
-    uint32_t cur_cluster = dir_cluster;
-    uint32_t last_cluster = dir_cluster;
-    while (run < slots_needed && fat_is_valid_cluster(mnt, cur_cluster)) {
-      if (fat_read_cluster(mnt, cur_cluster, cluster_buf) != 0) {
-        kfree(cluster_buf);
-        return -1;
-      }
-
-      for (uint32_t i = 0; i < entries_per_cluster && run < slots_needed;
-           i++) {
-        fat_dir_entry_t *e = (fat_dir_entry_t *)cluster_buf + i;
-        if (e->name[0] == 0x00 || e->name[0] == 0xE5) {
-          slots[run].valid = true;
-          slots[run].cluster = cur_cluster;
-          slots[run].index = i;
-          run++;
-        } else {
-          run = 0;
-        }
-      }
-
-      if (run >= slots_needed)
+    for (uint32_t i = 0; i < max_entries && !done; i++) {
+      if (i % eps == 0 &&
+          fat_rw_bpb_sectors(mnt, mnt->root_dir_start + i / eps, 1, dir_buf,
+                             false) != 0) {
+        rc = -5; // -EIO
         break;
-
-      last_cluster = cur_cluster;
+      }
+      done = fat_slot_offer(&search, (fat_dir_slot_t){0, i, true},
+                            (fat_dir_entry_t *)dir_buf + i % eps);
+    }
+  } else {
+    uint32_t epc = mnt->bytes_per_cluster / sizeof(fat_dir_entry_t);
+    uint32_t cluster = dir_cluster;
+    for (uint32_t seen = 0;;) {
+      if (fat_read_cluster(mnt, cluster, dir_buf) != 0) {
+        rc = -5;
+        break;
+      }
+      for (uint32_t i = 0; i < epc && !done; i++)
+        done = fat_slot_offer(&search, (fat_dir_slot_t){cluster, i, true},
+                              (fat_dir_entry_t *)dir_buf + i);
+      if (done)
+        break;
+      seen += epc;
       uint32_t next = 0;
-      int end = fat_follow(mnt, cur_cluster, &next);
-      if (end) {
-        next = end > 0 ? fat_alloc_cluster(mnt, last_cluster) : 0;
+      int end = fat_follow(mnt, cluster, &next);
+      if (end < 0 || (end == 0 && seen >= FAT_MAX_DIR_ENTRIES)) {
+        rc = -5;
+        break;
+      }
+      if (end > 0) {
+        if (search.run == slots_needed)
+          break; // the run fills the directory; no marker needed
+        next = seen < FAT_MAX_DIR_ENTRIES ? fat_alloc_cluster(mnt, cluster) : 0;
         if (next == 0) {
-          kfree(cluster_buf);
-          return -1;
+          rc = -28; // -ENOSPC
+          break;
         }
       }
-      cur_cluster = next;
+      cluster = next;
     }
-    kfree(cluster_buf);
   }
+  kfree(dir_buf);
+  if (rc)
+    return rc;
+  if (search.run < slots_needed)
+    return -28; // -ENOSPC: fixed root is full
 
-  if (run < slots_needed)
-    return -1;
-
+  if (search.after.valid) {
+    fat_dir_entry_t end_marker;
+    memset(&end_marker, 0, sizeof(end_marker));
+    if (fat_write_dir_slot(mnt, search.after, &end_marker) != 0)
+      return -5;
+  }
+  /* The short entry comes last: until it is written there is no file. */
   for (int i = 0; i < slots_needed; i++) {
-    if (fat_write_dir_slot(mnt, slots[i], &entries[i]) != 0)
-      return -1;
+    if (fat_write_dir_slot(mnt, search.slots[i], &entries[i]) != 0) {
+      for (; i >= 0; i--)
+        fat_dir_mark_deleted(mnt, NULL, 0, search.slots[i]);
+      return -5;
+    }
   }
   if (slot_out)
-    *slot_out = slots[slots_needed - 1];
+    *slot_out = search.slots[slots_needed - 1];
   return 0;
 }
 
 // Find a file in a directory
-static vfs_node_t *fat_finddir_locked(fat_mount_t *mnt, vfs_node_t *node,
-                                      char *name) {
+static int fat_finddir_locked(fat_mount_t *mnt, vfs_node_t *node, char *name,
+                              vfs_node_t **out) {
   uint32_t cluster = node->impl;
   if (cluster == 0)
     cluster = mnt->root_cluster;
 
   fat_lookup_t found;
   if (fat_dir_lookup_raw(mnt, cluster, name, &found) != 0 || !found.found)
-    return NULL;
+    return 0;
 
-  fat_node_t *live = fat_live_ref(mnt, found.sfn_slot);
-  if (live)
-    return &live->vfs;
+  fat_node_t *live;
+  int rc = fat_live_ref(mnt, found.sfn_slot, &live);
+  if (rc)
+    return rc;
+  if (live) {
+    *out = &live->vfs;
+    return 0;
+  }
 
   uint32_t entry_cluster = fat_entry_cluster(mnt, &found.sfn_entry);
-  return fat_make_vfs_node(mnt, &found.sfn_entry, entry_cluster,
+  *out = fat_make_vfs_node(mnt, &found.sfn_entry, entry_cluster,
                            found.lfn_name, cluster, found.sfn_slot, true);
+  return 0;
 }
 
 vfs_node_t *fat_finddir_impl(vfs_node_t *node, char *name) {
   fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
   if (!mnt || !name || !fat_lock(mnt))
     return NULL;
-  vfs_node_t *found = fat_finddir_locked(mnt, node, name);
+  vfs_node_t *found = NULL;
+  while (fat_finddir_locked(mnt, node, name, &found) == FAT_RETRY)
+    fat_relock(mnt);
   fat_unlock(mnt);
   return found;
 }

@@ -101,7 +101,9 @@ void fat_nodes_lock(fat_mount_t *mnt);
 void fat_nodes_unlock(fat_mount_t *mnt);
 
 /* Live nodes (fat.c). */
-fat_node_t *fat_live_ref(fat_mount_t *mnt, fat_dir_slot_t slot);
+/* Internal: drop the mount lock, let another thread run, and start over. */
+#define FAT_RETRY (-11)
+int fat_live_ref(fat_mount_t *mnt, fat_dir_slot_t slot, fat_node_t **out);
 bool fat_node_unlinked(const vfs_node_t *node);
 void fat_free_orphans(fat_mount_t *mnt);
 
@@ -123,6 +125,7 @@ int fat_write_cluster(fat_mount_t *mnt, uint32_t cluster, void *buffer);
 int fat_set_fat_entry(fat_mount_t *mnt, uint32_t cluster, uint32_t value);
 uint32_t fat_alloc_cluster(fat_mount_t *mnt, uint32_t prev_cluster);
 int fat_free_cluster_chain(fat_mount_t *mnt, uint32_t start_cluster);
+int fat_cut_chain(fat_mount_t *mnt, uint32_t cluster);
 int fat_statfs_impl(vfs_node_t *node, struct statfs_buf *buf);
 
 /* Directory and node operations (fat_dir.c). */

@@ -727,12 +727,12 @@ static uint64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
     bool err = false;
     while (copied < total) {
       uint32_t chunk = (total - copied > 65536) ? 65536 : (uint32_t)(total - copied);
-      int32_t r = (int32_t)vfs_read(src_node, (uint32_t)(cr.src_offset + copied), chunk, buf);
+      int32_t r = (int32_t)vfs_read(src_node, cr.src_offset + copied, chunk, buf);
       if (r <= 0) {
         err = true;
         break;
       }
-      int32_t w = (int32_t)vfs_write(dst_node, (uint32_t)(cr.dest_offset + copied), (uint32_t)r, buf);
+      int32_t w = (int32_t)vfs_write(dst_node, cr.dest_offset + copied, (uint32_t)r, buf);
       if (w != r) {
         err = true;
         break;

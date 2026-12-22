@@ -2741,10 +2741,12 @@ static uint64_t sys_fsync(uint64_t fd, uint64_t a1, uint64_t a2, uint64_t a3,
   struct thread *t = sched_get_current();
   if (!t || !FD_IN_RANGE(t, fd) || !fd_is_valid_node(t->fds[fd]))
     return (uint64_t)-9;
-  vfs_cache_sync(t->fds[fd]);
+  vfs_node_t *node = t->fds[fd];
+  vfs_cache_sync(node);
   /* Metadata may sit in a deferred journal group commit. */
   ext3_journal_commit_all();
-  return 0;
+  /* FAT has no journal; its writes are in the device's volatile cache. */
+  return (uint64_t)(int64_t)fat_sync_node(vfs_backing_node(node));
 }
 
 static uint64_t sys_fdatasync(uint64_t fd, uint64_t a1, uint64_t a2,

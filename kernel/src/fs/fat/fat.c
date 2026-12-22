@@ -30,16 +30,32 @@ static void fat_mount_put(fat_mount_t *mnt) {
     fat_mount_free(mnt);
 }
 
-/* The live node for a directory slot, with a reference, or NULL. */
-fat_node_t *fat_live_ref(fat_mount_t *mnt, fat_dir_slot_t slot) {
-  fat_node_t *fn;
+/* Find the live node for a directory slot: 0 with a reference in *out, or
+ * with *out NULL when there is none.
+ *
+ * FAT_RETRY means the node is in its last vfs_close(), which may still write
+ * back dirty mapped pages.  Going on would make a second node for the file, or
+ * free clusters that write-back is about to fill.  The closing thread needs
+ * the mount lock to finish, so the caller must drop it before retrying. */
+int fat_live_ref(fat_mount_t *mnt, fat_dir_slot_t slot, fat_node_t **out) {
+  int rc = 0;
+  *out = NULL;
   fat_nodes_lock(mnt);
-  for (fn = mnt->nodes; fn; fn = fn->next)
-    if (!fn->unlinked && fn->dir_slot.cluster == slot.cluster &&
-        fn->dir_slot.index == slot.index && vfs_node_tryref(&fn->vfs))
+  for (fat_node_t *fn = mnt->nodes; fn; fn = fn->next) {
+    if (fn->unlinked || fn->dir_slot.cluster != slot.cluster ||
+        fn->dir_slot.index != slot.index)
+      continue;
+    if (vfs_node_tryref(&fn->vfs)) {
+      *out = fn;
+      rc = 0;
       break;
+    }
+    /* A persistent node (a mountpoint) stays listed with no references. */
+    if (!(fn->vfs.flags & FS_PERSISTENT) || (fn->vfs.flags & FS_DELETED))
+      rc = FAT_RETRY;
+  }
   fat_nodes_unlock(mnt);
-  return fn;
+  return rc;
 }
 
 /* Free the chains of deleted files closed since.  Mount lock held. */
@@ -419,6 +435,20 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
     }
   }
 
+  /* FAT32 can switch mirroring off and name one FAT as the valid copy; the
+   * others are then stale and must be neither read nor written. */
+  uint32_t active_fat = 0;
+  uint32_t fat_copies = boot->bpb.num_fats;
+  if (fat_type == 32 && (boot->ebpb.ext_flags & 0x80)) {
+    active_fat = boot->ebpb.ext_flags & 0x0F;
+    fat_copies = 1;
+    if (active_fat >= boot->bpb.num_fats) {
+      kfree(boot_buf);
+      kprintf("%s", ("[FAT] Invalid active FAT number.\n"));
+      return -1;
+    }
+  }
+
   // Allocate mount context
   fat_mount_t *mnt = kmalloc(sizeof(fat_mount_t));
   if (!mnt) {
@@ -432,7 +462,8 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
   mnt->bytes_per_sector = boot->bpb.bytes_per_sector;
   mnt->sectors_per_cluster = spc;
   mnt->bytes_per_cluster = mnt->bytes_per_sector * mnt->sectors_per_cluster;
-  mnt->fat_start_sector = boot->bpb.reserved_sectors;
+  mnt->fat_start_sector = boot->bpb.reserved_sectors + active_fat * fat_size;
+  mnt->fat_copies = fat_copies;
   mnt->fat_size_sectors = fat_size;
   mnt->root_dir_start = root_dir_start;
   mnt->root_dir_sectors = root_dir_sectors;
@@ -588,6 +619,13 @@ void fat_sync_all(void) {
     spinlock_acquire(&fat_mounts_lock);
     mnt = mnt->next;
   }
+}
+
+int fat_sync_node(vfs_node_t *node) {
+  if (!node || node->statfs != fat_statfs_impl || !node->device)
+    return 0;
+  fat_mount_t *mnt = node->device;
+  return !mnt->read_only && block_flush(mnt->dev) != 0 ? -5 : 0; // -EIO
 }
 
 int fat_live_nodes(vfs_node_t *root) {

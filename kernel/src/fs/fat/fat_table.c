@@ -190,7 +190,7 @@ int fat_set_fat_entry(fat_mount_t *mnt, uint32_t cluster, uint32_t value) {
     return -1;
 
   int rc = 0;
-  for (uint32_t fat_num = 0; fat_num < mnt->boot.bpb.num_fats; fat_num++) {
+  for (uint32_t fat_num = 0; fat_num < mnt->fat_copies; fat_num++) {
     uint32_t sector = mnt->fat_start_sector +
                       fat_num * mnt->fat_size_sectors + rel_sector;
     if (fat_rw_bpb_sectors(mnt, sector, sec_count, buffer, false) != 0) {
@@ -286,8 +286,14 @@ uint32_t fat_alloc_cluster(fat_mount_t *mnt, uint32_t prev_cluster) {
   // Link to previous cluster if specified
   if (prev_cluster != 0) {
     if (fat_set_fat_entry(mnt, prev_cluster, new_cluster) != 0) {
-      // Try to free the allocated cluster
-      fat_set_fat_entry(mnt, new_cluster, 0);
+      /* The first FAT copy may already hold the link.  Take it back before
+       * freeing the cluster, or the next file to get it is cross-linked with
+       * this one; if the link cannot be removed, leak the cluster. */
+      uint32_t link = new_cluster;
+      fat_set_fat_entry(mnt, prev_cluster, fat_eof_marker(mnt));
+      if (fat_read_entry(mnt, prev_cluster, &link) == 0 &&
+          link != new_cluster)
+        fat_set_fat_entry(mnt, new_cluster, 0);
       return 0;
     }
   }
@@ -322,6 +328,18 @@ int fat_free_cluster_chain(fat_mount_t *mnt, uint32_t start_cluster) {
   }
 
   return 0;
+}
+
+/* End a chain at `cluster` and free what followed.  The tail is only freed
+ * once nothing links to it. */
+int fat_cut_chain(fat_mount_t *mnt, uint32_t cluster) {
+  uint32_t next = 0;
+  int end = fat_follow(mnt, cluster, &next);
+  if (end)
+    return end > 0 ? 0 : -5; // -EIO
+  if (fat_set_fat_entry(mnt, cluster, fat_eof_marker(mnt)) != 0)
+    return -5;
+  return fat_free_cluster_chain(mnt, next) == 0 ? 0 : -5;
 }
 
 #define MSDOS_SUPER_MAGIC 0x4d44

@@ -50,7 +50,6 @@ void fat_self_test(void) {
     kprintf("%s", ("  - "));
     kprintf("%s", (dent->name));
     kprintf("%s", ("\n"));
-    kfree(dent);
     entry_count++;
   }
 
@@ -74,7 +73,7 @@ void fat_self_test(void) {
     kprintf("%llu", (unsigned long long)(hello->length));
     kprintf("%s", (" bytes)\n"));
 
-    if (hello->flags == FS_FILE && hello->read) {
+    if ((hello->flags & FS_TYPE_MASK) == FS_FILE && hello->read) {
       uint8_t *buf = kmalloc(hello->length + 1);
       if (buf) {
         memset(buf, 0, hello->length + 1);
@@ -100,7 +99,7 @@ void fat_self_test(void) {
       kprintf("%s", ("[FAT] TEST FAIL: File has no read callback\n"));
       failed++;
     }
-    kfree(hello);
+    vfs_close(hello);
   } else {
     kprintf("%s", ("[FAT] TEST SKIP: 'hello.txt' not found (need test image)\n"));
     // Don't count as failure if file doesn't exist
@@ -116,7 +115,7 @@ void fat_self_test(void) {
     kprintf("%s", ("\n"));
     kprintf("%s", ("[FAT] TEST PASS: LFN support working\n"));
     passed++;
-    kfree(lfn_file);
+    vfs_close(lfn_file);
   } else {
     kprintf("%s", ("[FAT] TEST SKIP: LFN test file not found\n"));
   }
@@ -135,7 +134,6 @@ void fat_self_test(void) {
       kprintf("%s", ("  - "));
       kprintf("%s", (sub_dent->name));
       kprintf("%s", ("\n"));
-      kfree(sub_dent);
       sub_count++;
     }
 
@@ -148,7 +146,7 @@ void fat_self_test(void) {
       kprintf("%s", ("[FAT] TEST FAIL: Subdirectory is empty\n"));
       failed++;
     }
-    kfree(subdir);
+    vfs_close(subdir);
   } else {
     kprintf("%s", ("[FAT] TEST SKIP: 'subdir' not found\n"));
   }
@@ -213,7 +211,7 @@ void fat_self_test(void) {
         kprintf("%s", (" bytes)\n"));
         failed++;
       }
-      kfree(new_file);
+      vfs_close(new_file);
     } else {
       kprintf("%s", ("[FAT] TEST FAIL: Could not find created file\n"));
       failed++;
@@ -241,7 +239,7 @@ void fat_self_test(void) {
       kprintf("%s", ("[FAT] TEST FAIL: Truncate failed\n"));
       failed++;
     }
-    kfree(trunc_file);
+    vfs_close(trunc_file);
   } else {
     kprintf("%s", ("[FAT] TEST SKIP: testfile.txt not found\n"));
   }
@@ -261,18 +259,14 @@ void fat_self_test(void) {
     } else {
       kprintf("%s", ("[FAT] TEST FAIL: File still exists after unlink\n"));
       failed++;
-      kfree(gone);
+      vfs_close(gone);
     }
   } else {
     kprintf("%s", ("[FAT] TEST FAIL: Unlink failed\n"));
     failed++;
   }
 
-  // Cleanup.  The test frees its nodes with kfree(), bypassing the mount's
-  // reference count, so free the mount state directly.
-  fat_mount_t *mnt = (fat_mount_t *)mountpoint->device;
-  if (mnt)
-    fat_mount_free(mnt);
+  fat_unmount(mountpoint);
   kfree(mountpoint);
 
 summary:

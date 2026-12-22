@@ -68,6 +68,7 @@
 #define XHCI_TRB_TYPE_GET(c) (((c) >> 10) & 0x3FU)
 #define XHCI_COMPLETION_GET(s) (((s) >> 24) & 0xFFU)
 #define XHCI_COMPLETION_SUCCESS 1U
+#define XHCI_COMPLETION_SHORT_PACKET 13U
 #define XHCI_WAIT_LOOPS 5000000U
 /* Wall-clock bound for polls that wait on hardware.  A count of io_wait()
    iterations is meaningless on real silicon: 5,000,000 port-0x80 writes take
@@ -599,6 +600,17 @@ static uint32_t xhci_drain_events(struct xhci_controller *hc,
       break;
     }
     event = *pending;
+    /* Record EP0 events in ring order. Another CPU can dispatch the status
+     * event while this CPU is still processing the short data-stage event. */
+    if (XHCI_TRB_TYPE_GET(event.control) == XHCI_TRB_TRANSFER_EVENT &&
+        ((event.control >> 16) & 0x1FU) == 1) {
+      uint64_t trb = event.parameter & ~0xFULL;
+      uint8_t code = XHCI_COMPLETION_GET(event.status);
+      if (trb == hc->ep0_data_trb && code == XHCI_COMPLETION_SHORT_PACKET)
+        hc->ep0_data_residual = event.status & 0xFFFFFFU;
+      hc->last_ep0_event_trb = trb;
+      hc->last_ep0_event_code = code;
+    }
     xhci_event_advance(hc);
     __atomic_add_fetch(&hc->event_dispatching, 1, __ATOMIC_ACQ_REL);
     spinlock_release(&hc->event_lock);
@@ -631,12 +643,7 @@ static uint32_t xhci_drain_events(struct xhci_controller *hc,
       if (hc->transfer_events_logged < 4) {
         hc->transfer_events_logged++;
       }
-      /* EP0 (DCI 1) completions belong to the control-transfer waiter.  Keep
-       * them separate: interrupt completions on other endpoints otherwise
-       * overwrite the global fields and the waiter misses its own event. */
       if (ev_dci == 1) {
-        hc->last_ep0_event_trb = event.parameter & ~0xFULL;
-        hc->last_ep0_event_code = ev_cc;
         if (hc->ep0_events_logged < 24) {
           hc->ep0_events_logged++;
         }
@@ -920,6 +927,8 @@ static void xhci_reset_runtime_state(struct xhci_controller *hc) {
   hc->last_transfer_code = 0;
   hc->last_ep0_event_trb = 0;
   hc->last_ep0_event_code = 0;
+  hc->ep0_data_trb = 0;
+  hc->ep0_data_residual = 0;
   hc->event_dispatching = 0;
   hc->pending_ports = 0;
   hc->connected_ports = 0;
@@ -1193,20 +1202,25 @@ retry:
                    XHCI_TRB_TYPE(XHCI_TRB_SETUP_STAGE) | XHCI_TRB_IDT |
                        (trt << 16),
                    true);
+  uint64_t data_trb = 0;
   if (len) {
     if (!in && data)
       memcpy(slot->control_buffer, data, len);
-    xhci_ep0_enqueue(slot, slot->control_buffer_phys, len,
-                     XHCI_TRB_TYPE(XHCI_TRB_DATA_STAGE) |
-                         (in ? XHCI_TRB_DIR_IN : 0),
-                     false);
+    data_trb = xhci_ep0_enqueue(slot, slot->control_buffer_phys, len,
+                               XHCI_TRB_TYPE(XHCI_TRB_DATA_STAGE) |
+                                   (in ? XHCI_TRB_DIR_IN | XHCI_TRB_ISP : 0),
+                               false);
   }
   uint64_t status_trb = xhci_ep0_enqueue(
       slot, 0, 0, XHCI_TRB_TYPE(XHCI_TRB_STATUS_STAGE) | XHCI_TRB_IOC |
                       ((!len || !in) ? XHCI_TRB_DIR_IN : 0),
       false);
+  spinlock_acquire(&hc->event_lock);
   hc->last_ep0_event_trb = 0;
   hc->last_ep0_event_code = 0;
+  hc->ep0_data_trb = data_trb;
+  hc->ep0_data_residual = 0;
+  spinlock_release(&hc->event_lock);
   if (hc->debug_ep0_logs < 24) {
     hc->debug_ep0_logs++;
   }
@@ -1222,13 +1236,16 @@ retry:
   while (lapic_timer_get_ms() < transfer_deadline) {
     uint64_t seq = __atomic_load_n(&hc->events_seen, __ATOMIC_ACQUIRE);
     xhci_drain_events(hc, 0);
+    spinlock_acquire(&hc->event_lock);
+    uint64_t event_trb = hc->last_ep0_event_trb;
+    uint8_t cc = hc->last_ep0_event_code;
+    uint32_t residual = hc->ep0_data_residual;
+    spinlock_release(&hc->event_lock);
     /* An error is reported against the Setup or Data TRB, not necessarily the
        IOC Status TRB. Waiting only for status turns a prompt transaction error
        into a misleading timeout. */
-    if (hc->last_ep0_event_trb &&
-        hc->last_ep0_event_code != XHCI_COMPLETION_SUCCESS &&
-        hc->last_ep0_event_code != 13) {
-      uint8_t cc = hc->last_ep0_event_code;
+    if (event_trb && cc != XHCI_COMPLETION_SUCCESS &&
+        cc != XHCI_COMPLETION_SHORT_PACKET) {
       hc->debug_stage = "EP0 transaction error";
       kprintf("%s", ("[XHCI] EP0 TD failed before status: completion="));
       kprintf("%llu", (unsigned long long)(cc));
@@ -1246,16 +1263,7 @@ retry:
         kprintf("%s", ("[XHCI] EP0 recovery failed; endpoint left halted\n"));
       return -1;
     }
-    if (hc->last_ep0_event_trb == status_trb) {
-      uint8_t cc = hc->last_ep0_event_code;
-      if (cc != XHCI_COMPLETION_SUCCESS && cc != 13) {
-        hc->debug_stage = "EP0 completion error";
-        kprintf("%s", ("[XHCI] EP0 transfer failed: completion="));
-        kprintf("%llu", (unsigned long long)(cc));
-        kprintf("%s", ("\n"));
-        xhci_recover_ep0(hc, slot);
-        return -1;
-      }
+    if (event_trb == status_trb) {
       if (in && data && len)
       {
         /* Do not allow the compiler or CPU to move payload reads ahead of the
@@ -1290,7 +1298,7 @@ retry:
         memcpy(data, slot->control_buffer, len);
       }
       hc->debug_stage = "EP0 completed";
-      return 0;
+      return residual <= len ? (int)(len - residual) : 0;
     }
     xhci_wait_event_or_relax(hc, seq);
   }

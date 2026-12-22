@@ -1381,6 +1381,11 @@ uint32_t vfs_read(vfs_node_t *node, uint64_t offset, uint32_t size,
     return backing->io64->read(backing, offset, size, buffer);
   }
 
+  /* Files without io64 are at most 4 GiB - 1 long, and everything below takes
+   * a 32-bit offset: a larger one would wrap to the start of the file. */
+  if ((backing->flags & FS_PAGE_CACHE) && offset > UINT32_MAX)
+    return 0;
+
   if ((node->flags & (FS_TYPE_MASK | FS_PAGE_CACHE)) ==
       (FS_FILE | FS_PAGE_CACHE))
     return vfs_cache_read(node, offset, size, buffer);
@@ -1429,6 +1434,14 @@ uint32_t vfs_write(vfs_node_t *node, uint64_t offset, uint32_t size,
   vfs_node_t *backing = node->view_backing ? vfs_backing_node(node) : node;
   if (backing->io64 && backing->io64->write)
     return backing->io64->write(backing, offset, size, buffer);
+
+  /* See vfs_read(): wrapping here would overwrite the start of the file. */
+  if (backing->flags & FS_PAGE_CACHE) {
+    if (offset >= UINT32_MAX)
+      return (uint32_t)-27; // EFBIG
+    if (size > UINT32_MAX - offset)
+      size = (uint32_t)(UINT32_MAX - offset);
+  }
 
   if (node->write) {
     uint32_t written = node->write(node, offset, size, buffer);
@@ -2104,6 +2117,10 @@ int vfs_truncate(vfs_node_t *node, uint64_t size) {
   if (size > UINT32_MAX)
     return -27;
   if (node && node->truncate) {
+    /* The cache is dropped below, along with pages a shared mapping dirtied
+     * in the part of the file that stays. */
+    if (size && (node->flags & FS_PAGE_CACHE))
+      vfs_cache_sync(node);
     int result = node->truncate(node, size);
     if (!result && ((node->flags & FS_PAGE_CACHE) || node->mmap_shared_only))
       vfs_cache_clear(node);
