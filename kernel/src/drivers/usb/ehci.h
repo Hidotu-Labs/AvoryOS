@@ -170,6 +170,47 @@ struct ehci_bulk_pipe {
   struct usb_bulk_pipe usb_pipe;
 };
 
+/* Split-transaction isochronous TD (EHCI 3.4): one full-speed packet, sent
+ * through the transaction translator of a high-speed hub.  The ext_buffer
+ * words are read only by 64-bit controllers.  Padded to 64 bytes so none
+ * crosses a page. */
+struct ehci_sitd {
+  volatile uint32_t next;          // 0x00: Next link pointer
+  volatile uint32_t ep_char;       // 0x04: Device, endpoint, TT hub and port
+  volatile uint32_t masks;         // 0x08: S-mask 7:0, C-mask 15:8
+  volatile uint32_t token;         // 0x0C: Status 7:0, bytes 25:16, IOC 31
+  volatile uint32_t buffer[2];     // 0x10: Page 0 + offset; page 1 + TP/T-count
+  volatile uint32_t back;          // 0x18: Back link (unused: T-bit set)
+  volatile uint32_t ext_buffer[2]; // 0x1C: Upper 32 bits (64-bit controllers)
+  uint32_t reserved[7];
+} __attribute__((packed, aligned(32)));
+
+#define SITD_TOKEN_ACTIVE (1U << 7)
+#define SITD_TOKEN_ERRORS 0x7CU // ERR, buffer, babble, transaction, missed
+#define SITD_TP_BEGIN (1U << 3) // First start-split of a multi-split payload
+#define SITD_SPLIT_BYTES 188U   // Full-speed bytes carried by one microframe
+
+#define EHCI_MAX_ISOCH_STREAMS 4
+#define EHCI_SITDS_PER_PAGE (4096U / sizeof(struct ehci_sitd))
+#define EHCI_ISOCH_PAGES (EHCI_PERIODIC_FRAME_COUNT / EHCI_SITDS_PER_PAGE)
+
+/* One siTD per frame-list entry, linked for the whole life of the stream.
+ * An inactive siTD costs the controller one fetch per frame; submitting a
+ * packet only fills in the siTD of its frame. */
+struct ehci_isoch_state {
+  struct usb_isoch_stream stream;
+  struct ehci_controller *hc;
+  bool linked;
+  bool stopping;
+  uint16_t max_packet;
+  uint16_t next_frame; // Frame the next packet goes to
+  uint16_t reap_frame; // Oldest frame that may still hold a packet
+  uint32_t inflight;
+  struct ehci_sitd *sitds[EHCI_ISOCH_PAGES]; // Kept across reopen
+  uint32_t sitds_phys[EHCI_ISOCH_PAGES];
+  struct usb_isoch_packet *packets[EHCI_PERIODIC_FRAME_COUNT];
+};
+
 // EHCI controller state
 struct ehci_controller {
   uintptr_t cap_base; // Capability registers base (BAR0)
@@ -209,6 +250,7 @@ struct ehci_controller {
 
   struct usb_hcd hcd;
   spinlock_t async_lock;
+  spinlock_t periodic_lock; // Periodic list links and isochronous streams
 };
 
 #define EHCI_MAX_CONTROLLERS 4

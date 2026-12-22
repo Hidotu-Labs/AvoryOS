@@ -109,6 +109,19 @@ static inline struct pid *task_tgid(const struct task_struct *p) {
   return (struct pid *)(unsigned long)((p ? p->tgid : 0) + 1);
 }
 
+static inline struct pid *get_task_pid(struct task_struct *p, enum pid_type type) {
+  if (!p)
+    return NULL;
+  switch (type) {
+    case PIDTYPE_PID:
+      return (struct pid *)(unsigned long)(p->pid + 1);
+    case PIDTYPE_TGID:
+      return task_tgid(p);
+    default:
+      return NULL;
+  }
+}
+
 static inline pid_t task_pid_nr(const struct task_struct *p) {
   return p ? p->pid : 0;
 }
@@ -181,8 +194,21 @@ long schedule_timeout_uninterruptible(long timeout);
 long schedule_timeout_killable(long timeout);
 
 int wake_up_process(struct task_struct *p);
+bool linuxkpi_need_resched(void);
+static inline bool need_resched(void) {
+  return linuxkpi_need_resched();
+}
+
+static inline long io_schedule_timeout(long timeout) {
+  return schedule_timeout(timeout);
+}
+
 bool signal_pending(struct task_struct *p);
+
+
+
 void yield(void);
+bool cond_resched_lock(spinlock_t *lock);
 
 /* Priority-class helpers: the native scheduler has no scheduling classes, so
  * these are advisory no-ops (documented divergence). */

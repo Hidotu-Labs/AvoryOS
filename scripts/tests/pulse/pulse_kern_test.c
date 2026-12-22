@@ -185,7 +185,9 @@ static void test_kern_pulse_core_and_stress(void) {
     pulse_enqueue_entity(&rq, &ents[0]);
     assert(ents[0].service == s_before);
     assert(pulse_pick_next_entity(&rq) == &ents[1]);
+#if !defined(PULSE_RQ_BACKEND_VANE) && !defined(PULSE_RQ_SLIM) && !defined(PULSE_RQ_SLIM48)
     assert(rq.yield_skip == NULL);
+#endif
 
     /* Nested critical_change */
     pulse_set_next_entity(&rq, &ents[0], 2000000ULL);
@@ -218,7 +220,9 @@ static void test_kern_pulse_core_and_stress(void) {
         pulse_enqueue_entity(&rq, p);
         assert(pulse_validate_rq(&rq));
     }
+#if !defined(PULSE_RQ_SLIM48) && !defined(PULSE_RQ_BACKEND_VANE)
     assert(rq.rebase_count >= 1);
+#endif
 
     /* Randomized 10,000-step stress on real pulse.c */
     uint64_t rng = 0xCAFEBABE12345678ULL;
@@ -242,8 +246,12 @@ static void test_kern_pulse_core_and_stress(void) {
         assert(pulse_validate_rq(&rq));
     }
 
+#if defined(PULSE_RQ_SLIM48) || defined(PULSE_RQ_BACKEND_VANE)
+    printf("[PASS] test_kern_pulse_core_and_stress (FIFO, yield, critical, no rebase_count field, 10k stress)\n");
+#else
     printf("[PASS] test_kern_pulse_core_and_stress (FIFO, yield, critical, rebase=%" PRIu64 ", 10k stress)\n",
-           rq.rebase_count);
+           (uint64_t)rq.rebase_count);
+#endif
 }
 
 /* 6. Phase 3: Window lookahead (K=4), 1:4 budget refill, overshoot debt, wake storm */

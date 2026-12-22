@@ -1,0 +1,21 @@
+lib: include kprobes for bsearch only when enabled
+
+--- a/lib/bsearch.c
++++ b/lib/bsearch.c
+@@ -8,7 +8,9 @@
+ 
+ #include <linux/export.h>
+ #include <linux/bsearch.h>
++#ifdef CONFIG_KPROBES
+ #include <linux/kprobes.h>
++#endif
+ 
+ /*
+  * bsearch - binary search an array of elements
+@@ -33,4 +35,6 @@
+ 	return __inline_bsearch(key, base, num, size, cmp);
+ }
+ EXPORT_SYMBOL(bsearch);
++#ifdef CONFIG_KPROBES
+ NOKPROBE_SYMBOL(bsearch);
++#endif

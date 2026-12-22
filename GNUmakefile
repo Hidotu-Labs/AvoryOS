@@ -84,7 +84,6 @@ userland/avory-login.elf: userland/avory-login.c userland/GNUmakefile config/use
 
 SYSTEMD_UNIT_FILES := config/systemd/avory-login.service \
 	config/systemd/avory-early-init.service \
-	config/systemd/avory-resolv-conf.service \
 	config/systemd/avory-uname-linux.service \
 	config/systemd/avory-uname-linux-saver.service \
 	config/systemd/avory-uname-linux.sh \
@@ -462,7 +461,7 @@ avoryos-dist.iso: limine/limine kernel disk.img limine.conf create_dist_usb.sh
 # disk image under build/minimal/; create_dist_usb.sh packages it as a
 # self-contained ISO (the disk image is embedded as a Limine module, exactly
 # like avoryos-dist.iso).
-MINIMAL_ISO := avoryos.3.0.0.beta.iso
+MINIMAL_ISO := avoryos.3.1.0.release.iso
 MINIMAL_DISK := build/minimal/disk.img
 MINIMAL_STAMP := build/minimal/rootfs/.avoryos-minimal
 MINIMAL_TOOLS_STAMP := build/minimal/rootfs/.avoryos-minimal-tools
@@ -480,7 +479,7 @@ $(MINIMAL_TOOLS_STAMP): $(MINIMAL_STAMP) scripts/build-minimal.sh \
 		$(wildcard config/sddm/themes/avory/*) \
 		config/init/udhcpc.script \
 		scripts/tests/capture-glx-stall.sh \
-		userland/benchmarks/launch.c \
+		userland/benchmarks/launch.c userland/test_kpi_drm.c \
 		$(wildcard userland/installer/*.c userland/installer/*.h) \
 		$(wildcard build/axon-src/src/*.c build/axon-src/src/*/*.c \
 		           build/axon-src/src/*/*.h build/axon-src/include/axon/*.h \
@@ -505,9 +504,10 @@ $(MINIMAL_DISK): $(MINIMAL_STAMP) $(MINIMAL_TOOLS_STAMP) $(MINIMAL_HWDB) scripts
 minimal-disk: $(MINIMAL_DISK)
 
 MINIMAL_KERNEL_DEP := $(if $(wildcard kernel/bin-$(ARCH)/kernel),kernel/bin-$(ARCH)/kernel,kernel)
+MINIMAL_LIMINE_CONF ?= limine-minimal.conf
 
-$(MINIMAL_ISO): $(MINIMAL_KERNEL_DEP) limine/limine $(MINIMAL_DISK) limine-minimal.conf create_dist_usb.sh
-	AVORYOS_DISK_SLACK_MB=256 DISK_IMG=$(MINIMAL_DISK) LIMINE_CONF=limine-minimal.conf \
+$(MINIMAL_ISO): $(MINIMAL_KERNEL_DEP) limine/limine $(MINIMAL_DISK) $(MINIMAL_LIMINE_CONF) create_dist_usb.sh
+	AVORYOS_DISK_SLACK_MB=256 DISK_IMG=$(MINIMAL_DISK) LIMINE_CONF=$(MINIMAL_LIMINE_CONF) \
 		./create_dist_usb.sh $(MINIMAL_ISO)
 
 .PHONY: minimal-iso
@@ -553,7 +553,6 @@ USERLAND_DISK_APPS := \
 	userland/axon.elf \
 	userland/avory-login.elf \
 	userland/booter.elf \
-	userland/classicube.elf \
 	userland/dns_lookup.elf \
 	userland/hello_glibc.elf \
 	userland/kilo.elf \
@@ -671,8 +670,7 @@ DISK_NON_APP_DEPS := GNUmakefile \
 	scripts/linux/firmware-sha256-20260916.txt build/test_fw.bin build/firmware/.stamp \
 	$(QUAKE2_STAMP) scripts/build-quake2.sh scripts/quake2-sdl2-config.in \
 	$(QUAKE2_BUNDLE_FILES) \
-	assets/logo.png userland/terrain.png \
-	userland/texpacks/classicube.zip initrd/weston.ini \
+	assets/logo.png initrd/weston.ini \
 	initrd/avory-drm.sh
 
 # Userland app edits update only their installed files in an ext4 partition.
@@ -703,7 +701,7 @@ disk.img: config/xorg/44-nouveau-env.sh
 disk.img: scripts/image-firmware-install.sh
 disk.img: build/test_fw.bin build/firmware/.stamp
 disk.img: $(ARCH_STAMP) $(QUAKE2_BUNDLE_FILES)
-disk.img: assets/logo.png userland/terrain.png userland/texpacks/classicube.zip initrd/weston.ini initrd/avory-drm.sh
+disk.img: assets/logo.png initrd/weston.ini initrd/avory-drm.sh
 
 disk.img: GNUmakefile scripts/incremental-disk-apps.py scripts/image_copy.py scripts/disk-build-cache.py scripts/verify-desktop-image.sh
 
@@ -937,15 +935,6 @@ disk.img: disk-full-force
 		echo "rm bin/radeonsi_vram_leak.elf"; \
 		echo "write userland/radeonsi_vram_leak.elf bin/radeonsi_vram_leak.elf"; \
 		echo "write userland/proc_bench.elf bin/proc_bench"; \
-		echo "rm bin/classicube"; \
-		echo "write userland/classicube.elf bin/classicube"; \
-		echo "mkdir texpacks"; \
-		echo "rm terrain.png"; \
-		echo "write userland/terrain.png terrain.png"; \
-		echo "rm texpacks/classicube.zip"; \
-		echo "write userland/texpacks/classicube.zip texpacks/classicube.zip"; \
-		echo "rm texpacks/default.zip"; \
-		echo "write userland/texpacks/classicube.zip texpacks/default.zip"; \
 		echo "rm bin/fault_mon"; \
 		echo "write userland/fault_mon.elf bin/fault_mon"; \
 	} | debugfs -w ./part.img >/dev/null 2>&1 || true
@@ -955,11 +944,6 @@ disk.img: disk-full-force
 
 
 
-	@echo "Writing ClassiCube options.txt (texture pack config)..."
-	@printf 'texture-pack=classicube.zip\nskin-server=\n' > /tmp/classicube_options.txt
-	debugfs -w -R "rm options.txt" ./part.img >/dev/null 2>&1 || true
-	debugfs -w -R "write /tmp/classicube_options.txt options.txt" ./part.img >/dev/null 2>&1 || true
-	rm -f /tmp/classicube_options.txt
 	rm -f /tmp/avoryos_hello.txt /tmp/avoryos_readme.txt
 	# The *.a trim (populate-ext2-dir.sh) is overridden for targeted trees
 	# below: an in-image gcc link needs usr/include, the gcc static libs
@@ -1241,7 +1225,11 @@ KERNEL_JOBS ?= $(shell nproc 2>/dev/null || echo 1)
 KERNEL_PARALLEL_FLAGS := $(if $(filter -j% --jobs%,$(MAKEFLAGS)),,-j$(KERNEL_JOBS))
 
 kernel: setup
-	@if ! sed -n '/^tag=/p; /^commit=/p' kernel/linux/.pin 2>/dev/null | cmp -s - scripts/linux/baseline.txt; then scripts/linux-import.sh; fi
+	@if ! sed -n '/^tag=/p; /^commit=/p' kernel/linux/.pin 2>/dev/null | cmp -s - scripts/linux/baseline.txt || \
+	   { [ "$(or $(KPI_I915),1)" = 1 ] && ! grep -qx 'LINUX_KBUILD_HAS_I915 := 1' kernel/linux/Makefile.kbuild; }; then \
+		scripts/linux-import.sh; \
+	fi
+	@scripts/fetch-broadcom-wl.sh
 	@BUILD_TAG=$$(python3 scripts/kernel-build-tag.py); \
 		$(MAKE) $(KERNEL_PARALLEL_FLAGS) -C kernel KPI_NOUVEAU=1 BUILD_NAME='$(BUILD_NAME)' \
 		BUILD_VERSION='$(BUILD_VERSION)' BUILD_TAG="$$BUILD_TAG"
@@ -1380,11 +1368,8 @@ userland/bench_vfs.elf: userland/benchmarks/unixbench/fstime.c userland/benchmar
 userland/test_kpi_radeonsi.elf userland/radeonsi_vram_leak.elf \
 userland/test_gpu_constants.elf userland/test_gpu_pipeline.elf \
 userland/test_gpu_pipeline_gl.elf userland/test_gpu_corruption.elf \
-userland/test_gpu_depth.elf userland/classicube.elf:
+userland/test_gpu_depth.elf:
 	$(MAKE) -C userland -f GNUmakefile $(@F)
-
-userland/terrain.png:
-	$(MAKE) -C userland -f GNUmakefile terrain.png
 
 .PHONY: all qemu clean
 

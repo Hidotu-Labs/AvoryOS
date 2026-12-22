@@ -180,13 +180,6 @@ static uint16_t g16(const uint8_t *p)
     return (uint16_t)(p[0] << 8 | p[1]);
 }
 
-static uint32_t g32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) |
-           ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8)  |
-           p[3];
-}
 
 static void p16(uint8_t *p, uint16_t v)
 {
@@ -2136,7 +2129,6 @@ static void input_locked(struct tcp_tcb *t, uint32_t seq, uint32_t ack,
 /* Option parsing                                                      */
 /* ------------------------------------------------------------------ */
 
-#ifdef USE_RUST_NET
 struct rust_tcp_options {
     uint16_t mss;
     uint8_t wscale;
@@ -2181,41 +2173,6 @@ static void apply_rust_options_locked(struct tcp_tcb *t,
     else
         t->rcv_wscale = 0; /* peer cannot scale our window */
 }
-#else
-static bool parse_options_locked(struct tcp_tcb *t, const uint8_t *p,
-                                 size_t header_len)
-{
-    bool ws_seen = false;
-    size_t opt = 20;
-    while (opt < header_len) {
-        uint8_t kind = p[opt];
-        if (kind == 0)
-            break;
-        if (kind == 1) {
-            opt++;
-            continue;
-        }
-        if (opt + 1 >= header_len)
-            break;
-        uint8_t opt_len = p[opt + 1];
-        if (opt_len < 2 || opt + opt_len > header_len)
-            break;
-        if (kind == 2 && opt_len == 4) {
-            uint16_t mss = g16(p + opt + 2);
-            if (mss >= TCP_MIN_MSS && mss <= TCP_MAX_MSS)
-                t->mss = mss;
-        } else if (kind == 3 && opt_len == 3) {
-            uint8_t shift = p[opt + 2];
-            if (shift > 14)
-                shift = 14;
-            t->snd_wscale = shift;
-            ws_seen = true;
-        }
-        opt += opt_len;
-    }
-    return ws_seen;
-}
-#endif
 
 /* ------------------------------------------------------------------ */
 /* Packet input                                                        */
@@ -2223,7 +2180,6 @@ static bool parse_options_locked(struct tcp_tcb *t, const uint8_t *p,
 
 void tcp_input_ipv4(uint32_t s, uint32_t d, const uint8_t *p, size_t len)
 {
-#ifdef USE_RUST_NET
     struct rust_tcp_segment seg;
     int parse_rc = rust_tcp_parse_segment_v4(s, d, p, len, &seg);
     if (parse_rc == RUST_TCP_PARSE_MALFORMED) {
@@ -2241,30 +2197,6 @@ void tcp_input_ipv4(uint32_t s, uint32_t d, const uint8_t *p, size_t len)
     uint32_t seq = seg.seq;
     uint32_t ack = seg.ack;
     uint32_t raw_wnd = seg.raw_wnd;
-#else
-    if (!p || len < 20) {
-        stats.malformed++;
-        return;
-    }
-
-    size_t header_len = (size_t)(p[12] >> 4) * 4;
-    if (header_len < 20 || header_len > len) {
-        stats.malformed++;
-        return;
-    }
-
-    if (csum(s, d, p, len)) {
-        stats.bad_checksum++;
-        return;
-    }
-
-    uint16_t sp = g16(p);
-    uint16_t dp = g16(p + 2);
-    uint8_t flags = p[13];
-    uint32_t seq = g32(p + 4);
-    uint32_t ack = g32(p + 8);
-    uint32_t raw_wnd = g16(p + 14);
-#endif
 
     spinlock_acquire(&lock);
 
@@ -2274,15 +2206,7 @@ void tcp_input_ipv4(uint32_t s, uint32_t d, const uint8_t *p, size_t len)
         stats.rx_segments++;
         if ((flags & SYN) &&
             (t->state == TCP_SYN_SENT || t->state == TCP_SYN_RECEIVED)) {
-#ifdef USE_RUST_NET
             apply_rust_options_locked(t, &seg.options);
-#else
-            bool ws = false;
-            if (header_len > 20)
-                ws = parse_options_locked(t, p, header_len);
-            if (!ws)
-                t->rcv_wscale = 0; /* peer cannot scale our window */
-#endif
         }
 
         struct tcp_rx_actions act = {0};
@@ -2334,15 +2258,7 @@ void tcp_input_ipv4(uint32_t s, uint32_t d, const uint8_t *p, size_t len)
                 child->deadline =
                     lapic_timer_get_ticks() + child->rto_ms;
                 child->last_activity = lapic_timer_get_ticks();
-#ifdef USE_RUST_NET
                 apply_rust_options_locked(child, &seg.options);
-#else
-                bool ws = false;
-                if (header_len > 20)
-                    ws = parse_options_locked(child, p, header_len);
-                if (!ws)
-                    child->rcv_wscale = 0;
-#endif
                 hash_insert_locked(child);
                 lis->syn_backlog++;
                 child->syn_accounted = true;
@@ -2368,7 +2284,6 @@ void tcp_input_ipv4(uint32_t s, uint32_t d, const uint8_t *p, size_t len)
 void tcp_input_ipv6(const uint8_t s[16], const uint8_t d[16],
                     const uint8_t *p, size_t len)
 {
-#ifdef USE_RUST_NET
     struct rust_tcp_segment seg;
     int parse_rc = rust_tcp_parse_segment_v6(s, d, p, len, &seg);
     if (parse_rc == RUST_TCP_PARSE_MALFORMED) {
@@ -2386,29 +2301,6 @@ void tcp_input_ipv6(const uint8_t s[16], const uint8_t d[16],
     uint32_t seq = seg.seq;
     uint32_t ack = seg.ack;
     uint32_t raw_wnd = seg.raw_wnd;
-#else
-    if (!p || len < 20) {
-        stats.malformed++;
-        return;
-    }
-
-    size_t header_len = (size_t)(p[12] >> 4) * 4;
-    if (header_len < 20 || header_len > len) {
-        stats.malformed++;
-        return;
-    }
-    if (csum6(s, d, p, len)) {
-        stats.bad_checksum++;
-        return;
-    }
-
-    uint16_t sp = g16(p);
-    uint16_t dp = g16(p + 2);
-    uint8_t flags = p[13];
-    uint32_t seq = g32(p + 4);
-    uint32_t ack = g32(p + 8);
-    uint32_t raw_wnd = g16(p + 14);
-#endif
 
     spinlock_acquire(&lock);
 
@@ -2418,15 +2310,7 @@ void tcp_input_ipv6(const uint8_t s[16], const uint8_t d[16],
         stats.rx_segments++;
         if ((flags & SYN) &&
             (t->state == TCP_SYN_SENT || t->state == TCP_SYN_RECEIVED)) {
-#ifdef USE_RUST_NET
             apply_rust_options_locked(t, &seg.options);
-#else
-            bool ws = false;
-            if (header_len > 20)
-                ws = parse_options_locked(t, p, header_len);
-            if (!ws)
-                t->rcv_wscale = 0; /* peer cannot scale our window */
-#endif
         }
 
         struct tcp_rx_actions act = {0};
@@ -2478,15 +2362,7 @@ void tcp_input_ipv6(const uint8_t s[16], const uint8_t d[16],
                 child->deadline =
                     lapic_timer_get_ticks() + child->rto_ms;
                 child->last_activity = lapic_timer_get_ticks();
-#ifdef USE_RUST_NET
                 apply_rust_options_locked(child, &seg.options);
-#else
-                bool ws = false;
-                if (header_len > 20)
-                    ws = parse_options_locked(child, p, header_len);
-                if (!ws)
-                    child->rcv_wscale = 0;
-#endif
                 hash_insert_locked(child);
                 lis->syn_backlog++;
                 child->syn_accounted = true;

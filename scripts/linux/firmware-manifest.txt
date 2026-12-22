@@ -306,3 +306,14 @@ nvidia/gp108/nvdec/scrubber.bin=nvidia/gp102/nvdec/scrubber.bin
 nvidia/gp108/sec2/desc.bin=nvidia/gp102/sec2/desc-1.bin
 nvidia/gp108/sec2/image.bin=nvidia/gp102/sec2/image-1.bin
 nvidia/gp108/sec2/sig.bin=nvidia/gp102/sec2/sig-1.bin
+
+# Hainan (SI, Radeon HD 8570M in the Lenovo G500): display-less dGPU used for
+# PRIME render offload next to i915. si_dpm picks hainan_k_smc.bin or
+# hainan_smc.bin by board revision, so ship both.
+amdgpu/hainan_ce.bin
+amdgpu/hainan_k_smc.bin
+amdgpu/hainan_mc.bin
+amdgpu/hainan_me.bin
+amdgpu/hainan_pfp.bin
+amdgpu/hainan_rlc.bin
+amdgpu/hainan_smc.bin

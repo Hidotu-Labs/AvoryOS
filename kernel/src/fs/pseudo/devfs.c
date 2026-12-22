@@ -26,6 +26,10 @@ static spinlock_t device_registry_lock = SPINLOCK_INIT;
 /* The ramfs directory mounted on /dev at boot (pinned, never freed). */
 static vfs_node_t *devfs_root_dir;
 
+bool devfs_is_ready(void) {
+  return __atomic_load_n(&devfs_root_dir, __ATOMIC_ACQUIRE) != NULL;
+}
+
 bool devfs_is_root(vfs_node_t *dir) {
   return dir && devfs_root_dir && vfs_backing_node(dir) == devfs_root_dir;
 }
@@ -86,8 +90,10 @@ void devfs_register_node(const char *name, vfs_node_t *node) {
 
 mount_vfs:
   // Mount slash-qualified names at their matching /dev subtree; ordinary
-  // names stay directly under /dev.
-  if (fs_root) {
+  // names stay directly under /dev. Wait until devfs_init() has mounted
+  // devtmpfs on /dev so early async probes (ahci-init) never call
+  // ramfs_mount_node() on the ext4 root /dev directory.
+  if (devfs_is_ready()) {
     char leaf[64];
     vfs_node_t *dev_dir = devfs_parent_for_name(name, leaf, sizeof(leaf));
     if (dev_dir) {
@@ -229,8 +235,9 @@ void devfs_init(void) {
     return;
   vfs_node_t *dev_dir = vfs_resolve_path("/dev");
   if (dev_dir && !devfs_root_dir) {
-    devfs_root_dir = vfs_backing_node(dev_dir);
-    vfs_node_ref(devfs_root_dir);
+    vfs_node_t *backing = vfs_backing_node(dev_dir);
+    vfs_node_ref(backing);
+    __atomic_store_n(&devfs_root_dir, backing, __ATOMIC_RELEASE);
   }
   if (!dev_dir)
     return;

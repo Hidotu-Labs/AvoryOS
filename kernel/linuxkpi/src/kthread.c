@@ -199,22 +199,34 @@ static bool kthread_worker_idle(struct kthread_worker *worker) {
  * kthread_queue_work() after the work is linked, under worker->lock so a
  * concurrently retiring worker either sees the work or leaves task NULL. */
 int linuxkpi_kthread_start_worker(struct kthread_worker *worker) {
-  int ret = 0;
   unsigned long flags;
+  bool need_spawn;
+
+  spin_lock_irqsave(&worker->lock, flags);
+  need_spawn = (worker->task == NULL);
+  spin_unlock_irqrestore(&worker->lock, flags);
+  if (!need_spawn)
+    return 0;
+
+  /* kthread_create() allocates memory and must not run under a spinlock
+   * with IRQs disabled. If another thread raced to spawn the worker, stop
+   * our extra thread after unlocking. */
+  struct task_struct *t =
+      kthread_create(kthread_worker_fn, worker, "%s", worker->name);
+  if (IS_ERR(t))
+    return PTR_ERR(t);
+
   spin_lock_irqsave(&worker->lock, flags);
   if (!worker->task) {
-    struct task_struct *t =
-        kthread_create(kthread_worker_fn, worker, "%s", worker->name);
-    if (!IS_ERR(t)) {
-      worker->task = t;
-      kthread_detach(t);
-      wake_up_process(t);
-    } else {
-      ret = PTR_ERR(t);
-    }
+    worker->task = t;
+    spin_unlock_irqrestore(&worker->lock, flags);
+    kthread_detach(t);
+    wake_up_process(t);
+    return 0;
   }
   spin_unlock_irqrestore(&worker->lock, flags);
-  return ret;
+  kthread_stop(t);
+  return 0;
 }
 
 int kthread_worker_fn(void *worker_ptr) {

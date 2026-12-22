@@ -475,8 +475,13 @@ int seq_printf(struct seq_file *m, const char *fmt, ...) {
   va_start(args, fmt);
   ret = vsnprintf(m->buf + m->count, m->size - m->count, fmt, args);
   va_end(args);
-  if (ret > 0)
-    m->count += (size_t)ret;
+  if (ret > 0) {
+    /* vsnprintf returns the would-be length; on truncation that can
+     * exceed the space left. Clamp so count stays within the buffer
+     * (vsnprintf already NUL-terminated at buf[size-1]). */
+    size_t avail = m->size - m->count;
+    m->count += (size_t)ret < avail ? (size_t)ret : avail - 1;
+  }
   return ret;
 }
 
@@ -495,7 +500,7 @@ int seq_putc(struct seq_file *m, char c) {
 }
 
 int seq_write(struct seq_file *seq, const void *data, size_t len) {
-  if (!seq || !seq->buf || !data || seq->count + len > seq->size)
+  if (!seq || !seq->buf || !data || len > seq->size - seq->count)
     return -1;
   memcpy(seq->buf + seq->count, data, len);
   seq->count += len;

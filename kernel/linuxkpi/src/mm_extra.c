@@ -43,8 +43,9 @@ void si_meminfo(struct sysinfo *val) {
 /* RAM checks and stock page counters.  There is no memory hotplug or NUMA:
  * every PMM-managed pfn is RAM. */
 int page_is_ram(unsigned long pfn) {
-  (void)pfn;
-  return 1;
+  if (pfn > (~0UL >> PAGE_SHIFT))
+    return 0;
+  return asc_pmm_is_managed((uint64_t)pfn << PAGE_SHIFT) ? 1 : 0;
 }
 
 unsigned long totalram_pages(void) {

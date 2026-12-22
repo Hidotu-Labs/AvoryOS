@@ -1,0 +1,33 @@
+i915: avoid pulling in the perf core when CONFIG_PERF_EVENTS is off
+
+The PMU callbacks already use the disabled forms in this configuration.
+Keep the state used by the IRQ path and include device.h directly for the
+attribute group.
+
+--- a/drivers/gpu/drm/i915/i915_pmu.h
++++ b/drivers/gpu/drm/i915/i915_pmu.h
+@@ -7,8 +7,11 @@
+ #ifndef __I915_PMU_H__
+ #define __I915_PMU_H__
+ 
++#include <linux/device.h>
+ #include <linux/hrtimer.h>
++#ifdef CONFIG_PERF_EVENTS
+ #include <linux/perf_event.h>
++#endif
+ #include <linux/spinlock_types.h>
+ #include <uapi/drm/i915_drm.h>
+ 
+@@ -56,10 +59,12 @@
+ };
+ 
+ struct i915_pmu {
++#ifdef CONFIG_PERF_EVENTS
+ 	/**
+ 	 * @base: PMU base.
+ 	 */
+ 	struct pmu base;
++#endif
+ 	/**
+ 	 * @registered: PMU is registered and not in the unregistering process.
+ 	 */

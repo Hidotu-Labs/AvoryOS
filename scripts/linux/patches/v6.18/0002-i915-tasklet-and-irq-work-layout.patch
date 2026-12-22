@@ -1,0 +1,40 @@
+i915: include tasklet types and keep execution callback linkage independent
+
+--- a/drivers/gpu/drm/i915/i915_scheduler_types.h
++++ b/drivers/gpu/drm/i915/i915_scheduler_types.h
+@@ -8,6 +8,7 @@
+ #define _I915_SCHEDULER_TYPES_H_
+ 
+ #include <linux/list.h>
++#include <linux/tasklet.h>
+ 
+ #include "gt/intel_engine_types.h"
+ #include "i915_priolist_types.h"
+--- a/drivers/gpu/drm/i915/i915_request.c
++++ b/drivers/gpu/drm/i915/i915_request.c
+@@ -50,6 +50,7 @@
+ #include "i915_trace.h"
+ 
+ struct execute_cb {
++	struct llist_node link;
+ 	struct irq_work work;
+ 	struct i915_sw_fence *fence;
+ };
+@@ -197,7 +198,7 @@
+ 
+ 	llist_for_each_entry_safe(cb, cn,
+ 				  llist_del_all(&rq->execute_cb),
+-				  work.node.llist)
++				  link)
+ 		fn(&cb->work);
+ }
+ 
+@@ -528,7 +529,7 @@
+ 	 * callback first, then checking the ACTIVE bit, we serialise with
+ 	 * the completed/retired request.
+ 	 */
+-	if (llist_add(&cb->work.node.llist, &signal->execute_cb)) {
++	if (llist_add(&cb->link, &signal->execute_cb)) {
+ 		if (i915_request_is_active(signal) ||
+ 		    __request_in_flight(signal))
+ 			i915_request_notify_execute_cb_imm(signal);

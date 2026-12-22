@@ -34,6 +34,14 @@ int shmem_writeout(struct folio *, struct swap_iocb **, struct list_head *);
 struct page *shmem_read_mapping_page_gfp(struct address_space *mapping,
                                          pgoff_t index, gfp_t gfp_mask);
 
+static inline struct page *shmem_read_mapping_page(struct address_space *mapping,
+                                                    pgoff_t index) {
+  return shmem_read_mapping_page_gfp(mapping, index, mapping_gfp_mask(mapping));
+}
+
+ssize_t linuxkpi_shmem_write(struct file *file, const void *data, size_t length,
+                            loff_t offset);
+
 void shmem_truncate_range(struct inode *inode, loff_t start, loff_t end);
 
 #endif /* __AVORY_LINUXKPI_SHMEM_FS_H */

@@ -14,7 +14,7 @@ int seq_buf_vprintf(struct seq_buf *s, const char *fmt, va_list args)
 
 	if (s->len < s->size) {
 		len = vsnprintf(s->buffer + s->len, s->size - s->len, fmt, args);
-		if (s->len + len < s->size) {
+		if (len >= 0 && (size_t)len < s->size - s->len) {
 			s->len += len;
 			return 0;
 		}

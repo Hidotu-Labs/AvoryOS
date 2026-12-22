@@ -93,6 +93,100 @@ static void test_pcid_cr3_formatting_and_caching(void) {
   kprintf("%s", ("  [PCID] CR3 bitmask formatting & CPU cache tracking verified\n"));
 }
 
+static volatile uint64_t g_pcid_probe_var = 1;
+
+/* Execute every INVPCID form the kernel uses (type 0 single address,
+ * type 1 single context, type 2 all contexts incl. globals) against
+ * scratch PCIDs sharing the live page tables, and confirm translations
+ * still resolve correctly afterwards.  Detection alone is not support:
+ * this is what would catch a #UD/#GP from a bad descriptor (e.g. one
+ * that is not 16-byte aligned) or from running with CR4.PCIDE clear.
+ * CR3 is restored unconditionally before any assertion can bail out. */
+static void test_pcid_invpcid_execution(void) {
+  if (!cpu_has_pcid())
+    return;
+  if (!invpcid_usable()) {
+    kprintf("%s", ("  [PCID] INVPCID not usable (CR4.PCIDE / CPUID); "
+                   "execution test skipped\n"));
+    return;
+  }
+
+  uint16_t pcid_a = pcid_alloc();
+  uint16_t pcid_b = pcid_alloc();
+  bool alloc_ok = pcid_a != PCID_KERNEL && pcid_b != PCID_KERNEL &&
+                  pcid_a != pcid_b;
+  if (!alloc_ok) {
+    if (pcid_a) pcid_free(pcid_a);
+    if (pcid_b) pcid_free(pcid_b);
+    kprintf("%s", (KLOG_CLR_RED "[PCID TEST] FAIL: scratch PCID allocation\n"
+                   KLOG_CLR_RESET));
+    g_pcid_fail = 1;
+    return;
+  }
+
+  uint64_t saved_cr3;
+  __asm__ volatile("mov %%cr3, %0" : "=r"(saved_cr3));
+  uint64_t base = saved_cr3 & CR3_ADDR_MASK;
+  uint64_t probe_addr = (uint64_t)&g_pcid_probe_var;
+  bool addr_flushed = false;
+  bool values_ok = true;
+  volatile uint64_t sink = 0;
+
+#define PROBE_EXPECT(v)                                                        \
+  do {                                                                         \
+    sink = g_pcid_probe_var;                                                   \
+    if (sink != (v))                                                           \
+      values_ok = false;                                                       \
+  } while (0)
+
+  /* Load pcid_a (flushing) and cache the probe translation under it. */
+  __asm__ volatile("mov %0, %%cr3" ::"r"(base | pcid_a) : "memory");
+  g_pcid_probe_var = 1;
+  PROBE_EXPECT(1);
+
+  /* Type 0: single address under an explicit PCID. */
+  addr_flushed = pcid_flush_addr(pcid_a, probe_addr);
+  PROBE_EXPECT(1);
+
+  /* Type 1: whole single context. */
+  pcid_flush_context(pcid_a);
+  PROBE_EXPECT(1);
+
+  /* Switch tags on the same tables and come back with NOFLUSH. */
+  __asm__ volatile("mov %0, %%cr3" ::"r"(base | pcid_b) : "memory");
+  PROBE_EXPECT(1);
+  __asm__ volatile("mov %0, %%cr3" ::"r"(base | pcid_a | CR3_NOFLUSH)
+                     : "memory");
+  PROBE_EXPECT(1);
+
+  /* Type 2: every context, global entries included, while pcid_a is
+   * loaded - the following accesses must rewalk and still succeed. */
+  pcid_flush_all();
+  PROBE_EXPECT(1);
+
+  /* Restore the CR3 we were handed, bit for bit, whatever happened. */
+  __asm__ volatile("mov %0, %%cr3" ::"r"(saved_cr3) : "memory");
+#undef PROBE_EXPECT
+
+  pcid_free(pcid_a);
+  pcid_free(pcid_b);
+
+  if (!addr_flushed) {
+    kprintf("%s", (KLOG_CLR_RED "[PCID TEST] FAIL: pcid_flush_addr (type 0) "
+                   "did not execute INVPCID\n" KLOG_CLR_RESET));
+    g_pcid_fail = 1;
+    return;
+  }
+  if (!values_ok) {
+    kprintf("%s", (KLOG_CLR_RED "[PCID TEST] FAIL: probe translation wrong "
+                   "after INVPCID\n" KLOG_CLR_RESET));
+    g_pcid_fail = 1;
+    return;
+  }
+  kprintf("%s", ("  [PCID] INVPCID execution (types 0/1/2) verified against "
+                 "scratch PCIDs\n"));
+}
+
 static void test_pcid_benchmark(void) {
   if (!cpu_has_pcid())
     return;
@@ -171,6 +265,9 @@ void test_pcid(void) {
   if (g_pcid_fail) return;
 
   test_pcid_cr3_formatting_and_caching();
+  if (g_pcid_fail) return;
+
+  test_pcid_invpcid_execution();
   if (g_pcid_fail) return;
 
   test_pcid_benchmark();

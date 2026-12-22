@@ -427,7 +427,6 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
   TSC_BEGIN(elf_phdr);
   // Normalize the ELF32 header; the segment mapper uses 64-bit arithmetic.
   Elf64_Ehdr ehdr = {0};
-#ifdef USE_RUST_ELF
   struct rust_elf_header_norm {
     bool compat32;
     uint16_t e_type;
@@ -455,9 +454,7 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
                                         uint64_t p_vaddr, uint64_t p_filesz,
                                         uint64_t p_memsz,
                                         struct rust_elf_load_layout *out);
-#endif
   if (!meta_hit) {
-#ifdef USE_RUST_ELF
   uint8_t raw_ehdr[sizeof(Elf64_Ehdr)];
   int64_t ehdr_read = vfs_read(file, 0, sizeof(raw_ehdr), raw_ehdr);
   if (ehdr_read < (int64_t)sizeof(Elf32_Ehdr))
@@ -475,35 +472,6 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
   ehdr.e_phentsize = norm.e_phentsize;
   ehdr.e_phnum = norm.e_phnum;
   phdr_size = compat32 ? sizeof(Elf32_Phdr) : sizeof(Elf64_Phdr);
-#else
-  uint8_t ident[16];
-  if (vfs_read(file, 0, sizeof(ident), ident) != sizeof(ident) ||
-      ident[0] != 0x7f || ident[1] != 'E' || ident[2] != 'L' ||
-      ident[3] != 'F' || (ident[4] != 1 && ident[4] != 2) ||
-      ident[5] != 1 || ident[6] != 1)
-    goto bad_header;
-  compat32 = ident[4] == 1;
-  if (compat32) {
-    Elf32_Ehdr e;
-    if (vfs_read(file, 0, sizeof(e), (uint8_t *)&e) != sizeof(e))
-      goto bad_header;
-    memcpy(ehdr.e_ident, e.e_ident, sizeof(e.e_ident));
-    ehdr.e_type = e.e_type; ehdr.e_machine = e.e_machine;
-    ehdr.e_version = e.e_version; ehdr.e_entry = e.e_entry;
-    ehdr.e_phoff = e.e_phoff; ehdr.e_ehsize = e.e_ehsize;
-    ehdr.e_phentsize = e.e_phentsize; ehdr.e_phnum = e.e_phnum;
-  } else if (vfs_read(file, 0, sizeof(ehdr), (uint8_t *)&ehdr) != sizeof(ehdr)) {
-    goto bad_header;
-  }
-  phdr_size = compat32 ? sizeof(Elf32_Phdr) : sizeof(Elf64_Phdr);
-  if (ehdr.e_machine != (compat32 ? 3 : 62) || ehdr.e_version != 1 ||
-      ehdr.e_ehsize != (compat32 ? sizeof(Elf32_Ehdr) : sizeof(Elf64_Ehdr)) ||
-      (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN) ||
-      ehdr.e_phnum == 0 || ehdr.e_phnum > 1024 ||
-      ehdr.e_phentsize < phdr_size || ehdr.e_phoff > UINT32_MAX ||
-      ehdr.e_phoff + (uint64_t)ehdr.e_phnum * ehdr.e_phentsize > file->length)
-    goto bad_header;
-#endif
   } else {
     ehdr = meta->ehdr;
     compat32 = meta->compat32;
@@ -644,7 +612,6 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
       vfs_close(file);
       return false;
     }
-#ifdef USE_RUST_ELF
     struct rust_elf_load_layout load_layout;
     if (phdr.p_type == PT_LOAD &&
         !rust_elf_validate_pt_load(compat32, load_base, file->length,
@@ -655,22 +622,6 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
       vfs_close(file);
       return false;
     }
-#else
-    uint64_t user_limit = compat32 ? ELF32_USER_LIMIT : 0x800000000000ULL;
-    if (phdr.p_type == PT_LOAD &&
-        (phdr.p_filesz > phdr.p_memsz || phdr.p_offset > UINT32_MAX ||
-         phdr.p_filesz > file->length ||
-         phdr.p_offset > file->length - phdr.p_filesz ||
-         load_base + phdr.p_vaddr < load_base ||
-         load_base + phdr.p_vaddr >= user_limit ||
-         phdr.p_memsz > user_limit - (load_base + phdr.p_vaddr) ||
-         (phdr.p_vaddr & (PAGE_SIZE - 1)) !=
-             (phdr.p_offset & (PAGE_SIZE - 1)))) {
-      if (phdr_tab_owned) kfree(phdr_tab);
-      vfs_close(file);
-      return false;
-    }
-#endif
 
     // Collect interpreter path from PT_INTERP.
     if (phdr.p_type == PT_INTERP && interp_path && !interp_from_cache) {
@@ -702,7 +653,6 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
     if (phdr.p_type != PT_LOAD)
       continue;
 
-#ifdef USE_RUST_ELF
     uint64_t memsz = phdr.p_memsz;
     uint64_t filesz = phdr.p_filesz;
 
@@ -720,27 +670,6 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
       uint64_t end_page = load_layout.end_page;
       uint64_t vma_offset = load_layout.vma_offset;
       uint64_t vma_file_size = load_layout.vma_file_size;
-#else
-    uint64_t vaddr = load_base + phdr.p_vaddr;
-    uint64_t memsz = phdr.p_memsz;
-    uint64_t filesz = phdr.p_filesz;
-    uint32_t file_offset = phdr.p_offset;
-
-    // Track uppermost loaded address for the main program brk base.
-    if (!is_interp && current_thread && current_thread->mm) {
-      uint64_t seg_end = vaddr + memsz;
-      if (seg_end > current_thread->mm->brk_base) {
-        current_thread->mm->brk_base = seg_end;
-        current_thread->mm->brk_current = seg_end;
-      }
-    }
-
-    if (memsz > 0) {
-      uint64_t start_page = vaddr & ~(PAGE_SIZE - 1);
-      uint64_t end_page = (vaddr + memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-      uint64_t vma_offset = file_offset - (vaddr - start_page);
-      uint64_t vma_file_size = (vaddr - start_page) + filesz;
-#endif
 
       uint64_t prot = 0;
       if (phdr.p_flags & PF_R)
@@ -761,11 +690,7 @@ static bool do_elf_load_body(vfs_node_t *file, uint64_t *pml4,
         }
       }
       uint64_t cur_seg_end =
-#ifdef USE_RUST_ELF
           load_layout.seg_end;
-#else
-          vaddr + memsz;
-#endif
       if (cur_seg_end > max_seg_end)
         max_seg_end = cur_seg_end;
       if (can_cache_layout) {

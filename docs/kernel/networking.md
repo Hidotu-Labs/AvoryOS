@@ -2,7 +2,8 @@
 
 AvoryOS has a native networking stack in `kernel/src/net/` and socket-family
 implementations in `kernel/src/socket/`. The native protocol code includes
-IPv4, IPv6, TCP, UDP, DHCP, and raw ICMP. Socket families include Internet,
+IPv4, IPv6, TCP, UDP, and raw ICMP; address configuration (including DHCP
+leases) is left to userspace. Socket families include Internet,
 Unix-domain, packet, and netlink paths.
 
 Native wired drivers include RTL8139, e1000, and e1000e. The LinuxKPI import
@@ -29,16 +30,15 @@ driver otherwise selects its supported interrupt path.
 
 The kernel starts protocol initialization after a usable interface is
 registered. If multiple interfaces are present, `net_default=eth1` can select
-the default interface by name. Kernel DHCP startup is opt-in with
-`kernel_dhcp=1`; without it, desktop userspace networking is responsible for
-interface configuration. In the regular desktop image, the BusyBox init path
-starts the configured NetworkManager/resolver services independently of
-systemd PID 1.
+the default interface by name. Userspace networking is responsible for
+interface configuration, including DHCP leases: systemd-networkd or
+NetworkManager on the desktop image, BusyBox udhcpc on the minimal image.
+In the regular desktop image, the BusyBox init path starts the configured
+NetworkManager/resolver services independently of systemd PID 1.
 
 The QEMU systemd desktop test waits for a network-service startup marker; it
 does not send traffic or prove end-to-end connectivity. Record NIC model,
-QEMU backend, selected interface, and whether kernel DHCP was enabled when
-reporting network results.
+QEMU backend, and selected interface when reporting network results.
 
 Sources: [native network stack](../../kernel/src/net/),
 [socket families](../../kernel/src/socket/),

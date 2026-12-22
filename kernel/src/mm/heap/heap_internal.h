@@ -92,7 +92,7 @@ void *heap_slab_alloc(size_t size);
 void *heap_slab_alloc_at(size_t size, void *caller);
 bool heap_slab_free(void *ptr, uint64_t page_base);
 size_t heap_slab_ksize(const void *ptr, uint64_t page_base);
-void heap_slab_get_info(char *buf);
+void heap_slab_get_info(char *buf, size_t buf_size);
 void heap_oom_reclaim(void);
 
 /* Big allocator subsystem */
@@ -100,6 +100,6 @@ void heap_big_init(void);
 void *heap_big_alloc(size_t size, void *caller);
 bool heap_big_free(void *ptr, uint64_t page_base);
 size_t heap_big_ksize(const void *ptr, uint64_t page_base);
-void heap_big_get_info(char *buf);
+void heap_big_get_info(char *buf, size_t buf_size);
 
 #endif

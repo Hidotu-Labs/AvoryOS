@@ -77,6 +77,12 @@ struct virtio_pci_device {
   volatile uint8_t  *device_cfg;
   volatile uint16_t *notify_base;
   uint32_t notify_off_multiplier;
+  /* Notify region bounds (from the NOTIFY_CFG cap): BAR offset, the
+   * cap's declared length (0 = unknown), and the containing BAR size.
+   * Per-queue notify offsets are validated against these before use. */
+  uint64_t notify_offset;
+  uint64_t notify_size;
+  uint64_t notify_bar_size;
 
   // BAR virtual base addresses (cached for offset calculations)
   uint64_t bar_virt[6];

@@ -2788,8 +2788,8 @@ static void xhci_irq(struct registers *regs) {
                  (iman & XHCI_IMAN_IE) | XHCI_IMAN_IP);
     xhci_drain_events(hc, 0);
     /* Port reset and USB enumeration can sleep/poll for tens of milliseconds
-     * per device; xhci_poll() drains pending_ports in process context so the
-     * IRQ handler never stalls a CPU with interrupts disabled. */
+     * per device; xhci_port_worker() drains pending_ports in process context
+     * so the IRQ handler never stalls a CPU with interrupts disabled. */
     usb_kbd_poll();
     usb_mouse_poll();
     __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
@@ -2835,11 +2835,130 @@ static void xhci_rescan_idle_ports(struct xhci_controller *hc) {
   }
 }
 
+#define XHCI_ENUM_RETRY_MS 1000
+#define XHCI_PORT_RESCAN_MS 500
+/* Enumeration runs the whole class-driver probe chain, which is deep for the
+ * default 16 KiB kernel stack. */
+#define XHCI_PORT_WORKER_STACK (64 * 1024)
+
+static wait_queue_t xhci_port_wait;
+static volatile bool xhci_port_kick;
+static bool xhci_port_worker_started;
+
+/* Safe from interrupt context. */
+static void xhci_kick_port_worker(void) {
+  __atomic_store_n(&xhci_port_kick, true, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&xhci_port_worker_started, __ATOMIC_ACQUIRE))
+    wait_queue_wake_one(&xhci_port_wait);
+}
+
+/* Port resets, enumeration and slot teardown.
+ *
+ * Every step here waits on hardware: 500 ms per port reset type, 500 ms per
+ * control transfer attempt, 1 s per command. This used to run from
+ * xhci_msix_watchdog(), i.e. inside the BSP's timer interrupt, where those
+ * waits degrade to busy loops with interrupts masked. One device that kept
+ * failing enumeration then stopped CPU 0 for seconds: no ticks, no TLB
+ * shootdown acks, and every other core piled up behind shootdown_lock and the
+ * VFS-RCU barrier ("cpu 0 stopped taking timer ticks"). It must stay in
+ * thread context with interrupts enabled. */
+static void xhci_port_worker(void) {
+  struct thread *self = sched_get_current();
+  uint64_t next_rescan_ms = 0;
+  uint64_t next_enum_retry_ms = 0;
+  for (;;) {
+    wait_queue_entry_t entry = {.thread = self};
+    hal_irq_state_t flags = hal_irq_save();
+    self->wakeup_ticks = lapic_timer_get_ticks() + XHCI_PORT_RESCAN_MS;
+    self->state = THREAD_SLEEPING;
+    wait_queue_add(&xhci_port_wait, &entry);
+    bool kicked = __atomic_load_n(&xhci_port_kick, __ATOMIC_ACQUIRE);
+    if (kicked)
+      self->state = THREAD_RUNNING;
+    hal_irq_restore(flags);
+    if (!kicked)
+      sched_yield();
+    flags = hal_irq_save();
+    self->wakeup_ticks = 0;
+    self->state = THREAD_RUNNING;
+    wait_queue_remove(&xhci_port_wait, &entry);
+    hal_irq_restore(flags);
+
+    kicked = __atomic_exchange_n(&xhci_port_kick, false, __ATOMIC_ACQ_REL);
+
+    bool suspending = false;
+    for (int i = 0; i < controller_count; i++)
+      suspending |=
+          __atomic_load_n(&controllers[i]->suspending, __ATOMIC_ACQUIRE);
+    if (suspending)
+      continue;
+
+    uint64_t now = lapic_timer_get_ms();
+    if (now >= next_enum_retry_ms) {
+      usb_retry_failed_enumerations();
+      next_enum_retry_ms = lapic_timer_get_ms() + XHCI_ENUM_RETRY_MS;
+    }
+    /* Late-enumeration sweep every ~500 ms: real controllers can report a
+     * port's connect status long after the host reset, and a second device
+     * (e.g. a mouse plugged in next to the keyboard's receiver) must still be
+     * picked up while another port is already claimed.  Port status events
+     * drive hotplug after this window. */
+    bool do_rescan = now >= next_rescan_ms;
+    if (do_rescan)
+      next_rescan_ms = now + XHCI_PORT_RESCAN_MS;
+
+    for (int i = 0; i < controller_count; i++) {
+      struct xhci_controller *hc = controllers[i];
+      __atomic_add_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
+      if (__atomic_load_n(&hc->suspending, __ATOMIC_ACQUIRE) || !hc->running) {
+        __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
+        continue;
+      }
+      bool enumerating = __atomic_load_n(&hc->enumerating, __ATOMIC_ACQUIRE) ||
+                         !__atomic_load_n(&hc->probed, __ATOMIC_ACQUIRE);
+      if (!enumerating &&
+          (kicked ||
+           __atomic_load_n(&hc->pending_ports, __ATOMIC_ACQUIRE) != 0))
+        xhci_service_ports(hc);
+      /* If a stream transition was already in flight, removal only marked the
+       * slot pending; retry here once the short state transition has released
+       * the per-slot gate. */
+      for (uint32_t slot_id = 1; slot_id <= hc->max_slots; slot_id++) {
+        struct xhci_slot *slot = &hc->slots[slot_id];
+        if (__atomic_load_n(&slot->removal_pending, __ATOMIC_ACQUIRE) &&
+            slot->device)
+          xhci_remove_device(&hc->hcd, slot->device);
+      }
+      if (!enumerating && do_rescan && hc->late_rescan_attempts < 40) {
+        hc->late_rescan_attempts++;
+        xhci_rescan_idle_ports(hc);
+      }
+      __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
+    }
+  }
+}
+
+static void xhci_start_port_worker(void) {
+  if (xhci_port_worker_started || !controller_count)
+    return;
+  wait_queue_init(&xhci_port_wait);
+  struct thread *worker = sched_create_kernel_thread_sized(
+      xhci_port_worker, NULL, false, XHCI_PORT_WORKER_STACK);
+  if (!worker) {
+    kprintf("%s", ("[XHCI] no port worker thread; USB hotplug disabled\n"));
+    return;
+  }
+  strcpy(worker->comm, "xhci-ports");
+  __atomic_store_n(&xhci_port_worker_started, true, __ATOMIC_RELEASE);
+  sched_enqueue_thread(worker, cpu_get_current());
+}
+
+/* Lost-interrupt fallback. Runs in the BSP timer interrupt, so it may only
+ * look at cached DMA memory and requeue transfers; anything that waits for the
+ * controller belongs in xhci_port_worker(). */
 void xhci_msix_watchdog(void) {
   static bool checking;
   static uint64_t next_watchdog_ms;
-  static uint64_t next_rescan_ms;
-  static uint64_t next_enum_retry_ms;
   if (__atomic_test_and_set(&checking, __ATOMIC_ACQUIRE))
     return;
 
@@ -2853,6 +2972,7 @@ void xhci_msix_watchdog(void) {
     return;
   }
   next_watchdog_ms = now + 10;
+  bool need_worker = false;
 
   for (int i = 0; i < controller_count; i++) {
     if (__atomic_load_n(&controllers[i]->suspending, __ATOMIC_ACQUIRE)) {
@@ -2860,21 +2980,6 @@ void xhci_msix_watchdog(void) {
       return;
     }
   }
-
-  /* Late-enumeration sweep every ~500 ms: real controllers can report a
-   * port's connect status long after the host reset, and a second device
-   * (e.g. a mouse plugged in next to the keyboard's receiver) must still be
-   * picked up while another port is already claimed.  Port status events
-   * drive hotplug after this window. */
-  bool do_rescan = now >= next_rescan_ms;
-  if (do_rescan)
-    next_rescan_ms = now + 500;
-  bool do_enum_retry = now >= next_enum_retry_ms;
-  if (do_enum_retry)
-    next_enum_retry_ms = now + 1000;
-
-  if (do_enum_retry)
-    usb_retry_failed_enumerations();
 
   for (int i = 0; i < controller_count; i++) {
     struct xhci_controller *hc = controllers[i];
@@ -2903,27 +3008,16 @@ void xhci_msix_watchdog(void) {
     if (!enumerating &&
         (hc->events_seen != before ||
          __atomic_load_n(&hc->pending_ports, __ATOMIC_ACQUIRE) != 0))
-      xhci_service_ports(hc);
-    /* Port removal is initiated in IRQ context. If a stream transition was
-     * already in flight, the IRQ only marked it pending; retry here once the
-     * short state transition has released the per-slot gate. */
-    for (uint8_t slot_id = 1; slot_id <= hc->max_slots; slot_id++) {
-      struct xhci_slot *slot = &hc->slots[slot_id];
-      if (__atomic_load_n(&slot->removal_pending, __ATOMIC_ACQUIRE) &&
-          slot->device)
-        xhci_remove_device(&hc->hcd, slot->device);
-    }
+      need_worker = true;
     /* Poll unconditionally: a mouse whose endpoint is NAKing produces no
      * events at all, and the driver's silent-endpoint recovery needs a tick
      * even when nothing happened.  The poll only inspects cached flags. */
     usb_kbd_poll();
     usb_mouse_poll();
-    if (!enumerating && do_rescan && hc->late_rescan_attempts < 40) {
-      hc->late_rescan_attempts++;
-      xhci_rescan_idle_ports(hc);
-    }
     __atomic_sub_fetch(&hc->pm_activity, 1, __ATOMIC_ACQ_REL);
   }
+  if (need_worker)
+    xhci_kick_port_worker();
   __atomic_clear(&checking, __ATOMIC_RELEASE);
 }
 
@@ -3172,6 +3266,7 @@ void xhci_init(void) {
   dm_register_driver(&xhci_device_driver);
   if (!controller_count)
     kprintf("%s", ("[XHCI] No operational xHCI controller found\n"));
+  xhci_start_port_worker();
 }
 
 int xhci_get_matched_count(void) { return matched_count; }

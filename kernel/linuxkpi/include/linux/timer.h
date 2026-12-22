@@ -66,4 +66,13 @@ unsigned long round_jiffies_relative(unsigned long j);
 /* Bring-up: initialize the wheel and start the timer kthread. */
 void linuxkpi_timer_init(void);
 
+
+/* The native timer implementation keeps precise deadline values. */
+static inline unsigned long round_jiffies_up(unsigned long j) {
+  return round_jiffies(j);
+}
+static inline unsigned long round_jiffies_up_relative(unsigned long j) {
+  return round_jiffies_relative(j);
+}
+
 #endif /* __AVORY_LINUXKPI_TIMER_H */

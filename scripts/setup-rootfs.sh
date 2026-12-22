@@ -206,7 +206,7 @@ rm -f "${SYSTEMD_ETC}/avoryos-rcs.service" \
     "${SYSTEMD_ETC}/avory-pipewire-pulse.service" \
     "${SYSTEMD_ETC}/multi-user.target.wants/avory-pipewire.service"
 for unit in avory-login.service avory-early-init.service \
-    avory-resolv-conf.service avory-uname-linux.service avory-uname-linux-saver.service; do
+    avory-uname-linux.service avory-uname-linux-saver.service; do
     install -D -m 0644 "${ROOT_DIR}/config/systemd/${unit}" \
         "${SYSTEMD_ETC}/${unit}"
 done
@@ -230,7 +230,7 @@ ln -sfn /usr/lib/systemd/system/seatd.service \
     "${SYSTEMD_ETC}/multi-user.target.wants/seatd.service"
 ln -sfn /usr/lib/systemd/system/systemd-resolved.service \
     "${SYSTEMD_ETC}/sysinit.target.wants/systemd-resolved.service"
-for unit in avory-resolv-conf.service avory-uname-linux.service avory-uname-linux-saver.service; do
+for unit in avory-uname-linux.service avory-uname-linux-saver.service; do
     ln -sfn "../${unit}" "${SYSTEMD_ETC}/sysinit.target.wants/${unit}"
 done
 install -D -m 0644 "${ROOT_DIR}/config/systemd/20-wired.network" \

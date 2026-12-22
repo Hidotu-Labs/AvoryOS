@@ -417,7 +417,13 @@ void devres_add(struct device *dev, void *res) {
   unsigned long flags;
   devres_ensure(dev);
   spin_lock_irqsave(&dev->devres_lock, flags);
-  BUG_ON(!list_empty(&rec->node.entry));
+  /* A driver double-adding during probe must not panic the kernel (or
+   * corrupt the list): the resource is already attached, so keep the
+   * first registration and drop the duplicate. */
+  if (!list_empty(&rec->node.entry)) {
+    spin_unlock_irqrestore(&dev->devres_lock, flags);
+    return;
+  }
   rec->node.owner = dev;
   list_add_tail(&rec->node.entry, &dev->devres_head);
   spin_unlock_irqrestore(&dev->devres_lock, flags);
@@ -449,8 +455,11 @@ void devres_free(void *res) {
   if (!res)
     return;
   rec = container_of(res, struct devres_alloc_rec, data);
-  /* Attached resources belong to the device and cannot be freed here. */
-  BUG_ON(!list_empty(&rec->node.entry));
+  /* Attached resources belong to the device and cannot be freed here.
+   * Leak rather than panic (or corrupt the live devres list) if a
+   * caller frees an attached resource. */
+  if (!list_empty(&rec->node.entry))
+    return;
   kfree(rec);
 }
 

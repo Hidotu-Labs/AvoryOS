@@ -1,0 +1,23 @@
+i915: free only the relocation arrays that were copied
+
+eb_relocate_parse_slow() releases its relocation copies after eb_parse(),
+which increments eb->buffer_count for the command parser's shadow batch.
+The loop then reads one uninitialised eb->exec[] entry and passes whatever
+it holds to kvfree(). Bound it by the caller's buffer count instead.
+
+--- a/drivers/gpu/drm/i915/gem/i915_gem_execbuffer.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_execbuffer.c
+@@ -1792,7 +1792,12 @@
+ 
+ out:
+ 	if (have_copy) {
+-		const unsigned int count = eb->buffer_count;
++		/*
++		 * eb_parse() appends its shadow batch to eb->vma[] and bumps
++		 * eb->buffer_count, but eb->exec[] has no matching entry: that
++		 * slot is uninitialised. Only free what we copied.
++		 */
++		const unsigned int count = eb->args->buffer_count;
+ 		unsigned int i;
+ 
+ 		for (i = 0; i < count; i++) {

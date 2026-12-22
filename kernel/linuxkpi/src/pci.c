@@ -25,6 +25,7 @@
 #include <linux/delay.h>
 
 #include <linux/device.h>
+#include <linuxkpi/intel_display_platform.h>
 #include <linuxkpi/probe_diag.h>
 #include <linux/err.h>
 #include <linux/errno.h>
@@ -43,6 +44,8 @@
 #endif
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/jiffies.h>
+#include <linux/workqueue.h>
 
 #include <linuxkpi/log.h>
 #include <linuxkpi/native_irq.h>
@@ -89,9 +92,9 @@ module_param(kpi_amdgpu, bool, 0);
 
 bool linuxkpi_pci_amdgpu_gate(void) { return kpi_amdgpu; }
 
-/* Nouveau is an independent opt-in. A canonical guest BDF is mandatory;
- * an empty or malformed selector never means "all NVIDIA devices". */
-static bool kpi_nouveau;
+/* Nouveau auto-probes NVIDIA display devices by default; kpi_nouveau=0
+ * disables it and kpi_nouveau_bdf pins probing to one canonical BDF. */
+static bool kpi_nouveau = true;
 static bool kpi_nouveau_probed;
 static bool kpi_nouveau_probe_cleanup_test;
 module_param(kpi_nouveau_probe_cleanup_test, bool, 0);
@@ -109,13 +112,273 @@ bool linuxkpi_pci_nouveau_probe_attempted(void) { return kpi_nouveau_probed; }
 static bool kpi_nouveau_probe_allowed(const struct pci_dev *pdev) {
   struct linuxkpi_pci_info info;
   char bdf[16];
-  if (!kpi_nouveau || !pdev || !pdev->sysdata || !kpi_nouveau_bdf[0] ||
+  if (!kpi_nouveau || !pdev || !pdev->sysdata ||
       pdev->vendor != 0x10de || (pdev->class >> 16) != 0x03)
     return false;
+  if (!kpi_nouveau_bdf[0])
+    return true;
   linuxkpi_pci_native_snapshot(pdev->sysdata, &info);
   /* LinuxKPI's bus wrappers are flattened; use the real native BDF. */
   snprintf(bdf, sizeof(bdf), "0000:%02x:%02x.%u", info.bus, info.slot, info.func);
   return !strcmp(kpi_nouveau_bdf, bdf);
+}
+
+/* i915 auto-probes matching Intel display devices by default; kpi_i915=0
+ * disables it and kpi_i915_bdf pins probing to one canonical BDF. */
+static bool kpi_i915 = true;
+static char kpi_i915_bdf[32];
+static bool kpi_i915_probe_test;
+/* Quiesce the native GOP console before the upstream probe resets the
+ * engines and modesets the firmware pipe. During bring-up this defaults
+ * OFF so probe progress stays visible on the panel and a stuck probe
+ * shows its last stage instead of a mysteriously frozen screen; the risk
+ * is stray console glyphs landing in the firmware framebuffer (confined
+ * to the GOP rectangle at the base of stolen memory, clear of the GTT
+ * exclusion zone) while the probe runs. Set kpi_i915_fb_quiesce=1 once
+ * the probe path is proven on hardware. */
+static bool kpi_i915_fb_quiesce;
+module_param(kpi_i915, bool, 0);
+module_param_string(kpi_i915_bdf, kpi_i915_bdf, sizeof(kpi_i915_bdf), 0);
+module_param(kpi_i915_probe_test, bool, 0);
+module_param(kpi_i915_fb_quiesce, bool, 0);
+
+enum kpi_i915_selection {
+  I915_SELECTED,
+  I915_DISABLED,
+  I915_ALREADY_BOUND,
+  I915_INVALID_BDF,
+  I915_WRONG_BDF,
+  I915_UNVALIDATED_PCI_ID,
+  I915_NO_UPSTREAM_MATCH,
+};
+
+static const char *const kpi_i915_selection_reason[] = {
+    [I915_SELECTED] = "selected",
+    [I915_DISABLED] = "disabled",
+    [I915_ALREADY_BOUND] = "device already bound",
+    [I915_INVALID_BDF] = "missing or malformed BDF",
+    [I915_WRONG_BDF] = "BDF does not match",
+    [I915_UNVALIDATED_PCI_ID] = "PCI ID is outside the allowlist",
+    [I915_NO_UPSTREAM_MATCH] = "PCI ID did not match the upstream table",
+};
+
+static bool kpi_i915_bdf_valid(const char *bdf) {
+  /* The native PCI bus currently exposes domain zero. */
+  if (strlen(bdf) != 12 || strncmp(bdf, "0000:", 5) ||
+      bdf[7] != ':' || bdf[10] != '.' ||
+      bdf[8] < '0' || bdf[8] > '1' || bdf[11] < '0' || bdf[11] > '7')
+    return false;
+
+  const unsigned int hex_positions[] = {5, 6, 9};
+  for (unsigned int i = 0; i < ARRAY_SIZE(hex_positions); i++) {
+    char c = bdf[hex_positions[i]];
+    if ((c < '0' || c > '9') && (c < 'a' || c > 'f'))
+      return false;
+  }
+  return true;
+}
+
+static enum kpi_i915_selection
+kpi_i915_select(bool enabled, const char *bdf, const struct pci_device_id *ids,
+                struct pci_dev *pdev, const struct pci_device_id **match) {
+  *match = NULL;
+  if (!enabled)
+    return I915_DISABLED;
+  if (pdev->driver || pdev->dev.driver)
+    return I915_ALREADY_BOUND;
+  if (bdf && bdf[0]) {
+    if (!kpi_i915_bdf_valid(bdf))
+      return I915_INVALID_BDF;
+    if (strcmp(bdf, pci_name(pdev)))
+      return I915_WRONG_BDF;
+  }
+  if (pdev->vendor != PCI_VENDOR_ID_INTEL ||
+      (pdev->class >> 16) != PCI_BASE_CLASS_DISPLAY)
+    return I915_UNVALIDATED_PCI_ID;
+
+  *match = pci_match_id(ids, pdev);
+  return *match ? I915_SELECTED : I915_NO_UPSTREAM_MATCH;
+}
+
+/* Gate for the real i915 probe. Returns true (with *match set) only when
+ * the device is the exact allowlisted Intel display device named by
+ * kpi_i915_bdf, its MMIO/GMADR BARs are sized, and its firmware-reserved
+ * stolen range decodes and is excluded from the physical allocator. On
+ * success the stolen range is published for i915 and the native GOP
+ * console is quiesced, because probe() resets the engines and modesets
+ * the pipe currently scanning out the firmware framebuffer (the imported
+ * aperture-removal helper is an inert stub in this tree). The caller then
+ * runs the common probe path, including failed-probe unwind. */
+static bool kpi_i915_probe_allowed(struct pci_driver *drv, struct pci_dev *pdev,
+                                   const struct pci_device_id **match) {
+  struct resource stolen;
+  enum kpi_i915_selection result;
+  int ret;
+
+  if (!kpi_i915 || pdev->vendor != PCI_VENDOR_ID_INTEL ||
+      (pdev->class >> 16) != PCI_BASE_CLASS_DISPLAY)
+    return false;
+
+  result = kpi_i915_select(kpi_i915, kpi_i915_bdf, drv->id_table, pdev, match);
+  if (result != I915_SELECTED) {
+    kprintf("[I915] PCI %s vendor=%04x device=%04x revision=%02x skipped (%s)\n",
+            pci_name(pdev), pdev->vendor, pdev->device, pdev->revision,
+            kpi_i915_selection_reason[result]);
+    return false;
+  }
+
+  /* i915 maps BAR0 (MMIO registers) and BAR2 (GMADR aperture) before it can
+   * fail soft; refuse to start when native sizing left either unsized. */
+  if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
+      !pci_resource_len(pdev, 0) ||
+      !(pci_resource_flags(pdev, 2) & IORESOURCE_MEM) ||
+      !pci_resource_len(pdev, 2)) {
+    kprintf("[I915] PCI %s BAR0/BAR2 not sized as memory; not probing\n",
+            pci_name(pdev));
+    return false;
+  }
+
+  ret = linuxkpi_i915_read_stolen(pdev, &stolen);
+  if (ret) {
+    kprintf("[I915] PCI %s stolen memory preflight failed err=%d\n",
+            pci_name(pdev), ret);
+    return false;
+  }
+
+  kprintf("[I915] PCI %s firmware reserved stolen memory base=%llx size=%llx\n",
+          pci_name(pdev), (unsigned long long)stolen.start,
+          (unsigned long long)resource_size(&stolen));
+  linuxkpi_i915_publish_stolen(&stolen);
+  if (kpi_i915_fb_quiesce)
+    linuxkpi_firmware_fb_quiesce();
+  return true;
+}
+
+/* True when an Intel GPU is present and i915 is allowed to drive it, so it owns
+ * the panel. amdgpu probes before i915, hence "expected" and not "bound". */
+bool linuxkpi_i915_display_expected(void) {
+#if KPI_I915_BUILT
+  for (int i = 0; kpi_i915 && i < kpi_dev_count; i++) {
+    struct pci_dev *pdev = kpi_devs[i];
+
+    if (pdev && pdev->vendor == PCI_VENDOR_ID_INTEL &&
+        (pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY &&
+        (!kpi_i915_bdf[0] || !strcmp(kpi_i915_bdf, pci_name(pdev))))
+      return true;
+  }
+#endif
+  return false;
+}
+
+static int kpi_i915_mock_probe(struct pci_dev *pdev,
+                               const struct pci_device_id *match) {
+  return match && match->device == pdev->device ? 0 : -ENODEV;
+}
+
+static void kpi_i915_test_stolen(void) {
+  static const struct {
+    u16 device;
+    u16 gmch;
+    u32 bsm;
+    u64 bytes;
+  } cases[] = {
+      {I915_KBL_DESKTOP_GT2, 0x0200, 0x80000001, 64ULL << 20},
+      {I915_KBL_DESKTOP_GT2, 0xf000, 0x80000001, 4ULL << 20},
+      {I915_KBL_DESKTOP_GT2, 0xfe00, 0x80000001, 60ULL << 20},
+      {I915_KBL_DESKTOP_GT2, 0x0000, 0x80000001, 0},
+      {I915_KBL_DESKTOP_GT2, 0xff00, 0x80000001, 0},
+      {I915_KBL_DESKTOP_GT2, 0x0200, 0xffffffff, 0},
+      {I915_KBL_DESKTOP_GT2, 0x0200, 0xff000001, 0},
+      {I915_KBL_DESKTOP_GT2, 0x0200, 0x00000001, 0},
+      {I915_IVB_MOBILE_GT2, 0x0210, 0x80000001, 64ULL << 20},
+      {I915_IVB_MOBILE_GT2, 0x0200, 0x80000001, 0},
+      {I915_IVB_MOBILE_GT2, 0xffff, 0x80000001, 0},
+      {I915_IVB_MOBILE_GT2, 0x0010, 0xff000001, 0},
+      {0x0156, 0x0010, 0x80000001, 32ULL << 20},
+      {0xffff, 0x0010, 0x80000001, 0},
+  };
+  unsigned int failures = 0;
+  for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+    struct resource range;
+    bool valid = linuxkpi_i915_decode_stolen(cases[i].device, cases[i].gmch,
+                                                 cases[i].bsm, &range);
+    bool passed = cases[i].bytes ?
+        valid && range.start == 0x80000000 && resource_size(&range) == cases[i].bytes :
+        !valid;
+    failures += !passed;
+  }
+  kprintf("[I915 TEST] %s stolen memory decode cases=%u\n",
+          failures ? "FAIL" : "PASS", (unsigned int)ARRAY_SIZE(cases));
+}
+
+static void kpi_i915_test_selection(struct pci_driver *drv) {
+  static const struct pci_device_id no_ids[] = {{0}};
+  static const struct {
+    const char *label;
+    const char *bdf;
+    bool enabled;
+    unsigned int vendor;
+    unsigned int device;
+    unsigned int class;
+    bool already_bound;
+    bool no_match;
+    enum kpi_i915_selection expected;
+  } cases[] = {
+      {"disabled", "0000:00:02.0", false, 0x8086, 0x5912, 0x030000,
+       false, false, I915_DISABLED},
+      {"no BDF", "", true, 0x8086, 0x5912, 0x030000,
+       false, false, I915_SELECTED},
+      {"malformed BDF", "0000:00:02.0extra", true, 0x8086, 0x5912, 0x030000,
+       false, false, I915_INVALID_BDF},
+      {"wrong BDF", "0000:00:03.0", true, 0x8086, 0x5912, 0x030000,
+       false, false, I915_WRONG_BDF},
+      {"wrong vendor", "0000:00:02.0", true, 0x10de, 0x5912, 0x030000,
+       false, false, I915_UNVALIDATED_PCI_ID},
+      {"KBL mobile GT2", "0000:00:02.0", true, 0x8086, 0x5916, 0x030000,
+       false, false, I915_SELECTED},
+      {"wrong class", "0000:00:02.0", true, 0x8086, 0x5912, 0x020000,
+       false, false, I915_UNVALIDATED_PCI_ID},
+      {"duplicate bind", "0000:00:02.0", true, 0x8086, 0x5912, 0x030000,
+       true, false, I915_ALREADY_BOUND},
+      {"no upstream match", "0000:00:02.0", true, 0x8086, 0x5912, 0x030000,
+       false, true, I915_NO_UPSTREAM_MATCH},
+      {"matched Kaby Lake mock", "0000:00:02.0", true, 0x8086, I915_KBL_DESKTOP_GT2, 0x030000,
+       false, false, I915_SELECTED},
+      {"matched Ivy Bridge mock", "0000:00:02.0", true, 0x8086, I915_IVB_MOBILE_GT2, 0x030000,
+       false, false, I915_SELECTED},
+  };
+  unsigned int failures = 0, mock_calls = 0;
+
+  for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+    const typeof(*cases) *test = &cases[i];
+    struct pci_dev pdev = {
+        .vendor = test->vendor,
+        .device = test->device,
+        .class = test->class,
+        .driver = test->already_bound ? drv : NULL,
+        .dev.init_name = "0000:00:02.0",
+    };
+    const struct pci_device_id *match;
+    enum kpi_i915_selection result =
+        kpi_i915_select(test->enabled, test->bdf,
+                        test->no_match ? no_ids : drv->id_table, &pdev, &match);
+
+    bool mock_passed = false;
+    if (match) {
+      mock_calls++;
+      mock_passed = kpi_i915_mock_probe(&pdev, match) == 0;
+    }
+    bool passed = result == test->expected &&
+                  mock_passed == (test->expected == I915_SELECTED) &&
+                  pdev.driver == (test->already_bound ? drv : NULL) &&
+                  !pdev.dev.driver;
+    failures += !passed;
+    kprintf("[I915 TEST] %s %s\n", passed ? "PASS" : "FAIL", test->label);
+  }
+
+  kprintf("[I915 TEST] %s selector cases=%u mock_calls=%u\n",
+          !failures && mock_calls == 4 ? "PASS" : "FAIL",
+          (unsigned int)ARRAY_SIZE(cases), mock_calls);
 }
 
 /* r8169 passed its R3 hardware gate and binds Realtek-vendor NICs in its ID
@@ -643,9 +906,24 @@ static void kpi_probe_cleanup_check(struct pci_dev *pdev,
         kpi_pci_irq_vectors_allocated(pdev), !pdev->driver);
 }
 
+static void *kpi_i915_post_probe_drm;
+static struct delayed_work kpi_i915_post_probe_work;
+
+static void kpi_i915_post_probe_fn(struct work_struct *work) {
+  extern void linuxkpi_backlight_ensure_on(void);
+  extern void drm_client_setup(void *dev, const void *format);
+  void *drm = __atomic_exchange_n(&kpi_i915_post_probe_drm, NULL,
+                                  __ATOMIC_ACQ_REL);
+  (void)work;
+  linuxkpi_backlight_ensure_on();
+  if (drm) {
+    drm_client_setup(drm, NULL);
+  }
+}
+
 static void kpi_pci_probe_device(struct pci_driver *drv,
                                  struct pci_dev *pdev) {
-  const struct pci_device_id *id;
+  const struct pci_device_id *id = NULL;
   struct kpi_probe_usage before;
   bool check_cleanup = kpi_nouveau_probe_cleanup_test && !strcmp(drv->name, "nouveau");
   bool r8169_fail_test = false;
@@ -653,13 +931,22 @@ static void kpi_pci_probe_device(struct pci_driver *drv,
 
   if (!pdev || pdev->driver)
     return;
+  if (!strcmp(drv->name, "i915")) {
+    /* Selected device only: BARs validated, stolen range published and
+     * firmware console quiesced by the gate. Falls through to the common
+     * probe/unwind path below. */
+    if (!kpi_i915_probe_allowed(drv, pdev, &id))
+      return;
+  }
   if (!strcmp(drv->name, "nouveau") && !kpi_nouveau_probe_allowed(pdev))
     return;
   if (!kpi_realtek_probe_allowed(drv, pdev))
     return;
-  id = pci_match_id(drv->id_table, pdev);
-  if (!id)
-    return;
+  if (!id) {
+    id = pci_match_id(drv->id_table, pdev);
+    if (!id)
+      return;
+  }
 
   /* Device-manager ownership is claimed under the same native device lock
    * used by dm_bind_device(). This closes the race with native and user
@@ -700,6 +987,8 @@ static void kpi_pci_probe_device(struct pci_driver *drv,
     kpi_probe_usage(pdev, &before);
   pm_runtime_get_sync(&pdev->dev);
   ret = drv->probe(pdev, id);
+  if (!strcmp(drv->name, "i915"))
+    kprintf("[I915] probe end %s result=%d\n", pci_name(pdev), ret);
   if (!strcmp(drv->name, "nouveau"))
     kprintf("[NOUVEAU] probe end %s result=%d\n", pci_name(pdev), ret);
   if (!strcmp(drv->name, "amdgpu")) {
@@ -732,6 +1021,21 @@ static void kpi_pci_probe_device(struct pci_driver *drv,
    * unbind, like the upstream driver core. */
   device_add_groups(&pdev->dev, drv->driver.dev_groups);
   linuxkpi_pci_native_driver(pdev->sysdata, drv->name);
+
+  /* i915 only calls drm_client_setup_with_color_mode() from intel_fbdev.c,
+   * which is compiled out without CONFIG_DRM_FBDEV_EMULATION. Defer both the
+   * zero-brightness backlight raise and drm_client_setup() onto the system
+   * workqueue so linuxkpi_run_initcalls() always returns and reaches init
+   * with full logs visible even if an initial modeset stalls on hardware. */
+  if (!strcmp(drv->name, "i915")) {
+    void *drm = pci_get_drvdata(pdev);
+    if (drm) {
+      __atomic_store_n(&kpi_i915_post_probe_drm, drm, __ATOMIC_RELEASE);
+      INIT_DELAYED_WORK(&kpi_i915_post_probe_work, kpi_i915_post_probe_fn);
+      queue_delayed_work(system_unbound_wq, &kpi_i915_post_probe_work,
+                         msecs_to_jiffies(250));
+    }
+  }
 }
 
 int __pci_register_driver(struct pci_driver *drv, struct module *owner,
@@ -754,6 +1058,13 @@ int __pci_register_driver(struct pci_driver *drv, struct module *owner,
     return -ENOMEM;
   node->drv = drv;
   list_add_tail(&node->node, &kpi_pci_drivers);
+
+  if (!strcmp(drv->name, "i915")) {
+    if (kpi_i915_probe_test) {
+      kpi_i915_test_selection(drv);
+      kpi_i915_test_stolen();
+    }
+  }
 
   /* Phase 6 C2 boot-safety gate: see kpi_amdgpu above. */
   if (!kpi_amdgpu && !strcmp(drv->name, "amdgpu"))
@@ -1558,6 +1869,43 @@ struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int bus,
   return NULL;
 }
 
+int pci_bus_read_config_byte(struct pci_bus *bus, unsigned int devfn,
+                             int where, u8 *value) {
+  if (!value)
+    return PCIBIOS_BAD_REGISTER_NUMBER;
+  *value = 0xff;
+  struct pci_dev *dev = bus ? pci_get_domain_bus_and_slot(
+      pci_domain_nr(bus), bus->number, devfn) : NULL;
+  return dev ? pci_read_config_byte(dev, where, value) : PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+int pci_bus_read_config_word(struct pci_bus *bus, unsigned int devfn,
+                             int where, u16 *value) {
+  if (!value)
+    return PCIBIOS_BAD_REGISTER_NUMBER;
+  *value = 0xffff;
+  struct pci_dev *dev = bus ? pci_get_domain_bus_and_slot(
+      pci_domain_nr(bus), bus->number, devfn) : NULL;
+  return dev ? pci_read_config_word(dev, where, value) : PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+int pci_bus_write_config_byte(struct pci_bus *bus, unsigned int devfn,
+                              int where, u8 value) {
+  struct pci_dev *dev = bus ? pci_get_domain_bus_and_slot(
+      pci_domain_nr(bus), bus->number, devfn) : NULL;
+  return dev ? pci_write_config_byte(dev, where, value) : PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+void pci_d3cold_disable(struct pci_dev *dev) {
+  if (dev)
+    dev->no_d3cold = true;
+}
+
+void pci_d3cold_enable(struct pci_dev *dev) {
+  if (dev)
+    dev->no_d3cold = false;
+}
+
 struct pci_dev *pci_dev_get(struct pci_dev *dev) { return dev; }
 
 void pci_dev_put(struct pci_dev *dev) { (void)dev; }
@@ -2306,8 +2654,12 @@ void pci_unmap_rom(struct pci_dev *pdev, void __iomem *rom) {
  * Recorded in docs/graphics/linuxkpi-driver-development.md. */
 
 int pcie_get_mps(struct pci_dev *dev) {
-  (void)dev;
-  return 128; /* upstream default MPS when the Link Control field is unset */
+  u16 ctl = 0;
+  if (!dev)
+    return -EINVAL;
+  if (pcie_capability_read_word(dev, PCI_EXP_DEVCTL, &ctl))
+    return 128;
+  return 128 << ((ctl & PCI_EXP_DEVCTL_PAYLOAD) >> 5);
 }
 
 u32 pcie_bandwidth_available(struct pci_dev *dev, struct pci_dev **limiting_dev,

@@ -5,6 +5,10 @@
  * connectors, which causes Xorg modesetting PreInit to fail with
  * "no screens found". Enabling amdgpu_vkms on CHIP_HAINAN provides a
  * virtual CRTC/connector so modeset(0) initializes glamor and Reverse PRIME.
+ *
+ * That is only wanted when the dGPU is the main GPU. When i915 drives the
+ * panel the dGPU is a render-offload device, and the always-connected virtual
+ * output would be a phantom second monitor that desktops put panels on.
  */
 #ifdef AVORYOS_AMDGPU_MEMORY_POLICY
 #include "amdgpu.h"
@@ -16,6 +20,7 @@
 #include <linux/pci.h>
 #include <linuxkpi/log.h>
 
+extern bool linuxkpi_i915_display_expected(void);
 extern int linuxkpi_original_amdgpu_driver_load_kms(struct amdgpu_device *adev,
                                                   unsigned long flags);
 extern uint32_t linuxkpi_original_amdgpu_display_supported_domains(
@@ -45,7 +50,8 @@ static const struct drm_mode_config_funcs linuxkpi_amdgpu_headless_mode_funcs = 
 int amdgpu_driver_load_kms(struct amdgpu_device *adev, unsigned long flags) {
   char *saved_vd = amdgpu_virtual_display;
   bool forced_vd = false;
-  if ((flags & AMD_ASIC_MASK) == CHIP_HAINAN && !amdgpu_virtual_display) {
+  if ((flags & AMD_ASIC_MASK) == CHIP_HAINAN && !amdgpu_virtual_display &&
+      !linuxkpi_i915_display_expected()) {
     amdgpu_virtual_display = (char *)pci_name(adev->pdev);
     adev_to_drm(adev)->driver_features |= DRIVER_ATOMIC;
     forced_vd = true;
@@ -68,6 +74,16 @@ int amdgpu_driver_load_kms(struct amdgpu_device *adev, unsigned long flags) {
     ddev->mode_config.preferred_depth = 24;
     ddev->mode_config.prefer_shadow = 1;
     ddev->mode_config.fb_modifiers_not_supported = true;
+    if ((flags & AMD_ASIC_MASK) == CHIP_HAINAN &&
+        linuxkpi_i915_display_expected()) {
+      /* Render-only next to i915. A KMS card without outputs is fatal to Xorg
+       * as the primary screen ("No modes") and risky as a GPU screen; without
+       * DRIVER_MODESET Xorg skips the card and uses the Intel one. PRIME
+       * offload only needs the render node. */
+      ddev->driver_features &= ~DRIVER_MODESET;
+      dev_info(adev->dev, "Displayless ASIC: render-only, i915 owns the display\n");
+      return 0;
+    }
     dev_info(adev->dev,
              "Displayless ASIC: initialized minimal KMS mode_config for PRIME offload\n");
   }

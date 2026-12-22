@@ -34,5 +34,8 @@ uint32_t console_get_rows(void);
 void console_tick(void);
 void console_flush_pending_swap(void);
 bool console_has_pending_swap(void);
+/* Discard a deferred swap without copying: graphics handoff from contexts
+ * where a full-screen flush is not safe (early initcall probe paths). */
+void console_drop_pending_swap(void);
 
 #endif

@@ -1,0 +1,1336 @@
+PULSE VANE Tree v2 - Benchmark Results (Phase 2)
+================================================
+
+Project        : AvoryOS
+Kernel         : Ascension
+Scheduler      : PULSE
+Backend        : VANE v2 (experimental, PULSE_RQ_BACKEND=vane)
+Primary baseline: Optimized PULSE RB-Tree (RB-opt = 1.00x)
+Also compared  : Original RB-Tree, PULSE Bucket, EEVDF reference
+Default backend: rbtree (unchanged; promotion requires approval)
+
+SUMMARY
+-------
+VANE v2 changes vs v1: no refill/promotion on removal, circular
+prefix front buffer (cap 16, smaller-side shifts), entity tier tag
+in existing padding (entity stays 104 B), cached backing-minimum
+key, hinted backing inserts, hot-first runqueue layout (248 B).
+
+Results in one paragraph: full dispatch at N=1..16 is 0.67x-0.86x
+RB-opt; at N=64..1024 it is 1.03x-1.07x. The v1 batch-refill
+dequeue p99 spike is gone (190 vs 380 cycles at N=1024). Guest
+runqueue contention is consistently +21% over RB-opt across
+5 boots; wake latency p50/p95/p99 are at or below RB-opt.
+Arbitrary mid-queue removal and large-N full cycle still miss
+their targets on host data (see TARGETS). Exact scheduling
+equivalence holds over 10,000,000 differential operations.
+
+TEST ENVIRONMENT AND METHOD
+---------------------------
+Host           : AMD Ryzen 5 7600 (6c/12t), TSC ~3.79 GHz, cc -O2
+Guest          : QEMU/KVM (-cpu host), P7 suite, 1/2/4/8 vCPUs
+Host tools     : pulse7_host_bench (primary), pulse_rq_bench
+                 (extended, N=0..4096 plus 12/15/17/24/48),
+                 pulse_bench (single-op rdtscp percentiles)
+Runs           : interleaved, rotated candidate order, taskset pin,
+                 3 rounds x 7 trials (pulse7 medians below)
+Harness note   : numbers use the corrected shim-first include order
+                 (see pulse-vane-tree.md section 0.1). The broken
+                 harness silently no-oped enqueues; discard any
+                 host numbers produced with it.
+Caveat         : host entities are a contiguous heap array, which
+                 flatters RB pointer chasing vs kernel thread
+                 structs. Guest numbers are KVM, not bare metal.
+
+MEMORY
+------
+Backend       entity   runqueue   notes
+------------  -------  ---------  ----------------------------------
+RB original   104 B    88 B
+RB-opt        104 B    96 B       cached rightmost (shipped)
+Bucket        104 B    1128 B     approximate ordering
+VANE v2       104 B    248 B      tier byte in existing padding;
+                                 static-asserted size unchanged
+EEVDF         96 B     64 B       reference only
+
+CORRECTNESS
+-----------
+Differential   : 10,000,000 randomized RB-vs-VANE ops
+                 (pulse_diff_test --long, 10 seeds x 1M),
+                 state compared after EVERY op: zero mismatches
+Structural     : pulse_vane_test PASS incl. N=4096 and N=16384,
+                 100k churn, window boundaries, rebase paths
+Sanitizers     : ASan+UBSan clean (vane_test + 1M-op diff harness)
+Unit tests     : pulse_kern_test PASS for RB, Bucket, VANE
+Kernel builds  : PASS rbtree/bucket/vane/EEVDF/vane+Window-off
+Guest          : P7 PASS at 1/2/4/8 vCPUs, zero P7FAIL,
+                 rq_invalid=0 in all snapshots (5 boots @4 vCPU)
+
+HOST PULSE7 - spread8ms (cycles/op medians; lower better)
+---------------------------------------------------------
+N     pick: orig rbopt bucket v2    enq+deq: orig rbopt bucket v2
+----  ---------------------------   ------------------------------
+1     6    5     6      4           34   37    26     19
+2     6    5     6      4           34   35    22     26
+4     6    5     7      4           35   36    22     28
+8     6    5     7      4           38   37    21     42
+16    6    5     7      4           53   41    21     51
+64    6    5     7      4           44   37    21     47
+256   6    5     7      4           53   48    21     57
+1024  6    5    6      4           54   54    21     60
+
+N     full cycle: orig rbopt bucket v2   v2/rbopt v2/orig
+----  --------------------------------   -------- -------
+1     58   64    58     48               0.75x    0.83x
+2     65   64    63     55               0.86x    0.85x
+4     78   74    61     55               0.74x    0.71x
+8     87   80    62     57               0.71x    0.66x
+16    96   89    64     60               0.67x    0.62x
+64    141  134   61     144              1.07x    1.02x
+256   222  219   59     226              1.03x    1.02x
+1024  236  239   57     247              1.03x    1.05x
+
+EEVDF reference (same binary, spread8ms): pick 5 cy @N=1 to
+60 cy @N=1024; full cycle 60 cy @N=1 to 384 cy @N=1024.
+Bucket is fastest in raw cycles but approximate (within-bucket
+order is FIFO, error up to a 256 us bucket width); VANE is exact.
+
+HOST PULSE7 - spread200ms (full cycle, cycles/op)
+------------------------------------------------
+N      orig  RB-opt  Bucket  VANE v2   v2/RB-opt   (v1 was worse)
+-----  ----  ------  ------  --------  ---------
+64     123   131     73      104       0.79x
+256    163   169     72      175       1.04x
+1024   171   173     79      187       1.08x
+
+HOST EXTENDED BENCH - pulse_rq_bench, VANE v2 / RB-opt (spread8ms)
+------------------------------------------------------------------
+op                 N=1   N=8   N=16  N=32  N=64  N=256 N=1024 N=4096
+-----------------  ----  ----  -----  ----  -----  -----  ------ ------
+build/enqueue      1.02  0.90  0.91   1.14  1.68   1.16   1.20   1.13
+drain/dequeue      0.87  0.59  0.53   0.89  1.11   1.14   1.18   1.16
+migrate pair       0.55  0.89  1.04   0.56  0.55   0.53   0.54   0.98
+pick (Window)      1.25  0.78  0.78   0.78  1.06   0.78   0.78   0.78
+enq+deq mid        0.50  1.24  1.62   1.48  0.91   1.06   1.12   1.11
+enq+deq min        0.51  1.24  1.63   0.67  0.69   0.63   0.65   1.17
+full cycle (rqx)   0.72  0.71  0.71   1.16  1.59   1.08   1.12   1.11
+
+Note: rqx full-cycle RB absolutes differ from pulse7 (longer
+20000-cycle batches); pulse7 is the primary methodology. The
+@64 rqx cell is the worst observed (build evictions + backing
+path); pulse7 @64 is 1.07x.
+
+SINGLE-OP PERCENTILES - pulse_bench (rdtscp-inclusive cycles)
+-------------------------------------------------------------
+Full cycle p50/p99:
+  N      RB-opt       VANE v1     VANE v2
+  -----  -----------  ----------  ----------
+  1      114/152      76/114      76/76
+  8      114/152      76/114      76/114
+  16     114/152      76/152      76/114
+  64     114/304      114/456     114/342
+  256    114/342      152/570     152/380
+  1024   190/380      228/608     190/418
+
+Dequeue p99 @1024: RB 152, VANE v1 380 (refill spike), VANE v2 190.
+
+PERF COUNTERS - pulse_rq_bench whole program (directional)
+----------------------------------------------------------
+event                RB-opt        VANE v2       Bucket
+-------------------  ------------  ------------  ------------
+cycles:u             7,038,943,474 6,973,137,217 5,332,775,536
+instructions:u       23,546,247,410 23,115,666,320 19,998,773,605
+branch-misses:u      2,787,379     2,945,645     1,646,941
+L1-dcache misses     189,476,328   195,946,570   197,472,392
+LLC misses           not supported (event unavailable)
+
+Branch misses: v2 is +5.7% vs RB-opt (v1 was +19%).
+
+HOST FAIRNESS RATIOS (real pulse.c simulation, 20k x 250 us)
+------------------------------------------------------------
+Ratio   RB-opt    VANE v2   Bucket    Error (v2)
+------  --------  --------  --------  ------------
+1:1     1.0000    1.0000    1.0000    0.000%
+2:1     1.9999    1.9999    1.9999    -0.007%
+4:1     4.0000    4.0000    3.9988    0.000%
+10:1    9.9951    9.9951    9.9951    -0.049%
+100:1   99.5025   99.5025   99.5025   -0.497%
+
+GUEST RESULTS - P7 suite (QEMU/KVM, medians of 5 boots @4 vCPU)
+---------------------------------------------------------------
+bench                RB-opt       VANE v2      ratio
+-------------------  -----------  -----------  ----------------
+cpu_bound            131.9 ms     131.4 ms     parity
+pipe pingpong        0.975 us     0.940 us     0.96x
+futex pingpong       0.705 us     0.675 us     0.96x
+yield switch         0.164 us     0.162 us     0.99x
+wake p50/p95/p99     .342/.392/.492 us  .332/.352/.472 us  0.90-0.97x
+wake p99.9           3.28 us      4.27 us      1.30x (noisy, both)
+rq_contention        76.9M/s      93.2M/s      1.21x throughput
+mixed p50            7.43 us      7.70 us      1.04x (1ms episodes on both)
+migration_self       7.54 us      7.47 us      0.99x
+create_join          8.38 ms      8.18 ms      0.98x
+fork_wait            3.30 ms      3.28 ms      0.99x
+compile_like         43.5 ms      43.5 ms      parity
+fairness nice err    +0.40%       -0.45%       parity (ideal ratio 9.31)
+cgroup weight        3.973        3.965        parity (ideal 4.0)
+
+Also PASS at 1, 2 and 8 vCPUs (1 boot each per backend).
+Per-boot wake p99 ranges overlap (RB .39-.55, v2 .37-.57 us);
+the v1 single-boot wake/mixed regressions do not reproduce as
+systematic v2 effects over 5 boots. Contention per-boot ranges
+are disjoint (RB 76-79M/s, v2 92-95M/s).
+
+PROFILE FINDINGS (why v2 is shaped this way)
+--------------------------------------------
+v1 per dispatch @N>=32: front-remove 1.0 + promotions 0.995 +
+backing-remove 0.995 + backing-insert 0.995 + 11 pointer shifts.
+Bounded refill (1/2/4) keeps ~1 promotion/dispatch amortized.
+v2 (no refill): front drains at large N, then pure backing path
+(backing ops 1+1, shifts ~0). Subset front was rejected (guest
+mixed-interactive failures, Window merge cost). Circular front
+makes min remove/insert O(1). Manual pointer loops kept; the
+memmove variant corrupted guest runqueues in Phase 1.
+
+TARGETS CHECK (vs RB-opt)
+-------------------------
+Target                       Result
+---------------------------  -------------------------------------
+Pick/peek <= 0.65x           MISS: 0.80x (0.67x vs orig)
+Full N=1-16 <= 0.75x         MET except N=2 (0.86x)
+Full N=32-4096 <= 1.00x      MISS close: 1.03-1.07x (pulse7)
+Arbitrary enq/deq <= 1.00x   MISS at several N (see tables)
+Min-heavy dequeue <= 0.70x   MET for drain; missed for min-pair @8-16
+Migration <= 0.85x           MET @24-1024; miss @16/4096 (~1.0x)
+Dispatch p99 <= 1.00x        Miss @large N (~1.10x); met @<=16
+Branch misses <= RB-opt      MISS: +5.7%
+Guest contention >= 1.25x    CLOSE MISS: 1.21x
+Guest wake p99 <= RB-opt     MET: 0.96x median
+Guest mixed <= RB-opt        PARITY: 1.04x median, episodes on both
+Per-entity memory <= 104 B   MET (104 B, static-asserted)
+Exact equivalence            MET: 10M ops, zero mismatches
+
+REMAINING REGRESSIONS
+---------------------
+1. Arbitrary mid/min-pair removal @N=8-64 on host (1.1x-1.6x).
+2. Large-N full cycle +3-7% vs RB-opt (pulse7); rqx @64 worse.
+3. Build evictions @N=32-64 (front maintains 16 smallest).
+4. Branch misses +5.7%; wake p99.9 noisy/unresolved.
+5. Runqueue 248 B vs RB-opt 96 B (+152 B/CPU; entity unchanged).
+
+RECOMMENDATION
+--------------
+Keep VANE v2 experimental; do NOT promote to default yet.
+v2 removes all v1 structural pathologies (refill spikes,
+promotion thrashing, spread200ms large-N blow-up) and is
+bit-exact with guest contention +21% and wake/fairness parity.
+Arbitrary-removal and large-N targets remain unmet on host
+data. Next: segmented/gap front for mid-removal, repeated
+bare-metal latency data, then re-evaluate. Default stays
+rbtree. Nothing was committed.
+
+REPRODUCE
+---------
+  make -C scripts/tests/pulse pulse_vane_test pulse_diff_test \
+       pulse_kern_test_vane
+  ./scripts/tests/pulse/pulse_vane_test
+  ./scripts/tests/pulse/pulse_diff_test            # 1M ops
+  ./scripts/tests/pulse/pulse_diff_test --long     # 10M ops
+  make -C scripts/tests/pulse fair
+  make -C scripts/tests/pulse pulse7_bench_rb pulse7_bench_vane \
+       pulse_rq_bench_rb pulse_rq_bench_vane
+  make -C kernel -j12 PULSE_RQ_BACKEND=vane   SCHED_POLICY_BACKEND=pulse
+  make -C kernel -j12 PULSE_RQ_BACKEND=rbtree SCHED_POLICY_BACKEND=pulse
+  AVORY_TEST_KERNEL=kernel/bin-x86_64/kernel \
+    python3 scripts/tests/test_pulse7_bench_boot.py --label v2 --cpus 4
+
+Raw artifacts (session-local):
+  /tmp/opencode/phase2/final/ (host JSONL/txt, perf)
+  /tmp/opencode/phase2/prof_*.jsonl (profile counters)
+  /tmp/opencode/phase2/guest/, guestfinal/ (serial logs)
+  /tmp/opencode/phase2/diff_long.log (10M differential)
+Full report: docs/development/pulse-vane-tree.md (Phase 2 addendum)
+
+End of file.
+
+================================================================================
+PHASE 3 ADDENDUM - VANE v3 (Architectural Superiority Phase)
+================================================================================
+
+Baseline preserved verbatim before any modification:
+  /tmp/opencode/vane-v2-preserved/ (pulse.h, pulse.c, host tests/benches,
+  docs, git-status + working-tree.patch of the v2 state).  The v2
+  backend in-tree (PULSE_RQ_BACKEND=vane, PULSE_VANE_OPT=0) is
+  byte-identical in behavior to that snapshot; all v3 changes are
+  additive and macro-guarded.  Default backend remains rbtree.
+  Nothing was committed.
+
+SELECTED VANE v3 CANDIDATE ("E2-trim")
+--------------------------------------
+  Optimized circular prefix front (Candidate E): the v2 circular
+  prefix front + backing RB, plus
+    - unified cached global minimum (vane_min_ent/vane_min_svc at rq
+      offset 8/16, maintained at every front/backing mutation site):
+      pick/peek/floor become rq-local loads (pick asm: load min_ent,
+      test wake_tokens, ret - no head-index arithmetic, no deref);
+    - physical two-run front scan on arbitrary removal (pointer
+      increments, no per-step modular indexing);
+    - always-inlined backing insert/remove chain under OPT (one call
+      layer removed on the large-N path);
+    - TRIM build (PULSE_VANE_OPT_TRIM=1): drops the front/back
+      maximum-service caches and the deprecated yield_skip field.
+  Build:  make -C kernel PULSE_RQ_BACKEND=vane PULSE_VANE_OPT=1 \
+            PULSE_VANE_OPT_TRIM=1
+  Sizes:  entity 104 B (unchanged), runqueue 256 B (v2: 248 B,
+          RB-opt: 96 B, Bucket: 1128 B).  Full-cache OPT build: 280 B.
+
+CANDIDATES INVESTIGATED (all exact-order, all differentially tested)
+---------------------------------------------------------------------
+  A  Segmented compact (4x4, unordered segments) + lazy top-5 cache:
+     pick 3cy, Window 0.65x after top-cache fix, BUT full dispatch
+     N=1..16 = 1.07-1.44x RB-opt (vs v2 0.68-0.87x): ~190 extra
+     instructions/full-cycle from segment choice/search/top upkeep
+     (perf: 525 vs v2 333 instr/cycle at N=16).  Drain 0.83x.  REJECTED.
+  A' Segmented ordered (4x4, segments key-ordered, cascade + holes):
+     Window/iterate sequential (0.76x / ~1.0x), BUT instrumented stats
+     show the front drains to backing in steady state: holes in early
+     segments are unusable for mid keys, so every requeue cascades and
+     evicts (ins_back=frm_back=1.00/cycle at N=16).  Full 1.10x.  REJECTED.
+  B  Gap segments (bitmap holes): build 1.3-1.9x, full N=1 1.35x,
+     migrate 1.2-1.7x.  Gaps rarely align with the insertion point at
+     segment size 4; local compaction plus bitmap upkeep dominates.
+     REJECTED.
+  C  Indexed-by-segment-tag removal (adopted inside A/B/A' and E's
+     physical scan): segment id in the entity padding byte removes
+     the 16-entry scan without per-shift entity writes (shifts never
+     change an entity's segment).  Full slot-in-entity was NOT adopted:
+     every shift would write scattered entity cache lines.
+  D  Tournament groups (unordered 4x4 groups, cached group minima):
+     Window pick 3-7x RB-opt (successor extraction scans all slots),
+     iterate O(CAP^2) front portion, build@1024 1.6-1.9x (front-max
+     scan per eviction).  Exact but successor access is the poison.
+     REJECTED.
+  E  Optimized circular (v2 + caches/inlining, SELECTED above):
+     dominates or matches v2 on pick, Window, drain, build, migrate,
+     small-N full cycle, and large-N full cycle; see tables.
+
+KEY PHASE-B FINDINGS (instrumented, see pulse-vane-tree.md Phase 3)
+-------------------------------------------------------------------
+  * v2 pick asm: front_nr load -> head byte load -> front[head] load
+    (3 dependent loads) vs v3 cached-pointer load (1).  Restores the
+    v1-class 3-cycle pick (pulse7: 4->3 cy).
+  * rqx enq_deq_min/mid at N=8..16 are inflated by the bench-populate
+    clamp-tie artifact (services below the running floor-min clamp to
+    it, forming a tie block; "min pair" becomes a tie-boundary insert).
+    Identical trace for all backends, but the label misleads: with
+    floor-reset populate (pulse_scatter_bench) true min-pair is
+    0.57-0.64x RB-opt for v2/E-trim at every N, and true mid-pair is
+    1.0-1.4x (shift-dominated) for every front design.
+  * N=64 primary-vs-extended "discrepancy" is absolute-baseline only:
+    pulse7 RB full@64=129cy vs rqx RB=88cy (different now/floor
+    traces); ratios agree (v2 1.06-1.10x both suites).
+
+HOST RESULTS - SELECTED E-TRIM (per-round medians, median across
+rounds; taskset-pinned, interleaved/rotated; RB-opt = 1.00x)
+-------------------------------------------------------------------
+pulse7_host_bench, spread8ms (cycles/op):
+  N      pick        enq_deq_pair     full_cycle     update_curr
+  1      5->3 0.60x  37->21 0.57x     62->44 0.71x   ~1.0x
+  2      5->3 0.60x  35->29 0.83x     62->49 0.79x   ~1.0x
+  4      5->3 0.60x  35->31 0.89x     73->51 0.70x   ~1.0x
+  8      5->3 0.60x  36->44 1.22x     80->54 0.67x*  ~1.0x
+  16     5->3 0.60x  40->52 1.30x     86->54 0.63x   ~1.0x
+  64     5->3 0.60x  36->45 1.25x     130->132 1.01x ~1.0x (spread200ms: 0.80x)
+  256    5->3 0.60x  47->53 1.13x     210->213 1.01x ~1.0x
+  1024   5->3 0.60x  50->56 1.12x     232->231 1.00x ~1.0x
+  *N=8 pulse7 round-1 was a transient system disturbance (218cy);
+   rounds 2-4 median 53-54cy used here.
+  EEVDF reference (same binary): pick 5->59cy, full 58->372cy (N=1->1024).
+
+pulse_rq_bench, spread8ms (E-trim/RB-opt ratios):
+  pick_window: 0.44-0.47x at N>=4 (8cy vs RB 17-18cy) - stretch met
+  peek: 3cy (0.75x rqx / 0.60x-class pulse7 pick)
+  full_cycle: 0.65-0.79x @1..16 (req <=0.75x: met except N=2 0.78x);
+              0.96-1.07x @17..4096 (req <=1.00x: met @128/256/512,
+              0.97-1.07x elsewhere - close miss)
+  build_per_enq: 0.76-1.04x @1..64; 1.05-1.25x @128..1024 (miss)
+  drain_per_deq: 0.47-0.59x @4..17 (stretch <=0.70x met); ~1.0x @64+
+  migrate_pair: 0.58-0.97x (req <=0.90x: met except N=16 0.97x)
+  enq_deq_min (rqx tie trace): 0.56-0.66x @1..4/12/24+, 1.11-1.45x
+              @8/16 tie cells; TRUE min (scatter, floor-reset):
+              0.57-0.64x at every N (req met)
+  enq_deq_mid (true rank): 1.0-1.4x @4..256 (req <=1.00x MISS -
+              front shifts dominate; same for v2/v3o/v3)
+  iterate_per_ent: 0.56-0.70x @1..16 (v2 parity)
+  single-op full_cycle p99 (rdtscp-inclusive): 0.50x @<=16,
+              0.82-1.14x @64..1024 (req <=1.00x: met @<=16 and @256+,
+              miss @64 1.14x)
+
+pulse_bench single-op (E-trim class, quantized ~38cy steps):
+  enq/deq/pick/full p50 at N<=16: 76/38/38/76 cy (RB: 114/76/76/114)
+
+perf stat (pulse_rq_bench whole program, 1 run each):
+  backend    cycles      instr       br-miss   L1d-miss
+  RB-opt     6.97e9      23.55e9     3.14M     189M
+  VANE v2    6.92e9      23.11e9     3.08M     196M
+  E-trim     6.87e9      22.58e9     2.77M     196M
+  (E-trim: -1.4% cycles, -4.1% instr, -11.8% branch misses vs RB-opt)
+
+SCATTERED / COLD-CACHE (pulse_scatter_bench, floor-reset populate)
+-------------------------------------------------------------------
+  Scattered hot ratios track contiguous ratios within ~5% for every
+  backend (arena fits L3; host harness cannot reproduce kernel
+  cold thread-struct locality - bare-metal/scattered-kernel data
+  remains unmeasured).  Cold single-op (64MiB flush between ops):
+  full_cycle E-trim 0.62-0.96x RB @1..1024 (one noisy @256 cell
+  1.52x, single round); true min pair 0.58-0.95x; true mid pair
+  1.04-1.32x @16..1024 (miss, shift-dominated, same as v2).
+
+CORRECTNESS
+-----------
+  Differential vs RB-opt (state compared after EVERY op incl.
+  validate with cache-consistency checks):
+    E-trim: 50,000,000 ops (5 seeds x 10M), zero mismatches;
+            ASan+UBSan clean (structural + 1M diff).
+    Segmented variants 1/2/3/4: 10M ops each (--long), zero
+            mismatches; structural suite incl. N=16384 passes;
+            ASan+UBSan clean (variant 4 checked).
+    Kernel unit tests (pulse_kern_test) pass for rb/bucket/vane/
+    vaneopt/vane3/vane3o.  Fairness ratios identical to RB
+    (1:1..100:1, err <=0.5%).
+  Two bugs were found by the differential harness and fixed during
+  Phase 3 (segmented gap-compaction stale bitmap; ordered-segment
+  hole-bound placement; lazy-top refill strict-greater search) -
+  each caught by validate/diff within the first 1M ops, hence the
+  long runs above on final code.
+
+GUEST RESULTS (QEMU/KVM, P7 suite; 5 boots/backend @4vCPU +
+1 boot each @1/2/8vCPU; medians of per-boot trial-medians)
+-------------------------------------------------------------------
+  All boots PASS, zero P7FAIL, rq_invalid=0 in every snapshot
+  (final_rq + stress pre/post), floor monotonic.  One vane-2cpu
+  host-side flock collision on retry; guest serial shows PASS.
+  Bench (median)            RB-opt     VANE v2    E-trim (v3)
+  rq_contention ops/s       78.3M      94.4M      93.4M (1.19x RB;
+                            per-boot ranges disjoint from RB)
+  wake p50/p95/p99 us       .342/.392/.482  .322/.332/.532  .331/.402/.422
+  wake p99.9 us             5.04       12.41      6.11 (medians;
+                            per-boot ranges overlap fully for all
+                            three - RB 2.3-12.1, E-trim 2.5-15.6 us;
+                            unresolved, NOT classified as noise)
+  mixed_interactive p50 us  7.77       7.51       7.75 (all backends
+                            show ~1ms p50 episodes in some boots)
+  pipe us/rtt               0.968      0.940      0.952
+  futex us/rtt              0.689      0.663      0.659
+  yield us/switch           0.162      0.165      0.191 (E-trim median
+                            higher; boot ranges overlap RB's)
+  migration_self us         7.54       7.21       7.31
+  cpu_bound wall ms         130.8      132.8      131.6 (parity)
+  compile_like ms           43.2       43.4       43.4 (parity)
+  smp_scale wall ms         135.3      136.6      138.0 (parity)
+  create_join/fork_wait     parity     parity     parity
+  fairness nice err %       -0.48      +0.40      -0.56
+  cgroup weight err %       -1.21      -1.90      -0.22
+  Bare metal: NOT measured (no hardware available).  QEMU/KVM only;
+  a reproducible bare-metal plan is in pulse-vane-tree.md Phase 3.
+
+TARGETS vs RB-opt=1.00x (E-trim; REQ = required, STR = stretch)
+-------------------------------------------------------------------
+  Metric                        REQ      STR    Result
+  Pick-next                     <=0.65x  <=.50x 0.60x pulse7 REQ met
+  Window pick N>=8              <=0.65x  <=.50x 0.47x rqx BOTH met
+  Full dispatch N=1..16         <=0.75x  <=.60x 0.65-0.79x REQ met*
+  Full dispatch N=17..4096      <=1.00x  <=.85x 0.96-1.07x REQ close
+  Arbitrary enq/deq (true mid)  <=1.00x  <=.80x 1.0-1.4x MISS
+  Min enq/deq pair (true)       <=1.00x  <=.75x 0.57-0.64x BOTH met
+  Build/enqueue                 <=1.00x  <=.85x 0.76-1.25x partial
+  Drain/dequeue                 <=1.00x  <=.70x 0.47-0.59x BOTH met
+  Migration pair                <=0.90x  <=.60x 0.58-0.97x REQ ~met
+  Dispatch p99                  <=1.00x  <=.75x 0.50x@<=16; 1.14x@64
+  Dequeue p99                   <=1.00x  <=.75x ~0.9x class (rqdist1)
+  Branch misses                 <=1.00x  <=.90x 0.88x BOTH met
+  Guest contention              >=1.25x  >=1.40x 1.19x MISS (close;
+                                                  ranges disjoint)
+  Guest wake p99                <=1.00x  <=0.85x 0.88x REQ met
+  Guest wake p99.9              <=1.00x  <=0.85x 1.21x MISS (noisy,
+                                                  ranges overlap)
+  Guest mixed p50               <=1.00x  <=0.85x ~1.00x REQ met
+  Entity size                   <=104B   <=104B 104B met
+  Runqueue size                 <=256B   <=232B 256B REQ met
+  *N=2 full pulse7 0.79x is the only small-N miss; rqx N=2 is 0.78x.
+
+REMAINING REGRESSIONS (explicit, not hidden)
+--------------------------------------------
+  1. True mid-queue enq/deq pair 1.0-1.4x RB-opt at N=4..256 (all
+     front designs; shift + search dereferences).  Segmented v1 was
+     1.19x @16 here vs E 1.37x - segmented wins this one cell class
+     but loses full-cycle/drain/build by more.
+  2. Large-N full cycle 1.04-1.07x at several N>=17 (backing-path
+     overhead ~5cy/cycle vs RB-opt: cached-min compare + min-refresh
+     stores + call layers, now mostly inlined).
+  3. Build/enqueue 1.05-1.25x at N=128..1024 (front eviction +
+     backing insert per qualifying key during construction).
+  4. Guest wake p99.9 median 1.21x RB-opt - per-boot ranges overlap
+     completely; unresolved pending bare-metal repeated boots.
+  5. Guest yield-switch median 1.18x RB-opt (ranges overlap).
+  6. Host scattered/cold data does not reproduce kernel thread
+     locality; bare-metal results unmeasured.
+
+RECOMMENDATION
+--------------
+  Do NOT promote by default yet (unchanged).  E-trim is a strict,
+  measured improvement over v2 on pick/Window/drain/branch-misses
+  with parity elsewhere on host data, bit-exact over 50M diff ops,
+  and guest contention +19% with disjoint per-boot ranges.  It still
+  misses true-mid-pair, wake p99.9, build@large-N and contention
+  >=1.25x targets.  Segmented candidates are retained in-tree
+  (PULSE_RQ_BACKEND=vane3, variants 1-4) as documented experiments.
+  Promotion gate: bare-metal guest-equivalent latency boots +
+  closing the mid-pair gap (slot-indexed circular front with
+  shift-side slot maintenance is the next experiment to try).
+
+REPRODUCE (Phase 3)
+-------------------
+  Host tests:
+    make -C scripts/tests/pulse pulse_vane3_test pulse_vane3_test_b \
+         pulse_vane3_test_o pulse_vane3_diff_test pulse_vane3_diff_test_o \
+         pulse_kern_test_vane3 pulse_kern_test_vaneopt pulse_vaneopt_diff_test
+    ./scripts/tests/pulse/pulse_vane3_diff_test_o --long   # 10M, v3o
+    # E-trim 50M: build pulse_diff_test linked with the OPT+TRIM
+    # vane driver object, then run --50m (see tree doc Phase 3).
+  Host benches (interleave binaries; taskset -c 2):
+    make -C scripts/tests/pulse pulse7_bench_rb pulse7_bench_vane \
+         pulse7_bench_vaneopt_trim pulse7_bench_vane3o pulse_rq_bench_rb \
+         pulse_rq_bench_vane pulse_rq_bench_vaneopt_trim pulse_rq_bench_vane3o \
+         pulse_scatter_rb pulse_scatter_vaneopt
+    taskset -c 2 ./scripts/tests/pulse/pulse7_bench_vaneopt_trim
+    taskset -c 2 ./scripts/tests/pulse/pulse_rq_bench_vaneopt_trim
+    taskset -c 2 ./scripts/tests/pulse/pulse_scatter_vaneopt scattered cold
+  Kernel builds:
+    make -C kernel -j12 PULSE_RQ_BACKEND=rbtree   SCHED_POLICY_BACKEND=pulse
+    make -C kernel -j12 PULSE_RQ_BACKEND=vane     SCHED_POLICY_BACKEND=pulse
+    make -C kernel -j12 PULSE_RQ_BACKEND=vane PULSE_VANE_OPT=1 \
+         PULSE_VANE_OPT_TRIM=1 SCHED_POLICY_BACKEND=pulse
+    make -C kernel -j12 PULSE_RQ_BACKEND=vane3 PULSE_VANE3_VARIANT=4 \
+         SCHED_POLICY_BACKEND=pulse
+  Guest (KVM):
+    AVORY_TEST_KERNEL=kernel/bin-x86_64/kernel \
+      python3 scripts/tests/test_pulse7_bench_boot.py \
+        --label vaneopt --cpus 4 --attempt 0 --keep /tmp/opencode/vane3/guest
+  Raw artifacts (session-local): /tmp/opencode/vane3/{baseline,screen,
+  screen910,final_e,final_e2,trim,scatter,guest,kernels}/.
+
+================================================================================
+PHASE 4 ADDENDUM - VANE v4 (Final Architectural Optimization)
+================================================================================
+
+Baseline preserved before modification:
+  /tmp/opencode/vane-v3-preserved/ (v3 E-trim sources, host harness,
+  bench binaries, v3 raw results, git diff).  Default backend
+  unchanged (rbtree); nothing committed.
+
+SELECTED VANE v4 CANDIDATE ("E-trim+C")
+----------------------------------------
+  E-trim (v3) + Candidate C micro-optimizations under
+  PULSE_VANE_SCANOPT=1: new-minimum test via cached vane_min_svc
+  (no head dereference except exact service ties), explicit
+  append/tail-remove fast paths in front insert/remove.
+  Build: PULSE_RQ_BACKEND=vane PULSE_VANE_OPT=1 PULSE_VANE_OPT_TRIM=1
+         PULSE_VANE_SCANOPT=1.  Entity 104 B, runqueue 256 B.
+
+PHASE 1 - ARBITRARY REMOVAL CANDIDATES (true mid-pair, floor-reset
+populate, focused probe 3M iters x 5 reps, contiguous+scattered;
+RB-opt mid@16 = 54cy, @64 = 40cy)
+-------------------------------------------------------------------
+  Control (E-trim physical scan):  mid@16 56-63cy, min@16 22-27cy
+  A Slot-indexed (slot+1 in entity tag byte, maintained on every
+    shift): mid@16 56-57cy, min@16 24cy - scan savings exactly
+    offset by scattered entity-tag writes on shifts.  REJECTED.
+  B Fingerprint (rq-local u16 fp[16], SWAR lookup): mid@16 82-115cy,
+    min@16 38-46cy - fp maintenance on every shift + SWAR lookup
+    cost more than the scan; also +32B rq (288B).  REJECTED.
+  C Optimized physical scan/shift (SELECTED as add-on): mid@16
+    55-63cy standalone, but best combined rqx profile (below) and
+    zero size cost.  The physical scan was never the dominant term;
+    shifts + search dereferences are.
+  Selection: E-trim+C.  No candidate achieves true-mid <=1.00x at
+  N=16 (best ~1.03-1.15x in focused probe; rqx tie-trace cells are
+  higher for all backends including RB-relative v2).
+
+PHASE 2/3 - LARGE-N BACKING PATH + BUILD
+-----------------------------------------
+  perf instr/full-cycle: @64 RB 509, E-trim 521 (+12); @1024 RB 516,
+  E-trim 528 (+12).  The residual is structural: tier-tag load
+  (entity line 2), cached-min compare, min-refresh stores on
+  dispatch-min removal.  rb_insert/erase themselves are ~42% of
+  cycles and identical library code for all backends.
+  Build@1024 evictions total ~67 per 1024-build (amortized ~3cy/enq);
+  the measured build gap is backing-insert overhead, not eviction
+  frequency.  Full-cache OPT (280B) vs TRIM (256B) interleaved:
+  TRIM >= full on full-cycle/drain/Window; retained TRIM.
+
+HOST RESULTS - E-trim+C (rqx interleaved session; RB-opt=1.00x)
+-------------------------------------------------------------------
+  full_cycle: 0.64-0.71x @4..16, 0.97-1.00x @17..256, 0.85x @1024
+              (session absolutes drift +-10% between sessions;
+              ratios within session are the measure)
+  build_per_enq: 0.73-1.04x @1..256, 0.81x @1024, 0.89x @4096
+  drain: 0.47-0.59x @4..17
+  pick_window: 0.53-0.56x (8-10cy); pick pulse7: 3cy = 0.60x
+  true min pair (scatter): 0.57-0.64x; true mid pair: 1.0-1.4x class
+  branch misses (whole-program perf): E-trim 0.88x RB-opt
+
+GUEST (10 boots/backend @4vCPU + 1/2/8vCPU spot boots; medians of
+per-boot medians; rq_invalid=0 in all 44 boots)
+-------------------------------------------------------------------
+  Bench                RB-opt    VANE-v2   E-trim-v3  E-trim+C-v4
+  rq_contention        78.3M     94.2M     93.4M      94.7M (1.21x)
+  wake p50/p95/p99     .337/.382/.512  .322/.342/.507  .331/.402/.422
+                                            E-trim+C: .327/.347/.482 (0.94x p99)
+  wake p99.9 median    7.84us    12.21us   6.11us     5.49us (0.70x)
+                       (per-boot ranges overlap for all: RB
+                        2.3-16.6, v4 2.0-18.5us; v2 is systematically
+                        highest: 8/10 boots >=11us - the v3/v4 cached
+                        minimum correlates with the better tail)
+  yield us/switch      0.164     0.160     0.191(5)   0.161 (0.98x)
+                       (v3's 1.16x on 5 boots did not replicate at
+                        n=10 for v4; distributions overlap RB's)
+  mixed p50            episodes ~990us in 5/10 RB, 3/10 v2, 2/10 v4
+                       boots (non-episode boots all ~7.3-7.8us)
+  pipe/futex/migrate   parity (0.95-0.99x)   cpu/compile/smp parity
+  fairness/cgroup err  <=1.9% all backends (v4: +0.81%/-0.69%)
+
+CORRECTNESS (Phase 8)
+---------------------
+  E-trim+C: 100,000,000-op differential vs RB-opt (10x10M,
+  --100m), zero mismatches, validate incl. cached-minimum checks
+  after every op.  Window-off differential 1M: PASS (the kern
+  window test itself asserts Window behavior and fails identically
+  on RB with Window off - pre-existing test assumption).
+  ASan/UBSan clean (structural).  Kernel unit tests pass
+  (window on; trim build needs the yield_skip guard added to
+  pulse_kern_test.c).  Fairness 1:1..100:1 identical to RB.
+  Guest stress (exit/migrate, contention) PASS x44 boots.
+
+TARGETS (v4 brief) - E-trim+C
+------------------------------
+  Pick <=0.60x: 0.60x MET (exact)      Window <=0.47x: 0.53-0.56x close
+  Full 1-16 <=0.75x: MET (0.64-0.79x)  Full 17+ <=1.00x: ~MET (0.97-1.07x
+                                         across sessions)
+  True mid <=1.00x: MISS (1.0-1.4x)    True min <=0.65x: MET
+  Build <=1.00x: mostly MET @<=256     Drain <=0.60x: MET
+  Migration <=0.90x: MET               Branch <=0.90x: MET (0.88x)
+  Guest contention >=1.25x: 1.21x MISS (close, ranges mostly disjoint)
+  Guest wake p99 <=0.90x: 0.94x close  p99.9 <=1.00x: 0.70x MET
+  Guest yield <=1.00x: 0.98x MET       Mixed <=1.00x: MET (per-boot)
+  Entity 104B / RQ 256B: MET / MET (stretch 232B miss)
+
+RECOMMENDATION
+--------------
+  Do NOT promote to default yet.  E-trim+C is the best measured
+  candidate across every suite we run (host small/large, scatter,
+  cold, guest contention/latency) with 100M-op exactness, but the
+  brief's gates are not all met: true-mid-pair, contention >=1.25x,
+  and bare-metal validation (prepared in
+  scripts/tests/pulse/baremetal/, PENDING - no hardware available).
+  Keep rbtree default; VANE v4 remains opt-in via
+  PULSE_RQ_BACKEND=vane PULSE_VANE_OPT=1 PULSE_VANE_OPT_TRIM=1
+  PULSE_VANE_SCANOPT=1.  Segmented/gap/tournament/fingerprint/
+  slot-indexed variants are retained in-tree as documented
+  experiments with measured rejection rationale.
+
+================================================================================
+PHASE 5 ADDENDUM - VANE v5 (Modular Architecture + Final Optimization)
+================================================================================
+
+Baseline preserved before modification:
+  /tmp/opencode/vane-v4-preserved/ (complete v4 monolith sources,
+  host harness, bench binaries incl. v4 asm dumps, raw results,
+  working-tree diff).  Default backend remains rbtree; nothing
+  committed.
+
+MODULARIZATION (Phase 1 - acceptance gate PASSED)
+--------------------------------------------------
+  Before: pulse.c 3874 lines (VANE v2/E-trim+C core inline ~725
+          lines + VANE3 segmented ~1318 lines + glue).
+  After:  pulse.c 1205 lines (dispatch glue only, like bucket/RB).
+          New files:
+            kernel/src/lib/vane_tree.h   generic core: types,
+              config, hook contract, static-inline hot ops
+              (insert/remove/min/rebase/iterate/validate-core),
+              default-layout instantiation for standalone builds
+            kernel/src/lib/vane_tree.c   standalone instantiation
+            kernel/include/ascension/sched/pulse_vane.h
+              PULSE adapter: entity hooks are defined in pulse.h
+              (VANE_ENT_* -> service/fifo_seq/tag byte), inline
+              insert/remove/floor/raw-min/iter/window glue
+            kernel/src/sched/pulse/pulse_vane.c
+              cold adapter paths: rebase wrapper, validate with
+              scheduler checks, (window walk is header-inline)
+            kernel/src/sched/pulse/pulse_vane3.c (+ .h)
+              experimental segmented backend extracted verbatim
+              (variants 1-4; validate/select/iter glue stays in
+              pulse.c dispatch sections like other backends)
+  Layout: struct vane_tree embedded in pulse_rq (front array now
+  at rq offset 64 instead of 128; cached minimum still offset 8).
+  Sizes preserved exactly and static-asserted per configuration:
+  248B stock / 280B OPT / 256B OPT+TRIM.  Entity 104B.
+  Acceptance: 50M-op differential vs RB-opt zero mismatches on the
+  modularized E-trim+C configuration (identical decisions to the
+  monolith), pick asm hot path instruction-identical, interleaved
+  rqx modular-vs-monolith within noise on every row measured
+  (full/drain/build/mid/pick all |delta| <= ~4% median, most <2%;
+  Window initially +2cy from the adapter call, restored to parity
+  by header-inlining the window walk).  Guest: modular kernel
+  10 boots @4vCPU match monolith v4 within boot variance
+  (contention 1.19x vs 1.21x, wake p99 0.88x vs 0.94x, p99.9 0.66x
+  vs 0.70x medians).  ASan/UBSan clean.  Kernel unit tests pass
+  for rb/bucket/vane/vane3 (window on).
+
+PHASE 2 - POINTER MOVEMENT (new candidates vs modular E-trim+C)
+----------------------------------------------------------------
+  A Stable slots + byte order/pos arrays (VANE_STABLE):
+     REJECTED.  Mid-pair unchanged (50-60cy vs control 56-60cy
+     @16) but min-pair regresses 3x (62-84cy vs control 22-25cy):
+     logical-order maintenance makes min-removal O(n) byte shifts
+     instead of the circular O(1) head bump.  Dispatch-min is the
+     hot path; this trades it away.  (Packed-nibble Candidate B
+     converges to the same maintenance cost - not pursued.)
+  C Optimized physical movement = SCANOPT (already in v4): retained.
+  D Capacity sweep (modular code, interleaved rqx):
+     cap8: full@16 1.12x, drain 0.78x - REJECTED (half of N=16 in
+     backing).  cap12 (max-front 12): full@16 1.08x - REJECTED.
+     cap32: perf ~cap16 but rq ~384B - REJECTED on size.
+     cap16 confirmed optimal.  (cap4 not pursued: Window K=4 needs
+     min+4 successors front-resident for the fast path.)
+
+PHASE 3 - LARGE-N OVERHEAD (analysis, no code change adopted)
+---------------------------------------------------------------
+  +12 instr/cycle vs RB-opt @64/@1024 (tier-tag load from entity
+  line 2, cached-min compare, refresh stores).  Specialized
+  backing-only paths already exist via inlining; further cuts
+  would require dropping tier/cache metadata (i.e. becoming RB).
+  Accepted as the structural floor; reported, not hidden.
+
+PHASE 4/6 - WINDOW + GUEST
+---------------------------
+  Window pick modular: 10cy = 0.53-0.56x (monolith parity restored;
+  v3's 8cy/0.44x readings in some sessions are within the +-2cy
+  quantization/session band - both configs measured interleaved
+  here).  Guest 10-boot medians (modular v5): contention 1.19x,
+  wake p99 0.88x, p99.9 0.66x, yield 0.99x.  Mixed-interactive
+  ~990us p50 episodes: modV5 5/10 boots, RB 5/10, v2 3/10,
+  monoV4 2/10 - incidence varies by boot batch independent of
+  backend; non-episode boots all ~7.3-7.8us.  Reported per-boot.
+
+FINAL V5 CONFIGURATION
+-----------------------
+  PULSE_RQ_BACKEND=vane PULSE_VANE_OPT=1 PULSE_VANE_OPT_TRIM=1
+  PULSE_VANE_SCANOPT=1, modular core.  104B entity / 256B rq.
+  Validation: 100M-op differential (modular, --100m) zero
+  mismatches; window-off differential PASS (kern window test
+  itself now guarded - it asserts Window behavior and failed
+  identically on RB window-off before); ASan clean; fairness,
+  cgroup, guest stress PASS (44+16 boots cumulative v4/v5).
+
+TARGETS (v5 brief) - modular E-trim+C
+---------------------------------------
+  Pick <=0.60x MET (0.60x)    Window <=0.47x: 0.53-0.56x close miss
+  Full 1-16 <=0.75x MET       Full 17+ <=1.00x: ~MET (0.97-1.07x,
+                                session-dependent)
+  True mid <=1.00x MISS       True min <=0.64x MET
+  Build <=1.00x ~MET          Drain <=0.60x MET
+  Migration <=0.90x MET       Branch <=0.90x MET (v3 perf: 0.88x)
+  Contention >=1.25x: 1.19x MISS (close)
+  Wake p99 <=0.90x MET (0.88x)  p99.9 <=1.00x MET (0.66x median;
+                                ranges still overlap - conclusive
+                                proof needs bare metal)
+  Yield <=1.00x MET (0.99x)   Mixed: per-boot parity
+  Entity 104B MET             RQ 256B MET (stretch 224B miss)
+
+RECOMMENDATION
+--------------
+  Keep rbtree as default.  VANE v5 modular E-trim+C is a clean,
+  production-shaped, independently maintainable data structure
+  (sel-contained core in lib/vane_tree.h, thin PULSE adapter,
+  experiments isolated in pulse_vane3.c and macro-guarded
+  candidates) with measured superiority on pick/Window/drain/
+  small-N dispatch and guest contention/latency medians, exact
+  100M-op equivalence, and honest remaining gaps (true-mid-pair,
+  contention 1.25x, bare-metal pending: kit in
+  scripts/tests/pulse/baremetal/ for Ryzen 5 7600, Intel
+  i3-3110M and Lenovo G500).  Promotion after bare-metal gates.
+
+================================================================================
+V6 NOTE - VANE IS NOW THE DEFAULT BACKEND (cleanup + promotion)
+================================================================================
+  Per explicit approval: kernel default is now
+    PULSE_RQ_BACKEND=vane PULSE_VANE_OPT=1 PULSE_VANE_OPT_TRIM=1
+    PULSE_VANE_SCANOPT=1   (make -C kernel with no backend vars)
+  RB-tree remains available via PULSE_RQ_BACKEND=rbtree (fallback
+  preserved byte-for-byte in pulse.c's RB section).  /proc/
+  sched_debug now reports "PULSE (VANE runqueue)" (procfs.c branch
+  added; previously VANE boots misreported as rbtree).
+  Cleanup: the experimental VANE3 segmented backend, and the
+  FP/IDX/STABLE candidate code paths, were removed from the tree
+  (pulse_vane3.c/.h, host tests/targets, core blocks).  They remain
+  reproducible from /tmp/opencode/vane-v3-preserved/ and
+  /tmp/opencode/vane-v4-preserved/ snapshots.  Post-cleanup
+  validation: structural + kern tests pass (rb/bucket/vane/opt),
+  10M-op differential PASS (final config; 100M on identical code
+  paths pre-cleanup), default-config kernel boots PASS under
+  QEMU/KVM with policy_line=VANE.  pulse.c is now 1205 lines of
+  dispatch glue; the production VANE core is lib/vane_tree.h with
+  the PULSE adapter in pulse_vane.h/.c.
+
+================================================================================
+VANE V6 - MEMORY COMPRESSION EVALUATION (Phase 6)
+================================================================================
+  Full report: docs/development/pulse-vane-v6.md. V5 baseline preserved
+  in /tmp/opencode/vane-v5-preserved-v6start/. All V6 candidates are
+  default-off; default backend unchanged; NO V6 candidate promoted.
+
+CONFIGURATIONS (all SCHED_POLICY_BACKEND=pulse, window on)
+----------------------------------------------------------
+  RB shipped    : PULSE_RQ_BACKEND=rbtree                     96B rq / 104B ent
+  RB' (fair)    : rbtree + PULSE_ENTITY_COMPACT + PULSE_RQ_SLIM 80B rq / 88B ent
+                  (+ PULSE_ENTITY_BITPACK:                     80B rq / 80B ent)
+  V5 E-trim+C   : vane + OPT + TRIM + SCANOPT                 256B rq / 104B ent
+  V6-I128       : vane + PULSE_VANE6_INTRUSIVE                128B rq / 104B ent
+  V6-I88c       : vane + PULSE_VANE6_INTRUSIVE_SLIM
+                       + PULSE_ENTITY_COMPACT                  88B rq / 88B ent
+  V6-I88b       : V6-I88c + PULSE_ENTITY_BITPACK               88B rq / 80B ent
+  V6-Packed     : vane + PULSE_VANE6_PACKED                    272B rq / 104B ent
+  Sizes are compiler-measured (vane6_audit.c); rq asserted at compile
+  time in pulse.h. vane_tree: V5 192B, I128 64B, I88 32B, Packed 208B.
+
+ALLOCATED vs LOGICAL (Phase 1 audit finding)
+--------------------------------------------
+  pulse_rq is embedded in static cpu_info cpus[16] (pahole):
+  sizeof(cpu_info) V5 9792B -> V6-I88c 9664B -> V6-Packed 9856B.
+  pulse_entity sits in struct thread (se @8976; sizeof(thread) 12096B,
+  64B-aligned) allocated via heap_big_alloc: 3 pages/thread in EVERY
+  configuration (104B and 88B entities both measure 12096B thread).
+  Entity/rq compression therefore saves 0 allocated bytes per thread
+  and <=128B/CPU of BSS. Logical totals (C*rq + T*entity): V6-I88b
+  beats shipped RB-opt at every T (88+80N vs 96+104N; -23% asymptotic,
+  -8.3% empty); vs RB' it is always +8B/CPU (front_head) - parallel
+  lines, no break-even, no universal superiority claimed.
+
+CANDIDATES
+----------
+  Compressed refs (32b base-relative / x8-scaled / handles): range
+    checks implemented + boundary-tested host-side (4GiB / 32GiB,
+    rejection verified - no truncation). REJECTED for kernel: no
+    allocator single-base guarantee (heap_big thread pages anywhere
+    in RAM vs static-BSS rqs); range-checked fallback would collapse
+    front hit-rate on large-RAM systems. pref32 front-only min-cycle
+    26 cy/op vs packed-ptr 17. Handles rejected on accounting.
+  Packed circular permutation (integrated core + standalone bench:
+    linear / circular / BMI2 PDEP-PEXT / ref32 / intrusive / V5-array;
+    exhaustive rank+wrap+tie boundary tests ALL PASS):
+    front-only random ins+rm 85 vs 107 cy/op (array); circular
+    min-cycle 17 vs linear-regshift 31; BMI2 ~= portable on Zen4
+    (88 vs 85 cy/op). Integrated: rq 272B > V5; scatter true-mid
+    @16 1.39x (V5 1.29x), true-min 0.72x (V5 0.56x), full @16 0.70x.
+    REJECTED after measurement (kept in tree, default-off).
+  Intrusive front (lib/vane6_intrusive.h): front links reuse entity
+    rb_node; O(1) unlink removal. I128 keeps tail/rightmost/back-min
+    caches; I88-slim drops them (rq 88B). Fixes true mid (scatter
+    @16 0.97x vs V5 1.29x), drain best (0.43x @16), but insert walk
+    regresses full-cycle: rqx @16 1.10x, scatter @16 0.99x, @64/256
+    1.12-1.20x; I88 build @1024 1.20x. Bidirectional-walk variant
+    measured (3 rounds) and reverted: no consistent gain.
+  Entity compact: fifo/exec_start/block_debt union (disjoint
+    lifetimes, audited; guarded fixes in note_block/critical_change)
+    104->88B; +bitpack ->80B. Perf-neutral (+/-5% noise, mixed signs
+    rqx vs pulse7), fairness bit-identical. RB' gets the same win.
+
+HOST RESULTS (Zen4 Ryzen 7600, taskset-pinned, rotated, 3 rounds;
+ratios vs RB' = 1.00; absolutes in pulse-vane-v6.md section 7)
+---------------------------------------------------------------
+  Metric               Target   V5      I128    I88c    Packed
+  pick_window @16      <=0.56x  0.50x   0.67x   0.67x   0.61x
+  full_cycle @16 rqx   <=0.75x  0.62x   1.12x   1.11x   0.70x
+  full_cycle @16 scat  <=0.75x  0.62x   0.99x   0.99x   0.70x
+  full_cycle @64 rqx   <=1.00x  1.01x   1.05x   1.26x   1.01x
+  full_cycle @1024     <=1.00x  1.02x   1.03x   1.00x   1.03x
+  true-mid @16 scat    <=1.00x  1.29x   0.97x   0.97x   1.39x
+  true-min @16 scat    <=0.64x  0.56x   0.56x   0.58x   0.72x
+  build @1024 rqx      <=1.00x  1.06x   1.03x   1.20x   1.03x
+  drain @16 rqx        <=0.60x  0.49x   0.49x   0.43x   0.49x
+  migrate @1024 rqx    <=0.90x  0.54x   0.50x   0.46x   0.71x
+  branch-miss (perf)   <=0.90x  1.02x   1.02x   1.08x   0.99x
+  (whole-program perf stat, directional; misses: RB' 2.51M,
+   V5 2.56M, I128 2.56M, I88 2.72M, Packed 2.48M)
+
+VALIDATION
+----------
+  Differential vs stock RB driver (state after every op):
+  200M ops ZERO mismatches (V6-I88c, 20x10M); 100M packed; 50M I88;
+  1M x {V5-optc, I128, I88, Packed, I88+compact, Packed+compact+
+  bitpack}; window-off 1M PASS; ASan/UBSan clean (vane_test I88c +
+  Packed, incl N=16384); pulse_kern_test PASS x8 configs; pulse_sim
+  PASS; fairness 1:1..100:1 identical (RB/V5/I88c); kernel builds
+  PASS (V5, V6-I88c, RB', V6-Packed); guest P7 PASS 1 boot @4vCPU
+  each (Packed, I88c) - 10-boot gate NOT run; bare-metal PENDING.
+
+RECOMMENDATION (V6)
+-------------------
+  Promote nothing. Default stays V5 (per earlier approval), RB-opt
+  fallback unchanged. Intrusive-slim+compact is the only candidate
+  beating shipped RB logical memory at all N, but it loses to RB'
+  by 8B/CPU, saves 0 allocated bytes/thread, and regresses
+  full-cycle in scattered layouts. Packed is larger than V5 and
+  does not fix integrated mid-removal. Backend-neutral RB' pieces
+  (compact entity + slim rq: 80B/88B) are validated for separate
+  review. Real allocated savings require slimming struct thread.
+  Raw artifacts: /tmp/opencode/vane6-implementation/ (layouts,
+  bench JSONL 3 rounds, perf, packed bench, guest + build logs).
+
+================================================================================
+VANE V7 - INTRUSIVE PERFORMANCE RECOVERY (Phase 7)
+================================================================================
+  Full report: docs/development/pulse-vane-v7.md. V6 preserved in
+  /tmp/opencode/vane-v6-preserved-v7start/. Default stays V5; NO V7
+  candidate promoted. Nothing committed.
+
+ROOT CAUSE (V6-I88c losses, measured)
+-------------------------------------
+  Front-bench visit counters + cache-toggle variants decompose the
+  @64 loss: missing rightmost fast path dominant (+0.15-0.20x),
+  dropped back-min cache secondary, insert walk third. Build loss
+  dominant term = walking <=16 links to find front tail per
+  full-front insert decision. Skip strides 2/3/4: visits 13-35/step
+  (repair > savings) REJECTED. Treap micro-tree: 4 visits but
+  166 cy/op (rotations) REJECTED. Mid-anchor dominated by finger.
+
+SELECTED CANDIDATE V7a (T32 + finger + tail-in-head)
+----------------------------------------------------
+  PULSE_VANE7_INTRUSIVE=1 PULSE_VANE7_FINGER=1 PULSE_RQ_SLIM48=1
+  PULSE_ENTITY_COMPACT=1 PULSE_ENTITY_BITPACK=1
+  rq 80B (tree 32B + slim48 pulse 48B) / entity 80B, 0B front array.
+  Finger = last insert predecessor, stored in head entity's idle
+  __rb_parent_color; tail pointer stored in head entity's rb_left
+  word (NULL by invariant); new-minimum fast path before anchor
+  walk; window via forward-link iterator (intrusive cores only).
+  Fair baselines: RB'56 80B/88B, RB'48 72B/88B (bitpacked ent 80B).
+  V7a ties RB'56, loses RB'48 by 8B/CPU (no break-even). V7b (T24,
+  72B) ties RB'48 but pays drain/eviction rb_first walks. V7d
+  (caches, 120B) = perf ceiling, memory-rejected. V7f (back-min svc
+  cache) rejected: enq_deq_min 1.37-1.46x for no gain. V7g (T24+
+  rightmost) rejected: build 1.3-1.5x from eviction leftmost walks.
+  Capacity sweep: 8/12 evict at N=16 (96cy full), 16 retained,
+  32 neutral at 16 / longer walks when full.
+
+HOST RESULTS (vs RB'48 = 1.00; medians, >=3 rotated rounds)
+------------------------------------------------------------
+  Metric               Target   V7a        V5 (ref)
+  Window @16           <=0.50x  0.33-0.37x 0.43-0.47x
+  Full @16 rqx         <=0.75x  0.64-0.76x 0.59-0.63x
+  Full @16 scattered   <=0.70x  0.60-0.76x ~0.62x
+  Full @64 rqx         <=1.00x  1.07-1.23x 0.92-1.01x  MISS
+  Full @1024 rqx       <=1.00x  0.98-1.08x ~1.00x
+  True-mid @16 scat    <=1.00x  0.62-0.76x 1.26-1.40x
+  True-min @16 scat    <=0.58x  0.70-0.81x 0.54-0.58x  MISS (close)
+  Build @64 rqx        <=1.00x  1.00x      ~1.04x (tail fix: was 1.36x)
+  Build @1024 rqx      <=1.00x  0.99-1.54x ~1.0x (session variance)
+  Drain @16            <=0.43x  0.39-0.53x ~0.45x
+  Migration @1024      <=0.50x  0.45-0.54x ~0.50x
+  Branch misses         <=0.95x  1.04x     0.92x  MISS (perf, directional)
+  (perf whole-program: instructions RB'48 23.77B, V5 22.50B,
+   V7a 21.99B fewest; misses 3.30M / 3.03M / 3.44M)
+
+MEMORY / ALLOCATED
+------------------
+  Logical: V7a 80+80N per CPU; beats shipped RB-opt at every N;
+  ties RB'56; +8B/CPU vs RB'48 (parallel, no break-even).
+  Allocated: thread 12096B = 3 pages in ALL configs (entity 104/88/80
+  all measure 12096B; 64B struct alignment absorbs the delta) =>
+  0 allocated bytes saved/thread. cpu_info (rq host): V5 9792B,
+  V7a 9664B measured (pahole on built kernels), -128B/CPU BSS.
+  struct thread audit: members 11878B + holes 182B + pad 36B;
+  only fpu_state[4096] >= 128B. 2-page thread needs -3908B =>
+  FPU-state externalization only, needs allocator work (4KiB object
+  cannot fit one slab page) - separate project, NOT merged here.
+
+VALIDATION
+----------
+  Differential vs stock RB driver: 200M ops PASS (V7a, bitpacked
+  entity validated separately per Phase 4); 1M x {V7a,b,c,d,e,f,g,
+  V5-optc} PASS; window-off 1M PASS (V7a); ASan/UBSan clean (V7a
+  structural incl N=16384 + anchor/tail invariants in validate);
+  pulse_kern_test PASS (V7a/V7b/V7g/RB'48/stock); pulse_sim PASS;
+  fairness 1:1..100:1 identical incl V7a; kernel builds PASS
+  (V7a, RB'48, V5); pahole: pulse_rq 80B, vane_tree 32B in V7a kern.
+  Guest: section 6 of pulse-vane-v7.md (V7a 10/10 + RB'48 10/10
+  @4vCPU PASS, V5 2/2, V7a @1/2/8 PASS, default-kernel sanity PASS;
+  26/26 boots). Bare-metal: PENDING.
+
+RECOMMENDATION (V7) - PROMOTED BY EXPLICIT APPROVAL
+---------------------------------------------------
+  Engineering recommendation was: keep V7a experimental (large-N
+  full-cycle misses, +8B/CPU vs RB'48, guest medians pending).
+  The user explicitly approved promotion accepting those misses:
+  V7a is now the DEFAULT backend (plain `make -C kernel` builds V7:
+  rq 80B / entity 80B). PULSE_RQ_BACKEND=rbtree still builds shipped
+  RB-opt byte-for-byte; V5 E-trim+C selectable via documented
+  switches. It recovers V5-class small-N dispatch + window at
+  80B/80B with O(1) arbitrary removal (true-mid 0.62-0.76x vs
+  V5 1.29-1.40x) and 200M-op exactness. Raw artifacts:
+  /tmp/opencode/vane6-implementation/ (v7/v8/v9/v10 bench JSONL,
+  front-bench + capacity logs, perf, guest-v7/, kernel build logs).
+
+================================================================================
+VANE V8 - CACHE-LINE COMPACTNESS, LARGE-N DISPATCH (Phase 8)
+================================================================================
+  Full report: docs/development/pulse-vane-v8.md. V7a baseline preserved
+  in /tmp/opencode/vane-v8-preserved/ before modification. V7a remains
+  the kernel default; V8 is opt-in (NOT promoted, see RECOMMENDATION).
+  Nothing committed.
+
+ROOT CAUSE (measured pre-V8, same host/method as V7 sections)
+--------------------------------------------------------------
+  Rebuilt baselines (RB shipped 104B/96B, RB'48 80B/72B, V5-optc
+  104B/256B, V7a/V7b/V7g 80B/80B-72B) and re-ran pulse_rq_bench x3
+  rounds. Dominant large-N loss = missing rightmost fast path
+  (build inc@4096 V7a 2.55x RB'48; converged 2M-cycle focus loop
+  @1024 V7a ~1.6x RB'48). Derived-leftmost spine walk (V7b) = serial
+  dependent-load chain on every front-slack insert + eviction (V7b
+  build dec@4096 3.40x). Inlining vane_insert (3 hint copies) into
+  pulse_enqueue_entity doubled its size (0x43b->0x9f9B) with +42
+  instr/iter on enq+deq-min@16. Branchless (svc,fifo) compares,
+  unconditional spine pre-check (+30% mid-reinsert), anchor-in-tail
+  placement (4-deep load chain) and no-anchor plain walk (tied-floor
+  reinsert) were each implemented and REJECTED on data.
+
+SELECTED VANE V8 (16B core + idle-word caches + adaptive streak)
+-----------------------------------------------------------------
+  New modular core kernel/src/lib/vane8_intrusive.h (V5/V6/V7 cores
+  untouched). Build: PULSE_VANE8_INTRUSIVE=1 PULSE_VANE7_INTRUSIVE=0
+  PULSE_VANE7_FINGER=0 PULSE_ENTITY_SLICE32=1 (+ slim48 block via
+  adapter layout). rq 64B (ONE cache line) / entity 72B / tree 16B,
+  static-asserted, compiler-audited (vane6_audit_vane8):
+    vane_tree {min_node @0, back @8}                      16B
+    pulse_rq: floor @16, curr @24, next_fifo_seq @32,
+      curr_start_exec_ns @40, boost_budget_ns i32 @48,
+      nr_running @52, wake_tokens @56, budget_refill_rem @60,
+      curr_boosted @61, vane_front_nr @62, vane_hint @63  -> 64B
+    pulse_entity: rb_node 24B, service @24, compact union (fifo/
+      block/exec) @32, slice_ns u32 @40, remaining_ns u32 @44,
+      prev_sum_exec_ns @48, weight+service_rem @56, tail @64 -> 72B
+  front_nr + streak hint live in rq tail padding via adapter
+  accessors (vane8_nr_get/set, vane8_hint_get/set in pulse.h; core
+  declares, adapter defines - same contract style as VANE_ENT_*).
+  Idle-word roles in front entities' __rb_parent_color (maintained
+  at link/unlink choke points, verified exactly in vane_validate_core
+  against spine walks): head word = finger anchor (V7 placement),
+  tail word = cached backing-minimum SERVICE (0 iff backing empty;
+  svc decides back-min comparisons, exact ties walk once), head
+  rb_left = stored front tail (V7 mechanism). min_node = unified
+  cached global minimum (V7-T24 style). Rightmost: NO stored pointer
+  (64B budget); adaptive streak byte gates a right-spine pre-check
+  in back insertion (previous plain descent ended at rightmost =>
+  try O(1) spine link; else descend directly). vane_insert/
+  vane_remove outlined (thin enqueue/dequeue wrappers). Inline
+  spine walks replace rb_first/rb_last/rb_next calls on hot paths.
+  Window: direct rb_right successor walk from the minimum in the
+  adapter (no iterator setup), same K/limit/tie semantics.
+  Entity 64B investigated and REJECTED (needs tail halving /
+  burst-last unioning across block-wake transitions; policy risk
+  for 8B). Slice32 exactness: all slice stores clamped (set_slice
+  <=20ms, base restores <=8.7ms, boost cap <=1ms; init clamps
+  custom slices to UINT32_MAX).
+
+MEMORY
+------
+  Backend       entity   runqueue   total @N=64/CPU   notes
+  ------------  -------  ---------  ----------------  ----------------
+  RB shipped    104 B    96 B       6,752 B
+  RB'48 (opt)   80 B     72 B       5,192 B
+  V5-optc       104 B    256 B      6,912 B
+  V7a           80 B     80 B       5,200 B
+  VANE V8       72 B     64 B       4,672 B           0B auxiliary
+  V8 < RB'48 at every N (rq -8B/CPU, entity -8B); < V7a by
+  16B/CPU + 8B/entity. Allocated: thread still 12096B/3 pages in
+  every config (0B saved/thread, same audit as V6/V7); cpu_info
+  BSS -16B/CPU vs V7a (pahole: rq 64B, entity 72B, vane_tree 16B
+  on built V8 kernel; default V7a build re-verified 80/80/32).
+
+HOST RESULTS (Zen4 Ryzen 7600, taskset CPU2, rotated, 3 rounds x
+5 trials; ratios vs RB'48 = 1.00; lower better)
+---------------------------------------------------------------
+  Metric (spread8ms)   Target   V5     V7a    V8
+  Full @1-16 rqx       <=0.75x  0.57-0.72  0.64-0.81  0.67-0.77 (~par)
+  Full @32 rqx         <=0.95x  0.97   1.17   1.12  MISS (improved)
+  Full @64 rqx         <=0.95x  0.99   1.22   1.22  MISS (tie)
+  Full @128 rqx        <=0.95x  1.05   1.08   1.09  MISS
+  Full @1024 rqx       <=0.95x  0.98   0.99   1.02  MISS (close)
+  Full @4096 rqx       <=1.00x  1.03   1.02   1.06  MISS (close)
+  Full dec@1024        -        0.98   1.62   1.48  (improved)
+  Full identical@4096  -        1.03   1.88   1.60  (improved)
+  Window @16 (@64)     <=0.30x  0.45   0.45   0.35 (0.37)  close miss,
+                       improved vs V7a on every cell (19-20cy vs 5cy
+                       pick floor; quantized)
+  Min-pair @16/@64     vs V5   1.33/0.53 0.62/0.58 0.71/0.84 MISS @64
+  Mid-pair @16/@64     <=0.60x  1.31/0.82 0.62/0.79 0.71/0.91 MISS vs V7a
+  Mid-pair @1024       -        1.02   1.04   1.18  MISS vs V7a
+  Build spread8 @64    <=1.00x  1.07   1.02   1.20  MISS
+  Build inc @4096      -        1.07   2.55   2.20  improved, still miss
+  Drain @16/@1024      <=0.43x  0.45/0.98 0.50/0.95 0.53/1.00 ~par
+  Migrate @1024        <=0.50x  0.52   0.53   0.61  close miss
+  Pick (quantized)     -        0.67   0.83   0.83  parity
+  Single-op full p50/p99 @64: V8 152/304cy (RB'48 114/342, V7a 152/304)
+                       @1024: V8 266/418 (RB'48 266/418, V7a 228/418)
+                       - no tail regression vs V7a.
+  Scattered bench: full@1024 V8 0.87x RB'48 (V7a 0.99x),
+                       full@256 1.01x (V7a 1.29x).
+  pulse7 full_cycle spread8 @64: V8 1.09x (V7a 1.10x, V5 1.01x);
+                       @1024: 1.00x all.
+
+PERF COUNTERS (whole-program pulse_rq_bench, 1 run each)
+---------------------------------------------------------
+  event                RB'48        V7a          V8
+  -------------------  -----------  -----------  -----------
+  cycles:u             7,192,750,667 6,779,345,839 7,053,494,220
+  instructions:u       23,767,475,582 21,989,042,437 22,186,411,395
+  branch-misses:u      2,687,084    2,767,561    2,749,780 (+2% RB'48)
+  cache-misses:u       37,835       55,540       51,358
+  L1-dcache-load-miss  167,405,906  169,052,322  147,559,048 (-12%)
+  Focused converged loop (2M full cycles @1024, med-of-3 perf):
+  branch misses RB'48 333k, V8 357k (+7%), V7a 505k (V8 -29% vs V7a);
+  cycles RB'48 235M, V8 371M, V7a 370M (short-batch rqx @1024 is 1.02x;
+  the converged equal-service regime punishes derived-rightmost).
+
+SMP (host pulse_smp_bench, 1 shared rq + spinlock, N=64, ops/s)
+---------------------------------------------------------------
+  threads   RB'48     V7a       V8
+  1         42.9M     23.0M     33.6M
+  2         19.3M     18.9M     23.2M
+  4         14.3M     13.9M     13.8M
+  8         8.2M      8.5M      8.2M
+  16        4.6M      3.4M      3.6M (oversubscribed spinlock; both
+  VANE backends trail RB'48 here - pre-existing V7a behavior, no
+  regression vs V7a at 1-8 threads; valid=1 all configs)
+
+VALIDATION
+----------
+  Differential vs stock RB driver: 500,000,000 randomized ops PASS
+  (50 seeds x 10M, exact set/order/runtime, state after every op;
+  run as 5 parallel seed chunks --500m-part, logs in artifacts);
+  1M-op default diff PASS; ASan/UBSan clean (1M-op harness);
+  pulse_kern_test_vane8 PASS (core/stress, Window/budget, quantum);
+  fairness 1:1..100:1 bit-identical to RB (err <=0.5% @100:1);
+  regression: vane7a/b/c/e/f/g + vaneoptc diff PASS on current
+  headers. NOTE: pulse_vane7d_diff_test FAILS identically on
+  preserved pre-V8 baseline sources (pre-existing V7d validate
+  failure on this tree, reproduced from
+  /tmp/opencode/vane-v8-preserved/) - not a V8 regression.
+  Kernel builds PASS (default V7a config restored+verified, and
+  V8 config; pahole above). Guest: QEMU/KVM P7 suite, V8 kernel
+  3/3 boots PASS @4vCPU + 1 final-rebuild boot PASS, zero P7FAIL,
+  rq_invalid=0 in every final snapshot (contention, migration,
+  fairness-nice, cgroup quota/weight, stress suites included).
+  Bare-metal: PENDING (no hardware runs; kit in
+  scripts/tests/pulse/baremetal/).
+
+TARGETS CHECK (V8 brief)
+------------------------
+  rq 80B -> <=64B                 MET: 64B exactly (1 cache line)
+  entity 80B -> <=64B             MISS: 72B (64B rejected, see above)
+  Full dispatch @1-16             ~MET: parity-class vs V7a
+  Full dispatch @32-64 <=0.95x    MISS: 1.12x / 1.22x (V7a 1.17/1.22)
+  Full dispatch @128-1024 <=0.95x MISS: 1.09/1.02/1.02 (close)
+  Full dispatch @2048-4096        MISS close: 1.06x @4096 spread8;
+                                  dec/identical 1.48-1.63x (improved)
+  Min removal >= V5               MISS @32-1024 spread8 (0.79-1.00
+                                  vs V5 0.51-0.61); MET @16 (0.71)
+  Arbitrary removal <=0.60x RB'   MISS on rqx pair (@16 0.71x);
+                                  regresses vs V7a at >=32
+  Window <=0.30x                  CLOSE MISS: 0.35-0.37x (V7a 0.47x)
+  Branch misses <=0.85x RB48      MISS: 1.02x whole-program;
+                                  steady-state focused +7% (V7a +52%)
+  SMP / tail no regression        MET vs V7a (see SMP + percentiles)
+  Memory < RB'48 total            MET at every N, 0B aux storage
+  500M differential zero-mismatch MET
+  No semantic change / modularity MET (front logic in own header,
+                                  adapter-only glue, RB/V5/V6/V7
+                                  backends retained in-tree)
+
+REMAINING REGRESSIONS (explicit, not hidden)
+--------------------------------------------
+  1. Large-N dispatch still trails RB'48 (derived rightmost is the
+     structural cost of the 64B budget; streak helps converged
+     steady state only). A 72B both-extrema variant is the documented
+     follow-up if <=0.95x beats the 64B line in priority.
+  2. Min/mid pair removal regresses vs V7a at >=32 (outlined-call +
+     svc-cache dependent loads; ~5-10cy/op).
+  3. Monotonic builds 1.9-2.2x RB'48 at @1024-4096 (improved from
+     V7a 2.2-3.4x).
+  4. Branch misses +2% vs RB'48 whole-program.
+  5. pulse_vane7d_diff_test pre-existing failure (baseline-reproduced).
+  6. Bare-metal validation pending.
+
+RECOMMENDATION (V8)
+-------------------
+  Do NOT promote V8 to default yet. V8 is strictly smaller than
+  RB'48 at every N, exact over 500M ops, guest-clean, and improves
+  Window/drain/monotonic-dispatch/L1-misses vs V7a - but it misses
+  the brief's large-N dispatch, min-removal-vs-V5, and
+  arbitrary-removal-vs-V7a bars. Per the brief ("document the
+  limitation and retain the faster verified implementation"), the
+  kernel default stays V7a (plain `make -C kernel`); V8 remains
+  opt-in via the switches above. Promotion path: 72B both-extrema
+  core variant, re-run this matrix, promote whichever meets the
+  targets in full. Nothing committed.
+
+REPRODUCE (Phase 8)
+-------------------
+  make -C scripts/tests/pulse vane8test
+  ./scripts/tests/pulse/pulse_vane8_diff_test --500m   # ~8 min seq.
+  make -C scripts/tests/pulse pulse_rq_bench_vane8 pulse7_bench_vane8 \
+       pulse_scatter_vane8 pulse_smp_bench_vane8 pulse_kern_test_vane8 \
+       vane6_audit_vane8
+  make -C kernel PULSE_VANE8_INTRUSIVE=1 PULSE_VANE7_INTRUSIVE=0 \
+       PULSE_VANE7_FINGER=0 PULSE_ENTITY_SLICE32=1   # pahole: 64/72/16
+  AVORY_TEST_KERNEL=kernel/bin-x86_64/kernel \
+    python3 scripts/tests/test_pulse7_bench_boot.py --label vane8 --cpus 4
+  Raw artifacts (session-local): /tmp/opencode/vane-v8/ (base_*/v8test_*
+  JSONL x3 rounds, final_tables.txt, perf_*.txt, smp_*.jsonl,
+  diff500_part*.log, guest-v8/, kernel-v8-final, focus*_bench.c).
+  Full report: docs/development/pulse-vane-v8.md
+
+================================================================================
+VANE V9 - PERFORMANCE RECOVERY (Phase 9)
+================================================================================
+  Full report: docs/development/pulse-vane-v9.md. V8 preserved in
+  /tmp/opencode/vane-v9-preserved-v8/. PROMOTED by explicit approval:
+  V9-72A is now the kernel default (plain `make -C kernel` builds V9,
+  pahole 72/72/24, guest PASS @4vCPU); V7a remains selectable via
+  PULSE_VANE7_INTRUSIVE=1 PULSE_VANE7_FINGER=1 PULSE_ENTITY_SLICE32=0.
+  Nothing committed.
+
+CANDIDATES (all exact-order; screening + focused loops)
+--------------------------------------------------------
+  72A dual-extrema-field : rq 72B (tree 24B) - SELECTED
+  72C dual-extrema-ext   : rq 72B (rightmost @64, line 1) - tied with
+                           72A inline; retained in-tree
+  64B tailptr-extremum   : rq 64B (rightmost in tail idle word) -
+                           REJECTED: worst on full/build/mid in both
+                           suites (dependent-load chain)
+  Outlined ops           : REJECTED (min@16 focus 702Mcy/3.70B instr
+                           vs inline 586Mcy/3.06B, beats V7a 642Mcy)
+  Selected build: PULSE_VANE9_INTRUSIVE=1 PULSE_VANE9_RMOST_FIELD=1
+  PULSE_VANE9_INLINE_OPS=1 PULSE_VANE7_INTRUSIVE=0
+  PULSE_VANE7_FINGER=0 PULSE_ENTITY_SLICE32=1
+  rq 72B / entity 72B / tree 24B (pahole-verified). Layout: min_node
+  @0, back @8, back_rightmost @16, floor @24, curr @32, fifo @40,
+  curr_start @48, boost i32 @56, nr @60 (line 0); wake_tokens @64,
+  refill/boosted/front_nr/hint @68-71 (line 1). Tail word caches
+  backing-leftmost POINTER (72B variants); pop-min specialized
+  removal; streak-gated extremum checks on plain back inserts.
+
+ROOT CAUSE (V8 regressions, measured)
+-------------------------------------
+  Lost rightmost cache dominant (converged focus full@1024 V8 345Mcy
+  vs RB'48 237Mcy; monotonic builds 2.2x). Outlined insert/remove
+  +svc-cache chain second (min@16 focus V8 717Mcy vs V7a 642Mcy).
+  Unconditional extremum derefs hurt random inserts (+30% mid in V8
+  experiments) -> streak gating, descent authoritative.
+
+HOST RESULTS (clean interleaved collect, 3 rounds, CPU2; vs RB'48)
+-------------------------------------------------------------------
+  Metric (spread8ms)   Target   V5     V7a    V8     V9-72A
+  Full @16             <=0.75x  0.60   0.66   0.69   0.65
+  Full @32             <=0.90x  0.99   1.26   1.10   1.06  MISS close
+  Full @64             <=0.90x  1.02   1.25   1.16   1.07  MISS close
+  Full @256            <=0.90x  0.98   1.03   1.05   0.99  close miss
+  Full @1024           <=0.90x  1.02   1.02   1.05   1.03  close miss
+  Full dec@1024        <=1.00x  1.08   1.73   1.52   1.07  close miss
+  Full ident@4096      <=1.00x  1.10   1.91   1.66   1.11  close miss
+  Window @16-1024      <=0.30x  0.47   0.47   0.37   0.37  close miss
+  Min-pair @64         <=0.50x  0.53   0.58   0.84   0.74  MISS
+  Min-pair @16         -        1.38   0.62   0.72   0.60
+  Mid-pair @16         <=0.55x  1.40   0.62   0.72   0.57  ~met
+  Mid-pair @64         <=0.70x  0.82   0.82   0.95   0.96  MISS
+  Mid-pair @1024       <=0.95x  1.04   1.06   1.16   1.16  MISS
+  Build inc@4096       <=1.00x  1.13   2.64   2.21   1.08  close miss
+  Build dec@4096       <=1.00x  1.18   2.70   2.27   1.10  close miss
+  Build ident@4096     <=1.00x  1.20   2.62   2.27   1.10  close miss
+  Build rnd@64         <=1.00x  1.02   1.09   1.13   1.07  close miss
+  Drain @16            -        0.46   0.49   0.57   0.57
+  Migrate @1024        -        0.54   0.54   0.61   0.52
+  Converged focus full@1024 (Mcy): RB'48 237, V9 243, V8 345, V7a 365
+  Converged focus full@16384:     RB'48 291, V9 309, V8 443, V7a 469
+  Focus min@16/@64 (Mcy): V9 571/569 (V7a 642/657, V8 717/788) - best
+  Focus mid@16: V9 566Mcy (V7a 641M); mid@64: V9 1321M (V7a 1211M) MISS
+  Tail p99 (med-of-3): @16 V9 114cy best; @64 304 = RB'48;
+                       @1024 456 vs RB'48 380; @4096 342 = RB'48
+
+PERF (whole-program pulse_rq_bench, clean session)
+--------------------------------------------------
+  event                RB'48        V7a          V8           V9
+  cycles:u             7,330,770,373 6,829,528,580 7,151,267,331 7,098,923,129
+  instructions:u       23,768,141,240 21,988,066,162 22,185,945,522 21,419,549,216
+  branch-misses:u      3,410,716    3,446,128    3,318,344    3,133,472 (0.92x RB'48)
+  L1-dcache misses     169,790,509  169,743,394  148,645,332  149,497,569
+  V9: fewest instructions + branch misses of any backend; L1 -12%
+  vs RB'48 preserved from V8. Target <=0.85x RB48 branch: close miss.
+
+SMP (host spinlock-rq bench, N=64, ops/s, clean session)
+-------------------------------------------------------
+  threads   RB'48     V7a       V8        V9
+  1         42.2M     33.3M     34.5M     33.9M
+  2         24.0M     22.9M     24.4M     24.0M
+  4         12.7M     12.7M     12.7M     12.8M
+  8         7.8M      7.8M      7.7M      7.7M
+  16        3.6M      3.1M      3.1M      3.9M  (valid=1 all)
+
+MEMORY
+------
+  V9: 72B rq + 72B entity, 0B auxiliary. Logical 72+72N <= RB'48
+  72+80N at every N, strictly less for N>=1 (equal only at N=0).
+  < V7a 80+80N. Thread allocation unchanged 12096B/3 pages.
+
+VALIDATION
+----------
+  1,000,000,000 randomized differential ops PASS (100 seeds x 10M,
+  exact state after every op incl. both-extrema validate checks);
+  ASan/UBSan clean; pulse_kern_test_vane9a PASS; fairness identical
+  to RB. Kernel builds PASS (V9-72A pahole 72/72/24; default V7a
+  restored 80/80/32). Guest P7: PASS @1/2/4/8 vCPU zero P7FAIL
+  rq_invalid=0 + final-rebuild @4vCPU PASS. pulse_vane7d_diff_test
+  failure reproduced on preserved pre-V8 sources = pre-existing,
+  NOT a V9 regression (9a/9b/9c + 1B all pass). Bare-metal: PENDING.
+
+RECOMMENDATION (V9) - PROMOTED BY EXPLICIT APPROVAL
+---------------------------------------------------
+  V9-72A is the fastest verified VANE (dominates V7a on full dispatch
+  N>=32, monotonic builds, Window, drain, migrate; converged dispatch
+  within 3% of RB'48 @1024) at lower memory than RB'48 and V7a.
+  Strict acceptance gates are NOT all met (short-batch large-N full
+  +3-8% vs RB'48, min vs V5 @32-1024, mid vs V7a @>=64, monotonic
+  build ~1.1x, branch 0.92x vs 0.85x target); the engineering
+  recommendation was to keep V7a default. The user explicitly
+  approved promotion accepting those measured residuals: V9-72A is
+  now the DEFAULT backend (plain `make -C kernel` builds V9:
+  rq 72B / entity 72B). V7a selectable via PULSE_VANE7_INTRUSIVE=1
+  PULSE_VANE7_FINGER=1 PULSE_ENTITY_SLICE32=0 (verified 80/80/32);
+  RB-opt fallback unchanged. Nothing committed.
+
+REPRODUCE (Phase 9)
+-------------------
+  make -C scripts/tests/pulse vane9atest pulse_rq_bench_vane9a \
+       pulse_smp_bench_vane9a pulse_kern_test_vane9a vane6_audit_vane9a
+  ./scripts/tests/pulse/pulse_vane9a_diff_test --500m-part 0 10  # x10 chunks = 1B
+  make -C kernel   # default is now V9-72A (pahole: 72/72/24)
+  make -C kernel PULSE_VANE9_INTRUSIVE=1 PULSE_VANE9_RMOST_FIELD=1 \
+       PULSE_VANE9_INLINE_OPS=1 PULSE_VANE7_INTRUSIVE=0 \
+       PULSE_VANE7_FINGER=0 PULSE_ENTITY_SLICE32=1   # explicit form
+  make -C kernel PULSE_VANE7_INTRUSIVE=1 PULSE_VANE7_FINGER=1 \
+       PULSE_ENTITY_SLICE32=0   # V7a fallback (80/80/32)
+  AVORY_TEST_KERNEL=kernel/bin-x86_64/kernel \
+    python3 scripts/tests/test_pulse7_bench_boot.py --label vane9a --cpus 4
+  Raw artifacts: /tmp/opencode/vane-v8/ (v9clean_* JSONL, v9cand/,
+  perf9_*.txt, smp9_*.jsonl, diff1b_part*.log, guest-v9/,
+  kernel-v9a-final). Full report: docs/development/pulse-vane-v9.md

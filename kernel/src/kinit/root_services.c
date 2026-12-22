@@ -144,14 +144,17 @@ void kinit_root_services(bool run_selftests) {
   linuxkpi_run_initcalls();
   boot_prof_mark("linuxkpi_initcalls_done");
   ascentdrm_register_vfs();
-  sysfs_register_ascentdrm(ascentdrm_get_card_minor());
+  /* Skipped when a hardware DRM device suppressed the firmware card. */
+  if (ascentdrm_is_card_registered())
+    sysfs_register_ascentdrm(ascentdrm_get_card_minor());
   ascentdrm_register_render_vfs();
   if (run_selftests)
     linuxkpi_run_boot_tests();
   rcu_bench_maybe_run();
 #else
   ascentdrm_register_vfs();
-  sysfs_register_ascentdrm(ascentdrm_get_card_minor());
+  if (ascentdrm_is_card_registered())
+    sysfs_register_ascentdrm(ascentdrm_get_card_minor());
 #endif
   boot_prof_mark("root_services_done");
 }

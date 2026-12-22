@@ -685,9 +685,14 @@ static struct usb_audio_state *usb_audio_state_for(struct usb_device *dev) {
 void usb_audio_device_discovered(
     struct usb_device *dev,
     const struct usb_audio_playback_desc *selected) {
-  if (!dev || !selected || !dev->hcd || !dev->hcd->isoch_open ||
-      !dev->hcd->isoch_submit || !dev->hcd->isoch_cancel)
+  if (!dev || !selected || !dev->hcd)
     return;
+  if (!dev->hcd->isoch_open || !dev->hcd->isoch_submit ||
+      !dev->hcd->isoch_cancel) {
+    kprintf("[USB-AUDIO] %s has no isochronous transport; playback card not "
+            "registered\n", dev->hcd->name ? dev->hcd->name : "host controller");
+    return;
+  }
   spinlock_acquire(&usb_audio_states_lock);
   if (!usb_audio_states_initialized) {
     for (uint32_t i = 0; i < USB_AUDIO_MAX_DEVICES; i++) {
@@ -841,7 +846,12 @@ static int usb_audio_backend_open(void *ctx, uint32_t rate, uint8_t channels,
       .index = 0,
       .length = 0,
   };
-  bool configured = usb_control_transfer(dev, &req, NULL, 0) == 0;
+  /* Selecting the active configuration again would reset the endpoints of the
+   * device's other interfaces, such as a headset's volume keys. */
+  bool configured =
+      (dev->configured &&
+       dev->configuration_value == desc.configuration_value) ||
+      usb_control_transfer(dev, &req, NULL, 0) == 0;
   if (configured) {
     dev->configured = true;
     dev->configuration_value = desc.configuration_value;
@@ -854,8 +864,10 @@ static int usb_audio_backend_open(void *ctx, uint32_t rate, uint8_t channels,
     stream = usb_isoch_open(dev, desc.endpoint_address, desc.max_packet_size,
                             desc.interval);
   if (!stream) {
+    kprintf("[USB-AUDIO] open failed: %s\n",
+            configured ? "isochronous endpoint" : "device configuration");
     if (dev->connected)
-      usb_audio_smoke_restore(dev, &desc);
+      (void)usb_audio_set_interface(dev, desc.interface_number, 0);
     dma_free(dma_handle);
     kfree(packets);
     kfree(software_queue);
@@ -1037,8 +1049,9 @@ static void usb_audio_backend_close(void *ctx) {
           state->card_index);
     return;
   }
+  /* Alternate 0 releases the bandwidth; the configuration stays selected. */
   if (dev && dev->connected)
-    usb_audio_smoke_restore(dev, &desc);
+    (void)usb_audio_set_interface(dev, desc.interface_number, 0);
 
   spinlock_acquire(&state->lock);
   dma_buffer_t *dma_handle = state->dma_handle;
@@ -1169,6 +1182,7 @@ void usb_audio_poll(void) {
       spinlock_release(&state->lock);
       continue;
     }
+    usb_isoch_poll(state->stream);
     for (uint32_t i = 0; i < USB_AUDIO_DMA_SLOTS; i++) {
       if (!state->packet_active[i] ||
           !usb_isoch_completed(&state->packets[i]))

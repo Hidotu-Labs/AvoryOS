@@ -37,6 +37,6 @@ size_t heap_ksize(const void *ptr);
 bool heap_last_free_caller(const void *ptr, uint64_t *caller);
 
 // Get heap statistics formatted as a string
-void heap_get_info(char *buf);
+void heap_get_info(char *buf, size_t buf_size);
 
 #endif

@@ -18,11 +18,15 @@ static void pit_callback(struct registers *regs) {
 }
 
 void pit_init(uint32_t frequency) {
+  if (frequency == 0)
+    return;
   // Register our callback for IRQ0 (Interrupt 32)
   irq_install_handler(0, pit_callback, 0);
 
-  // Hardware clock is 1193180 Hz
+  // Hardware clock is 1193180 Hz (divisor 0 encodes 65536)
   uint32_t divisor = 1193180 / frequency;
+  if (divisor == 0)
+    divisor = 65536;
 
   // Send the command byte
   // 0x36: Channel 0, Access LSB then MSB, Mode 3 (Square Wave Generator),

@@ -69,6 +69,7 @@ struct device_dma_parameters {
 struct dev_pm_info {
   spinlock_t lock;
   atomic_t usage_count;
+  struct dev_pm_qos *qos;
   unsigned int disable_depth;
   enum rpm_status runtime_status;
   enum rpm_status last_status;
@@ -427,6 +428,17 @@ static inline void dev_pm_set_driver_flags(struct device *dev, u32 flags) {
 #define dev_err_ratelimited(dev, fmt, ...) dev_err(dev, fmt, ##__VA_ARGS__)
 #define dev_warn_ratelimited(dev, fmt, ...) dev_warn(dev, fmt, ##__VA_ARGS__)
 #define dev_dbg_ratelimited(dev, fmt, ...) dev_dbg(dev, fmt, ##__VA_ARGS__)
+#define dev_notice_ratelimited(dev, fmt, ...) dev_notice(dev, fmt, ##__VA_ARGS__)
+
+static inline int device_create_bin_file(struct device *dev,
+                                         const struct bin_attribute *attr) {
+  return sysfs_create_bin_file(&dev->kobj, attr);
+}
+
+static inline void device_remove_bin_file(struct device *dev,
+                                          const struct bin_attribute *attr) {
+  sysfs_remove_bin_file(&dev->kobj, attr);
+}
 
 int device_create_file(struct device *dev, const struct device_attribute *attr);
 void device_remove_file(struct device *dev,
@@ -441,6 +453,13 @@ static inline struct device_link *device_link_add(struct device *consumer,
   (void)consumer; (void)supplier; (void)flags;
   return NULL;
 }
+static inline void device_link_remove(struct device *consumer,
+                                      struct device *supplier) {
+  /* Paired with the unsupported device_link_add() above. */
+  (void)consumer;
+  (void)supplier;
+}
+
 static inline void device_link_del(struct device_link *link) {
   /* No link is allocated while the native runtime PM core is disabled. */
   (void)link;

@@ -15,6 +15,7 @@ struct diff_rq_state {
     uint64_t peek_service;
     uint32_t iter_count;
     uint64_t iter_xor;
+    uint64_t iter_hash; /* order-sensitive FNV-1a over entity indices */
 };
 
 struct pulse_diff_ops {
@@ -32,9 +33,12 @@ struct pulse_diff_ops {
     void (*inspect)(void *ctx, uint32_t cpu, struct diff_rq_state *out);
     uint64_t (*ent_runtime)(void *ctx, uint32_t idx);
     bool (*ent_on_rq)(void *ctx, uint32_t idx);
+    uint64_t (*ent_service)(void *ctx, uint32_t idx);
+    uint64_t (*ent_fifo)(void *ctx, uint32_t idx);
 };
 
 extern const struct pulse_diff_ops rb_ops;
 extern const struct pulse_diff_ops bkt_ops;
+extern const struct pulse_diff_ops vane_ops;
 
 #endif

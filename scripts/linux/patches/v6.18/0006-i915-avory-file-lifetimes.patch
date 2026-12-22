@@ -1,0 +1,378 @@
+i915: use native file lifetime and faultable access contracts
+
+--- a/drivers/gpu/drm/i915/gem/i915_gem_mman.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_mman.c
+@@ -24,108 +24,12 @@
+ #include "i915_gem_ttm.h"
+ #include "i915_vma.h"
+ 
+-static inline bool
+-__vma_matches(struct vm_area_struct *vma, struct file *filp,
+-	      unsigned long addr, unsigned long size)
+-{
+-	if (vma->vm_file != filp)
+-		return false;
+-
+-	return vma->vm_start == addr &&
+-	       (vma->vm_end - vma->vm_start) == PAGE_ALIGN(size);
+-}
+-
+-/**
+- * i915_gem_mmap_ioctl - Maps the contents of an object, returning the address
+- *			 it is mapped to.
+- * @dev: drm device
+- * @data: ioctl data blob
+- * @file: drm file
+- *
+- * While the mapping holds a reference on the contents of the object, it doesn't
+- * imply a ref on the object itself.
+- *
+- * IMPORTANT:
+- *
+- * DRM driver writers who look a this function as an example for how to do GEM
+- * mmap support, please don't implement mmap support like here. The modern way
+- * to implement DRM mmap support is with an mmap offset ioctl (like
+- * i915_gem_mmap_gtt) and then using the mmap syscall on the DRM fd directly.
+- * That way debug tooling like valgrind will understand what's going on, hiding
+- * the mmap call in a driver private ioctl will break that. The i915 driver only
+- * does cpu mmaps this way because we didn't know better.
+- */
++/* The native VM has no file-backed mapping for the legacy shmem ioctl.
++ * The offset-based DRM mmap path below uses the normal file bridge. */
+ int
+-i915_gem_mmap_ioctl(struct drm_device *dev, void *data,
+-		    struct drm_file *file)
+-{
+-	struct drm_i915_private *i915 = to_i915(dev);
+-	struct drm_i915_gem_mmap *args = data;
+-	struct drm_i915_gem_object *obj;
+-	unsigned long addr;
+-
+-	/*
+-	 * mmap ioctl is disallowed for all discrete platforms,
+-	 * and for all platforms with GRAPHICS_VER > 12.
+-	 */
+-	if (IS_DGFX(i915) || GRAPHICS_VER_FULL(i915) > IP_VER(12, 0))
+-		return -EOPNOTSUPP;
+-
+-	if (args->flags & ~(I915_MMAP_WC))
+-		return -EINVAL;
+-
+-	if (args->flags & I915_MMAP_WC && !pat_enabled())
+-		return -ENODEV;
+-
+-	obj = i915_gem_object_lookup(file, args->handle);
+-	if (!obj)
+-		return -ENOENT;
+-
+-	/* prime objects have no backing filp to GEM mmap
+-	 * pages from.
+-	 */
+-	if (!obj->base.filp) {
+-		addr = -ENXIO;
+-		goto err;
+-	}
+-
+-	if (range_overflows(args->offset, args->size, (u64)obj->base.size)) {
+-		addr = -EINVAL;
+-		goto err;
+-	}
+-
+-	addr = vm_mmap(obj->base.filp, 0, args->size,
+-		       PROT_READ | PROT_WRITE, MAP_SHARED,
+-		       args->offset);
+-	if (IS_ERR_VALUE(addr))
+-		goto err;
+-
+-	if (args->flags & I915_MMAP_WC) {
+-		struct mm_struct *mm = current->mm;
+-		struct vm_area_struct *vma;
+-
+-		if (mmap_write_lock_killable(mm)) {
+-			addr = -EINTR;
+-			goto err;
+-		}
+-		vma = find_vma(mm, addr);
+-		if (vma && __vma_matches(vma, obj->base.filp, addr, args->size))
+-			vma->vm_page_prot =
+-				pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
+-		else
+-			addr = -ENOMEM;
+-		mmap_write_unlock(mm);
+-		if (IS_ERR_VALUE(addr))
+-			goto err;
+-	}
+-	i915_gem_object_put(obj);
+-
+-	args->addr_ptr = (u64)addr;
+-	return 0;
+-
+-err:
+-	i915_gem_object_put(obj);
+-	return addr;
++i915_gem_mmap_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
++{
++	return -EOPNOTSUPP;
+ }
+ 
+ static unsigned int tile_row_pages(const struct drm_i915_gem_object *obj)
+@@ -949,13 +853,19 @@
+ 	.close = vm_close,
+ };
+ 
++/* LinuxKPI frees struct file at the last put instead of using an RCU-safe
++ * slab. Protect the singleton pointer until we acquire a live reference. */
++static DEFINE_SPINLOCK(mmap_singleton_lock);
++
+ static int singleton_release(struct inode *inode, struct file *file)
+ {
+ 	struct drm_i915_private *i915 = file->private_data;
+ 
+-	cmpxchg(&i915->gem.mmap_singleton, file, NULL);
++	spin_lock(&mmap_singleton_lock);
++	if (i915->gem.mmap_singleton == file)
++		i915->gem.mmap_singleton = NULL;
++	spin_unlock(&mmap_singleton_lock);
+ 	drm_dev_put(&i915->drm);
+-
+ 	return 0;
+ }
+ 
+@@ -964,24 +874,39 @@
+ 	.release = singleton_release,
+ };
+ 
++static struct file *mmap_singleton_get_locked(struct drm_i915_private *i915)
++{
++	struct file *file = i915->gem.mmap_singleton;
++
++	return file && file_ref_get(&file->f_ref) ? file : NULL;
++}
++
+ static struct file *mmap_singleton(struct drm_i915_private *i915)
+ {
+-	struct file *file;
+-
+-	file = get_file_active(&i915->gem.mmap_singleton);
+-	if (file)
+-		return file;
++	struct file *file, *active;
++
++	spin_lock(&mmap_singleton_lock);
++	active = mmap_singleton_get_locked(i915);
++	spin_unlock(&mmap_singleton_lock);
++	if (active)
++		return active;
+ 
+ 	file = anon_inode_getfile("i915.gem", &singleton_fops, i915, O_RDWR);
+ 	if (IS_ERR(file))
+ 		return file;
+ 
+-	/* Everyone shares a single global address space */
+ 	file->f_mapping = i915->drm.anon_inode->i_mapping;
+-
+-	smp_store_mb(i915->gem.mmap_singleton, file);
+ 	drm_dev_get(&i915->drm);
+-
++	spin_lock(&mmap_singleton_lock);
++	active = mmap_singleton_get_locked(i915);
++	if (!active)
++		i915->gem.mmap_singleton = file;
++	spin_unlock(&mmap_singleton_lock);
++
++	if (active) {
++		fput(file);
++		return active;
++	}
+ 	return file;
+ }
+ 
+--- a/drivers/gpu/drm/i915/gem/i915_gem_dmabuf.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_dmabuf.c
+@@ -105,7 +105,10 @@
+ 	if (!obj->base.filp)
+ 		return -ENODEV;
+ 
+-	ret = vfs_mmap(obj->base.filp, vma);
++	if (!obj->base.filp->f_op || !obj->base.filp->f_op->mmap)
++		return -EOPNOTSUPP;
++
++	ret = obj->base.filp->f_op->mmap(obj->base.filp, vma);
+ 	if (ret)
+ 		return ret;
+ 
+--- a/drivers/gpu/drm/i915/i915_gem.c
++++ b/drivers/gpu/drm/i915/i915_gem.c
+@@ -282,19 +282,10 @@
+ 	void __iomem *vaddr;
+ 	unsigned long unwritten;
+ 
+-	/* We can use the cpu mem copy function because this is X86. */
+-	vaddr = io_mapping_map_atomic_wc(mapping, base);
+-	unwritten = __copy_to_user_inatomic(user_data,
+-					    (void __force *)vaddr + offset,
+-					    length);
+-	io_mapping_unmap_atomic(vaddr);
+-	if (unwritten) {
+-		vaddr = io_mapping_map_wc(mapping, base, PAGE_SIZE);
+-		unwritten = copy_to_user(user_data,
+-					 (void __force *)vaddr + offset,
+-					 length);
+-		io_mapping_unmap(vaddr);
+-	}
++	vaddr = io_mapping_map_wc(mapping, base, PAGE_SIZE);
++	unwritten = copy_to_user(user_data, (void __force *)vaddr + offset, length);
++	io_mapping_unmap(vaddr);
++
+ 	return unwritten;
+ }
+ 
+@@ -517,17 +508,9 @@
+ 	void __iomem *vaddr;
+ 	unsigned long unwritten;
+ 
+-	/* We can use the cpu mem copy function because this is X86. */
+-	vaddr = io_mapping_map_atomic_wc(mapping, base);
+-	unwritten = copy_from_user_inatomic_nontemporal((void __force *)vaddr + offset,
+-						      user_data, length);
+-	io_mapping_unmap_atomic(vaddr);
+-	if (unwritten) {
+-		vaddr = io_mapping_map_wc(mapping, base, PAGE_SIZE);
+-		unwritten = copy_from_user((void __force *)vaddr + offset,
+-					   user_data, length);
+-		io_mapping_unmap(vaddr);
+-	}
++	vaddr = io_mapping_map_wc(mapping, base, PAGE_SIZE);
++	unwritten = copy_from_user((void __force *)vaddr + offset, user_data, length);
++	io_mapping_unmap(vaddr);
+ 
+ 	return unwritten;
+ }
+--- a/drivers/gpu/drm/i915/gem/i915_gem_execbuffer.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_execbuffer.c
+@@ -1507,88 +1507,13 @@
+ 	return relocate_entry(ev->vma, reloc, eb, target->vma);
+ }
+ 
++#define N_RELOC(x) ((x) / sizeof(struct drm_i915_gem_relocation_entry))
++
++/* Use the copied-relocation path. The native uaccess helper can resolve
++ * user faults, which cannot happen while i915's object lock is held. */
+ static int eb_relocate_vma(struct i915_execbuffer *eb, struct eb_vma *ev)
+ {
+-#define N_RELOC(x) ((x) / sizeof(struct drm_i915_gem_relocation_entry))
+-	struct drm_i915_gem_relocation_entry stack[N_RELOC(512)];
+-	const struct drm_i915_gem_exec_object2 *entry = ev->exec;
+-	struct drm_i915_gem_relocation_entry __user *urelocs =
+-		u64_to_user_ptr(entry->relocs_ptr);
+-	unsigned long remain = entry->relocation_count;
+-
+-	if (unlikely(remain > N_RELOC(INT_MAX)))
+-		return -EINVAL;
+-
+-	/*
+-	 * We must check that the entire relocation array is safe
+-	 * to read. However, if the array is not writable the user loses
+-	 * the updated relocation values.
+-	 */
+-	if (unlikely(!access_ok(urelocs, remain * sizeof(*urelocs))))
+-		return -EFAULT;
+-
+-	do {
+-		struct drm_i915_gem_relocation_entry *r = stack;
+-		unsigned int count =
+-			min_t(unsigned long, remain, ARRAY_SIZE(stack));
+-		unsigned int copied;
+-
+-		/*
+-		 * This is the fast path and we cannot handle a pagefault
+-		 * whilst holding the struct mutex lest the user pass in the
+-		 * relocations contained within a mmaped bo. For in such a case
+-		 * we, the page fault handler would call i915_gem_fault() and
+-		 * we would try to acquire the struct mutex again. Obviously
+-		 * this is bad and so lockdep complains vehemently.
+-		 */
+-		pagefault_disable();
+-		copied = __copy_from_user_inatomic(r, urelocs, count * sizeof(r[0]));
+-		pagefault_enable();
+-		if (unlikely(copied)) {
+-			remain = -EFAULT;
+-			goto out;
+-		}
+-
+-		remain -= count;
+-		do {
+-			u64 offset = eb_relocate_entry(eb, ev, r);
+-
+-			if (likely(offset == 0))
+-				continue;
+-
+-			if ((s64)offset < 0) {
+-				remain = (int)offset;
+-				goto out;
+-			}
+-			/*
+-			 * Note that reporting an error now
+-			 * leaves everything in an inconsistent
+-			 * state as we have *already* changed
+-			 * the relocation value inside the
+-			 * object. As we have not changed the
+-			 * reloc.presumed_offset or will not
+-			 * change the execobject.offset, on the
+-			 * call we may not rewrite the value
+-			 * inside the object, leaving it
+-			 * dangling and causing a GPU hang. Unless
+-			 * userspace dynamically rebuilds the
+-			 * relocations on each execbuf rather than
+-			 * presume a static tree.
+-			 *
+-			 * We did previously check if the relocations
+-			 * were writable (access_ok), an error now
+-			 * would be a strange race with mprotect,
+-			 * having already demonstrated that we
+-			 * can read from this userspace address.
+-			 */
+-			offset = gen8_canonical_addr(offset & ~UPDATE);
+-			__put_user(offset, &urelocs[r - stack].presumed_offset);
+-		} while (r++, --count);
+-		urelocs += ARRAY_SIZE(stack);
+-	} while (remain);
+-out:
+-	reloc_cache_reset(&eb->reloc_cache, eb);
+-	return remain;
++	return ev->exec->relocation_count ? -EFAULT : 0;
+ }
+ 
+ static int
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_submission.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_submission.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2014 Intel Corporation
+  */
+ 
++#include <linux/sched/signal.h>
+ #include <linux/circ_buf.h>
+ 
+ #include "gem/i915_gem_context.h"
+--- a/drivers/gpu/drm/i915/intel_memory_region.c
++++ b/drivers/gpu/drm/i915/intel_memory_region.c
+@@ -3,7 +3,9 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#ifdef CONFIG_DRM_I915_SELFTEST
+ #include <linux/prandom.h>
++#endif
+ 
+ #include <uapi/drm/i915_drm.h>
+ 
+--- a/drivers/gpu/drm/i915/gt/intel_gsc.c
++++ b/drivers/gpu/drm/i915/gt/intel_gsc.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/irq.h>
++#include <linux/ioport.h>
+ #include <linux/mei_aux.h>
+ #include "i915_drv.h"
+ #include "i915_reg.h"

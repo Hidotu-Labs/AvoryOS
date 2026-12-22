@@ -15,11 +15,13 @@ struct kpi_component {
   struct kpi_component *next;
   struct device *dev;
   const struct component_ops *ops;
+  int type;
 };
 static DEFINE_MUTEX(component_lock);
 static struct kpi_component *components;
 
-int component_add(struct device *dev, const struct component_ops *ops) {
+static int kpi_component_add(struct device *dev, const struct component_ops *ops,
+                             int type) {
   if (!dev || !ops)
     return -EINVAL;
   struct kpi_component *entry = kzalloc(sizeof(*entry), GFP_KERNEL);
@@ -27,6 +29,7 @@ int component_add(struct device *dev, const struct component_ops *ops) {
     return -ENOMEM;
   entry->dev = dev;
   entry->ops = ops;
+  entry->type = type;
   mutex_lock(&component_lock);
   for (struct kpi_component *p = components; p; p = p->next) {
     if (p->dev == dev && p->ops == ops) {
@@ -39,6 +42,17 @@ int component_add(struct device *dev, const struct component_ops *ops) {
   components = entry;
   mutex_unlock(&component_lock);
   return 0;
+}
+
+int component_add(struct device *dev, const struct component_ops *ops) {
+  return kpi_component_add(dev, ops, 0);
+}
+
+int component_add_typed(struct device *dev, const struct component_ops *ops,
+                        int type) {
+  if (!type)
+    return -EINVAL;
+  return kpi_component_add(dev, ops, type);
 }
 
 void component_del(struct device *dev, const struct component_ops *ops) {

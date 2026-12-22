@@ -1,0 +1,218 @@
+i915: keep unsupported optional platform integrations disabled
+
+--- a/drivers/gpu/drm/i915/i915_sysfs.c
++++ b/drivers/gpu/drm/i915/i915_sysfs.c
+@@ -25,6 +25,7 @@
+  *
+  */
+ 
++#ifdef CONFIG_SYSFS
+ #include <linux/device.h>
+ #include <linux/module.h>
+ #include <linux/stat.h>
+@@ -196,3 +197,10 @@
+ 
+ 	kobject_put(dev_priv->sysfs_gt);
+ }
++
++#else
++struct drm_i915_private;
++struct intel_gt;
++void i915_setup_sysfs(struct drm_i915_private *i915) {}
++void i915_teardown_sysfs(struct drm_i915_private *i915) {}
++#endif
+--- a/drivers/gpu/drm/i915/gt/intel_gt_sysfs.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt_sysfs.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2022 Intel Corporation
+  */
+ 
++#ifdef CONFIG_SYSFS
+ #include <drm/drm_device.h>
+ #include <linux/device.h>
+ #include <linux/kobject.h>
+@@ -114,3 +115,10 @@
+ 	kobject_put(gt->sysfs_defaults);
+ 	kobject_put(&gt->sysfs_gt);
+ }
++
++#else
++struct drm_i915_private;
++struct intel_gt;
++void intel_gt_sysfs_register(struct intel_gt *gt) {}
++void intel_gt_sysfs_unregister(struct intel_gt *gt) {}
++#endif
+--- a/drivers/gpu/drm/i915/gt/intel_gt_sysfs_pm.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt_sysfs_pm.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2022 Intel Corporation
+  */
+ 
++#ifdef CONFIG_SYSFS
+ #include <drm/drm_device.h>
+ #include <linux/sysfs.h>
+ #include <linux/printk.h>
+@@ -928,3 +929,4 @@
+ 	if (ret)
+ 		gt_warn(gt, "failed to add rps defaults (%pe)\n", ERR_PTR(ret));
+ }
++#endif
+--- a/drivers/gpu/drm/i915/gt/sysfs_engines.c
++++ b/drivers/gpu/drm/i915/gt/sysfs_engines.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#ifdef CONFIG_SYSFS
+ #include <linux/kobject.h>
+ #include <linux/sysfs.h>
+ 
+@@ -536,3 +537,4 @@
+ 		}
+ 	}
+ }
++#endif
+--- a/drivers/gpu/drm/i915/i915_perf.c
++++ b/drivers/gpu/drm/i915/i915_perf.c
+@@ -4273,9 +4273,11 @@
+ 	 */
+ 	mutex_lock(&gt->perf.lock);
+ 
++#ifdef CONFIG_SYSFS
+ 	perf->metrics_kobj =
+ 		kobject_create_and_add("metrics",
+ 				       &i915->drm.primary->kdev->kobj);
++#endif
+ 
+ 	mutex_unlock(&gt->perf.lock);
+ }
+--- a/drivers/gpu/drm/i915/gt/intel_rps.c
++++ b/drivers/gpu/drm/i915/gt/intel_rps.c
+@@ -2740,6 +2740,7 @@
+ static void
+ ips_ping_for_i915_load(void)
+ {
++#if IS_ENABLED(CONFIG_INTEL_IPS)
+ 	void (*link)(void);
+ 
+ 	link = symbol_get(ips_link_to_i915_driver);
+@@ -2747,6 +2748,7 @@
+ 		link();
+ 		symbol_put(ips_link_to_i915_driver);
+ 	}
++#endif
+ }
+ 
+ void intel_rps_driver_register(struct intel_rps *rps)
+--- a/drivers/gpu/drm/i915/gt/uc/intel_huc.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_huc.c
+@@ -170,6 +170,7 @@
+ 	hrtimer_start(&huc->delayed_load.timer, delay, HRTIMER_MODE_REL);
+ }
+ 
++#if IS_ENABLED(CONFIG_INTEL_MEI_GSC)
+ static int gsc_notifier(struct notifier_block *nb, unsigned long action, void *data)
+ {
+ 	struct device *dev = data;
+@@ -220,6 +221,20 @@
+ 	bus_unregister_notifier(bus, &huc->delayed_load.nb);
+ 	huc->delayed_load.nb.notifier_call = NULL;
+ }
++
++#else
++void intel_huc_register_gsc_notifier(struct intel_huc *huc,
++                                    const struct bus_type *bus)
++{
++	if (intel_huc_is_loaded_by_gsc(huc))
++		gsc_init_error(huc);
++}
++
++void intel_huc_unregister_gsc_notifier(struct intel_huc *huc,
++                                      const struct bus_type *bus)
++{
++}
++#endif
+ 
+ static void delayed_huc_load_init(struct intel_huc *huc)
+ {
+--- a/drivers/gpu/drm/i915/i915_memcpy.c
++++ b/drivers/gpu/drm/i915/i915_memcpy.c
+@@ -24,10 +24,9 @@
+ 
+ #include <linux/kernel.h>
+ #include <linux/string.h>
+-#include <linux/cpufeature.h>
+ #include <linux/bug.h>
+ #include <linux/build_bug.h>
+-#include <asm/fpu/api.h>
++#include <linuxkpi/fpu.h>
+ 
+ #include "i915_memcpy.h"
+ 
+@@ -166,7 +165,9 @@
+ 	 * Some hypervisors (e.g. KVM) don't support VEX-prefix instructions
+ 	 * emulation. So don't enable movntdqa in hypervisor guest.
+ 	 */
+-	if (static_cpu_has(X86_FEATURE_XMM4_1) &&
+-	    !boot_cpu_has(X86_FEATURE_HYPERVISOR))
++	unsigned int eax, ebx, ecx, edx;
++
++	asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
++	if ((ecx & BIT(19)) && !(ecx & BIT(31)))
+ 		static_branch_enable(&has_movntdqa);
+ }
+--- a/drivers/gpu/drm/i915/gt/intel_gt_pm_debugfs.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt_pm_debugfs.c
+@@ -4,6 +4,7 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#include <linux/debugfs.h>
+ #include <linux/seq_file.h>
+ #include <linux/string_helpers.h>
+ 
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_debugfs.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_debugfs.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2020 Intel Corporation
+  */
+ 
++#include <linux/debugfs.h>
+ #include <drm/drm_print.h>
+ 
+ #include "gt/intel_gt_debugfs.h"
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_log_debugfs.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_log_debugfs.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2020 Intel Corporation
+  */
+ 
++#include <linux/debugfs.h>
+ #include <linux/fs.h>
+ #include <drm/drm_print.h>
+ 
+--- a/drivers/gpu/drm/i915/display/intel_display_power_well.c
++++ b/drivers/gpu/drm/i915/display/intel_display_power_well.c
+@@ -1289,7 +1289,9 @@
+ 	vlv_pps_reset_all(display);
+ 
+ 	/* Prevent us from re-enabling polling on accident in late suspend */
++#ifdef CONFIG_PM_SLEEP
+ 	if (!display->drm->dev->power.is_suspended)
++#endif
+ 		intel_hpd_poll_enable(display);
+ }
+ 
+--- a/drivers/gpu/drm/i915/i915_utils.c
++++ b/drivers/gpu/drm/i915/i915_utils.c
+@@ -49,8 +49,10 @@
+ 
+ bool i915_vtd_active(struct drm_i915_private *i915)
+ {
++#if IS_ENABLED(CONFIG_IOMMU_API)
+ 	if (device_iommu_mapped(i915->drm.dev))
+ 		return true;
++#endif
+ 
+ 	/* Running as a guest, we assume the host is enforcing VT'd */
+ 	return i915_run_as_guest();

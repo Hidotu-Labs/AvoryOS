@@ -138,6 +138,11 @@ void dma_free_attrs(struct device *dev, size_t size, void *cpu_addr,
 
   if (!size || !cpu_addr || ZERO_OR_NULL_PTR(cpu_addr))
     return;
+  /* Same overflow guard as the alloc side: rounding or the
+   * pages<<PAGE_SHIFT recompute must not wrap into a wrong order
+   * (which would free the wrong number of pages). */
+  if (size > ~(size_t)0 - (PAGE_SIZE - 1))
+    return;
 
   pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
   order = get_order(pages << PAGE_SHIFT);
@@ -229,15 +234,15 @@ void dma_unmap_single_attrs(struct device *dev, dma_addr_t addr, size_t size,
   (void)attrs;
 }
 
-int dma_map_sg(struct device *dev, struct scatterlist *sgl, int nents,
-               enum dma_data_direction dir) {
+int dma_map_sg_attrs(struct device *dev, struct scatterlist *sgl, int nents,
+               enum dma_data_direction dir, unsigned long attrs) {
   struct scatterlist *sg;
   int i;
   if (!sgl || nents <= 0)
     return 0;
   for_each_sg(sgl, sg, nents, i) {
     dma_addr_t addr = dma_map_page_attrs(dev, sg_page(sg), sg->offset,
-                                         sg->length, dir, 0);
+                                         sg->length, dir, attrs);
     if (addr == DMA_MAPPING_ERROR) {
       for_each_sg(sgl, sg, nents, i) {
         sg->dma_address = DMA_MAPPING_ERROR;
@@ -251,13 +256,17 @@ int dma_map_sg(struct device *dev, struct scatterlist *sgl, int nents,
   return nents;
 }
 
+int dma_map_sg(struct device *dev, struct scatterlist *sgl, int nents,
+               enum dma_data_direction dir) {
+  return dma_map_sg_attrs(dev, sgl, nents, dir, 0);
+}
+
 int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
                     enum dma_data_direction dir, unsigned long attrs) {
   int mapped;
-  (void)attrs;
   if (!sgt || !sgt->sgl || !sgt->orig_nents)
     return -EINVAL;
-  mapped = dma_map_sg(dev, sgt->sgl, sgt->orig_nents, dir);
+  mapped = dma_map_sg_attrs(dev, sgt->sgl, sgt->orig_nents, dir, attrs);
   sgt->nents = mapped;
   return mapped ? 0 : -EIO;
 }

@@ -5,7 +5,7 @@
  *
  * Rules: opaque handles (void *), plain integers, and byte buffers only.
  * Nothing here exposes struct usb_device or struct block_device layout to
- * Rust.  Compiled to real code only with USE_RUST_USB=1.
+ * Rust.
  *
  * Return conventions: functions returning int give 0 or a positive value on
  * success and a negative value on failure. */

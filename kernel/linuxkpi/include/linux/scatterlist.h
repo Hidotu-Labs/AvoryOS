@@ -46,14 +46,24 @@ static inline void *sg_virt(struct scatterlist *sg) {
   return (char *)page_address(sg_page(sg)) + sg->offset;
 }
 
+static inline void sg_mark_end(struct scatterlist *sg) {
+  sg->page_link = (sg->page_link & ~SG_CHAIN) | SG_END;
+}
+
+static inline void sg_assign_page(struct scatterlist *sg, struct page *page) {
+  sg->page_link = (sg->page_link & (SG_CHAIN | SG_END)) | (unsigned long)page;
+}
+
 static inline void sg_set_page(struct scatterlist *sg, struct page *page,
                                unsigned int len, unsigned int offset) {
-  unsigned long page_link = sg->page_link & (SG_CHAIN | SG_END);
-
-  /* Preserve SG_CHAIN/SG_END tags like upstream sg_assign_page(). */
-  sg->page_link = page_link | (unsigned long)page;
+  sg_assign_page(sg, page);
   sg->offset = offset;
   sg->length = len;
+}
+
+static inline void sg_set_folio(struct scatterlist *sg, struct folio *folio,
+                                unsigned int len, unsigned int offset) {
+  sg_set_page(sg, &folio->page, len, offset);
 }
 
 static inline void sg_set_buf(struct scatterlist *sg, const void *buf,

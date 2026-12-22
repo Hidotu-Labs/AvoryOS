@@ -640,6 +640,19 @@ int fb_get_kd_mode(void) {
     return fb_global.kd_mode;
 }
 
+void fb_quiesce_console(void) {
+    /* No flush: the incoming owner modesets the pipe itself, and copying
+     * the deferred console frame from probe context is exactly the stall
+     * this handoff exists to avoid. Dropping the pending swap also stops
+     * the BSP tick from presenting it over the new owner's pixels. */
+    console_drop_pending_swap();
+    fb_global.kd_mode = KD_GRAPHICS;
+}
+
+/* LinuxKPI DRM console (i915/amdgpu fb client); weak so native-only builds
+ * still link. */
+extern void linuxkpi_drm_console_enter_graphics(void) __attribute__((weak));
+
 void fb_set_kd_mode(int mode) {
     int old = fb_global.kd_mode;
     /* A pending console swap would clobber a graphics client's pixels, and it
@@ -647,6 +660,10 @@ void fb_set_kd_mode(int mode) {
     if (mode == KD_GRAPHICS)
         console_flush_pending_swap();
     fb_global.kd_mode = mode;
+    /* Hand the display server a black screen, not the console's last text. */
+    if (mode == KD_GRAPHICS && old != KD_GRAPHICS &&
+        linuxkpi_drm_console_enter_graphics)
+        linuxkpi_drm_console_enter_graphics();
     /* Plymouth DRM splash quits via KDSETMODE KD_TEXT but never unblanks or
      * redraws, leaving the last splash buffer (often cleared black) scanned
      * out while SDDM/login runs blind underneath. Restore the text console

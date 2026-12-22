@@ -108,6 +108,10 @@ bool hpet_init(void) {
     
     // Map the HPET MMIO region
     uint64_t phys_addr = hpet_table->address.address;
+    if (phys_addr == 0) {
+        kprintf("%s", ("[ERR] HPET base address is zero.\n"));
+        return false;
+    }
     hpet_base = (volatile uint64_t *)(phys_addr + pmm_get_hhdm_offset());
     
     kprintf("%s", ("     HPET Base Address: 0x"));
@@ -205,7 +209,7 @@ uint8_t hpet_get_timer_count(void) {
 }
 
 bool hpet_configure_timer_periodic(uint8_t timer_id, uint32_t frequency) {
-    if (!hpet_initialized || timer_id >= hpet_timer_count) return false;
+    if (!hpet_initialized || timer_id >= hpet_timer_count || frequency == 0) return false;
     
     // Check if timer supports periodic mode
     uint64_t timer_cap = hpet_read_reg(HPET_REG_TIMER_CONF(timer_id));

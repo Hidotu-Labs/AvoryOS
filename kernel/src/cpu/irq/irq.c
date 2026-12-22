@@ -107,8 +107,7 @@ bool irq_install_handler(uint8_t irq_no, isr_t handler, uint16_t flags) {
     uint16_t route_flags = flags;
     if (route_flags == 0)
       acpi_get_irq_override(irq_no, &gsi, &route_flags);
-    ioapic_route_irq((uint8_t)gsi, 32 + irq_no, (uint8_t)lapic_get_id(),
-                     route_flags);
+    ioapic_route_irq(gsi, 32 + irq_no, lapic_get_id(), route_flags);
   }
   return true;
 }
@@ -121,7 +120,7 @@ void irq_manager_sync(void) {
       if (flags == 0)
         acpi_get_irq_override(i, &gsi, &flags);
       if (ioapic_is_ready() && lapic_is_ready()) {
-        ioapic_route_irq((uint8_t)gsi, 32 + i, (uint8_t)lapic_get_id(), flags);
+        ioapic_route_irq(gsi, 32 + i, lapic_get_id(), flags);
       }
     }
   }

@@ -17,17 +17,26 @@
 #include <linuxkpi/gpu_diag.h>
 
 /* VM_IO also describes TTM's ordinary GTT RAM. Match the direct mapping for
- * RAM; honor the driver's cache protection for BAR mappings. */
+ * RAM; honor the driver's cache protection for BAR mappings.
+ *
+ * driver_cache: the caller opted out of PAT memtype tracking (Linux
+ * remap_pfn_range_notrack()), so its pgprot cache mode is authoritative even
+ * for RAM. i915 maps shmem-backed GEM objects WC this way; downgrading them to
+ * WB leaves CPU writes in the LLC, which the display engine does not snoop, so
+ * scanout shows stale lines. */
 static unsigned long kpi_vma_pte_flags(struct vm_area_struct *vma,
-                                      uint64_t phys, pgprot_t prot) {
+                                      uint64_t phys, pgprot_t prot,
+                                      bool driver_cache) {
   unsigned long flags = ASC_PAGE_USER;
 
   if (vma->vm_flags & VM_WRITE)
     flags |= ASC_PAGE_RW;
   if (!(vma->vm_flags & VM_EXEC))
     flags |= ASC_PAGE_NX;
-  if (asc_pmm_is_managed(phys))
+  if (asc_pmm_is_managed(phys) && !driver_cache)
     flags |= linuxkpi_page_cache_flags(phys);
+  else if (asc_pmm_is_managed(phys))
+    flags |= pgprot_val(prot) & (ASC_PAGE_PAT | ASC_PAGE_PCD | ASC_PAGE_PWT);
   else {
     unsigned long cache = pgprot_val(prot) &
                            (ASC_PAGE_PAT | ASC_PAGE_PCD | ASC_PAGE_PWT);
@@ -39,7 +48,8 @@ static unsigned long kpi_vma_pte_flags(struct vm_area_struct *vma,
 }
 
 static int kpi_map_phys(uint64_t addr, uint64_t phys, unsigned long size,
-                        struct vm_area_struct *vma, pgprot_t prot) {
+                        struct vm_area_struct *vma, pgprot_t prot,
+                        bool driver_cache) {
   __UINT64_TYPE__ *pml4 = asc_vmm_get_active_pml4();
 
   if (!pml4)
@@ -47,8 +57,9 @@ static int kpi_map_phys(uint64_t addr, uint64_t phys, unsigned long size,
 
   size = (size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
   for (unsigned long off = 0; off < size; off += PAGE_SIZE) {
-    unsigned long flags=kpi_vma_pte_flags(vma,phys+off,prot);
-    if (asc_pmm_is_managed(phys+off))
+    unsigned long flags =
+        kpi_vma_pte_flags(vma, phys + off, prot, driver_cache);
+    if (asc_pmm_is_managed(phys + off) && !driver_cache)
       gpu_diag_cache_check(vma,phys+off,flags&(ASC_PAGE_PAT|ASC_PAGE_PCD|ASC_PAGE_PWT));
     if (!asc_vmm_map_page(pml4, addr + off, phys + off,
                           flags))
@@ -60,21 +71,27 @@ static int kpi_map_phys(uint64_t addr, uint64_t phys, unsigned long size,
   return 0;
 }
 
-int remap_pfn_range_notrack(struct vm_area_struct *vma, unsigned long addr,
-                            unsigned long pfn, unsigned long size,
-                            pgprot_t prot) {
+static int kpi_remap_pfn_range(struct vm_area_struct *vma, unsigned long addr,
+                               unsigned long pfn, unsigned long size,
+                               pgprot_t prot, bool driver_cache) {
   if (addr < vma->vm_start || addr + size > vma->vm_end)
     return -EINVAL;
   if (addr & ~PAGE_MASK)
     return -EINVAL;
 
-  return kpi_map_phys(addr, (uint64_t)pfn << PAGE_SHIFT, size,
-                      vma, prot);
+  return kpi_map_phys(addr, (uint64_t)pfn << PAGE_SHIFT, size, vma, prot,
+                      driver_cache);
+}
+
+int remap_pfn_range_notrack(struct vm_area_struct *vma, unsigned long addr,
+                            unsigned long pfn, unsigned long size,
+                            pgprot_t prot) {
+  return kpi_remap_pfn_range(vma, addr, pfn, size, prot, true);
 }
 
 int remap_pfn_range(struct vm_area_struct *vma, unsigned long addr,
                     unsigned long pfn, unsigned long size, pgprot_t prot) {
-  return remap_pfn_range_notrack(vma, addr, pfn, size, prot);
+  return kpi_remap_pfn_range(vma, addr, pfn, size, prot, false);
 }
 
 int vm_insert_page(struct vm_area_struct *vma, unsigned long addr,
@@ -83,7 +100,7 @@ int vm_insert_page(struct vm_area_struct *vma, unsigned long addr,
     return -EINVAL;
   get_page(page);
   return kpi_map_phys(addr, page_to_phys(page), PAGE_SIZE,
-                      vma, vma->vm_page_prot);
+                      vma, vma->vm_page_prot, false);
 }
 
 vm_fault_t vmf_insert_page(struct vm_fault *vmf, struct page *page) {
@@ -99,18 +116,18 @@ vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma, unsigned long addr,
   if (addr < vma->vm_start || addr + PAGE_SIZE > vma->vm_end)
     return VM_FAULT_SIGBUS;
   ret = kpi_map_phys(addr, (uint64_t)pfn << PAGE_SHIFT, PAGE_SIZE,
-                     vma, prot);
+                     vma, prot, false);
   return ret ? VM_FAULT_SIGBUS : VM_FAULT_NOPAGE;
 }
 
 vm_fault_t vmf_insert_pfn(struct vm_area_struct *vma, unsigned long addr,
                           unsigned long pfn) {
-  return vmf_insert_pfn_prot(vma, addr, pfn, __pgprot(0));
+  return vmf_insert_pfn_prot(vma, addr, pfn, vma->vm_page_prot);
 }
 
 vm_fault_t vmf_insert_mixed(struct vm_area_struct *vma, unsigned long addr,
                             unsigned long pfn) {
-  return vmf_insert_pfn_prot(vma, addr, pfn, __pgprot(0));
+  return vmf_insert_pfn_prot(vma, addr, pfn, vma->vm_page_prot);
 }
 
 void zap_vma_ptes(struct vm_area_struct *vma, unsigned long address,

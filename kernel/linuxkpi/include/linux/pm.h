@@ -25,6 +25,9 @@ typedef struct pm_message {
   int event;
 } pm_message_t;
 
+#define PM_EVENT_FREEZE 0x0001
+#define PM_EVENT_SUSPEND 0x0002
+
 struct dev_pm_ops {
   int (*prepare)(struct device *dev);
   void (*complete)(struct device *dev);

@@ -163,9 +163,13 @@ static int guest_read_code(struct avm_vm *vm, const uint8_t *v, uint64_t gva,
 int avm_mmio_guest_read(struct avm_vm *vm, uint64_t gpa, void *buf, uint64_t len) {
   for (uint32_t i = 0; i < AVM_MAX_SLOTS; i++) {
     const struct avm_slot *s = &vm->slots[i];
-    if (!s->used || gpa < s->gpa || gpa + len > s->gpa + s->size)
+    if (!s->used)
       continue;
-    memcpy(buf, (const void *)(s->hva + (gpa - s->gpa)), len);
+    /* Overflow-safe containment: gpa+len and s->gpa+s->size can wrap. */
+    uint64_t off = gpa - s->gpa;
+    if (off > s->size || len > s->size - off)
+      continue;
+    memcpy(buf, (const void *)(s->hva + off), len);
     return 0;
   }
   return -1;
@@ -174,9 +178,12 @@ int avm_mmio_guest_read(struct avm_vm *vm, uint64_t gpa, void *buf, uint64_t len
 int avm_mmio_guest_write(struct avm_vm *vm, uint64_t gpa, const void *buf, uint64_t len) {
   for (uint32_t i = 0; i < AVM_MAX_SLOTS; i++) {
     const struct avm_slot *s = &vm->slots[i];
-    if (!s->used || s->readonly || gpa < s->gpa || gpa + len > s->gpa + s->size)
+    if (!s->used || s->readonly)
       continue;
-    memcpy((void *)(s->hva + (gpa - s->gpa)), buf, len);
+    uint64_t off = gpa - s->gpa;
+    if (off > s->size || len > s->size - off)
+      continue;
+    memcpy((void *)(s->hva + off), buf, len);
     return 0;
   }
   return -1;
@@ -250,9 +257,12 @@ static uint64_t size_mask(uint8_t size) {
   return ~0ull;
 }
 
-/* 16-bit addressing: base and index registers chosen by the r/m field. */
+/* 16-bit addressing: base and index registers chosen by the r/m field.
+ * On any read past code_len, *p is set to -1 and the caller abandons
+ * the decode (the fetched instruction bytes are a fixed-size stack
+ * buffer, so displacement reads must be bounded explicitly). */
 static uint64_t ea16(struct avm_vcpu *vcpu, uint8_t mod, uint8_t rm,
-                     const uint8_t *code, int *p) {
+                     const uint8_t *code, int code_len, int *p) {
   uint64_t base = 0, index = 0;
   switch (rm) {
   case 0: base = gpr_get(vcpu, REG_BX); index = gpr_get(vcpu, REG_SI); break;
@@ -266,15 +276,20 @@ static uint64_t ea16(struct avm_vcpu *vcpu, uint8_t mod, uint8_t rm,
   }
 
   uint64_t disp = 0;
-  if (mod == 0 && rm == 6) {
+  if ((mod == 0 && rm == 6) || mod == 2) {
+    if (*p + 2 > code_len) {
+      *p = -1;
+      return 0;
+    }
     disp = (uint16_t)(code[*p] | (code[*p + 1] << 8));
     *p += 2;
   } else if (mod == 1) {
+    if (*p >= code_len) {
+      *p = -1;
+      return 0;
+    }
     disp = (uint64_t)(int64_t)(int8_t)code[*p];
     *p += 1;
-  } else if (mod == 2) {
-    disp = (uint16_t)(code[*p] | (code[*p + 1] << 8));
-    *p += 2;
   }
   return (base + index + disp) & 0xFFFF;
 }
@@ -283,8 +298,8 @@ static uint64_t ea16(struct avm_vcpu *vcpu, uint8_t mod, uint8_t rm,
  * Sets *rip_rel when 64-bit RIP-relative addressing ([rip + disp32]) is used. */
 static uint64_t ea32_64(struct avm_vcpu *vcpu, uint8_t mod, uint8_t rm,
                         bool addr64, uint8_t rex_x, uint8_t rex_b,
-                        const uint8_t *code, int *p, bool *rip_rel,
-                        int64_t *rip_disp) {
+                        const uint8_t *code, int code_len, int *p,
+                        bool *rip_rel, int64_t *rip_disp) {
   uint64_t base = 0, index = 0;
   int64_t disp = 0;
   bool disp32_only = false;
@@ -292,6 +307,10 @@ static uint64_t ea32_64(struct avm_vcpu *vcpu, uint8_t mod, uint8_t rm,
   *rip_disp = 0;
 
   if (rm == 4) {
+    if (*p >= code_len) {
+      *p = -1;
+      return 0;
+    }
     uint8_t sib = code[(*p)++];
     uint8_t scale = sib >> 6;
     uint8_t idx_low = (sib >> 3) & 7;
@@ -313,11 +332,19 @@ static uint64_t ea32_64(struct avm_vcpu *vcpu, uint8_t mod, uint8_t rm,
   }
 
   if (disp32_only || mod == 2) {
+    if (*p + 4 > code_len) {
+      *p = -1;
+      return 0;
+    }
     uint32_t d = (uint32_t)(code[*p] | (code[*p + 1] << 8) | (code[*p + 2] << 16) |
                             ((uint32_t)code[*p + 3] << 24));
     disp = addr64 ? (int64_t)(int32_t)d : (int64_t)(uint64_t)d;
     *p += 4;
   } else if (mod == 1) {
+    if (*p >= code_len) {
+      *p = -1;
+      return 0;
+    }
     disp = (int64_t)(int8_t)code[*p];
     *p += 1;
   }
@@ -460,12 +487,16 @@ static bool decode(struct avm_vcpu *vcpu, struct avm_insn *in) {
     /* A direct address: the displacement follows the opcode. */
     uint64_t disp = 0;
     int n = addr16 ? 2 : (addr64 ? 8 : 4);
+    if (p + n > (int)sizeof(code))
+      return false;
     for (int i = 0; i < n; i++)
       disp |= (uint64_t)code[p + i] << (8 * i);
     p += n;
     in->reg = REG_AX;
     in->gpa = seg + disp;
   } else {
+    if (p >= (int)sizeof(code))
+      return false;
     uint8_t modrm = code[p++];
     uint8_t mod = modrm >> 6;
     uint8_t regf = (modrm >> 3) & 7;
@@ -480,16 +511,23 @@ static bool decode(struct avm_vcpu *vcpu, struct avm_insn *in) {
       return false;  /* register-to-register, not a memory access */
 
     uint64_t ea = addr16
-                      ? ea16(vcpu, mod, rm, code, &p)
-                      : ea32_64(vcpu, mod, rm, addr64, rex_x, rex_b, code, &p,
+                      ? ea16(vcpu, mod, rm, code, (int)sizeof(code), &p)
+                      : ea32_64(vcpu, mod, rm, addr64, rex_x, rex_b, code,
+                                (int)sizeof(code), &p,
                                 &rip_rel, &rip_disp);
+    if (p < 0)
+      return false; /* displacement/SIB ran past the fetched bytes */
     in->gpa = seg + ea;
   }
 
   if (op == OP_MOV_RM8_IMM8) {
+    if (p >= (int)sizeof(code))
+      return false;
     in->imm = code[p++];
   } else if (op == OP_MOV_RM_IMM) {
     int n = in->size == 2 ? 2 : 4;
+    if (p + n > (int)sizeof(code))
+      return false;
     uint64_t imm = 0;
     for (int i = 0; i < n; i++)
       imm |= (uint64_t)code[p + i] << (8 * i);

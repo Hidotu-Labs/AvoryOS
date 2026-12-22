@@ -1,6 +1,4 @@
-/* C shim for the Rust USB class drivers (see usb_rust_glue.h).
- * Empty unless built with USE_RUST_USB=1. */
-#ifdef USE_RUST_USB
+/* C shim for the Rust USB class drivers (see usb_rust_glue.h). */
 
 #include "usb_rust_glue.h"
 #include "usb.h"
@@ -247,4 +245,3 @@ void usb_rust_diag_append(void *diag, const char *s, size_t len) {
   usb_diag_printf((struct usb_diag *)diag, "%.*s", (int)len, s);
 }
 
-#endif /* USE_RUST_USB */

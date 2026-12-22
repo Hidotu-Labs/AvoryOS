@@ -143,8 +143,10 @@ size_t heap_ksize(const void *ptr) {
   return 0;
 }
 
-void heap_get_info(char *buf) {
+void heap_get_info(char *buf, size_t buf_size) {
+  if (!buf || !buf_size)
+    return;
   buf[0] = '\0';
-  heap_slab_get_info(buf);
-  heap_big_get_info(buf);
+  heap_slab_get_info(buf, buf_size);
+  heap_big_get_info(buf, buf_size);
 }

@@ -1284,6 +1284,51 @@ void lockdiag_dump_all(const char *reason) {
     }
   }
 
+#ifdef LINUXKPI_LINUX_IMPORTED
+  /* LinuxKPI sleeping-mutex owners next, for the same reason: a DRM/KMS
+   * stall (mode_config.mutex, connection_mutex...) is one sleeping owner that
+   * every later waiter, Xorg's GETCONNECTOR included, queues behind. On real
+   * hardware the per-CPU idle stacks below push it off the overlay. */
+  if (spinlock_try_acquire(&tid_lock)) {
+    extern void *linuxkpi_mutex_owner_thread(void *mutex);
+    const void *seen[4] = {0};
+    unsigned nseen = 0;
+    for (const struct thread *t = global_thread_list; t && nseen < 4;
+         t = t->global_next) {
+      void *m = __atomic_load_n(&t->kpi_wait_mutex, __ATOMIC_ACQUIRE);
+      if (!m)
+        continue;
+      bool dup = false;
+      for (unsigned i = 0; i < nseen; i++)
+        dup = dup || seen[i] == m;
+      if (dup)
+        continue;
+      seen[nseen++] = m;
+      const struct thread *owner = linuxkpi_mutex_owner_thread(m);
+      ld_str("\n[LOCKDIAG] KPI MUTEX ");
+      ld_hex((uint64_t)(uintptr_t)m);
+      ld_str(" waiter tid=");
+      ld_dec(t->tid);
+      ld_str(" comm=");
+      ld_comm(t->comm);
+      ld_str("\n[LOCKDIAG]   OWNER: ");
+      dump_thread(owner);
+      if (owner) {
+        ld_str(" on_cpu=");
+        ld_dec(__atomic_load_n(&owner->on_cpu, __ATOMIC_ACQUIRE));
+        ld_str(" kpi-mutex-wait=");
+        ld_hex((uint64_t)(uintptr_t)__atomic_load_n(&owner->kpi_wait_mutex,
+                                                    __ATOMIC_ACQUIRE));
+        ld_str(" kpi-timeout=");
+        ld_dec(owner->kpi_timeout_active);
+        if (!__atomic_load_n(&owner->on_cpu, __ATOMIC_ACQUIRE))
+          dump_parked_stack(owner);
+      }
+    }
+    spinlock_release(&tid_lock);
+  }
+#endif
+
   uint64_t ack = lockdiag_probe_cpus(LOCKDIAG_PROBE_TIMEOUT_MS);
 
   ld_str("\n[LOCKDIAG] probe acks: cpu");
@@ -1432,24 +1477,6 @@ void lockdiag_dump_all(const char *reason) {
   }
   if (got_tid_lock) {
     ld_str("\n[LOCKDIAG] display tasks and blocked / waiting threads:");
-    /* Reserve the first pass for the compositor and native GPU workers.
-     * A browser can have more than 128 sleeping threads; prioritizing its
-     * journal owner used to exhaust the report before KWin ever appeared.
-     * Match whole display process groups so render/input workers are kept. */
-    uint32_t display_groups[8];
-    unsigned display_group_count = 0;
-    for (const struct thread *t = global_thread_list; t; t = t->global_next) {
-      if (strncmp(t->comm, "kwin", 4) && strncmp(t->comm, "Xorg", 4) &&
-          strncmp(t->comm, "Xwayland", 8) && strncmp(t->comm, "weston", 6) &&
-          strncmp(t->comm, "xfwm4", 5) && strncmp(t->comm, "Thunar", 6) &&
-          strncmp(t->comm, "thunar", 6))
-        continue;
-      bool found = false;
-      for (unsigned i = 0; i < display_group_count; i++)
-        found |= display_groups[i] == t->tgid;
-      if (!found && display_group_count < 8)
-        display_groups[display_group_count++] = t->tgid;
-    }
     uint32_t focus_tgid = 0;
     uint32_t journal_owner = 0;
     /* A blocked regular write can hold the journal and stall an entire
@@ -1566,34 +1593,15 @@ void lockdiag_dump_all(const char *reason) {
       ld_dec(busy_count);
       ld_str(" (game-join focus: Main + workers print first)");
     }
-    /* The desktop compositor and its X server are what every GUI client
-     * ultimately waits on, and a stall there looks like an unrelated hang in
-     * dozens of processes (clients stuck in connect(), D-Bus callers, ...).
-     * Always report them in full, including their render/worker threads. */
-    uint32_t compositor_tgids[6];
-    unsigned compositor_count = 0;
-    for (const struct thread *t = global_thread_list; t; t = t->global_next) {
-      if (t->tid != t->tgid || compositor_count >= 6)
-        continue;
-      if ((strncmp(t->comm, "kwin_wayland", 12) == 0 &&
-           strncmp(t->comm, "kwin_wayland_wr", 15) != 0) ||
-          strncmp(t->comm, "Xwayland", 8) == 0 ||
-          strncmp(t->comm, "plasmashell", 11) == 0)
-        compositor_tgids[compositor_count++] = t->tgid;
-    }
-    for (int pass = 0; pass < 6; pass++) {
+    for (int pass = 0; pass < 4; pass++) {
     for (const struct thread *t = global_thread_list; t; t = t->global_next) {
       /* A thread that died while holding a lock leaves it held forever, and it
        * will never appear in the blocked list: the lock spotlight above is what
        * names the holder, this is what says whether the holder still exists. */
       if (t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE) {
-        bool key_dead = strncmp(t->comm, "Xorg", 4) == 0 ||
-                        strncmp(t->comm, "xfwm4", 5) == 0 ||
-                        strncmp(t->comm, "Thunar", 6) == 0 ||
-                        strncmp(t->comm, "thunar", 6) == 0;
-        if (pass != (key_dead ? 0 : 5)) continue;
+        if (pass != 3) continue;
         dead_total++;
-        if (key_dead || dead_shown < 8) {
+        if (dead_shown < 8) {
           ld_str("\n[LOCKDIAG]   [zombie/exited] tid=");
           ld_dec(t->tid);
           ld_str(" tgid=");
@@ -1629,41 +1637,16 @@ void lockdiag_dump_all(const char *reason) {
         }
         continue;
       }
-      bool display = strncmp(t->comm, "virtio-gpu", 10) == 0 ||
-                     strncmp(t->comm, "virtio-present", 14) == 0;
-      for (unsigned i = 0; i < display_group_count; i++)
-        display |= t->tgid == display_groups[i];
-      if (t->state != THREAD_BLOCKED && t->state != THREAD_SLEEPING &&
-          !(display && t->state == THREAD_READY))
+      if (t->state != THREAD_BLOCKED && t->state != THREAD_SLEEPING)
         continue;
-      bool compositor = false;
-      for (unsigned ci = 0; ci < compositor_count; ci++)
-        compositor |= t->tgid == compositor_tgids[ci];
+      /* Focus tiers, first-seen first: journal-owner and busiest blocked
+       * groups (plus linuxkpi-flagged threads). */
       bool focused = t->kpi_data || (focus_tgid && t->tgid == focus_tgid) ||
-                     (busy_tgid && t->tgid == busy_tgid) || compositor ||
-                     strncmp(t->comm, "kded6", 5) == 0 ||
-                     /* Plasma startup chain: a black screen means one of
-                      * these never launched or never mapped plasmashell. */
-                     strncmp(t->comm, "plasma", 6) == 0 ||
-                     strncmp(t->comm, "startplasma", 11) == 0 ||
-                     strncmp(t->comm, "ksmserver", 9) == 0 ||
-                     strncmp(t->comm, "ksplash", 7) == 0 ||
-                     strncmp(t->comm, "dbus-daemon", 11) == 0 ||
-                     strncmp(t->comm, "Xorg", 4) == 0 ||
-                     strncmp(t->comm, "glxgears", 8) == 0 ||
-                     strncmp(t->comm, "xfce4-ab", 8) == 0 ||
-                     /* Cinnamon/GNOME session: compositor + session manager. */
-                     strncmp(t->comm, "cinnamon", 8) == 0 ||
-                     strncmp(t->comm, "gnome-shell", 11) == 0 ||
-                     strncmp(t->comm, "wine", 4) == 0;
-      bool display_main = display && (t->tid == t->tgid);
-      bool xorg_main = display_main && strncmp(t->comm, "Xorg", 4) == 0;
-      if ((pass == 0 && !xorg_main) ||
-          (pass == 1 && (!display_main || xorg_main)) ||
-          (pass == 2 && (!display || display_main)) ||
-          (pass == 3 && (display || !focused)) ||
-          (pass == 4 && (display || focused || t->in_futex_wait)) ||
-          (pass == 5 && (display || focused || !t->in_futex_wait)))
+                     (busy_tgid && t->tgid == busy_tgid);
+      if ((pass == 0 && !(focused && t->tid == t->tgid)) ||
+          (pass == 1 && (!focused || t->tid == t->tgid)) ||
+          (pass == 2 && (focused || !t->in_futex_wait)) ||
+          (pass == 3 && (focused || t->in_futex_wait)))
         continue;
       blocked_total++;
       if (shown >= 128)
@@ -1677,14 +1660,6 @@ void lockdiag_dump_all(const char *reason) {
       ld_comm(t->comm);
       ld_str(" ");
       ld_str(state_name(t->state));
-      if (display) {
-        ld_str(" [display on_cpu="); ld_dec(t->on_cpu);
-        ld_str(" on_rq="); ld_dec(t->se.on_rq);
-        ld_str(" ready_since_ms="); ld_dec(t->ready_since_ms);
-        ld_str(" need_resched="); ld_dec(t->need_resched);
-        ld_str(" irq_depth="); ld_dec(t->kpi_irq_depth);
-        ld_str("]");
-      }
 #ifdef LINUXKPI_LINUX_IMPORTED
       if (t->kpi_wait_mutex) {
         extern void *linuxkpi_mutex_owner_thread(void *mutex);
@@ -1698,8 +1673,7 @@ void lockdiag_dump_all(const char *reason) {
         ld_str("]");
       }
 #endif
-      if (t->kpi_wait_prepared || t->kpi_timeout_active ||
-          strncmp(t->comm, "Xorg", 4) == 0) {
+      if (t->kpi_wait_prepared || t->kpi_timeout_active) {
         ld_str(" [kpi prepared="); ld_dec(t->kpi_wait_prepared);
         ld_str(" timeout="); ld_dec(t->kpi_timeout_active);
         ld_str(" wake="); ld_dec(t->kpi_wake_pending);
@@ -1779,8 +1753,7 @@ void lockdiag_dump_all(const char *reason) {
        * changed = lost wake), so sample them too instead of skipping
        * every thread that woke during the seconds-long report scan. */
       if (focused && t->mm &&
-          (!t->in_futex_wait || parked_ms > 10000 || parked_ms == 0 ||
-           compositor))
+          (!t->in_futex_wait || parked_ms > 10000 || parked_ms == 0))
         dump_user_wait(t);
     }
     }
@@ -1795,7 +1768,7 @@ void lockdiag_dump_all(const char *reason) {
       for (const struct thread *t = global_thread_list; t; t = t->global_next) {
         if (t->state != THREAD_RUNNING && t->state != THREAD_READY)
           continue;
-        if (strncmp(t->comm, "idle", 4) == 0)
+        if (t->is_idle)
           continue;
         if (active++ >= 48)
           continue;
@@ -2173,6 +2146,7 @@ void lockdiag_keyboard_event(uint16_t code, bool pressed) {
   if (code == 1 /* KEY_ESC */ && pressed &&
       __atomic_load_n(&ld_scr_overlay_active, __ATOMIC_ACQUIRE)) {
     __atomic_store_n(&ld_scr_overlay_active, 0, __ATOMIC_RELEASE);
+    linuxkpi_drm_direct_end();
     return;
   }
 

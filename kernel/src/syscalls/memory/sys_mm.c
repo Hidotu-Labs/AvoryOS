@@ -979,7 +979,10 @@ uint64_t sys_munmap(uint64_t addr, uint64_t length, uint64_t a2, uint64_t a3,
     return E_INVAL;
   if (addr & (PAGE_SIZE - 1))
     return E_INVAL; // addr must be page-aligned (POSIX).
-  if (!is_user_pointer(addr) || !is_user_pointer(addr + length - 1))
+  /* Overflow-safe endpoint check: addr+length-1 itself wraps for
+   * huge lengths (addr=0x10000, length=2^64-0x8000 passed the old
+   * check with endpoint 0x7fff and inverted the range below). */
+  if (!is_user_pointer(addr) || length - 1 > USER_ADDR_MAX - addr)
     return E_INVAL;
 
   struct thread *current = sched_get_current();
@@ -2396,6 +2399,11 @@ static uint64_t sys_mbind(uint64_t addr, uint64_t len, uint64_t mode_raw,
     return (uint64_t)-22; // EINVAL
   if (len == 0)
     return 0;
+  /* addr+len must stay inside the user address space (same check as
+   * sys_mincore): without it the end computation below wraps and a
+   * huge non-wrapping len walks page-by-page under mm->lock. */
+  if (len > USER_ADDR_MAX - addr + 1)
+    return (uint64_t)-12; // ENOMEM: range outside the user address space
 
   int mode = (int)(mode_raw & ~MPOL_MODE_FLAGS);
   if (mode < 0 || mode >= MPOL_MAX)
@@ -2413,23 +2421,25 @@ static uint64_t sys_mbind(uint64_t addr, uint64_t len, uint64_t mode_raw,
 
   uint64_t end = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
+  /* Iterate overlapping VMAs only: the work is bounded by the number
+   * of mappings in the range, not by its (possibly huge) span, and
+   * gaps between VMAs are skipped in O(log n) instead of per page. */
   spinlock_acquire(&current->mm->lock);
-  for (uint64_t va = addr; va < end; va += PAGE_SIZE) {
-    struct vma *v = vma_find(&current->mm->vmas, va);
-    if (v) {
-      v->numa_policy = mode;
-      v->numa_nodemask = mask;
-      if (mode == MPOL_PREFERRED) {
-        for (int i = 0; i < MAX_NUMA_NODES; i++) {
-          if (mask & (1ULL << i)) {
-            v->numa_preferred_node = i;
-            break;
-          }
+  for (uint64_t va = addr; va < end;) {
+    struct vma *v = vma_find_overlap(&current->mm->vmas, va, end);
+    if (!v)
+      break;
+    v->numa_policy = mode;
+    v->numa_nodemask = mask;
+    if (mode == MPOL_PREFERRED) {
+      for (int i = 0; i < MAX_NUMA_NODES; i++) {
+        if (mask & (1ULL << i)) {
+          v->numa_preferred_node = i;
+          break;
         }
       }
-      if (v->end > va)
-        va = v->end - PAGE_SIZE;
     }
+    va = v->end;
   }
   spinlock_release(&current->mm->lock);
 
@@ -2441,8 +2451,29 @@ static uint64_t sys_mbind(uint64_t addr, uint64_t len, uint64_t mode_raw,
         break;
       }
     }
-    for (uint64_t va = addr; va < end; va += PAGE_SIZE) {
-      numa_migrate_page(current, va, target_node);
+    /* Migrate only mapped pages, in bounded batches of VMA segments
+     * collected under mm->lock (migration itself runs unlocked). */
+    for (uint64_t va = addr; va < end;) {
+      struct {
+        uint64_t start, end;
+      } segs[64];
+      int nsegs = 0;
+      spinlock_acquire(&current->mm->lock);
+      while (va < end && nsegs < 64) {
+        struct vma *v = vma_find_overlap(&current->mm->vmas, va, end);
+        if (!v) {
+          va = end;
+          break;
+        }
+        segs[nsegs].start = v->start > va ? v->start : va;
+        segs[nsegs].end = v->end < end ? v->end : end;
+        va = segs[nsegs].end;
+        nsegs++;
+      }
+      spinlock_release(&current->mm->lock);
+      for (int i = 0; i < nsegs; i++)
+        for (uint64_t p = segs[i].start; p < segs[i].end; p += PAGE_SIZE)
+          numa_migrate_page(current, p, target_node);
     }
   }
 

@@ -14,6 +14,7 @@
 
 #include <linux/completion.h>
 #include <linux/list.h>
+#include <linux/rcupdate.h>
 #include <linux/timer.h>
 #include <linux/workqueue_types.h>
 
@@ -49,6 +50,18 @@ extern struct workqueue_struct *system_unbound_wq;
 extern struct workqueue_struct *system_highpri_wq;
 extern struct workqueue_struct *system_power_efficient_wq;
 extern struct workqueue_struct *system_freezable_wq;
+
+struct rcu_work {
+  struct work_struct work;
+  struct rcu_head rcu;
+  struct workqueue_struct *wq;
+  work_func_t func;
+  atomic_t pending;
+};
+
+void linuxkpi_init_rcu_work(struct rcu_work *work, work_func_t func);
+#define INIT_RCU_WORK(work, func) linuxkpi_init_rcu_work(work, func)
+bool queue_rcu_work(struct workqueue_struct *wq, struct rcu_work *work);
 
 bool queue_work(struct workqueue_struct *wq, struct work_struct *work);
 bool queue_work_on(int cpu, struct workqueue_struct *wq,
@@ -105,9 +118,11 @@ bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork,
 
 /* Additions used by amdgpu (P6 C2). */
 bool flush_delayed_work(struct delayed_work *dwork);
-static inline bool cancel_work(struct work_struct *work) {
-  return cancel_work_sync(work);
-}
+/* Non-blocking, as upstream: drop a pending run, never wait for a running
+ * one. Callers may cancel from inside the callback itself (i915's
+ * i915_hpd_poll_init_work does, under mode_config.mutex); a synchronous
+ * cancel there waits on its own execution forever. */
+bool cancel_work(struct work_struct *work);
 #define __DELAYED_WORK_INITIALIZER(n, f, t)                                   \
   {                                                                           \
     .work = {.entry = {&(n).work.entry, &(n).work.entry}, .func = (f)},        \

@@ -618,6 +618,15 @@ void pci_restore_platform_s3_state(void) {
 void *pci_map_mmio(uint64_t phys, uint64_t length) {
   if (!phys || !length)
     return NULL;
+  /* phys+length must not wrap (a device-supplied length near 2^64
+   * previously mapped an arbitrary wrapped range as MMIO), and cap the
+   * mapping at 1 GiB like pci_map_bar() does for BARs: this helper is
+   * for register windows, not multi-GB apertures. */
+  if (length - 1 > UINT64_MAX - phys || length > (1ULL << 30)) {
+    kprintf("[PCI] Refusing unreasonable MMIO length phys=0x%llx len=0x%llx\n",
+          (unsigned long long)phys, (unsigned long long)length);
+    return NULL;
+  }
 
   uint64_t hhdm = pmm_get_hhdm_offset();
   uint64_t first = phys & ~0xFFFULL;
@@ -626,10 +635,13 @@ void *pci_map_mmio(uint64_t phys, uint64_t length) {
   uint64_t flags = PAGE_FLAG_PRESENT | PAGE_FLAG_RW | PAGE_FLAG_PCD |
                    PAGE_FLAG_PWT | PAGE_FLAG_NX;
 
+  /* Count pages down instead of `page <= last` so the loop terminates
+   * even for a range ending at the top of the address space. */
+  uint64_t pages_left = (last - first) / PAGE_SIZE + 1;
   uint64_t page = first;
-  while (page <= last) {
+  while (pages_left > 0) {
     uint64_t virt = page + hhdm;
-    uint64_t remaining = (last - page) + PAGE_SIZE;
+    uint64_t remaining = pages_left * PAGE_SIZE;
 
     /* 2 MB huge page optimization: if both phys and virt are 2 MB aligned
      * and at least 2 MB remains, attempt a huge page PDE mapping. */
@@ -638,6 +650,7 @@ void *pci_map_mmio(uint64_t phys, uint64_t length) {
         remaining >= 0x200000ULL) {
       if (vmm_map_huge_page(pml4, virt, page, flags)) {
         page += 0x200000ULL;
+        pages_left -= 0x200000ULL / PAGE_SIZE;
         continue;
       }
     }
@@ -650,6 +663,7 @@ void *pci_map_mmio(uint64_t phys, uint64_t length) {
       return NULL;
     }
     page += PAGE_SIZE;
+    pages_left--;
   }
 
   return (void *)(phys + hhdm);
@@ -699,8 +713,26 @@ bool pci_msix_init(struct pci_device *dev, struct pci_msix *msix) {
   uint16_t control = pci_config_read16(dev->bus, dev->slot, dev->func, cap + 2);
   uint32_t table_info = pci_config_read32(dev->bus, dev->slot, dev->func, cap + 4);
   uint8_t bir = table_info & 7U;
-  uint64_t table_phys = pci_bar_phys(dev, bir) + (table_info & ~7U);
   uint16_t count = (control & 0x7FFU) + 1U;
+  /* BIR must name a real BAR: pci_bar_phys() returns 0 for bir >= 6,
+   * which previously turned table_phys into the raw device offset
+   * (masked writes then landed at arbitrary low phys addresses).
+   * The table must also fit inside that BAR without wrapping. */
+  if (bir >= 6) return false;
+  uint64_t bar_phys = pci_bar_phys(dev, bir);
+  if (!bar_phys) return false;
+  uint64_t bar_size = dev->bar_size[bir];
+  if (!bar_size) {
+    bar_size = pci_probe_bar_size(dev->bus, dev->slot, dev->func, bir,
+                                  dev->bar[bir]);
+    dev->bar_size[bir] = bar_size;
+  }
+  uint64_t table_off = table_info & ~7U;
+  uint64_t table_bytes = (uint64_t)count * 16U;
+  if (!bar_size || bar_phys > UINT64_MAX - bar_size ||
+      table_off > bar_size || table_bytes > bar_size - table_off)
+    return false;
+  uint64_t table_phys = bar_phys + table_off;
   if (!table_phys || !count) return false;
   if (!pci_map_mmio(table_phys, (uint64_t)count * 16U))
     return false;

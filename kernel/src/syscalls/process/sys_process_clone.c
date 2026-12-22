@@ -1027,6 +1027,14 @@ uint64_t sys_clone3(struct syscall_regs *regs) {
   uint64_t flags = kargs.flags | (kargs.exit_signal & 0xff);
   uint64_t child_stack = 0;
   if (kargs.stack) {
+    /* stack+stack_size is the child's initial SP: it must not wrap
+     * (wrapped SP = child faulting at a bogus address) and the stack
+     * range must be a valid user range. */
+    if (kargs.stack_size > UINT64_MAX - kargs.stack)
+      return (uint64_t)-22; // EINVAL
+    if (kargs.stack_size &&
+        !vmm_is_user_addr_range_valid(kargs.stack, kargs.stack_size))
+      return (uint64_t)-22; // EINVAL
     child_stack = kargs.stack + kargs.stack_size;
   }
 

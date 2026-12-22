@@ -346,10 +346,8 @@ void tlb_shootdown_handle_ipi_regs(struct registers *regs) {
             __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
             uint16_t loaded = (uint16_t)(cr3 & CR3_PCID_MASK);
             if (loaded == pcid) {
-                if (cpu_has_invpcid()) {
-                    struct invpcid_desc desc = {0};
-                    desc.pcid = pcid;
-                    invpcid(INVPCID_TYPE_SINGLE_CTXT, &desc);
+                if (invpcid_usable()) {
+                    pcid_flush_context(pcid);
                 } else {
                     cr3 &= ~CR3_NOFLUSH;
                     __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
@@ -390,21 +388,15 @@ void tlb_shootdown_handle_ipi_regs(struct registers *regs) {
             if (pcid == PCID_KERNEL) {
                 tlb_stat_add(&tlb_stats.handler_full_flushes, 1);
                 cpu_pcid_invalidate_all(self);
-                if (cpu_has_invpcid()) {
-                    struct invpcid_desc desc = {0};
-                    invpcid(INVPCID_TYPE_ALL_NON_GLOBAL, &desc);
+                if (invpcid_usable()) {
+                    pcid_flush_all();
                 } else {
                     cr3 &= ~CR3_NOFLUSH;
                     __asm__ volatile("mov %0, %%cr3" ::"r"(cr3) : "memory");
                 }
             } else {
                 if (pcid == loaded) {
-                    if (cpu_has_invpcid()) {
-                        struct invpcid_desc desc = {0};
-                        desc.pcid = loaded;
-                        desc.addr = addr;
-                        invpcid(INVPCID_TYPE_INDIV_ADDR, &desc);
-                    } else {
+                    if (!pcid_flush_addr(loaded, addr)) {
                         __asm__ volatile("invlpg (%0)" ::"r"(addr) : "memory");
                     }
                 }
@@ -591,7 +583,8 @@ static uint16_t pcid_for_pml4(uint64_t pml4) {
 
 /*
  * Invalidate on this CPU.  With a known PCID the affected address space is the
- * one loaded here (see tlb_shootdown_page_for), so a single invlpg suffices.
+ * one loaded here (see tlb_shootdown_page_for), so a single-address
+ * invalidation suffices - INVPCID type 0 when usable, INVLPG otherwise.
  * Without one we cannot tell which of this core's PCID-tagged entries are
  * stale, so fall back to a full flush rather than risk keeping one alive.
  */
@@ -620,10 +613,8 @@ static void local_flush(uint64_t addr, uint16_t pcid) {
                 cr3 &= ~CR3_NOFLUSH;
                 __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
             }
-        } else if (cpu_has_invpcid()) {
-            struct invpcid_desc desc = {0};
-            desc.pcid = pcid;
-            invpcid(INVPCID_TYPE_SINGLE_CTXT, &desc);
+        } else if (invpcid_usable()) {
+            pcid_flush_context(pcid);
         } else {
             uint64_t cr3;
             __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
@@ -643,7 +634,9 @@ static void local_flush(uint64_t addr, uint16_t pcid) {
         return;
     }
 
-    __asm__ volatile("invlpg (%0)" :: "r"(addr) : "memory");
+    if (pcid == PCID_KERNEL || !pcid_flush_addr(pcid, addr)) {
+        __asm__ volatile("invlpg (%0)" :: "r"(addr) : "memory");
+    }
 }
 
 /* A caller may know the global PCID for an address space that is inactive on
@@ -664,12 +657,7 @@ static void local_flush_for(uint64_t addr, uint16_t pcid,
                   (cr3 & CR3_PCID_MASK) == pcid;
     if (active) {
         local_flush(addr, pcid);
-    } else if (cpu_has_invpcid()) {
-        struct invpcid_desc desc = {0};
-        desc.pcid = pcid;
-        desc.addr = addr;
-        invpcid(INVPCID_TYPE_INDIV_ADDR, &desc);
-    } else {
+    } else if (!pcid_flush_addr(pcid, addr)) {
         cpu_pcid_invalidate(cpu_get_current(), pcid);
     }
 }
@@ -1042,6 +1030,8 @@ static void do_shootdown(uint64_t addr, uint16_t pcid, uint64_t pml4_base,
     uint32_t targets = 0;
     for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
         struct cpu_info *c = cpu_get_info(i);
+        if (!c || c->cpu_id >= MAX_CPUS)
+            continue;
         if (!cpu_needs_shootdown(c, self, addr, pcid, pml4_base))
             continue;
         target_mask |= 1ULL << c->cpu_id;
@@ -1064,7 +1054,8 @@ static void do_shootdown(uint64_t addr, uint16_t pcid, uint64_t pml4_base,
     /* Publish address to all target CPUs. */
     for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
         struct cpu_info *c = cpu_get_info(i);
-        if (!(target_mask & (1ULL << c->cpu_id)))
+        if (!c || c->cpu_id >= MAX_CPUS ||
+            !(target_mask & (1ULL << c->cpu_id)))
             continue;
         __atomic_store_n(&cpu_shootdown_pcid[c->cpu_id], pcid, __ATOMIC_RELEASE);
         __atomic_store_n(&cpu_shootdown_addr[c->cpu_id], addr, __ATOMIC_RELEASE);
@@ -1083,7 +1074,8 @@ static void do_shootdown(uint64_t addr, uint16_t pcid, uint64_t pml4_base,
     /* Send all IPIs in one burst. */
     for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
         struct cpu_info *c = cpu_get_info(i);
-        if (!(target_mask & (1ULL << c->cpu_id)))
+        if (!c || c->cpu_id >= MAX_CPUS ||
+            !(target_mask & (1ULL << c->cpu_id)))
             continue;
         uint64_t send_start = rdtsc();
         __atomic_store_n(&cpu_shootdown_sent_tsc[c->cpu_id], send_start,
@@ -1149,7 +1141,8 @@ static void do_shootdown(uint64_t addr, uint16_t pcid, uint64_t pml4_base,
         bool progress = false;
         for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
             struct cpu_info *c = cpu_get_info(i);
-            if (!c || !(pending_mask & (1ULL << c->cpu_id)))
+            if (!c || c->cpu_id >= MAX_CPUS ||
+                !(pending_mask & (1ULL << c->cpu_id)))
                 continue;
             if (__atomic_load_n(&cpu_shootdown_ack[c->cpu_id],
                                 __ATOMIC_ACQUIRE) == 0) {
@@ -1167,14 +1160,16 @@ static void do_shootdown(uint64_t addr, uint16_t pcid, uint64_t pml4_base,
             if (rdtsc() > deadline) {
                 for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
                     struct cpu_info *c = cpu_get_info(i);
-                    if (c && (pending_mask & (1ULL << c->cpu_id)))
+                    if (c && c->cpu_id < MAX_CPUS &&
+                        (pending_mask & (1ULL << c->cpu_id)))
                         shootdown_stuck(self, c, addr);
                 }
             }
         } else if (--fallback_spins == 0) {
             for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
                 struct cpu_info *c = cpu_get_info(i);
-                if (c && (pending_mask & (1ULL << c->cpu_id)))
+                if (c && c->cpu_id < MAX_CPUS &&
+                    (pending_mask & (1ULL << c->cpu_id)))
                     shootdown_stuck(self, c, addr);
             }
         }
@@ -1234,7 +1229,8 @@ static void do_shootdown(uint64_t addr, uint16_t pcid, uint64_t pml4_base,
              * from time spent executing the invalidation handler. */
             for (uint32_t i = 0; i < cpu_count && i < MAX_CPUS; i++) {
                 struct cpu_info *c = cpu_get_info(i);
-                if (!c || !(target_mask & (1ULL << c->cpu_id)))
+                if (!c || c->cpu_id >= MAX_CPUS ||
+                    !(target_mask & (1ULL << c->cpu_id)))
                     continue;
 
                 uint32_t id = c->cpu_id;

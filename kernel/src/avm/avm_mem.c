@@ -218,6 +218,11 @@ int avm_mem_map_slot(struct avm_vm *vm, const struct avm_slot *slot) {
   struct thread *t = sched_get_current();
   if (!t || !t->mm)
     return -EINVAL;
+  /* Defence in depth (avm_set_memslot validates too): the per-page
+   * hva/gpa+i*PAGE_SIZE addressing below must not wrap. */
+  if (slot->size > UINT64_MAX - slot->gpa ||
+      slot->size > UINT64_MAX - slot->hva)
+    return -EINVAL;
 
   uint64_t pages = slot->size / AVM_PAGE_SIZE;
   for (uint64_t i = 0; i < pages; i++) {

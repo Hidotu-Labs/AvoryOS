@@ -16,6 +16,14 @@ Audio sources include native SB16, AC'97, Intel HDA, and USB audio components.
 The default QEMU run selects HDA; `make run RUN_AUDIO=usb` attaches QEMU's USB
 audio device.
 
+USB audio needs isochronous OUT from the host controller. xHCI provides it,
+and EHCI provides it for full-speed devices behind a high-speed hub (such as
+the rate-matching hub of older Intel chipsets) with split transactions.
+UHCI and OHCI do not, so a device there is detected but gets no sound card.
+Only UAC1 playback at 48 kHz, stereo, S16_LE is supported. QEMU's EHCI model
+does not process isochronous OUT siTDs, so the EHCI path can only be tested on
+real hardware; `/proc/usb` shows its packet and error counters.
+
 Useful QEMU workflows:
 
 ```sh

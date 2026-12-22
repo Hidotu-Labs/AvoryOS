@@ -1,0 +1,124 @@
+i915: guard DSI and panel follower registration behind their helpers
+
+--- a/drivers/gpu/drm/i915/display/intel_crtc.c
++++ b/drivers/gpu/drm/i915/display/intel_crtc.c
+@@ -675,7 +675,7 @@
+ 	 * Incase of mipi dsi command mode, we need to set frame update
+ 	 * request for every commit.
+ 	 */
+-	if (DISPLAY_VER(display) >= 11 &&
++	if (IS_ENABLED(CONFIG_DRM_MIPI_DSI) && DISPLAY_VER(display) >= 11 &&
+ 	    intel_crtc_has_type(new_crtc_state, INTEL_OUTPUT_DSI))
+ 		icl_dsi_frame_update(new_crtc_state);
+ 
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -5139,7 +5139,8 @@
+ 		if (!assert_has_icl_dsi(display))
+ 			return;
+ 
+-		icl_dsi_init(display, devdata);
++		if (IS_ENABLED(CONFIG_DRM_MIPI_DSI))
++			icl_dsi_init(display, devdata);
+ 		return;
+ 	}
+ 
+--- a/drivers/gpu/drm/i915/display/intel_display.c
++++ b/drivers/gpu/drm/i915/display/intel_display.c
+@@ -7771,7 +7771,8 @@
+ 
+ 		intel_bios_for_each_encoder(display, intel_ddi_init);
+ 
+-		if (display->platform.geminilake || display->platform.broxton)
++		if (IS_ENABLED(CONFIG_DRM_MIPI_DSI) &&
++		    (display->platform.geminilake || display->platform.broxton))
+ 			vlv_dsi_init(display);
+ 	} else if (HAS_PCH_SPLIT(display)) {
+ 		int found;
+@@ -7856,7 +7857,8 @@
+ 				g4x_hdmi_init(display, CHV_HDMID, PORT_D);
+ 		}
+ 
+-		vlv_dsi_init(display);
++		if (IS_ENABLED(CONFIG_DRM_MIPI_DSI))
++			vlv_dsi_init(display);
+ 	} else if (display->platform.pineview) {
+ 		intel_lvds_init(display);
+ 		intel_crt_init(display);
+--- a/drivers/gpu/drm/i915/display/intel_panel.c
++++ b/drivers/gpu/drm/i915/display/intel_panel.c
+@@ -463,6 +463,7 @@
+ 	}
+ }
+ 
++#if IS_ENABLED(CONFIG_DRM_PANEL)
+ /*
+  * If the panel was already enabled at probe, and we took over the state, the
+  * panel prepared state is out of sync, and the panel followers won't be
+@@ -505,15 +506,19 @@
+ static const struct drm_panel_funcs dummy_panel_funcs = {
+ };
+ 
++#endif
++
+ int intel_panel_register(struct intel_connector *connector)
+ {
+-	struct intel_display *display = to_intel_display(connector);
+-	struct intel_panel *panel = &connector->panel;
+ 	int ret;
+ 
+ 	ret = intel_backlight_device_register(connector);
+ 	if (ret)
+ 		return ret;
++
++#if IS_ENABLED(CONFIG_DRM_PANEL)
++	struct intel_display *display = to_intel_display(connector);
++	struct intel_panel *panel = &connector->panel;
+ 
+ 	if (connector->base.connector_type == DRM_MODE_CONNECTOR_DSI ||
+ 	    connector->base.connector_type == DRM_MODE_CONNECTOR_eDP) {
+@@ -562,16 +567,20 @@
+ 
+ err:
+ 	intel_backlight_device_unregister(connector);
+-
+ 	return ret;
++#else
++	return 0;
++#endif
+ }
+ 
+ void intel_panel_unregister(struct intel_connector *connector)
+ {
++#if IS_ENABLED(CONFIG_DRM_PANEL)
+ 	struct intel_panel *panel = &connector->panel;
+ 
+ 	if (panel->base)
+ 		drm_panel_remove(panel->base);
++#endif
+ 
+ 	intel_backlight_device_unregister(connector);
+ }
+@@ -580,17 +589,21 @@
+ void intel_panel_prepare(const struct intel_crtc_state *crtc_state,
+ 			 const struct drm_connector_state *conn_state)
+ {
++#if IS_ENABLED(CONFIG_DRM_PANEL)
+ 	struct intel_connector *connector = to_intel_connector(conn_state->connector);
+ 	struct intel_panel *panel = &connector->panel;
+ 
+ 	drm_panel_prepare(panel->base);
++#endif
+ }
+ 
+ /* Notify followers, if any, about power going down. */
+ void intel_panel_unprepare(const struct drm_connector_state *old_conn_state)
+ {
++#if IS_ENABLED(CONFIG_DRM_PANEL)
+ 	struct intel_connector *connector = to_intel_connector(old_conn_state->connector);
+ 	struct intel_panel *panel = &connector->panel;
+ 
+ 	drm_panel_unprepare(panel->base);
+-}
++#endif
++}

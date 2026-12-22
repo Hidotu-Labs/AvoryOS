@@ -285,6 +285,7 @@ struct thread {
    * /proc/<pid>/stat flags so systemd-shutdown's killall skips it instead of
    * waiting its full SIGTERM and SIGKILL timeouts for threads that never die. */
   bool is_kthread;
+  bool is_net_worker;           // True for the shared network RX worker threads
   void *fork_ctx;               // Saved register state for child entry
   bool is_main_session;    // True if this is the primary user session (Bash)
   uint64_t clone_flags;    // Flags passed to clone()

@@ -56,6 +56,10 @@ typedef struct wait_queue_head wait_queue_head_t;
     (wq)->kpi_poll_links = NULL;                                                 \
   } while (0)
 
+#define __init_waitqueue_head(wq, name, key) init_waitqueue_head(wq)
+
+int woken_wake_function(struct wait_queue_entry *entry, unsigned int mode,
+                        int flags, void *key);
 int default_wake_function(struct wait_queue_entry *wq_entry, unsigned mode,
                           int flags, void *key);
 int autoremove_wake_function(struct wait_queue_entry *wq_entry, unsigned mode,

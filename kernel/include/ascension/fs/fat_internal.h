@@ -41,11 +41,22 @@ typedef struct {
   bool valid;
 } fat_dir_slot_t;
 
-typedef struct {
+/* First cluster of a deleted file, queued by its last close. */
+typedef struct fat_orphan {
+  struct fat_orphan *next;
+  uint32_t cluster;
+} fat_orphan_t;
+
+/* One per file or directory: lookups of the same directory slot share the
+ * node, so its size, first cluster and slot cannot go stale. */
+typedef struct fat_node {
   vfs_node_t vfs;
   uint32_t parent_cluster;
   fat_dir_slot_t dir_slot;
   bool has_dir_entry;
+  bool unlinked;        // name removed; dir_slot no longer belongs to this file
+  fat_orphan_t *orphan; // set with unlinked: frees the chain on last close
+  struct fat_node *next;
 } fat_node_t;
 
 static inline uint16_t fat_le16(const uint8_t *p) {
@@ -83,7 +94,22 @@ const fat_variant_ops_t *fat_variant_for_type(uint8_t type);
 bool fat_variant_detect(const fat_bpb_t *bpb, uint32_t total_clusters,
                         const fat_variant_ops_t **out);
 
+/* Mount lock (fat_lock.c). */
+bool fat_lock(fat_mount_t *mnt);
+void fat_unlock(fat_mount_t *mnt);
+void fat_nodes_lock(fat_mount_t *mnt);
+void fat_nodes_unlock(fat_mount_t *mnt);
+
+/* Live nodes (fat.c). */
+fat_node_t *fat_live_ref(fat_mount_t *mnt, fat_dir_slot_t slot);
+bool fat_node_unlinked(const vfs_node_t *node);
+void fat_free_orphans(fat_mount_t *mnt);
+
 /* FAT table and cluster IO (fat_table.c). */
+/* Follow a chain: 0 with *next set, 1 at end of chain, negative when the
+ * entry cannot be read or is not a valid link.  Writers must not treat the
+ * last case as end of chain: relinking there would cut off the file's tail. */
+int fat_follow(fat_mount_t *mnt, uint32_t cluster, uint32_t *next);
 int fat_rw_bpb_sectors(fat_mount_t *mnt, uint64_t bpb_lba, uint32_t count,
                        void *buffer, bool write);
 uint32_t fat_entry_mask(const fat_mount_t *mnt);
@@ -124,6 +150,7 @@ uint32_t fat_write_impl(vfs_node_t *node, uint32_t offset, uint32_t size,
 int fat_truncate_impl(vfs_node_t *node, uint32_t new_size);
 
 /* Core node and mount lifetime helpers (fat.c). */
+void fat_unix_to_date_time(uint64_t unix_time, uint16_t *date, uint16_t *time);
 vfs_node_t *fat_make_vfs_node(fat_mount_t *mnt, const fat_dir_entry_t *entry,
                               uint32_t cluster, const char *lfn_name,
                               uint32_t parent_cluster, fat_dir_slot_t dir_slot,

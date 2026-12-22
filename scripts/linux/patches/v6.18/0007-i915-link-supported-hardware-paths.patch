@@ -1,0 +1,450 @@
+i915: keep platform-specific services behind their available providers
+
+--- a/drivers/gpu/drm/i915/soc/intel_gmch.c
++++ b/drivers/gpu/drm/i915/soc/intel_gmch.c
+@@ -35,117 +35,16 @@
+ 					i915->gmch.pdev);
+ }
+ 
+-static int mchbar_reg(struct drm_i915_private *i915)
+-{
+-	return GRAPHICS_VER(i915) >= 4 ? MCHBAR_I965 : MCHBAR_I915;
+-}
+-
+-/* Allocate space for the MCH regs if needed, return nonzero on error */
+-static int
+-intel_alloc_mchbar_resource(struct drm_i915_private *i915)
+-{
+-	u32 temp_lo, temp_hi = 0;
+-	u64 mchbar_addr;
+-	int ret;
+-
+-	if (GRAPHICS_VER(i915) >= 4)
+-		pci_read_config_dword(i915->gmch.pdev, mchbar_reg(i915) + 4, &temp_hi);
+-	pci_read_config_dword(i915->gmch.pdev, mchbar_reg(i915), &temp_lo);
+-	mchbar_addr = ((u64)temp_hi << 32) | temp_lo;
+-
+-	/* If ACPI doesn't have it, assume we need to allocate it ourselves */
+-	if (IS_ENABLED(CONFIG_PNP) && mchbar_addr &&
+-	    pnp_range_reserved(mchbar_addr, mchbar_addr + MCHBAR_SIZE))
+-		return 0;
+-
+-	/* Get some space for it */
+-	i915->gmch.mch_res.name = "i915 MCHBAR";
+-	i915->gmch.mch_res.flags = IORESOURCE_MEM;
+-	ret = pci_bus_alloc_resource(i915->gmch.pdev->bus,
+-				     &i915->gmch.mch_res,
+-				     MCHBAR_SIZE, MCHBAR_SIZE,
+-				     PCIBIOS_MIN_MEM,
+-				     0, pcibios_align_resource,
+-				     i915->gmch.pdev);
+-	if (ret) {
+-		drm_dbg(&i915->drm, "failed bus alloc: %d\n", ret);
+-		i915->gmch.mch_res.start = 0;
+-		return ret;
+-	}
+-
+-	if (GRAPHICS_VER(i915) >= 4)
+-		pci_write_config_dword(i915->gmch.pdev, mchbar_reg(i915) + 4,
+-				       upper_32_bits(i915->gmch.mch_res.start));
+-
+-	pci_write_config_dword(i915->gmch.pdev, mchbar_reg(i915),
+-			       lower_32_bits(i915->gmch.mch_res.start));
+-	return 0;
+-}
+-
+-/* Setup MCHBAR if possible, return true if we should disable it again */
++/* Bring-up uses a firmware-configured MCHBAR. Allocating new PCI windows
++ * requires the native PCI resource allocator, which is not wired here. */
+ void intel_gmch_bar_setup(struct drm_i915_private *i915)
+ {
+-	u32 temp;
+-	bool enabled;
+-
+-	if (IS_VALLEYVIEW(i915) || IS_CHERRYVIEW(i915))
+-		return;
+-
+ 	i915->gmch.mchbar_need_disable = false;
+-
+-	if (IS_I915G(i915) || IS_I915GM(i915)) {
+-		pci_read_config_dword(i915->gmch.pdev, DEVEN, &temp);
+-		enabled = !!(temp & DEVEN_MCHBAR_EN);
+-	} else {
+-		pci_read_config_dword(i915->gmch.pdev, mchbar_reg(i915), &temp);
+-		enabled = temp & 1;
+-	}
+-
+-	/* If it's already enabled, don't have to do anything */
+-	if (enabled)
+-		return;
+-
+-	if (intel_alloc_mchbar_resource(i915))
+-		return;
+-
+-	i915->gmch.mchbar_need_disable = true;
+-
+-	/* Space is allocated or reserved, so enable it. */
+-	if (IS_I915G(i915) || IS_I915GM(i915)) {
+-		pci_write_config_dword(i915->gmch.pdev, DEVEN,
+-				       temp | DEVEN_MCHBAR_EN);
+-	} else {
+-		pci_read_config_dword(i915->gmch.pdev, mchbar_reg(i915), &temp);
+-		pci_write_config_dword(i915->gmch.pdev, mchbar_reg(i915), temp | 1);
+-	}
+ }
+ 
+ void intel_gmch_bar_teardown(struct drm_i915_private *i915)
+ {
+-	if (i915->gmch.mchbar_need_disable) {
+-		if (IS_I915G(i915) || IS_I915GM(i915)) {
+-			u32 deven_val;
+-
+-			pci_read_config_dword(i915->gmch.pdev, DEVEN,
+-					      &deven_val);
+-			deven_val &= ~DEVEN_MCHBAR_EN;
+-			pci_write_config_dword(i915->gmch.pdev, DEVEN,
+-					       deven_val);
+-		} else {
+-			u32 mchbar_val;
+-
+-			pci_read_config_dword(i915->gmch.pdev, mchbar_reg(i915),
+-					      &mchbar_val);
+-			mchbar_val &= ~1;
+-			pci_write_config_dword(i915->gmch.pdev, mchbar_reg(i915),
+-					       mchbar_val);
+-		}
+-	}
+-
+-	if (i915->gmch.mch_res.start)
+-		release_resource(&i915->gmch.mch_res);
+ }
+-
+ int intel_gmch_vga_set_state(struct drm_i915_private *i915, bool enable_decode)
+ {
+ 	struct intel_display *display = i915->display;
+--- a/drivers/gpu/drm/i915/gt/intel_ggtt_gmch.c
++++ b/drivers/gpu/drm/i915/gt/intel_ggtt_gmch.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2022 Intel Corporation
+  */
+ 
++#if IS_ENABLED(CONFIG_INTEL_GTT)
+ #include "intel_ggtt_gmch.h"
+ 
+ #include <drm/intel/intel-gtt.h>
+@@ -137,3 +138,23 @@
+ {
+ 	intel_gmch_gtt_flush();
+ }
++
++#else
++#include <linux/errno.h>
++#include "intel_ggtt_gmch.h"
++
++int intel_ggtt_gmch_probe(struct i915_ggtt *ggtt)
++{
++	return -EOPNOTSUPP;
++}
++
++int intel_ggtt_gmch_enable_hw(struct drm_i915_private *i915)
++{
++	return -EOPNOTSUPP;
++}
++
++/* No legacy GGTT can have been installed when the probe is unsupported. */
++void intel_ggtt_gmch_flush(void)
++{
++}
++#endif
+--- a/drivers/gpu/drm/i915/gt/intel_ggtt.c
++++ b/drivers/gpu/drm/i915/gt/intel_ggtt.c
+@@ -681,75 +681,6 @@
+ static void nop_clear_range(struct i915_address_space *vm,
+ 			    u64 start, u64 length)
+ {
+-}
+-
+-static void bxt_vtd_ggtt_wa(struct i915_address_space *vm)
+-{
+-	/*
+-	 * Make sure the internal GAM fifo has been cleared of all GTT
+-	 * writes before exiting stop_machine(). This guarantees that
+-	 * any aperture accesses waiting to start in another process
+-	 * cannot back up behind the GTT writes causing a hang.
+-	 * The register can be any arbitrary GAM register.
+-	 */
+-	intel_uncore_posting_read_fw(vm->gt->uncore, GFX_FLSH_CNTL_GEN6);
+-}
+-
+-struct insert_page {
+-	struct i915_address_space *vm;
+-	dma_addr_t addr;
+-	u64 offset;
+-	unsigned int pat_index;
+-};
+-
+-static int bxt_vtd_ggtt_insert_page__cb(void *_arg)
+-{
+-	struct insert_page *arg = _arg;
+-
+-	gen8_ggtt_insert_page(arg->vm, arg->addr, arg->offset,
+-			      arg->pat_index, 0);
+-	bxt_vtd_ggtt_wa(arg->vm);
+-
+-	return 0;
+-}
+-
+-static void bxt_vtd_ggtt_insert_page__BKL(struct i915_address_space *vm,
+-					  dma_addr_t addr,
+-					  u64 offset,
+-					  unsigned int pat_index,
+-					  u32 unused)
+-{
+-	struct insert_page arg = { vm, addr, offset, pat_index };
+-
+-	stop_machine(bxt_vtd_ggtt_insert_page__cb, &arg, NULL);
+-}
+-
+-struct insert_entries {
+-	struct i915_address_space *vm;
+-	struct i915_vma_resource *vma_res;
+-	unsigned int pat_index;
+-	u32 flags;
+-};
+-
+-static int bxt_vtd_ggtt_insert_entries__cb(void *_arg)
+-{
+-	struct insert_entries *arg = _arg;
+-
+-	gen8_ggtt_insert_entries(arg->vm, arg->vma_res,
+-				 arg->pat_index, arg->flags);
+-	bxt_vtd_ggtt_wa(arg->vm);
+-
+-	return 0;
+-}
+-
+-static void bxt_vtd_ggtt_insert_entries__BKL(struct i915_address_space *vm,
+-					     struct i915_vma_resource *vma_res,
+-					     unsigned int pat_index,
+-					     u32 flags)
+-{
+-	struct insert_entries arg = { vm, vma_res, pat_index, flags };
+-
+-	stop_machine(bxt_vtd_ggtt_insert_entries__cb, &arg, NULL);
+ }
+ 
+ static void gen6_ggtt_clear_range(struct i915_address_space *vm,
+@@ -1293,22 +1224,10 @@
+ 	 * Serialize GTT updates with aperture access on BXT if VT-d is on,
+ 	 * and always on CHV.
+ 	 */
+-	if (intel_vm_no_concurrent_access_wa(i915)) {
+-		ggtt->vm.insert_entries = bxt_vtd_ggtt_insert_entries__BKL;
+-		ggtt->vm.insert_page    = bxt_vtd_ggtt_insert_page__BKL;
+-
+-		/*
+-		 * Calling stop_machine() version of GGTT update function
+-		 * at error capture/reset path will raise lockdep warning.
+-		 * Allow calling gen8_ggtt_insert_* directly at reset path
+-		 * which is safe from parallel GGTT updates.
+-		 */
+-		ggtt->vm.raw_insert_page = gen8_ggtt_insert_page;
+-		ggtt->vm.raw_insert_entries = gen8_ggtt_insert_entries;
+-
+-		ggtt->vm.bind_async_flags =
+-			I915_VMA_GLOBAL_BIND | I915_VMA_LOCAL_BIND;
+-	}
++	/* These chipsets require serialized GPU aperture access during
++	 * GGTT updates. LinuxKPI does not implement stop_machine. */
++	if (intel_vm_no_concurrent_access_wa(i915))
++		return -EOPNOTSUPP;
+ 
+ 	if (i915_ggtt_require_binder(i915)) {
+ 		ggtt->vm.scratch_range = gen8_ggtt_scratch_range_bind;
+--- a/drivers/gpu/drm/i915/gt/intel_gsc.c
++++ b/drivers/gpu/drm/i915/gt/intel_gsc.c
+@@ -3,6 +3,7 @@
+  * Copyright(c) 2019-2022, Intel Corporation. All rights reserved.
+  */
+ 
++#if IS_ENABLED(CONFIG_INTEL_MEI_GSC)
+ #include <linux/irq.h>
+ #include <linux/mei_aux.h>
+ #include "i915_drv.h"
+@@ -319,3 +320,20 @@
+ 	for (i = 0; i < INTEL_GSC_NUM_INTERFACES; i++)
+ 		gsc_destroy_one(gt->i915, gsc, i);
+ }
++
++#else
++#include "intel_gsc.h"
++#include <linux/types.h>
++
++void intel_gsc_irq_handler(struct intel_gt *gt, u32 iir)
++{
++}
++
++void intel_gsc_init(struct intel_gsc *gsc, struct drm_i915_private *i915)
++{
++}
++
++void intel_gsc_fini(struct intel_gsc *gsc)
++{
++}
++#endif
+--- a/drivers/gpu/drm/i915/display/intel_lpe_audio.c
++++ b/drivers/gpu/drm/i915/display/intel_lpe_audio.c
+@@ -60,6 +60,7 @@
+  *
+  */
+ 
++#if IS_ENABLED(CONFIG_SND_HDMI_LPE_AUDIO)
+ #include <linux/acpi.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+@@ -366,3 +367,5 @@
+ 
+ 	spin_unlock_irqrestore(&pdata->lpe_audio_slock, irqflags);
+ }
++
++#endif
+--- a/drivers/gpu/drm/i915/display/intel_lpe_audio.h
++++ b/drivers/gpu/drm/i915/display/intel_lpe_audio.h
+@@ -6,13 +6,14 @@
+ #ifndef __INTEL_LPE_AUDIO_H__
+ #define __INTEL_LPE_AUDIO_H__
+ 
++#include <linux/errno.h>
+ #include <linux/types.h>
+ 
+ enum port;
+ enum transcoder;
+ struct intel_display;
+ 
+-#ifdef I915
++#if defined(I915) && IS_ENABLED(CONFIG_SND_HDMI_LPE_AUDIO)
+ int  intel_lpe_audio_init(struct intel_display *display);
+ void intel_lpe_audio_teardown(struct intel_display *display);
+ void intel_lpe_audio_irq_handler(struct intel_display *display);
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_log.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_log.c
+@@ -577,6 +577,7 @@
+ 
+ static void guc_log_copy_debuglogs_for_relay(struct intel_guc_log *log)
+ {
++#ifdef CONFIG_RELAY
+ 	struct intel_guc *guc = log_to_guc(log);
+ 	struct drm_i915_private *i915 = guc_to_i915(guc);
+ 	intel_wakeref_t wakeref;
+@@ -589,6 +590,7 @@
+ 	 */
+ 	with_intel_runtime_pm(&i915->runtime_pm, wakeref)
+ 		guc_action_flush_log_complete(guc);
++#endif
+ }
+ 
+ static u32 __get_default_log_level(struct intel_guc_log *log)
+@@ -713,6 +715,9 @@
+ 
+ int intel_guc_log_relay_open(struct intel_guc_log *log)
+ {
++#ifndef CONFIG_RELAY
++	return -EOPNOTSUPP;
++#endif
+ 	int ret;
+ 
+ 	if (!log->vma)
+@@ -757,6 +762,9 @@
+ 
+ int intel_guc_log_relay_start(struct intel_guc_log *log)
+ {
++#ifndef CONFIG_RELAY
++	return -EOPNOTSUPP;
++#endif
+ 	if (log->relay.started)
+ 		return -EEXIST;
+ 
+--- a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
+@@ -302,29 +302,10 @@
+ 	return 0;
+ }
+ 
++/* Anonymous LinuxKPI shmem has no swap backend. Leave pages resident
++ * and preserve their dirty contents until the object is discarded. */
+ void __shmem_writeback(size_t size, struct address_space *mapping)
+ {
+-	struct writeback_control wbc = {
+-		.sync_mode = WB_SYNC_NONE,
+-		.nr_to_write = SWAP_CLUSTER_MAX,
+-		.range_start = 0,
+-		.range_end = LLONG_MAX,
+-	};
+-	struct folio *folio = NULL;
+-	int error = 0;
+-
+-	/*
+-	 * Leave mmapings intact (GTT will have been revoked on unbinding,
+-	 * leaving only CPU mmapings around) and add those folios to the LRU
+-	 * instead of invoking writeback so they are aged and paged out
+-	 * as normal.
+-	 */
+-	while ((folio = writeback_iter(mapping, &wbc, folio, &error))) {
+-		if (folio_mapped(folio))
+-			folio_redirty_for_writepage(&wbc, folio);
+-		else
+-			error = shmem_writeout(folio, NULL, NULL);
+-	}
+ }
+ 
+ static void
+--- a/drivers/gpu/drm/i915/intel_cpu_info.c
++++ b/drivers/gpu/drm/i915/intel_cpu_info.c
+@@ -35,7 +35,23 @@
+  */
+ bool intel_match_g8_cpu(void)
+ {
+-	return x86_match_cpu(g8_cpu_ids);
++	unsigned int eax, ebx, ecx, edx, family, model;
++
++	asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
++	if (eax < 1 || ebx != 0x756e6547 || edx != 0x49656e69 || ecx != 0x6c65746e)
++		return false;
++	asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
++	family = (eax >> 8) & 0xf;
++	model = (eax >> 4) & 0xf;
++	if (family == 6 || family == 0xf)
++		model |= ((eax >> 16) & 0xf) << 4;
++	if (family == 0xf)
++		family += (eax >> 20) & 0xff;
++
++	for (const struct x86_cpu_id *id = g8_cpu_ids; id->family; id++)
++		if (family == id->family && model == id->model)
++			return true;
++	return false;
+ }
+ #else /* CONFIG_X86 */
+ 
+--- a/drivers/gpu/drm/i915/vlv_iosf_sb.c
++++ b/drivers/gpu/drm/i915/vlv_iosf_sb.c
+@@ -21,10 +21,6 @@
+ #define SB_CRRDDA_NP	0x06
+ /* Private register write, double-word addressing, non-posted */
+ #define SB_CRWRDA_NP	0x07
+-
+-static void ping(void *info)
+-{
+-}
+ 
+ static void __vlv_punit_get(struct drm_i915_private *i915)
+ {
+@@ -42,7 +38,8 @@
+ 	 */
+ 	if (IS_VALLEYVIEW(i915)) {
+ 		cpu_latency_qos_update_request(&i915->vlv_iosf_sb.qos, 0);
+-		on_each_cpu(ping, NULL, 1);
++		/* Valleyview probing is excluded by the AvoryOS PCI gate.
++		 * Its remote CPU wake workaround is required before enabling it. */
+ 	}
+ }
+ 

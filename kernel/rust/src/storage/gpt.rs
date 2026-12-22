@@ -298,7 +298,7 @@ pub fn parse_gpt_entry(
     let mut parsed = GptEntryParsedC {
         starting_lba,
         ending_lba,
-        total_sectors: (ending_lba - starting_lba) + 1,
+        total_sectors: (ending_lba - starting_lba).checked_add(1)?,
         type_guid,
         partition_type: classify_type_guid(&type_guid),
         partuuid: [0u8; 37],
@@ -413,5 +413,16 @@ mod tests {
             "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
         );
         assert_eq!(core::str::from_utf8(&parsed.partlabel[..4]).unwrap(), "root");
+    }
+
+    #[test]
+    fn rejects_entry_ending_at_u64_max() {
+        // (ending - starting) + 1 would wrap to 0 in release builds;
+        // checked_add must reject instead.
+        let mut ent = [0u8; 128];
+        ent[0..16].copy_from_slice(&GUID_LINUX_ROOT_X86_64);
+        ent[32..40].copy_from_slice(&0u64.to_le_bytes());
+        ent[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_gpt_entry(&ent, 0, u64::MAX).is_none());
     }
 }

@@ -75,6 +75,10 @@ static inline bool file_ns_capable(const struct file *file, void *ns, int cap) {
   return linuxkpi_capable(cap);
 }
 
+static inline bool perfmon_capable(void) {
+  return capable(CAP_PERFMON) || capable(CAP_SYS_ADMIN);
+}
+
 static inline bool ptracer_capable(void *tsk, void *ns) {
   (void)tsk;
   (void)ns;

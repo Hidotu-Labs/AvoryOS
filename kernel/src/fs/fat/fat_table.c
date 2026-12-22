@@ -136,6 +136,18 @@ uint32_t fat_get_next_cluster(fat_mount_t *mnt, uint32_t cluster) {
   return value;
 }
 
+int fat_follow(fat_mount_t *mnt, uint32_t cluster, uint32_t *next) {
+  uint32_t value;
+  if (fat_read_entry(mnt, cluster, &value) != 0)
+    return -5; // -EIO
+  if (fat_is_eof_cluster(mnt, value))
+    return 1;
+  if (!fat_is_valid_cluster(mnt, value))
+    return -5;
+  *next = value;
+  return 0;
+}
+
 // Read a cluster into a buffer
 int fat_read_cluster(fat_mount_t *mnt, uint32_t cluster, void *buffer) {
   if (!fat_is_valid_cluster(mnt, cluster)) {
@@ -295,7 +307,9 @@ int fat_free_cluster_chain(fat_mount_t *mnt, uint32_t start_cluster) {
   while (fat_is_valid_cluster(mnt, cluster)) {
     if (++steps > mnt->total_clusters + 2u)
       return -1;
-    uint32_t next = fat_get_next_cluster(mnt, cluster);
+    uint32_t next;
+    if (fat_read_entry(mnt, cluster, &next) != 0)
+      return -1;
 
     // Mark cluster as free
     if (fat_set_fat_entry(mnt, cluster, 0) != 0) {
@@ -314,7 +328,7 @@ int fat_free_cluster_chain(fat_mount_t *mnt, uint32_t start_cluster) {
 
 int fat_statfs_impl(vfs_node_t *node, struct statfs_buf *buf) {
   fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
-  if (!mnt || !buf)
+  if (!mnt || !buf || !fat_lock(mnt))
     return -1;
   uint64_t total = mnt->total_clusters;
   /* Count free clusters through the cached FAT reader.  It reuses one sector
@@ -331,6 +345,7 @@ int fat_statfs_impl(vfs_node_t *node, struct statfs_buf *buf) {
     if ((entry & mask) == 0)
       free_clusters++;
   }
+  fat_unlock(mnt);
   uint64_t bsize = mnt->bytes_per_cluster ? mnt->bytes_per_cluster : 4096;
   buf->f_type = MSDOS_SUPER_MAGIC;
   buf->f_bsize = (int64_t)bsize;

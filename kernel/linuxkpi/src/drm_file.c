@@ -16,6 +16,7 @@
  * The first imported KMS driver (e.g. amdgpu, nouveau) can claim card0, and
  * native ascentdrm takes the next free primary minor afterward. */
 
+#include <drm/drm_connector.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -28,6 +29,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/xarray.h>
+
 
 #include <linuxkpi/log.h>
 #include <linuxkpi/native_vfs.h>
@@ -103,6 +105,46 @@ struct drm_device *linuxkpi_drm_find_dev(const char *name) {
       return minor->dev;
   }
   return NULL;
+}
+
+/* A display-less dGPU registers a KMS card with no connectors, or with only
+ * amdgpu's virtual one; neither can replace the firmware framebuffer. */
+static bool drm_dev_has_display(struct drm_device *dev) {
+  bool amdgpu = dev->driver->name && !strcmp(dev->driver->name, "amdgpu");
+  struct drm_connector_list_iter iter;
+  struct drm_connector *conn;
+  bool found = false;
+
+  drm_connector_list_iter_begin(dev, &iter);
+  drm_for_each_connector_iter(conn, &iter) {
+    if (amdgpu && conn->connector_type == DRM_MODE_CONNECTOR_VIRTUAL)
+      continue;
+    found = true;
+    break;
+  }
+  drm_connector_list_iter_end(&iter);
+  return found;
+}
+
+/* True when an imported KMS driver (i915/amdgpu/nouveau) has registered a
+ * primary minor. Render-only devices were relocated to minors >= 192 by
+ * __devm_drm_dev_alloc above, so only real primary devices appear below 64.
+ * Used to suppress the native firmware-framebuffer card once hardware DRM
+ * owns the display, mirroring upstream firmware-framebuffer removal. */
+int linuxkpi_drm_modeset_registered(void) {
+  struct drm_minor *minor;
+  u32 index;
+
+  /* Direct loads only: no iterator state to wedge on a populated tree. */
+  for (index = 0; index < 64; index++) {
+    minor = xa_load(&drm_minors_xa, index);
+    if (!minor || !minor->dev || !minor->dev->driver)
+      continue;
+    if ((minor->dev->driver->driver_features & DRIVER_MODESET) &&
+        drm_dev_has_display(minor->dev))
+      return 1;
+  }
+  return 0;
 }
 
 /* Split a class devnode path ("dri/card1") into directory and leaf name.

@@ -807,7 +807,7 @@ static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
         io_wait();
     }
   }
-  if (res < 0) {
+  if (res < 9) {
     kprintf("%s", ("[USB-KBD] Failed to get config descriptor header\n"));
     kfree(config_buf);
     return false;
@@ -834,6 +834,10 @@ static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
     kfree(config_buf);
     return false;
   }
+  /* A short transfer leaves the tail of config_buf unfilled: only
+   * parse what actually arrived. */
+  if ((uint16_t)res < total_len)
+    total_len = (uint16_t)res;
 
   uint8_t config_value = cfg->config_value;
 
@@ -849,6 +853,11 @@ static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
     uint8_t desc_type = config_buf[offset + 1];
 
     if (desc_len == 0)
+      break;
+    /* The claimed descriptor must fit in the bytes that arrived:
+     * iface/ep structs cast at config_buf[offset] read up to
+     * desc_len bytes from offset. */
+    if (desc_len < 2 || offset + desc_len > total_len)
       break;
 
     if (desc_type == USB_DESC_INTERFACE && desc_len >= 9) {
@@ -1124,6 +1133,7 @@ static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
 }
 
 void usb_kbd_disconnect(struct usb_device *dev) {
+  bool gated = usb_hid_gate_acquire(&usb_kbd_polling);
   for (int i = 0; i < kbd_count; i++) {
     struct usb_kbd_state *kbd = &keyboards[i];
     if (!__atomic_load_n(&kbd->active, __ATOMIC_ACQUIRE) || kbd->dev != dev)
@@ -1146,6 +1156,11 @@ void usb_kbd_disconnect(struct usb_device *dev) {
     }
     kbd->dev = NULL;
     kprintf("%s", ("[USB-KBD] Keyboard detached\n"));
+  }
+  if (gated) {
+    __atomic_clear(&usb_kbd_polling, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&usb_kbd_repoll, __ATOMIC_ACQUIRE))
+      usb_kbd_poll();
   }
 }
 

@@ -381,10 +381,45 @@ static void test_tasklet_with_busy_workers(void) {
   r2_check(ran, "driver tasklet runs while both system workers are busy");
 }
 
+struct tasklet_requeue_fixture {
+  struct tasklet_struct tasklet;
+  struct completion ran;
+  atomic_t calls;
+};
+
+static void tasklet_requeue_run(struct tasklet_struct *tasklet) {
+  struct tasklet_requeue_fixture *fixture =
+      container_of(tasklet, struct tasklet_requeue_fixture, tasklet);
+
+  if (atomic_inc_return(&fixture->calls) == 1)
+    tasklet_schedule(tasklet);
+  else
+    complete(&fixture->ran);
+}
+
+static void test_tasklet_pending_on_disable(void) {
+  struct tasklet_requeue_fixture fixture;
+
+  init_completion(&fixture.ran);
+  atomic_set(&fixture.calls, 0);
+  tasklet_setup(&fixture.tasklet, tasklet_requeue_run);
+  tasklet_disable(&fixture.tasklet);
+  tasklet_schedule(&fixture.tasklet);
+  bool ran_disabled = wait_for_completion_timeout(&fixture.ran, 20) != 0 ||
+                      atomic_read(&fixture.calls) != 0;
+  tasklet_enable(&fixture.tasklet);
+  bool ran_enabled = wait_for_completion_timeout(&fixture.ran, 1000) != 0;
+  tasklet_kill(&fixture.tasklet);
+
+  r2_check(!ran_disabled && ran_enabled && atomic_read(&fixture.calls) == 2,
+           "disabled tasklet retains pending work and can reschedule itself");
+}
+
 void linuxkpi_test_r2_net_bridge(void) {
   r2_failures = 0;
   kprintf("%s", ("[R2 NET] starting isolated LinuxKPI bridge fixture\n"));
   test_tasklet_with_busy_workers();
+  test_tasklet_pending_on_disable();
   struct device dma32 = {.dma_mask = DMA_BIT_MASK(32)};
   struct sk_buff *rx = __dev_alloc_skb(2048, GFP_ATOMIC | GFP_DMA32);
   struct sk_buff *clone = NULL;

@@ -42,6 +42,8 @@ ROOTS = [
      "drivers/gpu/drm/amd/amdgpu", "amdgpu-y", "amd"),
     ("drivers/gpu/drm/nouveau/Kbuild",
      "drivers/gpu/drm/nouveau", "nouveau-y", "nouveau"),
+    ("drivers/gpu/drm/i915/Makefile",
+     "drivers/gpu/drm/i915", "i915-y", "i915"),
     ("drivers/gpu/drm/display/Makefile",
      "drivers/gpu/drm/display", "drm_display_helper-y", "display"),
     # Network drivers and the wireless core are evaluated from the pinned
@@ -663,7 +665,10 @@ def main():
     reports = []
     groups = {}
 
+    pin = read_pin(tree)
     for makefile, base, var, label in ROOTS:
+        if label == "i915" and not (pin or {}).get("tag", "").startswith("v6.18."):
+            continue
         ev = Evaluator(tree)
         ev.prefix = prefix
         # Config symbols become make variables exactly as Kbuild's
@@ -676,6 +681,7 @@ def main():
             "mdio_bus": {"CONFIG_PHYLIB": "y", "CONFIG_MDIO_BUS": "y"},
             "realtek_phy": {"CONFIG_REALTEK_PHY": "y"},
             "display": {"CONFIG_DRM_DISPLAY_DSC_HELPER": "y"},
+            "i915": {"CONFIG_DRM_I915": "y"},
             "rtw89_core": {"CONFIG_RTW89_CORE": "y"},
             "rtw89_pci": {"CONFIG_RTW89_PCI": "y"},
             "rtw89_8852be": {"CONFIG_RTW89_8852BE": "y"},
@@ -731,9 +737,14 @@ def main():
     known_missing.extend("one of: " + " | ".join(group)
                          for group in KNOWN_OBJECT_ALTERNATIVES
                          if not any(path in all_objects for path in group))
+    if "i915" in groups:
+        for path in ("i915_driver.c", "i915_pci.c", "gt/intel_gt.c",
+                     "gem/i915_gem_object.c", "display/intel_display_driver.c"):
+            source = "drivers/gpu/drm/i915/" + path
+            if source not in groups["i915"][0]:
+                known_missing.append(source)
     total = len(all_objects)
 
-    pin = read_pin(tree)
     pin_desc = "unknown"
     if pin:
         pin_desc = "%s (%s)" % (pin.get("tag", "?"), pin.get("commit", "?"))
@@ -772,9 +783,11 @@ def main():
         f.write("# Linux tree: %s\n" % pin_desc)
         f.write("# Config: %s\n" % args.config)
         f.write("#\n")
+        if "i915" in groups:
+            f.write("LINUX_KBUILD_HAS_I915 := 1\n\n")
         for label, (objects, includes, flags, removals) in groups.items():
             if label == "display":
-                condition = "ifneq ($(filter 1,$(KPI_AMDGPU) $(KPI_NOUVEAU)),)"
+                condition = "ifneq ($(filter 1,$(KPI_AMDGPU) $(KPI_NOUVEAU) $(KPI_I915)),)"
             elif label in ("cfg80211", "mac80211"):
                 condition = "ifneq ($(filter 1,$(KPI_RTW89) $(KPI_RTW88)),)"
             elif label in ("phylib", "mdio_bus", "realtek_phy"):
@@ -785,7 +798,7 @@ def main():
                 condition = "ifeq ($(KPI_RTW88),1)"
             else:
                 gate = {"amd": "AMDGPU", "nouveau": "NOUVEAU",
-                        "r8169": "R8169"}.get(label)
+                        "i915": "I915", "r8169": "R8169"}.get(label)
                 if not gate:
                     raise SystemExit("kbuild-subset: no gate mapping for group %s" % label)
                 condition = "ifeq ($(KPI_%s),1)" % gate

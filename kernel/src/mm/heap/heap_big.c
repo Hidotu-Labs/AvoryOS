@@ -25,6 +25,11 @@ static void heap_big_report_failure(size_t size, size_t pages) {
 }
 
 void *heap_big_alloc(size_t size, void *caller) {
+  /* Reject sizes whose header addition or page round-up would wrap:
+   * a wrapped total allocated a 0/1-page block that callers then
+   * filled for the full requested size. */
+  if (size > SIZE_MAX - sizeof(struct big_alloc) - (PAGE_SIZE - 1))
+    return NULL;
   size_t total_size = size + sizeof(struct big_alloc);
   size_t pages = (total_size + PAGE_SIZE - 1) / PAGE_SIZE;
 
@@ -115,7 +120,19 @@ static void heap_u64_to_str(uint64_t val, char *buf) {
   buf[j] = '\0';
 }
 
-void heap_big_get_info(char *buf) {
+/* Bounded append for heap info strings: the caller supplies the real
+ * buffer size, so a new slab class or report row can never push the
+ * output past the caller's allocation (the old strcat() form had no
+ * bound at all, and the tail snprintf used 4096-end, which underflows
+ * if end ever passes 4096). */
+static void heap_info_append(char *buf, size_t buf_size, const char *s) {
+  size_t len = strlen(buf);
+  if (len + 1 >= buf_size)
+    return;
+  strncat(buf, s, buf_size - len - 1);
+}
+
+void heap_big_get_info(char *buf, size_t buf_size) {
   char num_buf[32];
   struct {
     uintptr_t caller;
@@ -123,7 +140,7 @@ void heap_big_get_info(char *buf) {
   } sites[64] = {0};
   uint64_t untracked_pages = 0;
   spinlock_acquire(&heap_vmem_lock);
-  strcat(buf, "\nBig Allocations:\n");
+  heap_info_append(buf, buf_size, "\nBig Allocations:\n");
   uint32_t big_count = 0;
   uint64_t big_pages = 0;
   for (struct big_alloc *b = heap_big_alloc_head; b; b = b->next) {
@@ -144,21 +161,21 @@ void heap_big_get_info(char *buf) {
   }
   spinlock_release(&heap_vmem_lock);
 
-  strcat(buf, "  Count: ");
+  heap_info_append(buf, buf_size, "  Count: ");
   heap_u64_to_str(big_count, num_buf);
-  strcat(buf, num_buf);
-  strcat(buf, "\n");
+  heap_info_append(buf, buf_size, num_buf);
+  heap_info_append(buf, buf_size, "\n");
 
-  strcat(buf, "  Total Pages: ");
+  heap_info_append(buf, buf_size, "  Total Pages: ");
   heap_u64_to_str(big_pages, num_buf);
-  strcat(buf, num_buf);
-  strcat(buf, "\n");
+  heap_info_append(buf, buf_size, num_buf);
+  heap_info_append(buf, buf_size, "\n");
 
-  strcat(buf, "  Total Size: ");
+  heap_info_append(buf, buf_size, "  Total Size: ");
   heap_u64_to_str(big_pages * PAGE_SIZE / 1024, num_buf);
-  strcat(buf, num_buf);
-  strcat(buf, " kB\n");
-  strcat(buf, "  Top live allocation callers (return address, pages):\n");
+  heap_info_append(buf, buf_size, num_buf);
+  heap_info_append(buf, buf_size, " kB\n");
+  heap_info_append(buf, buf_size, "  Top live allocation callers (return address, pages):\n");
   for (size_t row = 0; row < 8; row++) {
     size_t best = 0;
     for (size_t i = 1; i < 64; i++)
@@ -167,13 +184,15 @@ void heap_big_get_info(char *buf) {
     if (!sites[best].pages)
       break;
     size_t end = strlen(buf);
-    snprintf(buf + end, 4096 - end, "    %p %llu\n",
-             (void *)sites[best].caller, (unsigned long long)sites[best].pages);
+    if (end < buf_size)
+      snprintf(buf + end, buf_size - end, "    %p %llu\n",
+               (void *)sites[best].caller, (unsigned long long)sites[best].pages);
     sites[best].pages = 0;
   }
   if (untracked_pages) {
     size_t end = strlen(buf);
-    snprintf(buf + end, 4096 - end, "    Untracked: %llu pages\n",
-             (unsigned long long)untracked_pages);
+    if (end < buf_size)
+      snprintf(buf + end, buf_size - end, "    Untracked: %llu pages\n",
+               (unsigned long long)untracked_pages);
   }
 }

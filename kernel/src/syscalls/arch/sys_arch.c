@@ -53,21 +53,6 @@ static uint64_t sys_arch_prctl(uint64_t code, uint64_t addr, uint64_t a2,
       if (cur)
         cur->fs_base = addr;
     }
-    /* ld.so calls SET_FS once per process launch and this block printed
-     * ~97 chars (~1ms of serial console) plus an MSR readback every time.
-     * First few launches only. */
-    {
-      static uint32_t setfs_dumps;
-      if (setfs_dumps < 4) {
-        setfs_dumps++;
-        struct thread *cur2 = sched_get_current();
-        kprintf("[ARCH_PRCTL] SET_FS = %llu (MSR readback=0x%016llX, "
-              "thread->fs_base=0x%016llX)\n",
-              (unsigned long long)addr,
-              (unsigned long long)rdmsr(IA32_FS_BASE),
-              (unsigned long long)(cur2 ? cur2->fs_base : 0));
-      }
-    }
     return 0;
 
   case ARCH_GET_FS:

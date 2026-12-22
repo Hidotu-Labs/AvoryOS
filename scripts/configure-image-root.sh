@@ -63,9 +63,9 @@ EOF
 cat > "${CONFIG_DIR}/os-release" <<'EOF'
 NAME="AvoryOS"
 ID=avoryos
-VERSION="3.0.0 Beta"
-VERSION_ID=3.0.0-beta
-PRETTY_NAME="AvoryOS 3.0.0 Beta x86_64"
+VERSION="3.1.0 Release"
+VERSION_ID=3.1.0
+PRETTY_NAME="AvoryOS 3.1.0 Release x86_64"
 HOME_URL="https://github.com/Hidotu-Labs/AvoryOS"
 EOF
 cat > "${CONFIG_DIR}/fastfetch.jsonc" <<'EOF'

@@ -109,10 +109,6 @@ static uint32_t get_ip(const uint8_t in[4]) {
 static bool mac_equal(const uint8_t a[6], const uint8_t b[6]) {
   return memcmp(a, b, 6) == 0;
 }
-static bool mac_broadcast(const uint8_t mac[6]) {
-  static const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-  return mac_equal(mac, broadcast);
-}
 
 static uint16_t checksum(const void *data, size_t length) {
   const uint8_t *bytes = data;
@@ -216,7 +212,7 @@ static int arp_send(uint16_t operation, const uint8_t destination_mac[6],
 
 static bool in_net_worker_thread(void) {
   struct thread *cur = sched_get_current();
-  return cur && strcmp(cur->comm, "net-worker") == 0;
+  return cur && cur->is_net_worker;
 }
 
 static bool arp_wait_for_reply(uint32_t ip, uint8_t mac[6],
@@ -292,33 +288,6 @@ static bool arp_resolve(uint32_t ip, uint8_t mac[6]) {
   return false;
 }
 
-static void handle_arp(const uint8_t *payload, size_t length) {
-  if (length < sizeof(struct arp_packet))
-    return;
-  uint8_t device_mac[6];
-  struct net_device *dev = net_device_default_acquire();
-  if (!dev)
-    return;
-  memcpy(device_mac, dev->mac, sizeof(device_mac));
-  net_device_put(dev);
-  const struct arp_packet *packet = (const struct arp_packet *)payload;
-  if (be16(packet->hardware_type) != ARP_HTYPE_ETHERNET ||
-      be16(packet->protocol_type) != ETH_TYPE_IPV4 ||
-      packet->hardware_length != 6 || packet->protocol_length != 4)
-    return;
-  uint32_t sender_ip = get_ip(packet->sender_ip);
-  uint32_t target_ip = get_ip(packet->target_ip);
-  if (sender_ip == config.address &&
-      !mac_equal(packet->sender_mac, device_mac)) {
-    address_conflict = true;
-    return;
-  }
-  arp_learn(sender_ip, packet->sender_mac);
-  if (be16(packet->operation) == ARP_OP_REQUEST &&
-      target_ip == config.address) {
-    arp_send(ARP_OP_REPLY, packet->sender_mac, sender_ip, packet->sender_mac);
-  }
-}
 
 static int ipv4_send_tos(uint32_t destination, uint8_t protocol, uint8_t tos,
                          const void *payload, size_t payload_length) {
@@ -399,14 +368,18 @@ static int ipv4_send(uint32_t destination, uint8_t protocol,
 }
 
 static void handle_icmp(uint32_t source, const uint8_t *payload, size_t length) {
-  if (length < sizeof(struct icmp_echo) || checksum(payload, length) != 0)
+  uint8_t reply[NET_MTU_ETHERNET - sizeof(struct ipv4_header)];
+  /* A reassembled datagram can be up to IP_REASM_MAX_BYTES long, far
+   * larger than reply[]. ipv4_send_tos() rejects payloads over one MTU
+   * anyway, so drop oversized echo requests instead of copying them. */
+  if (length < sizeof(struct icmp_echo) || length > sizeof(reply) ||
+      checksum(payload, length) != 0)
     return;
   const struct icmp_echo *echo = (const struct icmp_echo *)payload;
   if (echo->type == ICMP_ECHO_REPLY)
     return;
   if (echo->type != ICMP_ECHO_REQUEST || echo->code != 0)
     return;
-  uint8_t reply[NET_MTU_ETHERNET - sizeof(struct ipv4_header)];
   memcpy(reply, payload, length);
   struct icmp_echo *reply_echo = (struct icmp_echo *)reply;
   reply_echo->type = ICMP_ECHO_REPLY;
@@ -432,7 +405,6 @@ static void send_icmp_port_unreachable(uint32_t src_ip,
   ipv4_send(src_ip, IP_PROTO_ICMP, icmp_buf, total);
 }
 
-#ifdef USE_RUST_NET
 struct rust_udp_header {
   uint16_t src_port;
   uint16_t dst_port;
@@ -443,11 +415,9 @@ struct rust_udp_header {
 extern bool rust_udp_parse_v4(uint32_t src_ip, uint32_t dst_ip,
                               const uint8_t *seg, size_t len,
                               struct rust_udp_header *out);
-#endif
 
 static void handle_udp(uint32_t src_ip, uint32_t dst_ip, const uint8_t *ip_hdr,
                         const uint8_t *seg, size_t seg_len) {
-#ifdef USE_RUST_NET
   struct rust_udp_header uh;
   if (!rust_udp_parse_v4(src_ip, dst_ip, seg, seg_len, &uh))
     return;
@@ -457,27 +427,13 @@ static void handle_udp(uint32_t src_ip, uint32_t dst_ip, const uint8_t *ip_hdr,
     send_icmp_port_unreachable(src_ip, ip_hdr,
                                sizeof(struct ipv4_header) + uh.udp_len);
   }
-#else
-  (void)dst_ip;
-  if (seg_len < 8) return;
-  uint16_t src_port = (uint16_t)(((uint16_t)seg[0] << 8) | seg[1]);
-  uint16_t dst_port = (uint16_t)(((uint16_t)seg[2] << 8) | seg[3]);
-  uint16_t udp_len  = (uint16_t)(((uint16_t)seg[4] << 8) | seg[5]);
-  if (udp_len < 8 || udp_len > seg_len) return;
-  if (udp_handler) {
-    udp_handler(src_ip, src_port, dst_port,
-                seg + 8, (uint16_t)(udp_len - 8));
-  } else if (ip_hdr) {
-    send_icmp_port_unreachable(src_ip, ip_hdr,
-                               sizeof(struct ipv4_header) + udp_len);
-  }
-#endif
 }
 
 /* ---- IPv4 fragment reassembly ------------------------------------------- */
 
 #define IP_REASM_SLOTS 4
 #define IP_REASM_MAX_BYTES 65535
+#define IP_REASM_BITMAP_BYTES ((IP_REASM_MAX_BYTES + 7) / 8)
 #define IP_REASM_TIMEOUT_MS 10000
 
 struct ip_reasm {
@@ -520,14 +476,14 @@ static struct ip_reasm *reasm_get_locked(uint32_t src, uint32_t dst,
     if (r->used)
       continue;
     r->data = kmalloc(IP_REASM_MAX_BYTES);
-    r->bitmap = kmalloc(IP_REASM_MAX_BYTES / 8);
+    r->bitmap = kmalloc(IP_REASM_BITMAP_BYTES);
     if (!r->data || !r->bitmap) {
       kfree(r->data);
       kfree(r->bitmap);
       memset(r, 0, sizeof(*r));
       return NULL;
     }
-    memset(r->bitmap, 0, IP_REASM_MAX_BYTES / 8);
+    memset(r->bitmap, 0, IP_REASM_BITMAP_BYTES);
     r->used = true;
     r->src = src;
     r->dst = dst;
@@ -635,7 +591,6 @@ static void handle_ipv4(const uint8_t *packet, size_t length, bool loopback) {
                 total_length - header_length);
 }
 
-#ifdef USE_RUST_NET
 struct rust_arp_parsed {
   uint16_t operation;
   uint8_t sender_mac[6];
@@ -672,7 +627,6 @@ extern int rust_net_parse_ethernet_frame(const uint8_t *frame, size_t len,
                                          const uint8_t device_mac[6],
                                          uint32_t local_ip,
                                          struct rust_eth_ingress *out);
-#endif
 
 static void ethernet_receive(struct net_packet *packet) {
   if (!packet)
@@ -695,7 +649,6 @@ static void ethernet_receive(struct net_packet *packet) {
   if (!default_packet)
     return;
 
-#ifdef USE_RUST_NET
   struct rust_eth_ingress ing;
   int kind = rust_net_parse_ethernet_frame(packet->data, packet->length,
                                            device_mac, config.address, &ing);
@@ -735,23 +688,6 @@ static void ethernet_receive(struct net_packet *packet) {
     ipv6_receive(ing.eth_src_mac, packet->data + ing.payload_offset,
                  ing.payload_len);
   }
-#else
-  const struct eth_header *header = (const struct eth_header *)packet->data;
-  bool ipv6_multicast = header->destination[0] == 0x33 &&
-                        header->destination[1] == 0x33;
-  if (!mac_equal(header->destination, device_mac) &&
-      !mac_broadcast(header->destination) && !ipv6_multicast)
-    return;
-  const uint8_t *payload = packet->data + sizeof(*header);
-  size_t length = packet->length - sizeof(*header);
-  uint16_t type = be16(header->type);
-  if (type == ETH_TYPE_ARP)
-    handle_arp(payload, length);
-  else if (type == ETH_TYPE_IPV4)
-    handle_ipv4(payload, length, false);
-  else if (type == ETH_TYPE_IPV6)
-    ipv6_receive(header->source, payload, length);
-#endif
 }
 
 bool net_phase4_init(void) {

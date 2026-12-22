@@ -31,7 +31,14 @@ void mutex_init(struct mutex *lock);
 void mutex_lock(struct mutex *lock);
 int mutex_lock_interruptible(struct mutex *lock);
 int mutex_lock_killable(struct mutex *lock);
+static inline int mutex_lock_interruptible_nested(struct mutex *lock,
+                                                  unsigned int subclass) {
+  (void)subclass;
+  return mutex_lock_interruptible(lock);
+}
 void mutex_lock_nested(struct mutex *lock, unsigned int subclass);
+/* The second lock is only a lockdep nesting annotation. */
+#define mutex_lock_nest_lock(lock, nest_lock) mutex_lock(lock)
 int mutex_trylock(struct mutex *lock);
 void mutex_unlock(struct mutex *lock);
 bool mutex_is_locked(struct mutex *lock);

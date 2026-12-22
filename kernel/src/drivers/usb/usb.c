@@ -1,14 +1,15 @@
 #include "usb.h"
 #include "../../console/klog.h"
+#include "../../apic/lapic_timer.h"
 #include <ascension/io/io.h>
 #include "../../lib/string.h"
 #include "../../lock/spinlock.h"
 #include <ascension/mm/heap.h>
+#include <ascension/sched/sched.h>
 #include "uhci.h"
 #include "usb_kbd.h"
 #include "usb_mouse.h"
 #include "usb_audio.h"
-#ifdef USE_RUST_USB
 #include "usb_rust_glue.h"
 /* Rust mass-storage class driver (drivers/usb/storage).  Declared here until
  * usb_rust_glue.h carries them.  The probe runs in enumeration context: it
@@ -33,7 +34,6 @@ static bool usb_cmdline_has_option(const char *option) {
   }
   return false;
 }
-#endif
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -61,9 +61,7 @@ void usb_init(void) {
   if (usb_initialized)
     return;
   usb_initialized = true;
-#ifdef USE_RUST_USB
   rust_usb_hub_init();
-#endif
 #ifdef USB_AUDIO_SELFTEST
   usb_audio_selftest();
 #endif
@@ -257,6 +255,12 @@ int usb_isoch_submit(struct usb_isoch_stream *stream,
   packet->completion_code = 0;
   __atomic_store_n(&packet->completed, false, __ATOMIC_RELEASE);
   return stream->dev->hcd->isoch_submit(stream->dev->hcd, stream, packet);
+}
+
+void usb_isoch_poll(struct usb_isoch_stream *stream) {
+  if (stream && stream->dev && stream->dev->hcd &&
+      stream->dev->hcd->isoch_poll)
+    stream->dev->hcd->isoch_poll(stream->dev->hcd, stream);
 }
 
 bool usb_isoch_completed(struct usb_isoch_packet *packet) {
@@ -614,9 +618,7 @@ void usb_enumerate_device(struct usb_device *dev) {
   kprintf("%s", (" Product: "));
   kprintf("0x%08X", (unsigned)(dev->desc.product_id));
   kprintf("%s", ("\n"));
-#ifdef USE_RUST_USB
   rust_usb_device_probe(dev, dev->desc.vendor_id, dev->desc.product_id);
-#endif
 
   /* USB hubs (class 0x09) are not enumerated yet: the devices attached to
    * their downstream ports are invisible to the host drivers.  Detect and
@@ -625,14 +627,9 @@ void usb_enumerate_device(struct usb_device *dev) {
   if (dev->desc.device_class == 0x09) {
     dev->claimed_by = USB_CLAIM_HUB;
     dev->is_hub = true;
-#ifdef USE_RUST_USB
     /* The Rust hub driver sets the configuration, powers the ports and
      * reports children back through usb_hub_child_discovered. */
     rust_usb_hub_probe(dev);
-#else
-    kprintf("%s", (KLOG_CLR_YELLOW "[ WARN ]" KLOG_CLR_RESET
-              " USB: Hub detected; downstream devices are NOT enumerated\n"));
-#endif
     return;
   }
 
@@ -658,13 +655,11 @@ void usb_enumerate_device(struct usb_device *dev) {
           audio_playback.interval,
           ((audio_playback.endpoint_attributes >> 2) & 3) == 3
               ? "synchronous" : "adaptive");
-#ifdef USE_RUST_USB
   /* Skipped when the C BOT self-test owns mass-storage interfaces. */
   if (!keyboard && !mouse && !audio_supported &&
       !usb_cmdline_has_option("usb_storage_probe=1") &&
       rust_usb_storage_probe(dev))
     dev->claimed_by |= USB_CLAIM_STORAGE;
-#endif
   if (!keyboard && !mouse && !audio_supported &&
       !(dev->claimed_by & USB_CLAIM_STORAGE))
     kprintf("[USB] no driver claimed vid=0x%04X pid=0x%04X class=0x%02X "
@@ -726,13 +721,11 @@ static void usb_topo_remove_tree(struct usb_device **table, int capacity,
 static void usb_topo_device_gone(struct usb_device *dev) {
   struct usb_hcd *hcd = dev->hcd;
   hcd->stats.devices_removed++;
-#ifdef USE_RUST_USB
   /* Before the HCD teardown: the hub driver must stop polling and cancel its
    * interrupt pipe first.  Children were already removed (deepest first). */
   if (dev->is_hub)
     rust_usb_hub_removed(dev);
   rust_usb_storage_removed(dev);
-#endif
   usb_kbd_disconnect(dev);
   usb_mouse_disconnect(dev);
   if (hcd->device_removed)
@@ -966,6 +959,21 @@ static bool usb_topology_selftest_requested(void) {
   return false;
 }
 
+/* HID polling runs from interrupts on any CPU, while teardown runs in a
+ * thread. Teardown clears pipe pointers the poll dereferences, so it must hold
+ * the poll gate. The holder may be a preempted thread in a control transfer:
+ * yield instead of spinning, and bound the wait so a frozen holder cannot hang
+ * S3 recovery. */
+bool usb_hid_gate_acquire(volatile uint8_t *gate) {
+  uint64_t deadline = lapic_timer_get_ms() + 3000;
+  while (__atomic_test_and_set(gate, __ATOMIC_ACQUIRE)) {
+    if (!hal_irq_enabled() || lapic_timer_get_ms() >= deadline)
+      return false;
+    sched_yield();
+  }
+  return true;
+}
+
 void usb_retry_failed_enumerations(void) {
   for (int i = 0; i < device_count; i++) {
     struct usb_device *dev = devices[i];
@@ -1081,9 +1089,7 @@ void usb_core_diag(struct usb_diag *d) {
       continue;
     usb_core_diag_node(d, dev, usb_bus_number(dev->hcd));
   }
-#ifdef USE_RUST_USB
   rust_usb_diag(d);
-#endif
 }
 
 // Append the USB/XHCI lines from the frozen boot log.  This makes `cat

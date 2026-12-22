@@ -229,8 +229,13 @@ void avm_smp_kick(struct avm_vcpu *target) {
    * host_cpu.  If the vCPU moves after that read, its old CPU still gets the NMI
    * and the count, so no CPU is left with an NMI it did not expect. */
   uint32_t cpu = target->host_cpu;
+  if (cpu >= MAX_CPUS)
+    return;
+  struct cpu_info *info = cpu_get_info(cpu);
+  if (!info)
+    return;
   __atomic_add_fetch(&kick_expected[cpu], 1, __ATOMIC_RELEASE);
-  lapic_send_nmi(cpu_get_info(cpu)->apic_id);
+  lapic_send_nmi(info->apic_id);
 }
 
 bool avm_nmi_kick_consume(void) {

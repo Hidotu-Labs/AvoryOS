@@ -787,8 +787,10 @@ static void block_node_destroy(vfs_node_t *node) {
   node->device = NULL;
 }
 
+extern bool devfs_is_ready(void);
+
 static void block_publish_node(struct block_device *dev) {
-  if (!fs_root || !dev)
+  if (!fs_root || !dev || !devfs_is_ready())
     return;
   if (dev->published_root == (void *)fs_root)
     return; /* already in this root's /dev */

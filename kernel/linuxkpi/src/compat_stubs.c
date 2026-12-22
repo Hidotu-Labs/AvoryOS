@@ -22,6 +22,10 @@
 /* Upstream declares this in <linux/string.h>; the implementation normally
  * lives in mm/util.c. */
 void *memdup_user_nul(const void __user *src, size_t len) {
+  /* len+1 must not wrap to a zero-size allocation copy_from_user
+   * then overruns. */
+  if (len == (size_t)-1)
+    return ERR_PTR(-ENOMEM);
   char *p = kmalloc(len + 1, GFP_KERNEL);
 
   if (!p)
@@ -96,20 +100,21 @@ __attribute__((weak)) char *file_path(struct file *file, char *buf,
 /* lib/string.c implementation; drm_dp_mst_topology uses it to build connector
  * names and more DRM code will need it. */
 size_t strlcat(char *dest, const char *src, size_t count) {
-  size_t dsize = strlen(dest);
+  /* Bounded: never read past count looking for dest's terminator, and
+   * truncate (returning the would-be length) when dest is full instead
+   * of BUG_ON -- drm_dp_mst_topology building connector names into a
+   * full buffer must not panic the kernel. */
+  size_t dsize = 0;
+  while (dsize < count && dest[dsize] != '\0')
+    dsize++;
   size_t len = strlen(src);
-  size_t res = dsize + len;
 
-  /* This would be a bug */
-  BUG_ON(dsize >= count);
-
-  dest += dsize;
-  count -= dsize;
-  if (len >= count)
-    len = count - 1;
-  __builtin_memcpy(dest, src, len);
-  dest[len] = '\0';
-  return res;
+  if (dsize < count) {
+    size_t n = len < count - dsize - 1 ? len : count - dsize - 1;
+    __builtin_memcpy(dest + dsize, src, n);
+    dest[dsize + n] = '\0';
+  }
+  return dsize + len;
 }
 
 /* lib/ratelimit.c implementation.  Divergence: the state lock is not a
@@ -272,14 +277,21 @@ int sscanf(const char *buf, const char *fmt, ...) {
         conv == 'i') {
       unsigned long value = 0;
       int neg = 0, n = 0;
-      if (conv == 'd' && *s == '-') {
+      int base = (conv == 'x' || conv == 'X') ? 16 : 10;
+      if ((conv == 'd' || conv == 'i') && *s == '-') {
         neg = 1;
         s++;
       }
+      if ((conv == 'x' || conv == 'X' || conv == 'i') &&
+          s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        s += 2;
+      } else if (conv == 'i' && s[0] == '0') {
+        base = 8;
+      }
       while (*s && (!width || n < width)) {
         int digit;
-        if (conv == 'x' || conv == 'X' || conv == 'i' ||
-            (conv == 'u' || conv == 'd') == 0) {
+        if (base == 16) {
           if (*s >= '0' && *s <= '9')
             digit = *s - '0';
           else if (*s >= 'a' && *s <= 'f')
@@ -288,13 +300,14 @@ int sscanf(const char *buf, const char *fmt, ...) {
             digit = *s - 'A' + 10;
           else
             break;
-        } else if (*s >= '0' && *s <= '9') {
+        } else if (base == 8 && *s >= '0' && *s <= '7') {
+          digit = *s - '0';
+        } else if (base == 10 && *s >= '0' && *s <= '9') {
           digit = *s - '0';
         } else {
           break;
         }
-        value = value * ((conv == 'x' || conv == 'X' || conv == 'i') ? 16 : 10)
-                + (unsigned)digit;
+        value = value * (unsigned)base + (unsigned)digit;
         s++;
         n++;
       }
@@ -312,12 +325,12 @@ int sscanf(const char *buf, const char *fmt, ...) {
 }
 
 void *vmemdup_user(const void __user *src, size_t len) {
-  void *p = kmalloc(len, GFP_KERNEL);
+  void *p = kvmalloc(len, GFP_KERNEL);
 
   if (!p)
     return ERR_PTR(-ENOMEM);
   if (copy_from_user(p, src, len)) {
-    kfree(p);
+    kvfree(p);
     return ERR_PTR(-EFAULT);
   }
   return p;

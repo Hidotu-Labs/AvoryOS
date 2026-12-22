@@ -63,6 +63,9 @@ uint16_t pmm_get_ref(void *ptr); // Get current reference count
 bool pmm_is_managed(
     uint64_t phys); // Check if page is managed by PMM (RAM vs MMIO)
 
+/* Requires a page-aligned range inside a saved bootloader-reserved entry. */
+bool pmm_is_firmware_reserved_range(uint64_t base, uint64_t length);
+
 // User-anonymous frame tagging, for AnonPages in /proc/meminfo.  Call
 // pmm_mark_anon() on frames just allocated for private anonymous memory (or
 // fresh copies of it); the tag is dropped automatically when the frame's last

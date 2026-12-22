@@ -6,6 +6,7 @@
 #include "drivers/pci/pci.h"
 #include "drivers/gpu/virtio_gpu/virtio_gpu.h"
 #include "drivers/storage/block.h"
+#include "fb/framebuffer.h"
 #include <ascension/fs/ramfs.h>
 #include <ascension/fs/vfs.h>
 #include "lib/string.h"
@@ -1702,24 +1703,37 @@ void *asc_sysfs_drm_minor_add(void *class_dir, const char *name,
            "MAJOR=%u\nMINOR=%u\nDEVNAME=dri/%s\nDEVTYPE=drm_minor\nSUBSYSTEM=drm\n",
            major, minor, name);
   sysfs_mkfile(node, "uevent", value);
-  sysfs_symlink(node, "subsystem", "/sys/class/drm");
   if (pci_bdf) {
-    snprintf(target, sizeof(target), "/sys/bus/pci/devices/%s", pci_bdf);
-    sysfs_symlink(node, "device", target);
-    snprintf(target, sizeof(target), "/sys/bus/pci/devices/%s/drm/%s",
+    /* Mirror sysfs_register_ascentdrm(): use standard Linux relative symlinks
+     * so udev, libdrm, and Xorg resolve PCI parents and seats reliably. */
+    sysfs_symlink(node, "subsystem", "../../../../../class/drm");
+    sysfs_symlink(node, "device", "../..");
+    snprintf(target, sizeof(target), "../../devices/pci0000:00/%s/drm/%s",
              pci_bdf, name);
+    sysfs_symlink(class_dir, name, target);
+    devices = sysfs_mkdir(class_dir, "devices");
+    if (devices) {
+      snprintf(target, sizeof(target), "../../../devices/pci0000:00/%s/drm/%s",
+               pci_bdf, name);
+      sysfs_symlink(devices, name, target);
+    }
+    snprintf(number, sizeof(number), "%u:%u", major, minor);
+    snprintf(target, sizeof(target), "../../devices/pci0000:00/%s/drm/%s",
+             pci_bdf, name);
+    sysfs_symlink(char_dir, number, target);
   } else {
+    sysfs_symlink(node, "subsystem", "/sys/class/drm");
     snprintf(target, sizeof(target), "/sys/devices/%s/%s", parent_bus, parent_name);
     sysfs_symlink(node, "device", target);
     snprintf(target, sizeof(target), "/sys/devices/%s/%s/drm/%s",
              parent_bus, parent_name, name);
+    sysfs_symlink(class_dir, name, target);
+    devices = sysfs_mkdir(class_dir, "devices");
+    if (devices)
+      sysfs_symlink(devices, name, target);
+    snprintf(number, sizeof(number), "%u:%u", major, minor);
+    sysfs_symlink(char_dir, number, target);
   }
-  sysfs_symlink(class_dir, name, target);
-  devices = sysfs_mkdir(class_dir, "devices");
-  if (devices)
-    sysfs_symlink(devices, name, target);
-  snprintf(number, sizeof(number), "%u:%u", major, minor);
-  sysfs_symlink(char_dir, number, target);
   return node;
 }
 
@@ -1783,11 +1797,18 @@ void sysfs_register_ascentdrm(int card_minor) {
   sysfs_mkfile(card_dir, "uevent", uevent_buf);
 
   vfs_node_t *conn_dir = sysfs_mkdir(card_dir, conn_name);
-  char live_modes[512];
+  char live_modes[512] = "";
   bool live_connected = false;
-  strcpy(live_modes, "1280x800\n");
-  virtio_gpu_scanout_summary(0, &live_connected, live_modes,
-                             sizeof(live_modes));
+  if (virtio_gpu_is_initialized()) {
+    virtio_gpu_scanout_summary(0, &live_connected, live_modes,
+                               sizeof(live_modes));
+  } else {
+    uint32_t width = fb_get_width();
+    uint32_t height = fb_get_height();
+    live_connected = fb_get_base() && width && height;
+    if (live_connected)
+      snprintf(live_modes, sizeof(live_modes), "%ux%u\n", width, height);
+  }
   gpu_status_nodes[0] = sysfs_mkfile(
       conn_dir, "status", live_connected ? "connected\n" : "disconnected\n");
   gpu_enabled_nodes[0] = sysfs_mkfile(

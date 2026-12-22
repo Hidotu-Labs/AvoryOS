@@ -134,7 +134,13 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
   bool found_common = false, found_notify = false;
   bool found_isr = false;
 
-  while (cap_off != 0 && cap_off != 0xFF) {
+  /* Bounded walk (cf. asc_pci_find_capability's 48 iterations): a
+   * cyclic cap_next chain must not hang boot. cap_off is capped so
+   * every dword this driver reads from a cap (max at cap_off+20)
+   * stays inside the 256-byte PCI config space. */
+  for (int cap_iter = 0;
+       cap_off != 0 && cap_off != 0xFF && cap_off <= 0xE8 && cap_iter < 48;
+       cap_iter++) {
     uint32_t cap_header = pci_config_read32(pci->bus, pci->slot, pci->func,
                                             cap_off);
     uint8_t cap_id = cap_header & 0xFF;
@@ -163,6 +169,29 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
 
         if (cap.id == 1 && bar_phys != 0 && shm_length > 0 &&
             !vdev->shm_present) {
+          /* The whole window must lie inside its BAR (and the BAR
+           * itself must not wrap phys space): device-supplied
+           * offset/length were previously trusted unchecked. */
+          uint64_t bar_size = 0;
+          bool in_bar = false;
+          if (cap.bar < 6) {
+            if (vdev->bar_virt[cap.bar] == 0)
+              vdev->bar_virt[cap.bar] =
+                  map_bar(pci, cap.bar, &vdev->bar_size[cap.bar]);
+            bar_size = vdev->bar_size[cap.bar];
+            in_bar = bar_size != 0 && bar_phys <= UINT64_MAX - bar_size &&
+                     shm_offset <= bar_size &&
+                     shm_length <= bar_size - shm_offset;
+          }
+          if (!in_bar) {
+            kprintf("[VIRTIO-PCI] Invalid shm window id=%u BAR%u+0x%llx "
+                    "size=0x%llx outside BAR size=0x%llx\n",
+                    cap.id, cap.bar, (unsigned long long)shm_offset,
+                    (unsigned long long)shm_length,
+                    (unsigned long long)bar_size);
+            cap_off = (cap_header >> 8) & 0xFF;
+            continue;
+          }
           uint64_t shm_phys = bar_phys + shm_offset;
           void *mapped = pci_map_mmio(shm_phys, shm_length);
           if (mapped) {
@@ -187,13 +216,32 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
         continue;
       }
 
+      // cap.bar is a device-supplied byte: it must name one of the
+      // six BARs before it is used as an index into bar_virt[].
+      if (cap.bar >= 6) {
+        kprintf("[VIRTIO-PCI] Invalid BAR%u in cap type=%u\n", cap.bar,
+                cap.cfg_type);
+        cap_off = (cap_header >> 8) & 0xFF;
+        continue;
+      }
       // Map the BAR if not yet mapped
-      if (cap.bar < 6 && vdev->bar_virt[cap.bar] == 0) {
+      if (vdev->bar_virt[cap.bar] == 0) {
         vdev->bar_virt[cap.bar] = map_bar(pci, cap.bar, &vdev->bar_size[cap.bar]);
       }
 
       uint64_t base = vdev->bar_virt[cap.bar];
       if (base == 0) {
+        cap_off = (cap_header >> 8) & 0xFF;
+        continue;
+      }
+      // The whole cfg region must lie inside the BAR: cap.offset and
+      // cap.length are device-supplied and were previously trusted.
+      if (cap.offset > vdev->bar_size[cap.bar] ||
+          cap.length > vdev->bar_size[cap.bar] - cap.offset) {
+        kprintf("[VIRTIO-PCI] Cap type=%u at BAR%u+0x%x len=0x%x exceeds "
+                "BAR size=0x%llx\n",
+                cap.cfg_type, cap.bar, cap.offset, cap.length,
+                (unsigned long long)vdev->bar_size[cap.bar]);
         cap_off = (cap_header >> 8) & 0xFF;
         continue;
       }
@@ -212,6 +260,9 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
 
       case VIRTIO_PCI_CAP_NOTIFY_CFG:
         vdev->notify_base = (volatile uint16_t *)(base + cap.offset);
+        vdev->notify_offset = cap.offset;
+        vdev->notify_size = cap.length;
+        vdev->notify_bar_size = vdev->bar_size[cap.bar];
         // The multiplier is at cap_off + 16 (after the standard 16-byte cap)
         vdev->notify_off_multiplier = pci_config_read32(
             pci->bus, pci->slot, pci->func, cap_off + 16);
@@ -378,6 +429,25 @@ bool virtio_pci_setup_queue(struct virtio_pci_device *vdev,
     return false;
   }
 
+  // Validate the notify address before programming any queue
+  // registers: notify_off (device) * notify_off_multiplier (device)
+  // must land inside the notify region, not at an arbitrary HHDM
+  // offset. Compute in u64 (u16 * u32 cannot wrap u64).
+  uint16_t notify_off = cfg->queue_notify_off;
+  uint64_t notify_delta = (uint64_t)notify_off * vdev->notify_off_multiplier;
+  uint64_t notify_limit = vdev->notify_size;
+  if (notify_limit == 0 && vdev->notify_bar_size >= vdev->notify_offset)
+    notify_limit = vdev->notify_bar_size - vdev->notify_offset;
+  if (!notify_limit || notify_delta > notify_limit ||
+      notify_delta + 2 > notify_limit) {
+    kprintf("[VIRTIO-PCI] Queue %llu notify offset out of range "
+            "(off=0x%llx limit=0x%llx)\n",
+          (unsigned long long)queue_index,
+          (unsigned long long)notify_delta,
+          (unsigned long long)notify_limit);
+    return false;
+  }
+
   // Cap to our maximum
   uint16_t qsz = max_size;
   if (qsz > VIRTQ_MAX_SIZE)
@@ -402,11 +472,9 @@ bool virtio_pci_setup_queue(struct virtio_pci_device *vdev,
   cfg->queue_used  = vq->used_phys;
   __asm__ volatile("" ::: "memory");
 
-  // Compute the notify address for this queue
-  uint16_t notify_off = cfg->queue_notify_off;
-  vq->notify_addr = (volatile uint16_t *)((uint8_t *)vdev->notify_base +
-                                           notify_off *
-                                               vdev->notify_off_multiplier);
+  // Notify address (validated above against the notify region).
+  vq->notify_addr =
+      (volatile uint16_t *)((uint8_t *)vdev->notify_base + notify_delta);
 
   // Disable MSI-X for this queue (use ISR polling)
   cfg->queue_msix_vector = 0xFFFF;

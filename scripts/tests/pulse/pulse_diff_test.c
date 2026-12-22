@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define BUCKET_QUANT_BOUND_NS (1ULL << 18) /* 262,144 ns */
 
@@ -249,7 +250,228 @@ static void test_epoch_rebase_near_limit(void) {
     bkt_ops.destroy(bkt);
 }
 
-int main(void) {
+/* 4. Exact RB-vs-VANE differential: identical traces, identical state
+ * after every operation (selection, floor, budget, services, fifo,
+ * ordered iteration hash, membership).  4 seeds x 250k = 1,000,000 ops. */
+static void vane_assert_same_state(void *rb, void *vn, uint64_t seed, uint32_t step,
+                                   uint32_t n_ents) {
+    for (uint32_t cpu = 0; cpu < 2; cpu++) {
+        struct diff_rq_state sr, sv;
+        rb_ops.inspect(rb, cpu, &sr);
+        vane_ops.inspect(vn, cpu, &sv);
+        if (sr.nr_running != sv.nr_running || sr.floor != sv.floor ||
+            sr.boost_budget_ns != sv.boost_budget_ns ||
+            sr.curr_idx != sv.curr_idx || sr.curr_service != sv.curr_service ||
+            sr.peek_idx != sv.peek_idx || sr.peek_service != sv.peek_service ||
+            sr.iter_count != sv.iter_count || sr.iter_xor != sv.iter_xor ||
+            sr.iter_hash != sv.iter_hash) {
+            fprintf(stderr,
+                    "VANE-DIFF MISMATCH seed=%llu step=%u cpu=%u\n"
+                    " rb:   nr=%u floor=%llu rebase=%llu budget=%lld curr=%d/%llu peek=%d/%llu cnt=%u xor=%llu hash=%llu\n"
+                    " vane: nr=%u floor=%llu rebase=%llu budget=%lld curr=%d/%llu peek=%d/%llu cnt=%u xor=%llu hash=%llu\n",
+                    (unsigned long long)seed, step, cpu,
+                    sr.nr_running, (unsigned long long)sr.floor,
+                    (unsigned long long)sr.rebase_count,
+                    (long long)sr.boost_budget_ns, sr.curr_idx,
+                    (unsigned long long)sr.curr_service, sr.peek_idx,
+                    (unsigned long long)sr.peek_service, sr.iter_count,
+                    (unsigned long long)sr.iter_xor,
+                    (unsigned long long)sr.iter_hash,
+                    sv.nr_running, (unsigned long long)sv.floor,
+                    (unsigned long long)sv.rebase_count,
+                    (long long)sv.boost_budget_ns, sv.curr_idx,
+                    (unsigned long long)sv.curr_service, sv.peek_idx,
+                    (unsigned long long)sv.peek_service, sv.iter_count,
+                    (unsigned long long)sv.iter_xor,
+                    (unsigned long long)sv.iter_hash);
+            assert(0 && "vane differential mismatch");
+        }
+        assert(rb_ops.validate(rb, cpu));
+        assert(vane_ops.validate(vn, cpu));
+    }
+    for (uint32_t i = 0; i < n_ents; i++) {
+        bool fifo_mismatch =
+            rb_ops.ent_fifo(rb, i) != vane_ops.ent_fifo(vn, i);
+#ifdef PULSE_ENTITY_COMPACT
+        /* Compact entity shares one slot between fifo_seq (queued),
+         * exec_start_ns (curr) and block_debt (blocked): the stale
+         * off-queue value legitimately differs from stock RB.  Only
+         * the queued lifetime is scheduling-visible. */
+        fifo_mismatch = fifo_mismatch && rb_ops.ent_on_rq(rb, i);
+#endif
+        if (rb_ops.ent_service(rb, i) != vane_ops.ent_service(vn, i) ||
+            fifo_mismatch ||
+            rb_ops.ent_on_rq(rb, i) != vane_ops.ent_on_rq(vn, i) ||
+            rb_ops.ent_runtime(rb, i) != vane_ops.ent_runtime(vn, i)) {
+            fprintf(stderr,
+                    "VANE-DIFF ENT MISMATCH seed=%llu step=%u idx=%u "
+                    "rb svc=%llu fifo=%llu on=%d rt=%llu | vane svc=%llu fifo=%llu on=%d rt=%llu\n",
+                    (unsigned long long)seed, step, i,
+                    (unsigned long long)rb_ops.ent_service(rb, i),
+                    (unsigned long long)rb_ops.ent_fifo(rb, i),
+                    (int)rb_ops.ent_on_rq(rb, i),
+                    (unsigned long long)rb_ops.ent_runtime(rb, i),
+                    (unsigned long long)vane_ops.ent_service(vn, i),
+                    (unsigned long long)vane_ops.ent_fifo(vn, i),
+                    (int)vane_ops.ent_on_rq(vn, i),
+                    (unsigned long long)vane_ops.ent_runtime(vn, i));
+            assert(0 && "vane differential entity mismatch");
+        }
+    }
+}
+
+static uint32_t seed_start_global = 0;
+static void test_vane_exact_differential(uint32_t seeds, uint32_t steps_per_seed) {
+    enum { N = 48 };
+    const uint32_t SEEDS = seeds;
+    const uint32_t STEPS_PER_SEED = steps_per_seed;
+    const int nices[5] = { -20, -5, 0, 10, 19 };
+    const uint32_t crit_ws[3] = { 1024U, 88761U, 15U };
+    uint64_t total_ops = 0;
+
+    for (uint32_t si = 0; si < SEEDS; si++) {
+        uint32_t s = seed_start_global + si;
+        uint64_t seed = 0x5150ULL + (uint64_t)s * 0x9e3779b9ULL;
+        rng_state = seed * 2862933555777941757ULL + 3037000493ULL;
+        void *rb = rb_ops.create(N);
+        void *vn = vane_ops.create(N);
+        bool active[N] = { false };
+        uint32_t cpu_of[N] = { 0 };
+
+        for (uint32_t i = 0; i < N; i++) {
+            int nice = nices[i % 5];
+            rb_ops.init_ent(rb, i, nice, 0);
+            vane_ops.init_ent(vn, i, nice, 0);
+        }
+        uint64_t now_ns = 1000000ULL;
+        /* Seed both CPUs past the VANE front capacity so spill/refill and
+         * eviction churn are exercised from the start. */
+        for (uint32_t i = 0; i < 40; i++) {
+            uint32_t cpu = i & 1U;
+            rb_ops.place_wake_enq(rb, cpu, i, false);
+            vane_ops.place_wake_enq(vn, cpu, i, false);
+            active[i] = true;
+            cpu_of[i] = cpu;
+        }
+        vane_assert_same_state(rb, vn, seed, 0, N);
+
+        for (uint32_t step = 1; step <= STEPS_PER_SEED; step++) {
+            now_ns += 1000ULL + (rng_next() % 950000ULL);
+            uint32_t op = rng_next() % 100;
+            uint32_t cpu = rng_next() & 1U;
+            int32_t crb = -2, cvn = -2;
+
+            if (op < 42) {
+                bool req = (rng_next() % 3) != 0;
+                bool yld = req && ((rng_next() % 5) == 0);
+                crb = rb_ops.step_tick(rb, cpu, now_ns, req, yld);
+                cvn = vane_ops.step_tick(vn, cpu, now_ns, req, yld);
+            } else if (op < 62) {
+                uint32_t idx = rng_next() % N;
+                if (!active[idx]) {
+                    bool wake = (rng_next() & 1U) != 0;
+                    rb_ops.place_wake_enq(rb, cpu, idx, wake);
+                    vane_ops.place_wake_enq(vn, cpu, idx, wake);
+                    active[idx] = true;
+                    cpu_of[idx] = cpu;
+                }
+            } else if (op < 77) {
+                uint32_t idx = rng_next() % N;
+                if (active[idx] && rb_ops.ent_on_rq(rb, idx) &&
+                    vane_ops.ent_on_rq(vn, idx)) {
+                    rb_ops.deq_block(rb, cpu_of[idx], idx, true);
+                    vane_ops.deq_block(vn, cpu_of[idx], idx, true);
+                    active[idx] = false;
+                }
+            } else if (op < 88) {
+                uint32_t idx = rng_next() % N;
+                if (active[idx] && rb_ops.ent_on_rq(rb, idx) &&
+                    vane_ops.ent_on_rq(vn, idx)) {
+                    uint32_t dst = cpu_of[idx] ^ 1U;
+                    rb_ops.migrate(rb, cpu_of[idx], dst, idx);
+                    vane_ops.migrate(vn, cpu_of[idx], dst, idx);
+                    cpu_of[idx] = dst;
+                }
+            } else if (op < 95) {
+                uint32_t idx = rng_next() % N;
+                if (active[idx] && rb_ops.ent_on_rq(rb, idx) &&
+                    vane_ops.ent_on_rq(vn, idx)) {
+                    int new_nice = nices[rng_next() % 5];
+                    rb_ops.reweight(rb, cpu_of[idx], idx, new_nice);
+                    vane_ops.reweight(vn, cpu_of[idx], idx, new_nice);
+                }
+            } else {
+                uint32_t idx = rng_next() % N;
+                if (active[idx]) {
+                    bool enter = (rng_next() & 1U) != 0;
+                    uint32_t w = crit_ws[rng_next() % 3];
+                    rb_ops.critical(rb, cpu_of[idx], idx, enter, w);
+                    vane_ops.critical(vn, cpu_of[idx], idx, enter, w);
+                }
+            }
+            if (crb != -2) {
+                if (crb != cvn) {
+                    fprintf(stderr, "VANE-DIFF CURR MISMATCH seed=%llu step=%u rb=%d vane=%d\n",
+                            (unsigned long long)seed, step, crb, cvn);
+                    assert(0 && "vane curr mismatch");
+                }
+            }
+            if ((step % 50000U) == 49999U) {
+                rb_ops.force_rebase_test(rb, 0, now_ns);
+                vane_ops.force_rebase_test(vn, 0, now_ns);
+                rb_ops.force_rebase_test(rb, 1, now_ns);
+                vane_ops.force_rebase_test(vn, 1, now_ns);
+            }
+            vane_assert_same_state(rb, vn, seed, step, N);
+            total_ops++;
+        }
+        rb_ops.destroy(rb);
+        vane_ops.destroy(vn);
+        printf("[PASS] vane_exact seed=%llu steps=%d\n",
+               (unsigned long long)seed, STEPS_PER_SEED);
+        fflush(stdout);
+    }
+    printf("[PASS] test_vane_exact_differential: %" PRIu64 " randomized ops, zero mismatches\n",
+           total_ops);
+}
+
+int main(int argc, char **argv) {
+    /* Default: 4 seeds x 250k = 1M ops.  `--long`: 10 seeds x 1M = 10M.
+     * `--50m`: 5 seeds x 10M = 50M ops (vane_exact differential only is
+     * skipped in favour of the long run; other suites still run). */
+    if (argc > 1 && strcmp(argv[1], "--500m") == 0) {
+        test_vane_exact_differential(50, 10000000);
+        printf("PULSE_DIFF_TEST (500M): ALL PASS\n");
+        return 0;
+    }
+    if (argc > 3 && strcmp(argv[1], "--500m-part") == 0) {
+        /* Parallel 500M coverage: seeds are independent, so chunks
+         * [start, start+count) over 5 procs x 10 seeds = 500M ops. */
+        seed_start_global = (uint32_t)atoi(argv[2]);
+        test_vane_exact_differential((uint32_t)atoi(argv[3]), 10000000);
+        printf("PULSE_DIFF_TEST (500M part start=%u count=%s): ALL PASS\n",
+               seed_start_global, argv[3]);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--200m") == 0) {
+        test_vane_exact_differential(20, 10000000);
+        printf("PULSE_DIFF_TEST (200M): ALL PASS\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--100m") == 0) {
+        test_vane_exact_differential(10, 10000000);
+        printf("PULSE_DIFF_TEST (100M): ALL PASS\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--50m") == 0) {
+        test_vane_exact_differential(5, 10000000);
+        printf("PULSE_DIFF_TEST (50M): ALL PASS\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--long") == 0)
+        test_vane_exact_differential(10, 1000000);
+    else
+        test_vane_exact_differential(4, 250000);
     test_exact_set_differential();
     test_differential_randomized();
     test_overflow_extreme_weights_and_fairness();

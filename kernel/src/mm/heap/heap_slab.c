@@ -667,11 +667,23 @@ static void heap_u64_to_str(uint64_t val, char *buf) {
   buf[j] = '\0';
 }
 
-void heap_slab_get_info(char *buf) {
+/* Bounded append for heap info strings: the caller supplies the real
+ * buffer size, so a new slab class or report row can never push the
+ * output past the caller's allocation (the old strcat() form had no
+ * bound at all, and the tail snprintf used 4096-end, which underflows
+ * if end ever passes 4096). */
+static void heap_info_append(char *buf, size_t buf_size, const char *s) {
+  size_t len = strlen(buf);
+  if (len + 1 >= buf_size)
+    return;
+  strncat(buf, s, buf_size - len - 1);
+}
+
+void heap_slab_get_info(char *buf, size_t buf_size) {
   char num_buf[32];
-  strcat(buf, "Slab Statistics:\n");
-  strcat(buf, "  Size | Total Slabs | Total Objs | Free Objs\n");
-  strcat(buf, "-------|-------------|------------|-----------\n");
+  heap_info_append(buf, buf_size, "Slab Statistics:\n");
+  heap_info_append(buf, buf_size, "  Size | Total Slabs | Total Objs | Free Objs\n");
+  heap_info_append(buf, buf_size, "-------|-------------|------------|-----------\n");
 
   for (size_t i = 0; i < CACHE_COUNT; i++) {
     struct slab_cache *c = &heap_caches[i];
@@ -696,31 +708,31 @@ void heap_slab_get_info(char *buf) {
       free_objs += s->free_count;
     }
 
-    strcat(buf, "  ");
+    heap_info_append(buf, buf_size, "  ");
     heap_u64_to_str(c->obj_size, num_buf);
-    strcat(buf, num_buf);
+    heap_info_append(buf, buf_size, num_buf);
     int pad = 5 - (int)strlen(num_buf);
     while (pad-- > 0)
-      strcat(buf, " ");
-    strcat(buf, "| ");
+      heap_info_append(buf, buf_size, " ");
+    heap_info_append(buf, buf_size, "| ");
 
     heap_u64_to_str(total_slabs, num_buf);
-    strcat(buf, num_buf);
+    heap_info_append(buf, buf_size, num_buf);
     pad = 12 - (int)strlen(num_buf);
     while (pad-- > 0)
-      strcat(buf, " ");
-    strcat(buf, "| ");
+      heap_info_append(buf, buf_size, " ");
+    heap_info_append(buf, buf_size, "| ");
 
     heap_u64_to_str(total_objs, num_buf);
-    strcat(buf, num_buf);
+    heap_info_append(buf, buf_size, num_buf);
     pad = 11 - (int)strlen(num_buf);
     while (pad-- > 0)
-      strcat(buf, " ");
-    strcat(buf, "| ");
+      heap_info_append(buf, buf_size, " ");
+    heap_info_append(buf, buf_size, "| ");
 
     heap_u64_to_str(free_objs, num_buf);
-    strcat(buf, num_buf);
-    strcat(buf, "\n");
+    heap_info_append(buf, buf_size, num_buf);
+    heap_info_append(buf, buf_size, "\n");
     spinlock_release(&c->lock);
   }
 
@@ -732,7 +744,7 @@ void heap_slab_get_info(char *buf) {
   hal_irq_restore(flags);
 
   for (int pass = 0; pass < 2; pass++) {
-    strcat(buf, pass == 0 ? "\nTop 64B Callers:\n" : "\nTop 1024B Callers:\n");
+    heap_info_append(buf, buf_size, pass == 0 ? "\nTop 64B Callers:\n" : "\nTop 1024B Callers:\n");
     for (int top = 0; top < 8; top++) {
       int best = -1;
       uint64_t best_cnt = 0;
@@ -747,12 +759,12 @@ void heap_slab_get_info(char *buf) {
         break;
       char hex_buf[24];
       heap_u64_to_hex(snap[best].caller, hex_buf);
-      strcat(buf, "  ");
-      strcat(buf, hex_buf);
-      strcat(buf, " count=");
+      heap_info_append(buf, buf_size, "  ");
+      heap_info_append(buf, buf_size, hex_buf);
+      heap_info_append(buf, buf_size, " count=");
       heap_u64_to_str(best_cnt, num_buf);
-      strcat(buf, num_buf);
-      strcat(buf, "\n");
+      heap_info_append(buf, buf_size, num_buf);
+      heap_info_append(buf, buf_size, "\n");
       if (pass == 0)
         snap[best].count64 = 0;
       else

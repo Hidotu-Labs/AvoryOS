@@ -6,19 +6,16 @@
 #include "lib/string.h"
 #include "arch/uaccess.h"
 
-#ifdef USE_RUST_EXT4
 extern int rust_ext4_check_feature_flags(uint32_t log_block_size,
                                          uint16_t desc_size, uint32_t compat,
                                          uint32_t incompat, uint32_t ro_compat,
                                          bool require_extents,
                                          bool *out_read_only);
-#endif
 
 int ext4_check_feature_flags(const ext2_superblock_t *sb,
                              bool require_extents, bool *read_only) {
     if (!sb || !read_only)
         return -1;
-#ifdef USE_RUST_EXT4
     if (rust_ext4_check_feature_flags(sb->s_log_block_size, sb->s_desc_size,
                                       sb->s_feature_compat,
                                       sb->s_feature_incompat,
@@ -32,62 +29,6 @@ int ext4_check_feature_flags(const ext2_superblock_t *sb,
               "0x%x\n", sb->s_feature_ro_compat);
     }
     return 0;
-#else
-    if (sb->s_log_block_size > 6) {
-        kprintf("%s", ("[EXT4] Unsupported block size in superblock.\n"));
-        return -1;
-    }
-
-    const uint32_t supported_incompat =
-        EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_RECOVER |
-        EXT4_FEATURE_INCOMPAT_EXTENTS | EXT4_FEATURE_INCOMPAT_64BIT |
-        EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
-    uint32_t unknown_incompat =
-        sb->s_feature_incompat & ~supported_incompat;
-    if (unknown_incompat) {
-        kprintf("[EXT4] Refusing unsupported incompat features: 0x%x\n",
-              unknown_incompat);
-        return -1;
-    }
-    if (require_extents &&
-        !(sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)) {
-        kprintf("%s", ("[EXT4] Refusing filesystem without extents support.\n"));
-        return -1;
-    }
-    if (sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) {
-        uint32_t block_size = 1024u << sb->s_log_block_size;
-        if (sb->s_desc_size < 64 || sb->s_desc_size > block_size ||
-            (sb->s_desc_size & 7u)) {
-            kprintf("%s", ("[EXT4] Invalid 64-bit group descriptor size.\n"));
-            return -1;
-        }
-    }
-    if ((sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER) &&
-        !(sb->s_feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL)) {
-        kprintf("%s", ("[EXT4] RECOVER is set but the journal feature is absent.\n"));
-        return -1;
-    }
-
-    /* Sparse superblocks are understood: primary metadata locations come
-     * from the primary superblock and group descriptors, and this driver does
-     * not update backup superblocks. The legacy BTREE_DIR ro-compat flag uses
-     * the HTree directory format handled by ext4_htree_*. */
-    const uint32_t supported_ro_compat =
-        EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER |
-        EXT4_FEATURE_RO_COMPAT_LARGE_FILE |
-        EXT4_FEATURE_RO_COMPAT_BTREE_DIR;
-    uint32_t unknown_ro_compat =
-        sb->s_feature_ro_compat & ~supported_ro_compat;
-    bool force_ro =
-        (sb->s_feature_incompat &
-         (EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_CSUM_SEED)) != 0;
-    *read_only = force_ro || (unknown_ro_compat != 0);
-    if (*read_only) {
-        kprintf("[EXT4] Mounting read-only for unsupported ro-compat features: "
-              "0x%x\n", unknown_ro_compat);
-    }
-    return 0;
-#endif
 }
 
 /* Largest read whose partial last block is folded into the run transfer
@@ -715,6 +656,17 @@ static ext4_mount_t *ext4_init_mount(struct block_device *dev) {
     base->blocks_count = ext2_sb_blocks_count(&base->sb);
     base->free_blocks_count = ext2_sb_free_blocks_count(&base->sb);
     base->reserved_blocks_count = ext2_sb_reserved_blocks_count(&base->sb);
+    /* Validate the on-disk inode size (see ext2_mount): power of two,
+     * at least sizeof(ext2_inode_t), no larger than the block size.
+     * ext2_read_inode() memcpys a full inode at
+     * (index*inode_size) % block_size within a block buffer. */
+    if (base->inode_size < sizeof(ext2_inode_t) ||
+        (base->inode_size & (base->inode_size - 1)) ||
+        base->inode_size > base->block_size) {
+        kprintf("%s", ("[EXT4] Invalid inode size in superblock.\n"));
+        kfree(mnt);
+        return NULL;
+    }
     uint32_t sectors_per_block = base->block_size / 512;
     if (!base->sb.s_blocks_per_group ||
         base->blocks_count <= base->sb.s_first_data_block ||

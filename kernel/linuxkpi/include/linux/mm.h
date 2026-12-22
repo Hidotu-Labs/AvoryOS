@@ -127,6 +127,12 @@ struct page *alloc_pages(gfp_t gfp_mask, unsigned int order);
 #define alloc_page(gfp_mask) alloc_pages(gfp_mask, 0)
 void __free_pages(struct page *page, unsigned int order);
 #define __free_page(page) __free_pages((page), 0)
+static inline unsigned long __get_free_page(gfp_t flags) {
+  struct page *page = alloc_pages(flags, 0);
+  return page ? (unsigned long)page_address(page) : 0;
+}
+#define free_page(addr) free_pages(addr, 0)
+
 void free_pages(unsigned long addr, unsigned int order);
 void *alloc_pages_exact(size_t size, gfp_t gfp_mask);
 void free_pages_exact(void *virt, size_t size);

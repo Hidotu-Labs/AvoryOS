@@ -1,0 +1,36 @@
+drm/mipi-dsi: allow packet helpers without DSI bus registration
+
+--- a/drivers/gpu/drm/drm_mipi_dsi.c
++++ b/drivers/gpu/drm/drm_mipi_dsi.c
+@@ -51,6 +51,7 @@
+  * subset of the MIPI DCS command set.
+  */
+ 
++#ifdef CONFIG_DRM_MIPI_DSI
+ static int mipi_dsi_device_match(struct device *dev, const struct device_driver *drv)
+ {
+ 	struct mipi_dsi_device *dsi = to_mipi_dsi_device(dev);
+@@ -367,6 +368,7 @@
+ 	mutex_unlock(&host_lock);
+ }
+ EXPORT_SYMBOL(mipi_dsi_host_unregister);
++#endif
+ 
+ /**
+  * mipi_dsi_attach - attach a DSI device to its DSI host
+@@ -1980,6 +1982,7 @@
+ }
+ EXPORT_SYMBOL(mipi_dsi_dcs_set_tear_scanline_multi);
+ 
++#ifdef CONFIG_DRM_MIPI_DSI
+ static int mipi_dsi_drv_probe(struct device *dev)
+ {
+ 	struct mipi_dsi_driver *drv = to_mipi_dsi_driver(dev->driver);
+@@ -2047,6 +2050,7 @@
+ 	return bus_register(&mipi_dsi_bus_type);
+ }
+ postcore_initcall(mipi_dsi_bus_init);
++#endif
+ 
+ MODULE_AUTHOR("Andrzej Hajda <a.hajda@samsung.com>");
+ MODULE_DESCRIPTION("MIPI DSI Bus");

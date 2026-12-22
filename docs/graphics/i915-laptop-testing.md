@@ -1,0 +1,62 @@
+# Lenovo G500 i915 testing
+
+The G500 boot log identifies the Intel HD Graphics 4000 as `8086:0166` at
+`0000:00:02.0`, and the Radeon as `1002:6663` at `0000:01:00.0`.
+The Intel device is on the AvoryOS i915 allowlist; probing it additionally
+requires sized BAR0/BAR2 resources and a firmware-reserved stolen range,
+both checked by the kernel selector before the upstream probe runs.
+
+From a working Linux boot, including a live USB, run these read-only commands.
+
+```sh
+lspci -Dnnk | grep -A3 -Ei 'VGA compatible|3D controller|Display controller'
+```
+
+Save the Intel line with its PCI address and `[8086:xxxx]` ID, the active
+kernel driver, and any second graphics device. Also record whether the
+internal panel and an external monitor work under Linux. Those two outputs
+exercise different display paths.
+
+The pinned Linux tree selects a different firmware-reserved memory size
+decoder for Sandy Bridge and Ivy Bridge than for Kaby Lake. AvoryOS now selects the Ivy Bridge decoder for the mobile GT2 entry.
+Plan on Mesa Crocus for the G500 OpenGL acceleration milestone.
+The Kaby Lake target uses Iris. [Mesa Crocus release notes](https://docs.mesa3d.org/relnotes/21.2.0.html), [Mesa driver tree](https://docs.mesa3d.org/sourcetree)
+
+## First AvoryOS checks
+
+Build and boot the minimal ISO (`make minimal-iso`, or `make run-minimal`
+to build and launch it). It defaults to **AvoryOS Live (Intel i915,
+SDDM + Cinnamon)**. This entry leaves AMDGPU/Nouveau enabled for PRIME render offload (`DRI_PRIME=1`) and
+selects Intel PCI address `0000:00:02.0` for the real i915 probe; stock
+SDDM/Xorg auto-selection then uses the Intel DRM device. On a successful
+probe the boot log shows `[I915] probe end ... result=0`, the firmware
+framebuffer card is reported suppressed, and the Intel device registers
+as `/dev/dri/card0`. The kernel also logs the VBT source
+(`[I915] VBT from OpRegion ...`); without a VBT the LVDS panel has no
+fixed mode or backlight parameters and cannot be driven. If a probe
+attempt hangs or blacks out the panel, edit an entry's command line in
+the Limine menu and append `kpi_i915=0` to boot on the firmware
+framebuffer. The installer adds the same i915 arguments to the installed
+system's default entry when it finds an Intel display controller.
+
+1. Verify that the internal panel shows the SDDM greeter, then sign in to
+   Cinnamon. If the panel stays dark or frozen, photograph the last log
+   lines (the `[I915] BARn`, stolen-memory, and `probe end` lines in
+   particular) before rebooting into the i915-disabled rescue entry.
+2. Confirm registration and connector detection before starting Xorg when
+   using the rescue shell. Select the primary DRM node associated with
+   the Intel PCI device.
+3. From a text console with the display server stopped, run
+   `/bin/test_kpi_drm --i915-test-only /dev/dri/cardN`. This validates the
+   proposed modeset without applying it. Follow with
+   `/bin/test_kpi_drm --i915 /dev/dri/cardN` to apply the modeset and
+   observe the flip and vblank events. The second command ends by
+   disabling the test scanout.
+4. Run `/bin/test_kpi_drm --i915-render /dev/dri/renderDN` on the render
+   node for the same PCI device. This checks the chipset query, reported
+   execbuffer2 support, and GPU buffer allocation and release. Once those
+   pass, test the software-rendered desktop and then exercise Mesa Crocus
+   with a known OpenGL workload. Record the renderer and rendered output.
+
+See the [i915 implementation plan](../plans/i915-gpu-support.md) for the
+probe, scanout and rendering acceptance criteria.

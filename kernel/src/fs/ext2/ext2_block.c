@@ -1063,6 +1063,14 @@ int ext2_read_inode(ext2_mount_t *mnt, uint32_t inode_num,
                     ext2_inode_t *out) {
   if (inode_num == 0)
     return -1;
+  /* Mount-time validation should guarantee this; re-check so a bogus
+   * superblock can never make the offset memcpy below overrun the
+   * block buffer (or divide by zero). */
+  if (!mnt || !mnt->block_size || !mnt->inodes_per_group ||
+      mnt->inode_size < sizeof(ext2_inode_t) ||
+      (mnt->inode_size & (mnt->inode_size - 1)) ||
+      mnt->inode_size > mnt->block_size)
+    return -1;
 
   uint32_t slot = inode_num & (EXT2_ICACHE_SLOTS - 1);
   spinlock_acquire(&mnt->icache_lock);
@@ -1080,9 +1088,9 @@ int ext2_read_inode(ext2_mount_t *mnt, uint32_t inode_num,
     return -1;
 
   uint64_t inode_table_block    = ext2_bgd_inode_table(&mnt->bgdt[group]);
-  uint32_t byte_offset_in_table = index * mnt->inode_size;
-  uint32_t block_offset         = byte_offset_in_table / mnt->block_size;
-  uint32_t offset_within_block  = byte_offset_in_table % mnt->block_size;
+  uint64_t byte_offset_in_table = (uint64_t)index * mnt->inode_size;
+  uint64_t block_offset         = byte_offset_in_table / mnt->block_size;
+  uint32_t offset_within_block  = (uint32_t)(byte_offset_in_table % mnt->block_size);
 
   uint8_t stack_buf[EXT2_INODE_STACK_BUF_MAX];
   bool heap_used = (mnt->block_size > EXT2_INODE_STACK_BUF_MAX);
@@ -1116,6 +1124,11 @@ static int ext2_write_inode_in_transaction(ext2_mount_t *mnt, uint32_t inode_num
                                           const ext2_inode_t *inode) {
   if (inode_num == 0)
     return -1;
+  if (!mnt || !mnt->block_size || !mnt->inodes_per_group ||
+      mnt->inode_size < sizeof(ext2_inode_t) ||
+      (mnt->inode_size & (mnt->inode_size - 1)) ||
+      mnt->inode_size > mnt->block_size)
+    return -1;
 
   uint32_t group  = (inode_num - 1) / mnt->inodes_per_group;
   uint32_t index  = (inode_num - 1) % mnt->inodes_per_group;
@@ -1124,9 +1137,9 @@ static int ext2_write_inode_in_transaction(ext2_mount_t *mnt, uint32_t inode_num
     return -1;
 
   uint64_t inode_table_block    = ext2_bgd_inode_table(&mnt->bgdt[group]);
-  uint32_t byte_offset_in_table = index * mnt->inode_size;
-  uint32_t block_offset         = byte_offset_in_table / mnt->block_size;
-  uint32_t offset_within_block  = byte_offset_in_table % mnt->block_size;
+  uint64_t byte_offset_in_table = (uint64_t)index * mnt->inode_size;
+  uint64_t block_offset         = byte_offset_in_table / mnt->block_size;
+  uint32_t offset_within_block  = (uint32_t)(byte_offset_in_table % mnt->block_size);
 
   uint8_t stack_buf[EXT2_INODE_STACK_BUF_MAX];
   bool heap_used = (mnt->block_size > EXT2_INODE_STACK_BUF_MAX);

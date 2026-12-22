@@ -25,8 +25,8 @@ void pcid_init(void) {
   if (cpu_has_pcid()) {
     kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
                              " PCID Hardware Tagging Subsystem initialized (4096 PCIDs).\n"));
-    if (cpu_has_invpcid()) {
-      kprintf("%s", ("     INVPCID instruction supported.\n"));
+    if (invpcid_usable()) {
+      kprintf("%s", ("     INVPCID instruction supported and usable.\n"));
     }
   } else {
     kprintf("%s", (KLOG_CLR_YELLOW "[ WARN ]" KLOG_CLR_RESET
@@ -94,9 +94,8 @@ void pcid_free(uint16_t pcid) {
   }
 
   // If INVPCID is available, invalidate the single context locally
-  if (cpu_has_invpcid()) {
-    pcid_flush_context(pcid);
-  }
+  // (pcid_flush_context() itself gates on invpcid_usable()).
+  pcid_flush_context(pcid);
 
   spinlock_acquire(&pcid_lock);
   size_t word = pcid / 64;
@@ -153,19 +152,45 @@ void cpu_pcid_invalidate_all(struct cpu_info *cpu) {
   }
 }
 
-void pcid_flush_context(uint16_t pcid) {
-  if (cpu_has_invpcid()) {
-    struct invpcid_desc desc = {.pcid = pcid, .rsvd = 0, .addr = 0};
-    invpcid(INVPCID_TYPE_SINGLE_CTXT, &desc);
+bool invpcid_usable(void) {
+  if (!cpu_has_pcid() || !cpu_has_invpcid())
+    return false;
+  uint64_t cr4;
+  __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+  return (cr4 & (1ULL << 17)) != 0; // CR4.PCIDE
+}
+
+bool pcid_flush_addr(uint16_t pcid, uint64_t addr) {
+  if (pcid > PCID_MAX || !invpcid_usable())
+    return false;
+  struct invpcid_desc desc = {.pcid = pcid, .rsvd = 0, .addr = addr};
+  invpcid(INVPCID_TYPE_INDIV_ADDR, &desc);
+  return true;
+}
+
+void pcid_flush_local_page(uint64_t addr) {
+  uint64_t cr3;
+  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+  if (!pcid_flush_addr((uint16_t)(cr3 & CR3_PCID_MASK), addr)) {
+    __asm__ volatile("invlpg (%0)" ::"r"(addr) : "memory");
   }
 }
 
+void pcid_flush_context(uint16_t pcid) {
+  if (!invpcid_usable() || pcid > PCID_MAX)
+    return;
+  struct invpcid_desc desc = {.pcid = pcid, .rsvd = 0, .addr = 0};
+  invpcid(INVPCID_TYPE_SINGLE_CTXT, &desc);
+}
+
 void pcid_flush_all(void) {
-  if (cpu_has_invpcid()) {
+  if (invpcid_usable()) {
     struct invpcid_desc desc = {0};
-    invpcid(INVPCID_TYPE_ALL_NON_GLOBAL, &desc);
+    invpcid(INVPCID_TYPE_ALL_INCL_GLOBAL, &desc);
   } else {
-    // Non-INVPCID full flush: reload CR3 with NOFLUSH=0
+    // Non-INVPCID full flush: reload CR3 with NOFLUSH=0.  This preserves
+    // global entries, unlike the type-2 path above; retaining them is
+    // safe here because this kernel never installs global mappings.
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     cr3 &= ~CR3_NOFLUSH;

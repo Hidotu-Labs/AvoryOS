@@ -119,30 +119,90 @@ static bool target_is_minimal(void) {
     return found;
 }
 
+static bool read_sysfs_hex(const char *dir, const char *attr, unsigned long *out) {
+    char path[320], buf[32];
+    snprintf(path, sizeof(path), "%s/%s", dir, attr);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    bool ok = fgets(buf, sizeof(buf), f) != NULL;
+    fclose(f);
+    if (ok)
+        *out = strtoul(buf, NULL, 16);
+    return ok;
+}
+
+/* Find the first Intel display controller (BDF into intel_bdf) and whether an
+ * AMD/NVIDIA display controller sits next to it. */
+static void scan_display_gpus(char *intel_bdf, size_t intel_sz, bool *has_dgpu) {
+    static const char base[] = "/sys/bus/pci/devices";
+    intel_bdf[0] = '\0';
+    *has_dgpu = false;
+
+    DIR *d = opendir(base);
+    if (!d)
+        return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' || strlen(de->d_name) != 12)
+            continue;
+        char dir[300];
+        unsigned long vendor = 0, cls = 0;
+        snprintf(dir, sizeof(dir), "%s/%s", base, de->d_name);
+        if (!read_sysfs_hex(dir, "vendor", &vendor) ||
+            !read_sysfs_hex(dir, "class", &cls) || (cls >> 16) != 0x03)
+            continue;
+        if (vendor == 0x8086 && !intel_bdf[0])
+            snprintf(intel_bdf, intel_sz, "%s", de->d_name);
+        else if (vendor == 0x1002 || vendor == 0x10de)
+            *has_dgpu = true;
+    }
+    closedir(d);
+}
+
+/* Kernel GPU arguments for the installed default entry, matching the live
+ * "Intel i915" entry: an Intel display controller gets i915 pinned to its
+ * BDF plus the OpRegion VBT (LVDS panels need it). A discrete AMD/NVIDIA GPU
+ * next to it stays enabled for PRIME render offload. */
+static void detect_gpu_kernel_args(char *out, size_t out_sz) {
+    char intel_bdf[32];
+    bool has_dgpu;
+    out[0] = '\0';
+    scan_display_gpus(intel_bdf, sizeof(intel_bdf), &has_dgpu);
+    if (!intel_bdf[0])
+        return;
+    snprintf(out, out_sz,
+             " kpi_i915=1 kpi_i915_bdf=%s i915.vbt_firmware=avoryos/i915-opregion-vbt.bin",
+             intel_bdf);
+}
+
 static void write_avory_limine_entries(FILE *f, const char *kernel_lpath,
                                        const char *root_arg,
                                        bool has_systemd, bool has_sddm) {
     /* systemd is the default entry (first in the menu) when installed. The
      * BusyBox rcS entry is labelled "Rcs"; older installs used "OpenRC", which
      * append_avory_to_limine_conf() still recognises. */
+    char gpu_args[192];
+    detect_gpu_kernel_args(gpu_args, sizeof(gpu_args));
     if (has_systemd) {
         fprintf(f,
                 "\n/AvoryOS (systemd)\n"
                 "    protocol: limine\n"
                 "    path: %s\n"
-                "    cmdline: %s init=/usr/lib/systemd/systemd systemd.unit=%s systemd.log_target=console plymouth.enable=0\n"
+                "    cmdline: %s init=/usr/lib/systemd/systemd systemd.unit=%s systemd.log_target=console plymouth.enable=0%s\n"
                 "    resolution: 1280x800\n",
                 kernel_lpath,
                 root_arg,
-                has_sddm ? "graphical.target" : "multi-user.target");
+                has_sddm ? "graphical.target" : "multi-user.target",
+                gpu_args);
     }
     fprintf(f,
             "\n/AvoryOS (Rcs)\n"
             "    protocol: limine\n"
             "    path: %s\n"
-            "    cmdline: %s init=/sbin/init splash quiet\n"
+            "    cmdline: %s init=/sbin/init splash quiet%s\n"
             "    resolution: 1280x800\n",
-            kernel_lpath, root_arg);
+            kernel_lpath, root_arg, gpu_args);
     fprintf(f,
             "\n/AvoryOS (Rescue Shell)\n"
             "    protocol: limine\n"

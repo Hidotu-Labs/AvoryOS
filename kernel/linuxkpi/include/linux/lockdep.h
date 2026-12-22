@@ -83,6 +83,12 @@ struct lock_map {
 };
 #define DEFINE_WAIT_OVERRIDE_MAP(name, subclass)                              \
   struct lock_map name = {0}
+#define mutex_acquire(l, s, t, ip) do { } while (0)
+#define mutex_release(l, ip) do { } while (0)
+#define NIL_COOKIE ((struct pin_cookie){})
+#define lockdep_pin_lock(l) NIL_COOKIE
+#define lockdep_unpin_lock(l, cookie) do { (void)(cookie); } while (0)
+#define lockdep_repin_lock(l, cookie) do { (void)(cookie); } while (0)
 #define rwsem_acquire(l, s, t, ip) do { } while (0)
 #define rwsem_acquire_read(l, s, t, ip) do { } while (0)
 #define rwsem_acquire_nest(l, s, t, n, ip) do { } while (0)
@@ -97,5 +103,8 @@ struct lock_map {
 #define lockdep_assert_none_held_once() do { } while (0)
 #define assert_spin_locked(lock) ((void)(lock))
 #define assert_raw_spin_locked(lock) ((void)(lock))
+
+
+#define lockdep_set_class_and_name(l, key, name) do { } while (0)
 
 #endif /* __AVORY_LINUXKPI_LOCKDEP_H */

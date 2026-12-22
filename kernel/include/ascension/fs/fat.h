@@ -3,6 +3,7 @@
 
 #include "drivers/storage/block.h"
 #include <ascension/fs/vfs.h>
+#include <ascension/sched/wait.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -119,8 +120,11 @@ typedef struct __attribute__((packed)) {
 } fat_fsinfo_t;
 
 struct fat_variant_ops;
+struct fat_node;
+struct fat_orphan;
+struct thread;
 
-typedef struct {
+typedef struct fat_mount {
   struct block_device *dev; // Must stay first (sys_stat.c st_dev lookup)
   const struct fat_variant_ops *variant; // FAT12/FAT16/FAT32 module
   fat_boot_sector_t boot;   // Cached boot sector
@@ -150,6 +154,19 @@ typedef struct {
   uint32_t fat_cache_sector;
   bool fat_cache_valid;
   uint8_t *fat_cache_buf;
+
+  /* Serializes every operation on the mount; see fat_lock.c. */
+  spinlock_t lock;
+  bool busy;
+  struct thread *owner;
+  wait_queue_t waiters;
+
+  /* Live nodes and the chains of deleted files whose last reference is gone,
+   * both under nodes_lock (taken inside the mount lock, never around it). */
+  spinlock_t nodes_lock;
+  struct fat_node *nodes;
+  struct fat_orphan *orphans;
+  struct fat_mount *next; // fat_mounts list
 } fat_mount_t;
 
 /* Native x86_64 VFAT directory ioctl ABI. Names are lengths, not record sizes. */
@@ -173,6 +190,10 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
  * the last one is released.  FAT writes through, so there is no dirty state
  * to flush first. */
 void fat_unmount(vfs_node_t *root);
+
+/* sync(2): FAT writes go straight to the device, so flushing its write cache
+ * is what makes them durable. */
+void fat_sync_all(void);
 
 /* Number of fat nodes of this mount still alive (excludes the root node). */
 int fat_live_nodes(vfs_node_t *root);

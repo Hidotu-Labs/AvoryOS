@@ -262,6 +262,9 @@ void linuxkpi_param_parse(const char *cmdline) {
 void linuxkpi_param_init(void) {
   const char *cmdline = linuxkpi_boot_cmdline();
 
+  /* Default to the OpRegion VBT sentinel so auto-probed Intel GPUs work
+   * without requiring i915.vbt_firmware on the kernel command line. */
+  linuxkpi_param_parse("i915.vbt_firmware=avoryos/i915-opregion-vbt.bin");
   if (cmdline && cmdline[0]) {
     kprintf("[LINUXKPI] cmdline: %s\n", cmdline);
     linuxkpi_param_parse(cmdline);

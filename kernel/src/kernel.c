@@ -480,7 +480,7 @@ void kmain_high_half(void) {
 
 mount_fail:
 
-  kinit_late_devices(net_core_initialized, cmdline_has("kernel_dhcp=1"),
+  kinit_late_devices(net_core_initialized,
                      !cmdline_has("kpi_r2_bridge=1") &&
                          !boot_selftests_enabled() &&
                          !cmdline_has("cpu_driver_selftest=1"));

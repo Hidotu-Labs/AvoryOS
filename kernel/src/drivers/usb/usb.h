@@ -143,6 +143,8 @@ struct usb_hcd {
                         struct usb_control_request *req, void *data,
                         uint16_t len);
   int (*device_prepare)(struct usb_hcd *hcd, struct usb_device *dev);
+  /* control_transfer and control_device return the number of bytes moved by
+   * the data stage (0 when there is none), or a negative value on error. */
   // On success the HCD stores the controller-assigned address in dev->address.
   int (*address_device)(struct usb_hcd *hcd, struct usb_device *dev,
                         uint8_t requested_address);
@@ -162,6 +164,9 @@ struct usb_hcd {
       uint16_t max_packet, uint8_t interval);
   int (*isoch_submit)(struct usb_hcd *hcd, struct usb_isoch_stream *stream,
                       struct usb_isoch_packet *packet);
+  /* Optional: retire finished packets. NULL when the HCD does so from its
+   * interrupt handler. */
+  void (*isoch_poll)(struct usb_hcd *hcd, struct usb_isoch_stream *stream);
   bool (*isoch_cancel)(struct usb_hcd *hcd,
                        struct usb_isoch_stream *stream);
   /* Hub parameters for a hub device (Slot Context Hub/MTT/ports/think time). */
@@ -281,14 +286,16 @@ bool usb_interrupt_completed(struct usb_interrupt_pipe *pipe);
 int usb_interrupt_resubmit(struct usb_interrupt_pipe *pipe);
 void usb_interrupt_cancel(struct usb_interrupt_pipe *pipe);
 
-/* Periodic isochronous OUT transport.  The first implementation is limited
- * to directly attached full-speed endpoints. */
+/* Periodic isochronous OUT transport.  Full-speed endpoints
+ * only: on xHCI, or on EHCI behind a high-speed hub. */
 struct usb_isoch_stream *usb_isoch_open(struct usb_device *dev,
                                         uint8_t endpoint,
                                         uint16_t max_packet,
                                         uint8_t interval);
 int usb_isoch_submit(struct usb_isoch_stream *stream,
                      struct usb_isoch_packet *packet);
+/* Call before checking usb_isoch_completed(); some HCDs retire packets here. */
+void usb_isoch_poll(struct usb_isoch_stream *stream);
 bool usb_isoch_completed(struct usb_isoch_packet *packet);
 bool usb_isoch_cancel(struct usb_isoch_stream *stream);
 
@@ -335,5 +342,8 @@ void usb_topology_selftest(void);
  * the xHCI watchdog so a one-off descriptor timeout does not leave a device
  * permanently invisible. */
 void usb_retry_failed_enumerations(void);
+/* Take a HID poll gate from teardown. Returns false when it could not be
+ * taken (interrupts masked, or the holder is frozen for S3). */
+bool usb_hid_gate_acquire(volatile uint8_t *gate);
 
 #endif

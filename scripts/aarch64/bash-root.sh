@@ -31,7 +31,7 @@ for applet in mv cat dd; do
     ln "$work/root/bin/ls" "$work/root/bin/$applet"
 done
 chmod 755 "$work/root/bin/ls" "$work/root/bin/fastfetch"
-printf '%s\n' 'NAME=AvoryOS' 'ID=avoryos' 'VERSION_ID=3.0.0' 'PRETTY_NAME="AvoryOS 3.0.0 AArch64"' > "$work/root/etc/os-release"
+printf '%s\n' 'NAME=AvoryOS' 'ID=avoryos' 'VERSION_ID=3.1.0' 'PRETTY_NAME="AvoryOS 3.1.0 Release AArch64"' > "$work/root/etc/os-release"
 printf '%s\n' 'root:x:0:0:root:/root:/bin/bash' > "$work/root/etc/passwd"
 printf '%s\n' 'root:x:0:' > "$work/root/etc/group"
 mkdir -p "$work/root/root/.config/fastfetch"

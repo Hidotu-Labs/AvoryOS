@@ -205,7 +205,7 @@ static void send_na(const uint8_t destination[16], const uint8_t mac[6],
 
 static bool in_net_worker_thread(void) {
   struct thread *cur = sched_get_current();
-  return cur && strcmp(cur->comm, "net-worker") == 0;
+  return cur && cur->is_net_worker;
 }
 
 static bool neighbor_wait_for_reply(const uint8_t target[16], uint8_t mac[6],
@@ -331,33 +331,7 @@ int ipv6_send_raw(const uint8_t destination[16], uint8_t next_header,
                       copy, length);
 }
 
-static void handle_ra(const uint8_t source[16], const uint8_t source_mac[6],
-                      const uint8_t *icmp, size_t length) {
-  if (length < 16)
-    return;
-  neighbor_learn(source, source_mac);
-  memcpy(config.router, source, 16);
-  size_t offset = 16;
-  while (offset + 2 <= length) {
-    size_t option_length = (size_t)icmp[offset + 1] * 8;
-    if (!option_length || offset + option_length > length)
-      return;
-    if (icmp[offset] == 3 && option_length == 32 && icmp[offset + 2] == 64 &&
-        (icmp[offset + 3] & 0x40)) {
-      const uint8_t *prefix = icmp + offset + 16;
-      // Only 2000::/3 addresses are global unicast routable to the internet (RFC 4291)
-      if ((prefix[0] & 0xe0) == 0x20) {
-        memcpy(config.global, prefix, 8);
-        memcpy(config.global + 8, config.link_local + 8, 8);
-        config.prefix_length = 64;
-        config.global_valid = true;
-      }
-    }
-    offset += option_length;
-  }
-}
 
-#ifdef USE_RUST_NET
 struct rust_ipv6_ingress {
   int kind;
   uint8_t src_ip[16];
@@ -380,11 +354,9 @@ struct rust_ipv6_ingress {
 
 extern int rust_ipv6_parse_packet(const uint8_t *packet, size_t len,
                                   struct rust_ipv6_ingress *out);
-#endif
 
 void ipv6_receive(const uint8_t source_mac[6], const uint8_t *packet,
                   size_t length) {
-#ifdef USE_RUST_NET
   struct rust_ipv6_ingress ing;
   int kind = rust_ipv6_parse_packet(packet, length, &ing);
   if (kind == RUST_IPV6_INGRESS_IGNORE)
@@ -402,10 +374,15 @@ void ipv6_receive(const uint8_t source_mac[6], const uint8_t *packet,
       tcp_handler(ing.src_ip, ing.dst_ip, payload, ing.payload_len);
   } else if (kind == RUST_IPV6_INGRESS_ICMP_ECHO && local_address(ing.dst_ip)) {
     uint8_t reply[NET_MTU_ETHERNET - sizeof(struct ipv6_header)];
-    memcpy(reply, payload, ing.payload_len);
-    reply[0] = ICMP6_ECHO_REPLY;
-    ipv6_send_to(NULL, ing.dst_ip, ing.src_ip, source_mac, IPV6_NEXT_ICMP,
-                 reply, ing.payload_len);
+    /* Do not trust the parsed length at the FFI boundary: frames up to
+     * NET_FRAME_MAX carry up to 4 bytes more payload than reply[] holds,
+     * and ipv6_send_to() would refuse oversized replies anyway. */
+    if (ing.payload_len <= sizeof(reply)) {
+      memcpy(reply, payload, ing.payload_len);
+      reply[0] = ICMP6_ECHO_REPLY;
+      ipv6_send_to(NULL, ing.dst_ip, ing.src_ip, source_mac, IPV6_NEXT_ICMP,
+                   reply, ing.payload_len);
+    }
   } else if (kind == RUST_IPV6_INGRESS_ICMP_NS && local_address(ing.nd_target)) {
     send_na(ing.src_ip, source_mac, ing.nd_target);
   } else if (kind == RUST_IPV6_INGRESS_ICMP_NA) {
@@ -419,48 +396,6 @@ void ipv6_receive(const uint8_t source_mac[6], const uint8_t *packet,
       config.global_valid = true;
     }
   }
-#else
-  if (!packet || length < sizeof(struct ipv6_header) || packet[0] >> 4 != 6)
-    return;
-  const struct ipv6_header *h = (const struct ipv6_header *)packet;
-  size_t payload_length = be16(h->payload_length);
-  if (payload_length > length - sizeof(*h))
-    return;
-  if (!local_address(h->destination) && !addr_multicast(h->destination))
-    return;
-  const uint8_t *icmp = packet + sizeof(*h);
-  neighbor_learn(h->source, source_mac);
-  if (h->next_header == IPV6_NEXT_UDP) {
-    if (udp_handler)
-      udp_handler(h->source, h->destination, icmp, payload_length);
-    return;
-  }
-  if (h->next_header == IPV6_NEXT_TCP) {
-    if (tcp_handler)
-      tcp_handler(h->source, h->destination, icmp, payload_length);
-    return;
-  }
-  if (h->next_header != IPV6_NEXT_ICMP)
-    return;
-  if (payload_length < 4 ||
-      icmp6_checksum(h->source, h->destination, icmp, payload_length) != 0)
-    return;
-
-  if (icmp[0] == ICMP6_ECHO_REQUEST && local_address(h->destination)) {
-    uint8_t reply[NET_MTU_ETHERNET - sizeof(*h)];
-    memcpy(reply, icmp, payload_length);
-    reply[0] = ICMP6_ECHO_REPLY;
-    ipv6_send_to(NULL, h->destination, h->source, source_mac, IPV6_NEXT_ICMP,
-                 reply, payload_length);
-  } else if (icmp[0] == ICMP6_NS && payload_length >= 24 &&
-             local_address(icmp + 8)) {
-    send_na(h->source, source_mac, icmp + 8);
-  } else if (icmp[0] == ICMP6_NA && payload_length >= 24) {
-    neighbor_learn(icmp + 8, source_mac);
-  } else if (icmp[0] == ICMP6_RA && h->hop_limit == 255) {
-    handle_ra(h->source, source_mac, icmp, payload_length);
-  }
-#endif
 }
 
 static void send_router_solicitation(void) {

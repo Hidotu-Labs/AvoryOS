@@ -78,9 +78,13 @@ static bool rcu_grace_done(uint64_t snapshot) {
 /* The waiter publication and reader drain are fully ordered. If the drain
  * misses the waiter count, the condition still sees its changed generation.
  * A later reader need not end for this grace period to finish. */
-static void rcu_wait_grace_period(void) {
-  uint64_t snapshot=__atomic_load_n(&rcu_state,__ATOMIC_SEQ_CST);
-  if (!(uint32_t)snapshot) {
+unsigned long get_state_synchronize_rcu(void) {
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  return __atomic_load_n(&rcu_state, __ATOMIC_SEQ_CST);
+}
+
+void cond_synchronize_rcu(unsigned long snapshot) {
+  if (!(uint32_t)snapshot || rcu_grace_done(snapshot)) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return;
   }
@@ -89,6 +93,10 @@ static void rcu_wait_grace_period(void) {
   wait_event(rcu_wait, rcu_grace_done(snapshot));
   __atomic_sub_fetch(&rcu_gp_waiters,1,__ATOMIC_SEQ_CST);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static void rcu_wait_grace_period(void) {
+  cond_synchronize_rcu(get_state_synchronize_rcu());
 }
 
 void synchronize_rcu(void) { rcu_wait_grace_period(); }

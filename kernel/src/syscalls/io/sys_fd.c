@@ -1310,66 +1310,6 @@ static uint64_t sys_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags,
 
 
 
-static void trace_userspace_debug_write(struct thread *t, int fd,
-                                        const void *buf, size_t count) {
-  if (!FD_IN_RANGE(t, fd) || !t->fds[fd] || !buf || count == 0)
-    return;
-
-  /* Only two node names ever match the strcmp()s below.  Running the pair on
-   * every write() showed up as the ~20-50ns gap between write(16) and
-   * read(16) in test_syscall_speed (identical paths otherwise); reject on
-   * the first byte so the common case is two loads and two compares. */
-  const char *name = t->fds[fd]->name;
-  if (name[0] != 'w' && name[0] != 'x')
-    return;
-
-  const char *prefix = NULL;
-  if (strcmp(name, "weston-debug.log") == 0)
-    prefix = "[WESTON-LOG] ";
-  else if (strcmp(name, "xfwm4.log") == 0)
-    prefix = "[XFWM4-LOG] ";
-  else
-    return;
-
-  kprintf("%s", (prefix));
-  if (is_user_range(buf, count)) {
-    char kbuf[256];
-    size_t pos = 0;
-    char last = '\0';
-    while (pos < count) {
-      size_t chunk = count - pos;
-      if (chunk > sizeof(kbuf))
-        chunk = sizeof(kbuf);
-      if (copy_from_user(kbuf, (const uint8_t *)buf + pos, chunk) != 0)
-        break;
-      bool hit_nul = false;
-      for (size_t i = 0; i < chunk; i++) {
-        if (kbuf[i] == '\0') {
-          hit_nul = true;
-          break;
-        }
-        kprintf("%c", (kbuf[i]));
-        last = kbuf[i];
-      }
-      pos += chunk;
-      if (hit_nul)
-        break;
-    }
-    if (last != '\n')
-      kprintf("%c", ('\n'));
-  } else {
-    const char *s = (const char *)buf;
-    for (size_t i = 0; i < count; i++) {
-      char c = s[i];
-      if (c == '\0')
-        break;
-      kprintf("%c", (c));
-    }
-    if (((const char *)buf)[count - 1] != '\n')
-      kprintf("%c", ('\n'));
-  }
-}
-
 /* Raw block-device nodes have a separate transfer interface. */
 static uint32_t fd_vfs_read(vfs_node_t *node, uint64_t offset, uint32_t size,
                             uint8_t *buf) {
@@ -1531,7 +1471,6 @@ static int64_t fd_write(int fd, const void *buf, size_t count) {
     return -9;
   }
 
-  trace_userspace_debug_write(t, fd, buf, count);
   bool append = (flags & O_APPEND) &&
                 (node->flags & FS_TYPE_MASK) == FS_FILE;
   bool positioned = (node->flags & FS_TYPE_MASK) == FS_FILE;
@@ -2879,6 +2818,7 @@ static uint64_t sys_sync(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
   (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
   sys_sync_all_open_files();
   ext3_journal_commit_all();
+  fat_sync_all();
   return 0;
 }
 

@@ -6,7 +6,7 @@ ARCH := x86_64
 
 # Release identity is supplied by the repository's top-level make invocation.
 BUILD_NAME ?= Ascension
-BUILD_VERSION ?= 3.0.3
+BUILD_VERSION ?= 3.1.0
 BUILD_TAG ?= dev
 
 BUILD_ID_CPPFLAGS := -DAVORY_BUILD_NAME='"$(BUILD_NAME)"' \
@@ -230,15 +230,50 @@ else
 override CPPFLAGS += -DSCHED_POLICY_BACKEND_EEVDF=1
 endif
 
-# PULSE runqueue backend selector: rbtree (default) | bucket
-PULSE_RQ_BACKEND ?= rbtree
-ifeq ($(filter $(PULSE_RQ_BACKEND),rbtree bucket),)
-$(error Invalid PULSE_RQ_BACKEND='$(PULSE_RQ_BACKEND)' (expected rbtree or bucket))
+# PULSE runqueue backend selector: vane (default, V7 intrusive) | rbtree | bucket
+PULSE_RQ_BACKEND ?= vane
+ifeq ($(filter $(PULSE_RQ_BACKEND),rbtree bucket vane),)
+$(error Invalid PULSE_RQ_BACKEND='$(PULSE_RQ_BACKEND)' (expected rbtree, bucket or vane))
 endif
 ifeq ($(PULSE_RQ_BACKEND),bucket)
 override CPPFLAGS += -DPULSE_RQ_BACKEND_BUCKET=1
+else ifeq ($(PULSE_RQ_BACKEND),vane)
+override CPPFLAGS += -DPULSE_RQ_BACKEND_VANE=1
 else
 override CPPFLAGS += -DPULSE_RQ_BACKEND_RBTREE=1
+endif
+# Optional VANE front-buffer capacity (default 16 in pulse.h; must be a
+# power of two for the circular front, and there is no task-count limit).
+ifneq ($(PULSE_VANE_FRONT_CAP),)
+override CPPFLAGS += -DPULSE_VANE_FRONT_CAP=$(PULSE_VANE_FRONT_CAP)U
+endif
+# VANE tree (lib/vane_tree.h intrusive front) is the vane-backend
+# runqueue core.  Shipped configuration when PULSE_RQ_BACKEND=vane:
+# 72B runqueue (dual-extrema field cache, front occupancy/hint in
+# runqueue tail bytes) + slice32 compact/bitpacked entity (72B) +
+# slim48 pulse block + always-inline insert/remove.  A plain
+# PULSE_RQ_BACKEND=rbtree build still yields the shipped RB-opt
+# (96B rq / 104B entity) as the fallback.
+ifeq ($(PULSE_RQ_BACKEND),vane)
+PULSE_ENTITY_SLICE32 ?= 1
+PULSE_RQ_SLIM48 ?= 1
+PULSE_ENTITY_COMPACT ?= 1
+PULSE_ENTITY_BITPACK ?= 1
+endif
+ifeq ($(PULSE_ENTITY_COMPACT),1)
+override CPPFLAGS += -DPULSE_ENTITY_COMPACT=1
+endif
+ifeq ($(PULSE_ENTITY_BITPACK),1)
+override CPPFLAGS += -DPULSE_ENTITY_BITPACK=1
+endif
+ifeq ($(PULSE_ENTITY_SLICE32),1)
+override CPPFLAGS += -DPULSE_ENTITY_SLICE32=1
+endif
+ifeq ($(PULSE_RQ_SLIM),1)
+override CPPFLAGS += -DPULSE_RQ_SLIM=1
+endif
+ifeq ($(PULSE_RQ_SLIM48),1)
+override CPPFLAGS += -DPULSE_RQ_SLIM48=1
 endif
 
 # PULSE Window lookahead/boost ablation: 1 (default) | 0
@@ -356,6 +391,12 @@ ifneq ($(linux-obj-y),)
     # generated per-target rules append to them at parse time).
     KPI_AMDGPU ?= 1
     KPI_NOUVEAU ?= 1
+    KPI_I915 ?= 1
+    ifneq ($(KPI_I915),0)
+    ifneq ($(KPI_I915),1)
+    $(error KPI_I915 must be exactly 0 or 1)
+    endif
+    endif
     # Realtek import/build gates are independent and disabled until their
     # compatibility and probe gates have passed. Setting a gate only adds its
     # selected upstream objects; runtime selectors in linuxkpi/src/pci.c decide
@@ -392,7 +433,13 @@ ifneq ($(linux-obj-y),)
     obj-$(ARCH)/linux/drivers/gpu/drm/amd/%.c.o: override LINUX_CPPFLAGS += -UKBUILD_MODNAME -DKBUILD_MODNAME='"amdgpu"'
     obj-$(ARCH)/linux/drivers/gpu/drm/nouveau/%.c.o: override LINUX_CPPFLAGS += -UKBUILD_MODNAME -DKBUILD_MODNAME='"nouveau"'
     obj-$(ARCH)/linux/drivers/gpu/drm/drm_print.c.o: override LINUX_CPPFLAGS += -UKBUILD_MODNAME -DKBUILD_MODNAME='"drm"'
+    obj-$(ARCH)/linux/drivers/gpu/drm/i915/%.c.o: override LINUX_CPPFLAGS += -UKBUILD_MODNAME -DKBUILD_MODNAME='"i915"' \
+        -include linuxkpi/include/linuxkpi/i915_config.h
+    obj-$(ARCH)/linux/drivers/gpu/drm/i915/i915_memcpy.c.o: override LINUX_CPPFLAGS += -Isrc
     -include linux/Makefile.kbuild
+    ifeq ($(KPI_I915),1)
+        linux-obj-y += lib/bsearch.c drivers/gpu/drm/drm_mipi_dsi.c
+    endif
     # Fail closed if an opt-in build gate is requested but the generated
     # Kbuild fragment is stale or lacks this target's source/object closure.
     ifeq ($(KPI_R8169),1)
@@ -454,6 +501,9 @@ ifneq ($(linux-obj-y),)
     obj-$(ARCH)/linux/drivers/gpu/drm/drm_syncobj.c.o: override LINUX_CPPFLAGS += -Ddrm_syncobj_timeline_wait_ioctl=linuxkpi_original_drm_syncobj_timeline_wait_ioctl
     obj-$(ARCH)/linux/drivers/gpu/drm/drm_drv.c.o: override LINUX_CPPFLAGS += -D__devm_drm_dev_alloc=linuxkpi_original___devm_drm_dev_alloc
     obj-$(ARCH)/linux/drivers/gpu/drm/vkms/vkms_drv.c.o: override LINUX_CPPFLAGS += -include linuxkpi/include/linuxkpi/vkms_gate.h
+    # vgem is a test device without a PCI identity. Mesa's DRI_PRIME lookup
+    # dereferences a NULL ID tag for such render nodes, so it stays off too.
+    obj-$(ARCH)/linux/drivers/gpu/drm/vgem/vgem_drv.c.o: override LINUX_CPPFLAGS += -include linuxkpi/include/linuxkpi/vkms_gate.h
     # Empty-manager eviction in the pinned import reads an undefined result.
     # LinuxKPI supplies the corrected entry point without editing the import.
     obj-$(ARCH)/linux/drivers/gpu/drm/ttm/ttm_resource.c.o: override LINUX_CPPFLAGS += -Dttm_resource_manager_evict_all=linuxkpi_original_ttm_resource_manager_evict_all
@@ -490,6 +540,7 @@ ifneq ($(linux-obj-y),)
         -Ilinux/drivers/gpu/drm/amd/display/dc \
         -Ilinux/drivers/gpu/drm/amd/display/amdgpu_dm
     endif
+    obj-$(ARCH)/linuxkpi/src/pci.c.o: override LINUX_CPPFLAGS += -DKPI_I915_BUILT=$(KPI_I915)
     obj-$(ARCH)/linuxkpi/src/net_frontend.c.o: override LINUX_CPPFLAGS += -DLINUXKPI_NET_FRONTEND
     obj-$(ARCH)/linuxkpi/src/cfg80211.c.o: override LINUX_CPPFLAGS += -DLINUXKPI_NET_FRONTEND
     obj-$(ARCH)/linuxkpi/src/phy_link_modes.c.o: override LINUX_CPPFLAGS += -DLINUXKPI_NET_FRONTEND
@@ -499,9 +550,20 @@ ifneq ($(linux-obj-y),)
 endif
 
 ifeq ($(ARCH),x86_64)
+    # -Wall also enables NASM's reloc-rel-dword / reloc-abs-qword warnings,
+    # which fire on every cross-section reference in this tree: calls and
+    # [rel ...] accesses to extern symbols (PC32) and dq handler/fixup tables
+    # (absolute 64-bit). Both are intended here: the kernel is a single
+    # static, non-PIE image (-fno-PIC, -mcmodel=kernel, one linker script),
+    # so PC32 distances are bounded by the image size and the linker rejects
+    # any that overflow, and the dq tables use full-width R_X86_64_64
+    # relocations that cannot truncate. Keep -Wall for its other warnings
+    # and disable only those two classes.
     override NASMFLAGS := \
         $(patsubst -g,-g -F dwarf,$(NASMFLAGS)) \
-        -Wall
+        -Wall \
+        -w-reloc-rel-dword \
+        -w-reloc-abs-qword
 endif
 
 ifeq ($(ARCH),x86_64)
@@ -566,24 +628,14 @@ override OBJ += $(KPI_OBJ) $(LINUX_TEST_OBJ)
 override HEADER_DEPS := $(addprefix obj-$(ARCH)/,$(CFILES:.c=.c.d) $(ASFILES:.S=.S.d))
 override HEADER_DEPS += $(LINUX_OBJ:.o=.d) $(KPI_OBJ:.o=.d) $(LINUX_TEST_OBJ:.o=.d)
 
-USE_RUST ?= 1
+# Rust is mandatory on x86_64: the net/storage/ELF/ext4/USB parsers live
+# in kernel/rust and the former C fallback implementations (previously
+# selected with USE_RUST=0) have been removed. There is no C-only build.
 RUST_LIB :=
 ifeq ($(ARCH),x86_64)
-ifeq ($(USE_RUST),1)
     RUST_TARGET := x86_64-unknown-none
     RUST_LIB := rust/target/$(RUST_TARGET)/release/libavory_rust.a
     RUST_SRCS := $(shell find -L rust/src -type f -name '*.rs' 2>/dev/null | LC_ALL=C sort)
-    obj-$(ARCH)/src/net/tcp.c.o: override CPPFLAGS += -DUSE_RUST_NET=1
-    obj-$(ARCH)/src/net/ipv4.c.o: override CPPFLAGS += -DUSE_RUST_NET=1
-    obj-$(ARCH)/src/net/ipv6.c.o: override CPPFLAGS += -DUSE_RUST_NET=1
-    obj-$(ARCH)/src/drivers/storage/mbr.c.o: override CPPFLAGS += -DUSE_RUST_STORAGE=1
-    obj-$(ARCH)/src/drivers/storage/gpt.c.o: override CPPFLAGS += -DUSE_RUST_STORAGE=1
-    obj-$(ARCH)/src/sched/core/process.c.o: override CPPFLAGS += -DUSE_RUST_ELF=1
-    obj-$(ARCH)/src/fs/ext4/ext4_mount.c.o: override CPPFLAGS += -DUSE_RUST_EXT4=1
-    obj-$(ARCH)/src/fs/ext4/ext4_extent.c.o: override CPPFLAGS += -DUSE_RUST_EXT4=1
-    obj-$(ARCH)/src/drivers/usb/usb.c.o: override CPPFLAGS += -DUSE_RUST_USB=1
-    obj-$(ARCH)/src/drivers/usb/usb_rust_glue.c.o: override CPPFLAGS += -DUSE_RUST_USB=1
-endif
 endif
 
 obj-$(ARCH)/src/boot/multiboot2.c.o: override CFLAGS += -fno-stack-protector
@@ -598,6 +650,12 @@ ifneq ($(linux-obj-y),)
 obj-$(ARCH)/linux/drivers/gpu/drm/drm_syncobj.c.o: linuxkpi/include/linux/eventfd.h
 endif
 
+ifeq ($(KPI_I915),1)
+ifneq ($(LINUX_KBUILD_HAS_I915),1)
+$(error KPI_I915 requires the v6.18 Linux import. Run scripts/linux-import.sh)
+endif
+endif
+
 # Imported headers/layouts and AMD-specific bridge compilation differ between
 # source profiles. Switching a pin or gate must also rebuild native/KPI/test
 # objects, even when the alternate source's timestamps are older.  Keep build
@@ -608,7 +666,7 @@ LINUX_IMPORT_ID := $(shell sed -n '/^tag=/p;/^commit=/p' linux/.pin 2>/dev/null)
 .PHONY: linux-profile-force
 $(LINUX_PROFILE_STAMP): linux-profile-force
 	@mkdir -p "$(dir $@)"
-	@printf '%s\n' '$(LINUX_IMPORT_ID) KPI_AMDGPU=$(KPI_AMDGPU) KPI_NOUVEAU=$(KPI_NOUVEAU) KPI_R8169=$(KPI_R8169) KPI_RTW89=$(KPI_RTW89) KPI_RTW88=$(KPI_RTW88) KPI_BROADCOM_WL=$(KPI_BROADCOM_WL) LINUX_IMPORTED=$(if $(linux-obj-y),1,0)' > $@.tmp
+	@printf '%s\n' '$(LINUX_IMPORT_ID) KPI_AMDGPU=$(KPI_AMDGPU) KPI_NOUVEAU=$(KPI_NOUVEAU) KPI_I915=$(KPI_I915) KPI_R8169=$(KPI_R8169) KPI_RTW89=$(KPI_RTW89) KPI_RTW88=$(KPI_RTW88) KPI_BROADCOM_WL=$(KPI_BROADCOM_WL) LINUX_IMPORTED=$(if $(linux-obj-y),1,0)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm $@.tmp; fi
 $(OBJ) $(LINUX_OBJ): $(LINUX_PROFILE_STAMP)
 
@@ -621,9 +679,9 @@ $(BUILD_ID_STAMP): build-id-force
 	@printf '%s\n' 'BUILD_NAME=$(BUILD_NAME) BUILD_VERSION=$(BUILD_VERSION) BUILD_TAG=$(BUILD_TAG)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 obj-$(ARCH)/src/cpu/fault/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
-    obj-$(ARCH)/src/syscalls/process/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o: override CPPFLAGS += $(BUILD_ID_CPPFLAGS)
+    obj-$(ARCH)/src/syscalls/process/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o obj-$(ARCH)/src/fs/pseudo/procfs_global.c.o: override CPPFLAGS += $(BUILD_ID_CPPFLAGS)
 obj-$(ARCH)/src/cpu/fault/panic_screen.c.o obj-$(ARCH)/src/kernel.c.o \
-    obj-$(ARCH)/src/syscalls/process/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o: $(BUILD_ID_STAMP)
+    obj-$(ARCH)/src/syscalls/process/sys_process.c.o obj-$(ARCH)/src/fs/pseudo/procfs.c.o obj-$(ARCH)/src/fs/pseudo/procfs_global.c.o: $(BUILD_ID_STAMP)
 
 # NVME_BATCH_IO changes only the NVMe driver's registered block operations.
 # Track it separately so enabling or disabling the path rebuilds that object
@@ -640,7 +698,7 @@ SCHED_POLICY_STAMP := obj-$(ARCH)/.sched-policy-backend
 .PHONY: sched-policy-force
 $(SCHED_POLICY_STAMP): sched-policy-force
 	@mkdir -p "$(dir $@)"
-	@printf '%s\n%s\n%s\n%s\n' 'SCHED_POLICY_BACKEND=$(SCHED_POLICY_BACKEND)' 'PULSE_RQ_BACKEND=$(PULSE_RQ_BACKEND)' 'SCHED_HRTICK=$(SCHED_HRTICK)' 'PULSE_WINDOW=$(PULSE_WINDOW)' > $@.tmp
+	@printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' 'SCHED_POLICY_BACKEND=$(SCHED_POLICY_BACKEND)' 'PULSE_RQ_BACKEND=$(PULSE_RQ_BACKEND)' 'SCHED_HRTICK=$(SCHED_HRTICK)' 'PULSE_WINDOW=$(PULSE_WINDOW)' 'PULSE_ENTITY_COMPACT=$(PULSE_ENTITY_COMPACT)' 'PULSE_ENTITY_BITPACK=$(PULSE_ENTITY_BITPACK)' 'PULSE_RQ_SLIM=$(PULSE_RQ_SLIM)' 'PULSE_RQ_SLIM48=$(PULSE_RQ_SLIM48)' 'PULSE_ENTITY_SLICE32=$(PULSE_ENTITY_SLICE32)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 $(filter obj-$(ARCH)/src/%,$(OBJ)): $(SCHED_POLICY_STAMP)
 

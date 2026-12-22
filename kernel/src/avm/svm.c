@@ -845,7 +845,7 @@ static void xsave_check(uint8_t *area, uint64_t pa, const char *where) {
 }
 
 void fpu_guest_enter(struct avm_vcpu *vcpu, uint32_t cpu) {
-  if (!vcpu->xsave_pa)
+  if (!vcpu->xsave_pa || cpu >= MAX_CPUS)
     return;
   xsave_to(host_xsave_area[cpu], cpu_xsave_mask);
   xsave_check(hhdm(vcpu->xsave_pa), vcpu->xsave_pa, "guest");
@@ -853,7 +853,7 @@ void fpu_guest_enter(struct avm_vcpu *vcpu, uint32_t cpu) {
 }
 
 void fpu_guest_exit(struct avm_vcpu *vcpu, uint32_t cpu) {
-  if (!vcpu->xsave_pa)
+  if (!vcpu->xsave_pa || cpu >= MAX_CPUS)
     return;
   xsave_to(hhdm(vcpu->xsave_pa), cpu_xsave_mask);
   xsave_check(host_xsave_area[cpu], (uint64_t)host_xsave_area[cpu], "host");
@@ -1018,6 +1018,10 @@ int svm_vcpu_run(struct avm_vcpu *vcpu) {
      * the check to see. */
     hal_irq_state_t flags = hal_irq_save();
     uint32_t cpu = cpu_get_current()->cpu_id;
+    if (cpu >= MAX_CPUS) {
+      hal_irq_restore(flags);
+      return -EINVAL;
+    }
     if (!cpu_ready[cpu]) {
       int err = svm_cpu_enable();
       if (err) {

@@ -445,7 +445,12 @@ static int ohci_control_transfer(struct ohci_controller *hc, uint8_t addr,
       ((uint8_t *)data)[i] = dma_data[i];
   }
 
-  return 0;
+  /* buffer_p is 0 after a full transfer, else the next byte to be moved. */
+  uint32_t actual = data_td ? len : 0;
+  if (data_td && data_td->buffer_p >= data_buf_phys &&
+      data_td->buffer_p - data_buf_phys < len)
+    actual = data_td->buffer_p - data_buf_phys;
+  return (int)actual;
 }
 
 static int ohci_hcd_control_transfer(struct usb_hcd *hcd, uint8_t addr,

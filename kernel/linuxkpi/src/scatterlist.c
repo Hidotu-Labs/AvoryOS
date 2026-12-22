@@ -112,8 +112,10 @@ int sg_alloc_table_from_pages(struct sg_table *sgt, struct page **pages,
     left -= chunk;
     page_off = 0;
   }
+  if ((offset >> PAGE_SHIFT) > (unsigned long)n_pages)
+    return -EINVAL;
   page_idx = (unsigned int)(offset >> PAGE_SHIFT);
-  if (page_idx + nents > n_pages)
+  if (nents > n_pages - page_idx)
     return -EINVAL;
 
   ret = sg_alloc_table(sgt, nents, gfp_mask);

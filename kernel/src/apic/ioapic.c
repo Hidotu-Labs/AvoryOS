@@ -53,9 +53,18 @@ static uint32_t ioapic_get_max_redirections(void) {
 
 // Route a GSI through the I/O APIC
 
-void ioapic_route_irq(uint8_t gsi, uint8_t vector, uint8_t dest_apic_id,
+void ioapic_route_irq(uint32_t gsi, uint8_t vector, uint32_t dest_apic_id,
                       uint16_t flags) {
+    /* Validate before truncating to the hardware fields: GSI must be
+     * at/after this IOAPIC's base and within its redirection entries,
+     * and the destination is a single byte in the entry. Callers
+     * previously cast u32 GSI/APIC ids to u8, silently routing IRQs
+     * to the wrong pin/CPU for values > 255. */
+    if (dest_apic_id > 0xFF || gsi < ioapic_gsi_base)
+        return;
     uint32_t entry_index = gsi - ioapic_gsi_base;
+    if (entry_index >= ioapic_get_max_redirections())
+        return;
 
     // Start with the destination vector
     uint64_t entry = (uint64_t)vector;

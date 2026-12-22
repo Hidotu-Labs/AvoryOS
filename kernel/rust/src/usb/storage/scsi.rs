@@ -243,10 +243,14 @@ fn read_capacity16<T: BulkTransport>(bot: &mut Bot<T>) -> Result<Capacity, ScsiE
     })
 }
 
-/// True when a request reaches past what READ/WRITE(10) can address.
+/// True when a request reaches past what READ/WRITE(10) can address:
+/// its LBA field is 32 bits and its transfer-length field is 16 bits
+/// (count 0 there means 65536 blocks, so >0xFFFF must use (16)).
 pub fn needs_16(lba: u64, count: u32) -> bool {
-    lba.checked_add(u64::from(count))
-        .is_none_or(|end| end > 1u64 << 32)
+    count > 0xFFFF
+        || lba > u64::from(u32::MAX)
+        || lba.checked_add(u64::from(count))
+            .is_none_or(|end| end > 1u64 << 32)
 }
 
 fn rw10(op: u8, lba: u64, count: u32) -> [u8; 10] {
@@ -341,4 +345,31 @@ pub fn start_stop<T: BulkTransport>(
 pub fn prevent_removal<T: BulkTransport>(bot: &mut Bot<T>, prevent: bool) -> Result<(), ScsiError> {
     let cdb = [OP_PREVENT_ALLOW_REMOVAL, 0, 0, 0, u8::from(prevent), 0];
     run(bot, &cdb, Dir::None, &mut []).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_16_boundaries() {
+        assert!(!needs_16(0, 1));
+        assert!(!needs_16(0xFFFF_FFFF, 1));
+        assert!(!needs_16(0, 0xFFFF));
+        // Transfer length beyond the 16-bit rw10 field.
+        assert!(needs_16(0, 0x1_0000));
+        // LBA beyond the 32-bit rw10 field.
+        assert!(needs_16(0x1_0000_0000, 1));
+        // Range crossing the 32-bit LBA boundary.
+        assert!(needs_16(0xFFFF_FFFF, 2));
+        // Overflow of lba+count itself.
+        assert!(needs_16(u64::MAX, 1));
+    }
+
+    #[test]
+    fn rw10_encodes_max_fitting_values() {
+        let cdb = rw10(0x28, 0xFFFF_FFFF, 0xFFFF);
+        assert_eq!(&cdb[2..6], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(&cdb[7..9], &[0xFF, 0xFF]);
+    }
 }

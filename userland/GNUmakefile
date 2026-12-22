@@ -462,17 +462,5 @@ panic_test.elf: panic_test.c $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \
 		panic_test.c -o panic_test.elf
 
-classicube.elf: $(ARCH_STAMP) $(GLIBC_STAMP) $(ROOT_DIR)/scripts/build-classicube.sh
-	$(ROOT_DIR)/scripts/build-classicube.sh
-
-texpacks/classicube.zip:
-	@echo "ERROR: texpacks/classicube.zip not found."
-	@echo "Please place the original ClassiCube texture pack zip at: texpacks/classicube.zip"
-	@exit 1
-
-terrain.png: texpacks/classicube.zip
-	@echo "Extracting terrain.png from classicube.zip..."
-	unzip -o texpacks/classicube.zip terrain.png
-
 # Re-link C programs when their common linker compatibility settings change.
 $(patsubst %.c,%.elf,$(wildcard *.c)): GNUmakefile $(ROOT_DIR)/config/userland-link.ld

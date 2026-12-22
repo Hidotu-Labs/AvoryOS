@@ -24,6 +24,9 @@ static int int_pipe_count = 0;
 // Global bulk pipe array (shared across all EHCI controllers)
 static struct ehci_bulk_pipe bulk_pipes[EHCI_MAX_BULK_PIPES];
 
+// Global isochronous stream array (shared across all EHCI controllers)
+static struct ehci_isoch_state isoch_streams[EHCI_MAX_ISOCH_STREAMS];
+
 // Helpers
 static void ehci_enumerate_ports(struct ehci_controller *hc);
 
@@ -394,12 +397,19 @@ static int ehci_control_xfer_internal(struct ehci_controller *hc, uint8_t addr,
   asm volatile("mfence" ::: "memory");
   ehci_async_doorbell(hc);
 
+  /* Like the xHCI driver, report the bytes the data stage really moved. */
+  uint32_t actual = 0;
+  if (success && data_qtd) {
+    uint32_t rem = (data_qtd->token >> 16) & 0x7FFFU;
+    actual = rem <= len ? len - rem : 0;
+  }
+
   if (success && data && len > 0 && (req->request_type & 0x80)) {
     memcpy(data, (uint8_t *)hc->transfer_buffer + 64, len);
   }
 
   spinlock_release(&hc->async_lock);
-  return success ? 0 : -1;
+  return success ? (int)actual : -1;
 }
 
 int ehci_control_transfer(struct ehci_controller *hc, uint8_t addr,
@@ -431,6 +441,116 @@ static int ehci_hcd_control_device(struct usb_hcd *hcd, struct usb_device *dev,
       dev->tt_port, req, data, len);
 }
 
+
+// Periodic Schedule
+//
+// Every frame-list entry reads: siTDs of the open isochronous streams, then
+// the interrupt QHs.  The QH chain is shared by the frames that poll it, so
+// siTDs, which are private to one frame, must come first.
+
+#define EHCI_INT_FRAME_STEP 4 // Every interrupt QH is polled each 4 ms
+
+static struct ehci_sitd *ehci_sitd_at(struct ehci_isoch_state *state,
+                                      uint32_t frame) {
+  return &state->sitds[frame / EHCI_SITDS_PER_PAGE]
+                      [frame % EHCI_SITDS_PER_PAGE];
+}
+
+static uint32_t ehci_sitd_entry(struct ehci_isoch_state *state,
+                                uint32_t frame) {
+  return (state->sitds_phys[frame / EHCI_SITDS_PER_PAGE] +
+          (frame % EHCI_SITDS_PER_PAGE) * (uint32_t)sizeof(struct ehci_sitd)) |
+         EHCI_PTR_SITD;
+}
+
+/* The link word of `frame` that holds `entry`, or, when `entry` is not among
+ * the siTDs, the word that starts the QH chain. Caller holds periodic_lock. */
+static volatile uint32_t *ehci_periodic_slot(struct ehci_controller *hc,
+                                             uint32_t frame, uint32_t entry) {
+  volatile uint32_t *slot = &hc->periodic_list[frame];
+  while (*slot != entry && !(*slot & EHCI_PTR_TERMINATE) &&
+         (*slot & EHCI_PTR_FSTN) == EHCI_PTR_SITD) {
+    volatile uint32_t *next = NULL;
+    for (int i = 0; i < EHCI_MAX_ISOCH_STREAMS; i++) {
+      struct ehci_isoch_state *state = &isoch_streams[i];
+      if (state->linked && state->hc == hc &&
+          ehci_sitd_entry(state, frame) == *slot) {
+        next = &ehci_sitd_at(state, frame)->next;
+        break;
+      }
+    }
+    if (!next)
+      break;
+    slot = next;
+  }
+  return slot;
+}
+
+static void ehci_periodic_link_qh(struct ehci_controller *hc,
+                                  struct ehci_qh *qh, uint32_t qh_phys) {
+  uint32_t entry = qh_phys | EHCI_PTR_QH;
+  spinlock_acquire(&hc->periodic_lock);
+  qh->link = *ehci_periodic_slot(hc, 0, entry);
+  asm volatile("mfence" ::: "memory");
+  for (uint32_t i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i += EHCI_INT_FRAME_STEP)
+    *ehci_periodic_slot(hc, i, entry) = entry;
+  asm volatile("mfence" ::: "memory");
+  spinlock_release(&hc->periodic_lock);
+}
+
+/* Unlink a QH wherever it sits. Only the chain head is referenced by the
+ * frame list; a QH opened before others is referenced by its successor's link.
+ * Leaving that link behind turned the chain into a loop once the QH was
+ * reused. */
+static void ehci_periodic_unlink_qh(struct ehci_controller *hc,
+                                    struct ehci_qh *qh, uint32_t qh_phys) {
+  uint32_t entry = qh_phys | EHCI_PTR_QH;
+  spinlock_acquire(&hc->periodic_lock);
+  for (uint32_t i = 0; i < EHCI_PERIODIC_FRAME_COUNT;
+       i += EHCI_INT_FRAME_STEP) {
+    volatile uint32_t *slot = ehci_periodic_slot(hc, i, entry);
+    if (*slot == entry)
+      *slot = qh->link;
+  }
+  for (int i = 0; i < EHCI_MAX_INT_PIPES; i++) {
+    struct ehci_int_pipe *other = &int_pipes[i];
+    if (other->active && other->hc == hc && other->qh != qh &&
+        other->qh->link == entry)
+      other->qh->link = qh->link;
+  }
+  asm volatile("mfence" ::: "memory");
+  spinlock_release(&hc->periodic_lock);
+}
+
+static uint32_t ehci_current_frame(struct ehci_controller *hc) {
+  return (ehci_read_op(hc, EHCI_REG_FRINDEX) >> 3) %
+         EHCI_PERIODIC_FRAME_COUNT;
+}
+
+/* Wait until the controller can no longer hold a pointer to something that
+ * was just unlinked: two frame boundaries, or a stopped schedule. */
+static void ehci_periodic_quiesce(struct ehci_controller *hc) {
+  uint32_t start = ehci_current_frame(hc);
+  uint64_t deadline = lapic_timer_get_ms() + 10;
+  while (lapic_timer_get_ms() < deadline) {
+    if (!(ehci_read_op(hc, EHCI_REG_USBSTS) & EHCI_STS_PSS))
+      return;
+    if ((ehci_current_frame(hc) - start) % EHCI_PERIODIC_FRAME_COUNT >= 2)
+      return;
+    hal_cpu_relax();
+  }
+}
+
+static void ehci_periodic_enable(struct ehci_controller *hc) {
+  uint32_t cmd = ehci_read_op(hc, EHCI_REG_USBCMD);
+  if (cmd & EHCI_CMD_PSE)
+    return;
+  ehci_write_op(hc, EHCI_REG_USBCMD, cmd | EHCI_CMD_PSE);
+  uint64_t deadline = lapic_timer_get_ms() + 100;
+  while (!(ehci_read_op(hc, EHCI_REG_USBSTS) & EHCI_STS_PSS) &&
+         lapic_timer_get_ms() < deadline)
+    hal_cpu_relax();
+}
 
 //
 // EHCI Periodic Schedule uses QHs linked into the Periodic Frame List.
@@ -504,42 +624,8 @@ struct ehci_int_pipe *ehci_setup_int_in(struct ehci_controller *hc,
   pipe->qh->overlay.alt_next = EHCI_PTR_TERMINATE;
   pipe->qh->overlay.token = 0; // HC will override this from qtd[0]
 
-  // Insert QH into the Periodic Frame List
-  // The interval determines how many milliseconds between polls.
-  // EHCI operates at 1 frame/ms; we insert the QH every N frames.
-  uint16_t sched_interval = 1;
-  if (interval > 1) {
-    sched_interval = interval;
-    // Round down to power of 2
-    uint16_t p2 = 1;
-    while (p2 * 2 <= sched_interval && p2 < 512)
-      p2 *= 2;
-    sched_interval = p2;
-  }
-  if (sched_interval > 1024)
-    sched_interval = 1024;
-
-  asm volatile("mfence" ::: "memory");
-  for (int i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i += sched_interval) {
-    // Chain: framelist[i] → our QH → previous entry
-    pipe->qh->link = hc->periodic_list[i]; // Chain to existing
-    hc->periodic_list[i] = pipe->qh_phys | EHCI_PTR_QH;
-  }
-  asm volatile("mfence" ::: "memory");
-
-  // Enable Periodic Schedule if not already enabled
-  uint32_t cmd = ehci_read_op(hc, EHCI_REG_USBCMD);
-  if (!(cmd & EHCI_CMD_PSE)) {
-    cmd |= EHCI_CMD_PSE;
-    ehci_write_op(hc, EHCI_REG_USBCMD, cmd);
-
-    // Wait for PSS (Periodic Schedule Status) to confirm activation
-    for (int i = 0; i < 100000; i++) {
-      if (ehci_read_op(hc, EHCI_REG_USBSTS) & EHCI_STS_PSS)
-        break;
-      io_wait();
-    }
-  }
+  ehci_periodic_link_qh(hc, pipe->qh, pipe->qh_phys);
+  ehci_periodic_enable(hc);
 
   int_pipe_count++;
 
@@ -550,7 +636,7 @@ struct ehci_int_pipe *ehci_setup_int_in(struct ehci_controller *hc,
   kprintf("%s", (", mps="));
   kprintf("%llu", (unsigned long long)(max_packet));
   kprintf("%s", (", interval="));
-  kprintf("%llu", (unsigned long long)(sched_interval));
+  kprintf("%llu", (unsigned long long)(EHCI_INT_FRAME_STEP));
   kprintf("%s", ("ms\n"));
 
   return pipe;
@@ -643,7 +729,7 @@ static struct usb_interrupt_pipe *ehci_hcd_interrupt_open(
     return NULL;
   }
   struct ehci_controller *hc = (struct ehci_controller *)hcd->priv;
-  if (!hc || !hc->present || int_pipe_count >= EHCI_MAX_INT_PIPES)
+  if (!hc || !hc->present)
     return NULL;
 
   int pipe_idx = -1;
@@ -699,38 +785,10 @@ static struct usb_interrupt_pipe *ehci_hcd_interrupt_open(
   pipe->qh->overlay.alt_next = EHCI_PTR_TERMINATE;
   pipe->qh->overlay.token = 0;
 
-  uint16_t ms_interval = interval ? interval : 1;
-  if (dev->speed == USB_SPEED_HIGH) {
-    /* HS bInterval is 1..16 -> 2^(bInterval-1) microframes; convert to ms */
-    uint16_t uframes = (interval >= 1 && interval <= 16)
-                           ? (uint16_t)(1U << (interval - 1U))
-                           : 8;
-    ms_interval = (uframes + 7U) / 8U;
-    if (ms_interval == 0)
-      ms_interval = 1;
-  }
-  /* Use a uniform 4 ms periodic cadence so all interrupt QHs share the same
-   * periodic_list[i] head pointer and never clobber qh->link across frames. */
-  (void)ms_interval;
-  const uint16_t sched_interval = 4;
-
-  asm volatile("mfence" ::: "memory");
-  pipe->qh->link = hc->periodic_list[0];
-  for (int i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i += sched_interval) {
-    hc->periodic_list[i] = pipe->qh_phys | EHCI_PTR_QH;
-  }
-  asm volatile("mfence" ::: "memory");
-
-  uint32_t cmd = ehci_read_op(hc, EHCI_REG_USBCMD);
-  if (!(cmd & EHCI_CMD_PSE)) {
-    cmd |= EHCI_CMD_PSE;
-    ehci_write_op(hc, EHCI_REG_USBCMD, cmd);
-    for (int i = 0; i < 100000; i++) {
-      if (ehci_read_op(hc, EHCI_REG_USBSTS) & EHCI_STS_PSS)
-        break;
-      hal_cpu_relax();
-    }
-  }
+  /* bInterval is not honoured: a uniform cadence lets all interrupt QHs share
+   * one chain. */
+  ehci_periodic_link_qh(hc, pipe->qh, pipe->qh_phys);
+  ehci_periodic_enable(hc);
 
   pipe->usb_pipe.dev = dev;
   pipe->usb_pipe.hcd_data = pipe;
@@ -787,14 +845,233 @@ static void ehci_hcd_interrupt_cancel(struct usb_hcd *hcd,
   if (!pipe || !pipe->active)
     return;
   struct ehci_controller *hc = pipe->hc;
-  uint32_t qh_entry = pipe->qh_phys | EHCI_PTR_QH;
-  for (int i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i++) {
-    if (hc->periodic_list[i] == qh_entry)
-      hc->periodic_list[i] = pipe->qh->link;
-  }
-  asm volatile("mfence" ::: "memory");
+  ehci_periodic_unlink_qh(hc, pipe->qh, pipe->qh_phys);
+  ehci_periodic_quiesce(hc);
   pipe->active = false;
   usb_pipe->active = false;
+}
+
+// Isochronous OUT (full-speed devices behind a high-speed hub)
+
+#define EHCI_ISOCH_LEAD_FRAMES 4 // First packet lands this far ahead
+#define EHCI_ISOCH_MAX_INFLIGHT 256U
+
+static uint32_t ehci_frame_distance(uint32_t from, uint32_t to) {
+  return (to - from) % EHCI_PERIODIC_FRAME_COUNT;
+}
+
+/* Hand finished packets back to their owner. A siTD the controller never
+ * reached keeps its Active bit; once its frame is over it is dead for a whole
+ * lap of the frame list, so software retires it. Caller holds periodic_lock. */
+static void ehci_isoch_reap_locked(struct ehci_isoch_state *state) {
+  uint32_t now = ehci_current_frame(state->hc);
+  while (state->inflight) {
+    uint32_t frame = state->reap_frame;
+    struct usb_isoch_packet *packet = state->packets[frame];
+    if (packet) {
+      struct ehci_sitd *sitd = ehci_sitd_at(state, frame);
+      uint32_t token = sitd->token;
+      bool missed = false;
+      if (token & SITD_TOKEN_ACTIVE) {
+        uint32_t age = ehci_frame_distance(frame, now);
+        if (age < 2 || age >= EHCI_PERIODIC_FRAME_COUNT / 2)
+          break;
+        sitd->token = 0;
+        missed = true;
+      }
+      uint32_t rem = (token >> 16) & 0x3FFU;
+      packet->actual_length =
+          rem <= packet->length ? (uint16_t)(packet->length - rem) : 0;
+      /* Completion codes follow xHCI: 1 success, 4 transaction error. */
+      packet->completion_code =
+          (missed || (token & SITD_TOKEN_ERRORS)) ? 4 : 1;
+      state->packets[frame] = NULL;
+      state->inflight--;
+      __atomic_store_n(&packet->completed, true, __ATOMIC_RELEASE);
+    }
+    state->reap_frame = (uint16_t)((frame + 1) % EHCI_PERIODIC_FRAME_COUNT);
+  }
+}
+
+static struct usb_isoch_stream *ehci_hcd_isoch_open(
+    struct usb_hcd *hcd, struct usb_device *dev, uint8_t endpoint,
+    uint16_t max_packet, uint8_t interval) {
+  struct ehci_controller *hc = hcd ? hcd->priv : NULL;
+  if (!hc || !hc->present || !dev || !dev->connected ||
+      dev->speed != USB_SPEED_FULL || !dev->tt_hub || (endpoint & 0x80U) ||
+      !(endpoint & 0x0FU) || !max_packet || max_packet > 1023 || interval != 1)
+    return NULL;
+
+  /* Claiming sets stream.dev; active is set once the siTDs are linked. */
+  struct ehci_isoch_state *state = NULL;
+  for (int i = 0; i < EHCI_MAX_ISOCH_STREAMS && !state; i++) {
+    struct usb_device *expected = NULL;
+    if (__atomic_compare_exchange_n(&isoch_streams[i].stream.dev, &expected,
+                                    dev, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED))
+      state = &isoch_streams[i];
+  }
+  if (!state) {
+    kprintf("%s", ("[EHCI] no free isochronous stream\n"));
+    return NULL;
+  }
+  for (uint32_t i = 0; i < EHCI_ISOCH_PAGES; i++) {
+    if (!state->sitds[i]) {
+      uint64_t phys = 0;
+      void *page = dma_alloc_page_flags(DMA_FLAG_32BIT, &phys);
+      if (!page || !phys || phys >= 0x100000000ULL) {
+        if (page)
+          dma_free_page(page);
+        kprintf("%s", ("[EHCI] isochronous descriptor allocation failed\n"));
+        /* Pages allocated so far stay with the slot for the next open. */
+        __atomic_store_n(&state->stream.dev, NULL, __ATOMIC_RELEASE);
+        return NULL;
+      }
+      state->sitds[i] = page;
+      state->sitds_phys[i] = (uint32_t)phys;
+    }
+    memset(state->sitds[i], 0, 4096);
+  }
+
+  state->hc = hc;
+  state->max_packet = max_packet;
+  state->inflight = 0;
+  state->next_frame = 0;
+  state->reap_frame = 0;
+  state->stopping = false;
+  memset(state->packets, 0, sizeof(state->packets));
+  uint32_t ep_char = ((uint32_t)(dev->tt_port & 0x7F) << 24) |
+                     ((uint32_t)(dev->tt_hub->address & 0x7F) << 16) |
+                     ((uint32_t)(endpoint & 0x0F) << 8) |
+                     (uint32_t)(dev->address & 0x7F);
+
+  spinlock_acquire(&hc->periodic_lock);
+  for (uint32_t i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i++) {
+    struct ehci_sitd *sitd = ehci_sitd_at(state, i);
+    sitd->ep_char = ep_char;
+    sitd->back = EHCI_PTR_TERMINATE;
+    sitd->next = hc->periodic_list[i];
+  }
+  asm volatile("mfence" ::: "memory");
+  for (uint32_t i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i++)
+    ((volatile uint32_t *)hc->periodic_list)[i] = ehci_sitd_entry(state, i);
+  state->linked = true;
+  asm volatile("mfence" ::: "memory");
+  spinlock_release(&hc->periodic_lock);
+  ehci_periodic_enable(hc);
+
+  state->stream.hcd_data = state;
+  state->stream.endpoint = endpoint;
+  __atomic_store_n(&state->stream.active, true, __ATOMIC_RELEASE);
+  return &state->stream;
+}
+
+static int ehci_hcd_isoch_submit(struct usb_hcd *hcd,
+                                 struct usb_isoch_stream *stream,
+                                 struct usb_isoch_packet *packet) {
+  struct ehci_controller *hc = hcd ? hcd->priv : NULL;
+  struct ehci_isoch_state *state = stream ? stream->hcd_data : NULL;
+  if (!hc || !state || !packet || packet->length > state->max_packet ||
+      packet->buffer_phys + packet->length > 0x100000000ULL)
+    return -1;
+
+  spinlock_acquire(&hc->periodic_lock);
+  if (!stream->active || state->stopping || !stream->dev->connected) {
+    spinlock_release(&hc->periodic_lock);
+    return -1;
+  }
+  ehci_isoch_reap_locked(state);
+
+  /* Queue behind the previous packet, unless the stream is starting or ran
+   * dry: the controller may already have fetched the current and next frame. */
+  uint32_t now = ehci_current_frame(hc);
+  uint32_t frame = state->next_frame;
+  uint32_t ahead = ehci_frame_distance(now, frame);
+  if (!state->inflight || ahead < 2 || ahead > EHCI_PERIODIC_FRAME_COUNT / 2)
+    frame = (now + EHCI_ISOCH_LEAD_FRAMES) % EHCI_PERIODIC_FRAME_COUNT;
+  if (state->inflight >= EHCI_ISOCH_MAX_INFLIGHT || state->packets[frame]) {
+    spinlock_release(&hc->periodic_lock);
+    return -1;
+  }
+
+  /* An OUT payload needs one start-split per 188 bytes in consecutive
+   * microframes, and no complete-splits. */
+  uint32_t phys = (uint32_t)packet->buffer_phys;
+  uint32_t splits =
+      (packet->length + SITD_SPLIT_BYTES - 1U) / SITD_SPLIT_BYTES;
+  struct ehci_sitd *sitd = ehci_sitd_at(state, frame);
+  sitd->masks = (1U << splits) - 1U;
+  sitd->buffer[0] = phys;
+  sitd->buffer[1] = ((phys & ~0xFFFU) + 0x1000U) |
+                    (splits > 1 ? SITD_TP_BEGIN : 0U) | splits;
+  asm volatile("mfence" ::: "memory");
+  sitd->token = ((uint32_t)packet->length << 16) | SITD_TOKEN_ACTIVE;
+  asm volatile("mfence" ::: "memory");
+
+  state->packets[frame] = packet;
+  if (!state->inflight)
+    state->reap_frame = (uint16_t)frame;
+  state->inflight++;
+  state->next_frame = (uint16_t)((frame + 1) % EHCI_PERIODIC_FRAME_COUNT);
+  spinlock_release(&hc->periodic_lock);
+  return 0;
+}
+
+static void ehci_hcd_isoch_poll(struct usb_hcd *hcd,
+                                struct usb_isoch_stream *stream) {
+  struct ehci_controller *hc = hcd ? hcd->priv : NULL;
+  struct ehci_isoch_state *state = stream ? stream->hcd_data : NULL;
+  if (!hc || !state)
+    return;
+  spinlock_acquire(&hc->periodic_lock);
+  if (stream->active && !state->stopping)
+    ehci_isoch_reap_locked(state);
+  spinlock_release(&hc->periodic_lock);
+}
+
+static bool ehci_hcd_isoch_cancel(struct usb_hcd *hcd,
+                                  struct usb_isoch_stream *stream) {
+  struct ehci_controller *hc = hcd ? hcd->priv : NULL;
+  struct ehci_isoch_state *state = stream ? stream->hcd_data : NULL;
+  if (!hc || !state)
+    return false;
+
+  spinlock_acquire(&hc->periodic_lock);
+  if (!stream->active || state->stopping) {
+    bool done = !stream->active;
+    spinlock_release(&hc->periodic_lock);
+    return done;
+  }
+  state->stopping = true;
+  for (uint32_t i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i++) {
+    uint32_t entry = ehci_sitd_entry(state, i);
+    struct ehci_sitd *sitd = ehci_sitd_at(state, i);
+    volatile uint32_t *slot = ehci_periodic_slot(hc, i, entry);
+    if (*slot == entry)
+      *slot = sitd->next;
+    sitd->token = 0;
+  }
+  state->linked = false;
+  asm volatile("mfence" ::: "memory");
+  spinlock_release(&hc->periodic_lock);
+
+  /* After this the controller owns neither the siTDs nor the payloads. */
+  ehci_periodic_quiesce(hc);
+
+  for (uint32_t i = 0; i < EHCI_PERIODIC_FRAME_COUNT; i++) {
+    struct usb_isoch_packet *packet = state->packets[i];
+    if (!packet)
+      continue;
+    state->packets[i] = NULL;
+    packet->actual_length = 0;
+    packet->completion_code = 0xFFU; /* cancelled by host */
+    __atomic_store_n(&packet->completed, true, __ATOMIC_RELEASE);
+  }
+  state->inflight = 0;
+  __atomic_store_n(&stream->active, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&stream->dev, NULL, __ATOMIC_RELEASE);
+  hcd->stats.cancellations++;
+  return true;
 }
 
 // Bulk Transfers (Asynchronous Schedule)
@@ -1227,6 +1504,7 @@ void ehci_init(void) {
       ehci_delay_ms(200);
 
       spinlock_init(&hc->async_lock);
+      spinlock_init(&hc->periodic_lock);
       hc->hcd.priv = hc;
       hc->hcd.name = "ehci";
       hc->hcd.control_transfer = ehci_hcd_control_transfer;
@@ -1237,6 +1515,10 @@ void ehci_init(void) {
       hc->hcd.interrupt_completed = ehci_hcd_interrupt_completed;
       hc->hcd.interrupt_resubmit = ehci_hcd_interrupt_resubmit;
       hc->hcd.interrupt_cancel = ehci_hcd_interrupt_cancel;
+      hc->hcd.isoch_open = ehci_hcd_isoch_open;
+      hc->hcd.isoch_submit = ehci_hcd_isoch_submit;
+      hc->hcd.isoch_poll = ehci_hcd_isoch_poll;
+      hc->hcd.isoch_cancel = ehci_hcd_isoch_cancel;
       hc->hcd.hub_configure = ehci_hcd_hub_configure;
       hc->hcd.bulk_open = ehci_hcd_bulk_open;
       hc->hcd.bulk_transfer = ehci_hcd_bulk_transfer;

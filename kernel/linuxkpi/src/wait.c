@@ -262,3 +262,12 @@ int wake_up_state(struct task_struct *p, unsigned int state) {
   linuxkpi_wake_thread(thread);
   return 1;
 }
+
+int woken_wake_function(struct wait_queue_entry *entry, unsigned int mode,
+                        int flags, void *key) {
+  /* Publish the wake flag before waking a waiter that may test it without
+   * holding the wait queue lock. */
+  smp_mb();
+  __atomic_or_fetch(&entry->flags, WQ_FLAG_WOKEN, __ATOMIC_SEQ_CST);
+  return default_wake_function(entry, mode, flags, key);
+}

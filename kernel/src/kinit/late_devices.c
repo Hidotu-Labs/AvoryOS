@@ -16,7 +16,6 @@ extern void ksm_init(void);
 extern void zram_init(void);
 
 static bool late_net_core_initialized = false;
-static bool late_enable_dhcp = false;
 static bool late_devices_started = false;
 static bool late_devices_done = false;
 
@@ -39,7 +38,7 @@ static void late_devices_run(void) {
   e1000_init();
   zram_init();
   ksm_init();
-  kinit_network_start(late_enable_dhcp);
+  kinit_network_start();
   boot_prof_mark("late_devices_done");
   __atomic_store_n(&late_devices_done, true, __ATOMIC_RELEASE);
 }
@@ -55,10 +54,8 @@ void kinit_wait_late_devices(void) {
     sched_yield();
 }
 
-void kinit_late_devices(bool net_core_initialized, bool enable_dhcp,
-                        bool async_ok) {
+void kinit_late_devices(bool net_core_initialized, bool async_ok) {
   late_net_core_initialized = net_core_initialized;
-  late_enable_dhcp = enable_dhcp;
   late_devices_started = true;
   if (async_ok) {
     struct thread *t =

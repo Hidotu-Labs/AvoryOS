@@ -110,7 +110,7 @@ void process_do_exit(uint64_t status) {
     klog_debug_uint64(status);
     klog_debug_puts("\n");
     if (current->tid == current->tgid &&
-        (status != 0 || strncmp(current->comm, "Daedaluz", 8) == 0) &&
+        (status != 0) &&
         current->last_stderr[0]) {
       kprintf("[EXIT] comm=%s pid=%u status=%lld stderr=%s\n",
             current->comm, current->tid, (long long)(int64_t)status,

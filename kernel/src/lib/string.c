@@ -1,4 +1,5 @@
 #include "string.h"
+#include <limits.h>
 
 typedef uint64_t __attribute__((__may_alias__, aligned(1))) u64_ua;
 typedef uint32_t __attribute__((__may_alias__, aligned(1))) u32_ua;
@@ -745,18 +746,21 @@ int strncasecmp(const char *s1, const char *s2, size_t n) {
 static size_t emit_padded(char *buf, size_t size, size_t pos,
                           const char *str, size_t len,
                           int width, int left_align, char pad_char) {
-    int w = (int)len;
+    /* Compare in size_t: truncating len to int went negative for
+     * len > INT_MAX, inverting the padding bounds. */
+    size_t w = len;
+    size_t width_sz = width > 0 ? (size_t)width : 0;
     /* Pad on the left */
-    if (!left_align && width > w) {
-        for (int i = 0; i < width - w; i++)
+    if (!left_align && width_sz > w) {
+        for (size_t i = 0; i < width_sz - w; i++)
             EMIT(pad_char);
     }
     /* Write the string */
     for (size_t i = 0; i < len; i++)
         EMIT(str[i]);
     /* Pad on the right */
-    if (left_align && width > w) {
-        for (int i = 0; i < width - w; i++)
+    if (left_align && width_sz > w) {
+        for (size_t i = 0; i < width_sz - w; i++)
             EMIT(' ');
     }
     return pos;
@@ -898,11 +902,19 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
             fmt++;
             if (width < 0) {
                 left_align = 1;
-                width = -width;
+                /* -INT_MIN is UB; saturate instead. */
+                width = width == INT_MIN ? INT_MAX : -width;
             }
         } else {
-            while (*fmt >= '0' && *fmt <= '9')
-                width = width * 10 + (*fmt++ - '0');
+            while (*fmt >= '0' && *fmt <= '9') {
+                /* Saturate instead of signed-overflow UB on huge
+                 * widths in the format string. */
+                if (width <= (INT_MAX - 9) / 10)
+                    width = width * 10 + (*fmt - '0');
+                else
+                    width = INT_MAX;
+                fmt++;
+            }
         }
 
         /* ---- Parse precision ---- */
@@ -919,8 +931,13 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                     prec = -1;
             } else {
                 prec = 0;
-                while (*fmt >= '0' && *fmt <= '9')
-                    prec = prec * 10 + (*fmt++ - '0');
+                while (*fmt >= '0' && *fmt <= '9') {
+                    if (prec <= (INT_MAX - 9) / 10)
+                        prec = prec * 10 + (*fmt - '0');
+                    else
+                        prec = INT_MAX;
+                    fmt++;
+                }
             }
         }
 
@@ -1093,8 +1110,13 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                     fmt++;
                     if (*fmt >= '0' && *fmt <= '9') {
                         count = 0;
-                        while (*fmt >= '0' && *fmt <= '9')
-                            count = count * 10 + (*fmt++ - '0');
+                        while (*fmt >= '0' && *fmt <= '9') {
+                            if (count <= (INT_MAX - 9) / 10)
+                                count = count * 10 + (*fmt - '0');
+                            else
+                                count = INT_MAX;
+                            fmt++;
+                        }
                     }
                     data = va_arg(ap, const unsigned char *);
                     if (count < 0)

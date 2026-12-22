@@ -472,27 +472,6 @@ bool klog_ratelimit_check(struct klog_ratelimit *rl, const char *tag,
   return false;
 }
 
-bool klog_path_is_browser(const char *path) {
-  return path && (strstr(path, "badwolf") || strstr(path, "bwrap") ||
-                  strstr(path, "WebKit") || strstr(path, "webkit") ||
-                  strstr(path, "mocktail") || strstr(path, "MiniBrowser"));
-}
-
-bool klog_path_is_sddm(const char *path) {
-  return path && (strstr(path, "sddm") || strstr(path, "Xorg") ||
-                  strstr(path, "sddm-greeter") || strstr(path, "sddm-helper"));
-}
-
-void klog_proc_exec(uint32_t tid, const char *path) {
-  if (klog_path_is_browser(path)) {
-    char note[160];
-    int nlen = snprintf(note, sizeof(note), "[PROC] [WEBKIT/BROWSER] Launching %s (tid=%u)\n",
-                        path, tid);
-    if (nlen > 0)
-      klog_emit(note, (size_t)nlen);
-  }
-}
-
 void klog_ramfs_free(void *ptr, uint64_t capacity, bool is_pmm, uint64_t pages) {
 #if KLOG_VERBOSE
   char buf[160];

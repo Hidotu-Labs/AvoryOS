@@ -346,6 +346,18 @@ bool cancel_work_sync(struct work_struct *work) {
   return cancelled;
 }
 
+bool cancel_work(struct work_struct *work) {
+  unsigned long flags;
+  bool cancelled;
+
+  if (!work)
+    return false;
+  spin_lock_irqsave(&work_submit_lock, flags);
+  cancelled = dequeue_work(work);
+  spin_unlock_irqrestore(&work_submit_lock, flags);
+  return cancelled;
+}
+
 bool disable_work(struct work_struct *work) {
   if (!work)
     return false;
@@ -605,4 +617,34 @@ void linuxkpi_workqueue_init(void) {
     tasklet_wq->keep_worker = true;
     wq_ensure_worker(tasklet_wq);
   }
+}
+
+static void rcu_work_run(struct work_struct *work) {
+  struct rcu_work *rwork = container_of(work, struct rcu_work, work);
+
+  atomic_set_release(&rwork->pending, 0);
+  rwork->func(work);
+}
+
+static void rcu_work_ready(struct rcu_head *head) {
+  struct rcu_work *rwork = container_of(head, struct rcu_work, rcu);
+
+  queue_work(rwork->wq, &rwork->work);
+}
+
+void linuxkpi_init_rcu_work(struct rcu_work *rwork, work_func_t func) {
+  INIT_WORK(&rwork->work, rcu_work_run);
+  init_rcu_head(&rwork->rcu);
+  rwork->wq = NULL;
+  rwork->func = func;
+  atomic_set(&rwork->pending, 0);
+}
+
+bool queue_rcu_work(struct workqueue_struct *wq, struct rcu_work *rwork) {
+  if (!wq || atomic_cmpxchg(&rwork->pending, 0, 1))
+    return false;
+
+  rwork->wq = wq;
+  call_rcu(&rwork->rcu, rcu_work_ready);
+  return true;
 }

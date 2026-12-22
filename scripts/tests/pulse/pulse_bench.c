@@ -112,6 +112,8 @@ static void bench_n(uint32_t n) {
 int main(void) {
 #ifdef PULSE_RQ_BACKEND_BUCKET
     const char *name = "bucket";
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    const char *name = "vane";
 #else
     const char *name = "rbtree";
 #endif

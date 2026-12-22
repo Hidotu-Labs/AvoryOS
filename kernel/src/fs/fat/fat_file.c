@@ -1,7 +1,7 @@
 #include <ascension/fs/fat_internal.h>
 
 // Truncate a file to a smaller size
-int fat_truncate_impl(vfs_node_t *node, uint32_t new_size) {
+static int fat_truncate_locked(vfs_node_t *node, uint32_t new_size) {
   fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
   if (!mnt)
     return -1;
@@ -35,10 +35,12 @@ int fat_truncate_impl(vfs_node_t *node, uint32_t new_size) {
   }
 
   if (fat_is_valid_cluster(mnt, cluster)) {
-    uint32_t next = fat_get_next_cluster(mnt, cluster);
-    if (fat_set_fat_entry(mnt, cluster, fat_eof_marker(mnt)) != 0)
+    uint32_t next = 0;
+    int more = fat_follow(mnt, cluster, &next);
+    if (more < 0 ||
+        fat_set_fat_entry(mnt, cluster, fat_eof_marker(mnt)) != 0)
       return -5;
-    if (fat_is_valid_cluster(mnt, next)) {
+    if (more == 0) {
       fat_free_cluster_chain(mnt, next);
     }
     uint32_t rem = new_size % cluster_size;
@@ -52,6 +54,8 @@ int fat_truncate_impl(vfs_node_t *node, uint32_t new_size) {
         kfree(buf);
       }
     }
+  } else {
+    return -5; // chain shorter than the recorded size
   }
 
   node->length = new_size;
@@ -64,7 +68,7 @@ int fat_truncate_impl(vfs_node_t *node, uint32_t new_size) {
 #define MSDOS_SUPER_MAGIC 0x4d44
 
 // Write to a file
-uint32_t fat_write_impl(vfs_node_t *node, uint32_t offset,
+static uint32_t fat_write_locked(vfs_node_t *node, uint32_t offset,
                                  uint32_t size, uint8_t *buffer) {
   fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
   if (!mnt || !buffer)
@@ -97,6 +101,7 @@ uint32_t fat_write_impl(vfs_node_t *node, uint32_t offset,
   }
 
   uint32_t bytes_written = 0;
+  int err = -28;
   uint32_t current_offset = 0;
 
   if (mnt->cursor_node == node && mnt->cursor_offset <= offset &&
@@ -107,17 +112,18 @@ uint32_t fat_write_impl(vfs_node_t *node, uint32_t offset,
 
   // Walk to the correct cluster, allocating as needed
   while (current_offset + cluster_size <= offset) {
-    uint32_t next = fat_get_next_cluster(mnt, cluster);
+    uint32_t next = 0;
+    int end = fat_follow(mnt, cluster, &next);
 
-    if (!fat_is_valid_cluster(mnt, next)) {
-      next = fat_alloc_cluster(mnt, cluster);
+    if (end) {
+      next = end > 0 ? fat_alloc_cluster(mnt, cluster) : 0;
       if (next == 0) {
         kfree(cluster_buf);
         if (orig_cluster == 0) {
           fat_free_cluster_chain(mnt, node->impl);
           node->impl = 0;
         }
-        return (uint32_t)-28;
+        return end > 0 ? (uint32_t)-28 : (uint32_t)-5;
       }
     }
 
@@ -135,22 +141,25 @@ uint32_t fat_write_impl(vfs_node_t *node, uint32_t offset,
 
     if (cluster_offset != 0 || to_copy < cluster_size) {
       if (fat_read_cluster(mnt, cluster, cluster_buf) != 0) {
-        memset(cluster_buf, 0, cluster_size);
+        err = -5; // writing zeros back would destroy the rest of the cluster
+        break;
       }
     }
 
     memcpy(cluster_buf + cluster_offset, buffer + bytes_written, to_copy);
 
     if (fat_write_cluster(mnt, cluster, cluster_buf) != 0) {
+      err = -5;
       break;
     }
 
     bytes_written += to_copy;
 
     if (bytes_written < size) {
-      uint32_t next = fat_get_next_cluster(mnt, cluster);
-      if (!fat_is_valid_cluster(mnt, next)) {
-        next = fat_alloc_cluster(mnt, cluster);
+      uint32_t next = 0;
+      int end = fat_follow(mnt, cluster, &next);
+      if (end) {
+        next = end > 0 ? fat_alloc_cluster(mnt, cluster) : 0;
         if (next == 0)
           break;
       }
@@ -172,7 +181,7 @@ uint32_t fat_write_impl(vfs_node_t *node, uint32_t offset,
       fat_free_cluster_chain(mnt, node->impl);
       node->impl = 0;
     }
-    return (uint32_t)-28;
+    return (uint32_t)err;
   }
 
   // Update file size if we extended it
@@ -189,7 +198,7 @@ uint32_t fat_write_impl(vfs_node_t *node, uint32_t offset,
 
 
 // Read from a file
-uint32_t fat_read_impl(vfs_node_t *node, uint32_t offset,
+static uint32_t fat_read_locked(vfs_node_t *node, uint32_t offset,
                                 uint32_t size, uint8_t *buffer) {
   fat_mount_t *mnt = (fat_mount_t *)node->device;
   if (!mnt)
@@ -255,3 +264,31 @@ uint32_t fat_read_impl(vfs_node_t *node, uint32_t offset,
   return bytes_read;
 }
 
+int fat_truncate_impl(vfs_node_t *node, uint32_t new_size) {
+  fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
+  if (!mnt || !fat_lock(mnt))
+    return -5;
+  int rc = fat_truncate_locked(node, new_size);
+  fat_unlock(mnt);
+  return rc;
+}
+
+uint32_t fat_write_impl(vfs_node_t *node, uint32_t offset, uint32_t size,
+                        uint8_t *buffer) {
+  fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
+  if (!mnt || !fat_lock(mnt))
+    return (uint32_t)-5;
+  uint32_t rc = fat_write_locked(node, offset, size, buffer);
+  fat_unlock(mnt);
+  return rc;
+}
+
+uint32_t fat_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size,
+                       uint8_t *buffer) {
+  fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
+  if (!mnt || !fat_lock(mnt))
+    return 0;
+  uint32_t rc = fat_read_locked(node, offset, size, buffer);
+  fat_unlock(mnt);
+  return rc;
+}

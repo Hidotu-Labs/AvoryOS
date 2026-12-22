@@ -24,6 +24,7 @@ implementation and tests linked from the relevant page.
 - [Networking](kernel/networking.md)
 - [USB and audio](kernel/usb-and-audio.md)
 - [Display, desktop, and GPU support](graphics/display-desktop-and-gpu-support.md)
+- [Intel i915 GPU implementation plan](plans/i915-gpu-support.md)
 - [LinuxKPI driver development](graphics/linuxkpi-driver-development.md)
 
 ## Userland and development

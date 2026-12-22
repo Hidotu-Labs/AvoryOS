@@ -48,6 +48,7 @@ struct vmap_area {
   unsigned long nr_pages;
   struct page **pages;   /* page array; owned only when owns_pages      */
   bool owns_pages;       /* vmalloc: free pages + array; vmap: neither  */
+  bool put_pages;        /* vmap consumes page references and its array */
   bool is_ioremap;       /* physical mapping, no page array             */
   struct vmap_area *next;
   struct vmap_area *prev;
@@ -167,7 +168,8 @@ static struct vmap_area *vmap_area_alloc(size_t size, unsigned long nr_pages,
 /* ── vmalloc ────────────────────────────────────────────────────────────── */
 
 static void *vmap_do_alloc(unsigned long size, struct page **given_pages,
-                           bool is_ioremap, unsigned long map_flags) {
+                           bool is_ioremap, unsigned long map_flags,
+                           bool put_pages) {
   struct vmap_area *area;
   unsigned long nr_pages;
 
@@ -183,14 +185,17 @@ static void *vmap_do_alloc(unsigned long size, struct page **given_pages,
     return NULL;
 
   if (given_pages) {
-    /* vmap: caller-owned pages, caller-owned array (never freed here). */
+    /* On success VM_MAP_PUT_PAGES transfers the pages and their array. */
+    area->put_pages = put_pages;
     area->pages = given_pages;
     area->owns_pages = false;
     unsigned long i;
     for (i = 0; i < nr_pages; i++) {
+      unsigned long pte_cache =
+          map_flags ? map_flags
+                    : linuxkpi_page_cache_flags(page_to_phys(given_pages[i]));
       if (!vmap_map_page(area->start + i * PAGE_SIZE,
-                         page_to_phys(given_pages[i]),
-                         linuxkpi_page_cache_flags(page_to_phys(given_pages[i])))) {
+                         page_to_phys(given_pages[i]), pte_cache)) {
         while (i-- > 0)
           vmap_unmap_page(area->start + i * PAGE_SIZE);
         goto fail_area;
@@ -238,7 +243,7 @@ fail_area:
 }
 
 void *vmalloc(unsigned long size) {
-  return vmap_do_alloc(size, NULL, false, 0);
+  return vmap_do_alloc(size, NULL, false, 0, false);
 }
 
 void *vzalloc(unsigned long size) { return vmalloc(size); }
@@ -252,12 +257,12 @@ void *vmalloc_node(unsigned long size, int node) {
 
 void *vmap(struct page **pages, unsigned int count, unsigned long flags,
            pgprot_t prot) {
-  (void)flags;
-  (void)prot;
+  unsigned long map_flags = pgprot_val(prot) &
+      (ASC_PAGE_PAT | ASC_PAGE_PCD | ASC_PAGE_PWT);
   if (!pages || !count)
     return NULL;
-  /* Do not take references: like Linux, the caller keeps ownership. */
-  return vmap_do_alloc((unsigned long)count << PAGE_SHIFT, pages, false, 0);
+  return vmap_do_alloc((unsigned long)count << PAGE_SHIFT, pages, false,
+                       map_flags, flags & VM_MAP_PUT_PAGES);
 }
 
 /* Find the area owning `addr`; caller must hold vmap_lock. */
@@ -293,6 +298,10 @@ void vfree(const void *addr) {
       if (area->pages[i])
         __free_page(area->pages[i]);
     kfree(area->pages);
+  } else if (area->put_pages) {
+    for (unsigned long i = 0; i < area->nr_pages; i++)
+      put_page(area->pages[i]);
+    kvfree(area->pages);
   }
   /* Keep the address reserved until its old PTEs are gone. TTM can vmap
    * another BO concurrently; publishing a hole before teardown lets that
@@ -432,6 +441,31 @@ static void *ioremap_flags(resource_size_t offset, unsigned long size,
  * (or a WB MTRR default type) can override back to cacheable, and a cached
  * BAR yields stale register reads and delayed doorbell writes.  ioremap_wc()
  * must use entry 7; PAT alone selects entry 4, which is WB. */
+void *vmap_pfn(unsigned long *pfns, unsigned int count, pgprot_t prot) {
+  unsigned long flags = pgprot_val(prot) &
+      (ASC_PAGE_PAT | ASC_PAGE_PCD | ASC_PAGE_PWT);
+
+  if (!pfns || !count)
+    return NULL;
+  for (unsigned int i = 0; i < count; i++)
+    if (pfns[i] > (ULONG_MAX >> PAGE_SHIFT) ||
+        asc_pmm_is_managed(pfns[i] << PAGE_SHIFT))
+      return NULL;
+
+  struct vmap_area *area =
+      vmap_area_alloc((unsigned long)count << PAGE_SHIFT, count, true);
+  if (!area)
+    return NULL;
+  for (unsigned int i = 0; i < count; i++) {
+    if (!vmap_map_page(area->start + (unsigned long)i * PAGE_SIZE,
+                       pfns[i] << PAGE_SHIFT, flags)) {
+      iounmap((void __iomem *)area->start);
+      return NULL;
+    }
+  }
+  return (void *)area->start;
+}
+
 void *ioremap(resource_size_t offset, unsigned long size) {
   return ioremap_flags(offset, size, ASC_PAGE_PCD | ASC_PAGE_PWT);
 }
@@ -608,4 +642,11 @@ void linuxkpi_vmalloc_init(void) {
       vmap_floor = arena_end;
   }
   vmap_ready = true;
+}
+
+void *kmemdup_array(const void *src, size_t count, size_t size, gfp_t flags) {
+  size_t bytes;
+  if (__builtin_mul_overflow(count, size, &bytes))
+    return NULL;
+  return kmemdup(src, bytes, flags);
 }

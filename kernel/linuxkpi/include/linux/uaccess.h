@@ -142,4 +142,17 @@ static inline bool pagefault_disabled(void) { return false; }
  * this kernel); stock uaccess.h defines the same for such configs. */
 static inline unsigned long untagged_addr(unsigned long addr) { return addr; }
 
+
+/* Range checks open a region for the unsafe scalar access API. Each transfer
+ * still passes through the native checked copy and branches on its error. */
+#define user_access_begin(ptr, len) access_ok(ptr, len)
+#define user_access_end() do { } while (0)
+#define user_write_access_begin(ptr, len) access_ok(ptr, len)
+#define user_write_access_end() do { } while (0)
+#define unsafe_put_user(value, ptr, fault)                                   \
+  do {                                                                      \
+    if (__put_user(value, ptr))                                                \
+      goto fault;                                                             \
+  } while (0)
+
 #endif /* __AVORY_LINUXKPI_UACCESS_H */

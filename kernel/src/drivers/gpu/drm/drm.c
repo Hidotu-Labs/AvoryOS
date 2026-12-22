@@ -1787,8 +1787,16 @@ static int drm_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
     }
 
     /* Dumb/render buffers stay WB. Only the fixed physical scanout is WC. */
-    c->pitch = (c->width * (c->bpp / 8) + 63) & ~63;
-    c->size = (uint64_t)c->pitch * c->height;
+    if (c->width == 0 || c->height == 0 || c->bpp < 8 || c->bpp > 32 ||
+        (c->bpp & 7u))
+      return -22; /* EINVAL */
+    uint64_t pitch64 =
+        ((uint64_t)c->width * (c->bpp / 8) + 63) & ~63ULL;
+    if (pitch64 > UINT32_MAX || pitch64 == 0 ||
+        (uint64_t)c->height > UINT64_MAX / pitch64)
+      return -22; /* EINVAL: pitch/size would wrap their fields */
+    c->pitch = (uint32_t)pitch64;
+    c->size = pitch64 * c->height;
     struct drm_gem_object *obj = ascentdrm_gem_object_create(dev, c->size);
     if (!obj)
       return -12; /* ENOMEM */
@@ -2429,11 +2437,25 @@ static int drm_ioctl(struct vfs_node *node, uint32_t request, uint64_t arg) {
     return drm_dirtyfb(dev, dirty);
   }
   case DRM_IOCTL_MODE_CREATEPROPBLOB: {
-    struct drm_mode_create_blob *b = (struct drm_mode_create_blob *)arg;
-    if (!b->data || !b->length)
+    if (!arg || !vmm_is_user_addr_range_valid(
+                    arg, sizeof(struct drm_mode_create_blob)))
       return -14; /* EFAULT */
-    struct drm_prop_blob *blob =
-        ascentdrm_blob_create(dev, (void *)b->data, b->length);
+    struct drm_mode_create_blob *b = (struct drm_mode_create_blob *)arg;
+    if (!b->data || !b->length ||
+        !vmm_is_user_addr_range_valid(b->data, b->length))
+      return -14; /* EFAULT */
+    /* b->data is a user pointer: stage through copy_from_user() instead
+     * of letting ascentdrm_blob_create() memcpy() directly from it
+     * (kernel-pointer deref / disclosure on readback otherwise). */
+    void *copy = kmalloc(b->length);
+    if (!copy)
+      return -12; /* ENOMEM */
+    if (copy_from_user(copy, (void *)(uintptr_t)b->data, b->length)) {
+      kfree(copy);
+      return -14; /* EFAULT */
+    }
+    struct drm_prop_blob *blob = ascentdrm_blob_create(dev, copy, b->length);
+    kfree(copy);
     if (!blob)
       return -12; /* ENOMEM */
     b->blob_id = blob->id;
@@ -2819,6 +2841,7 @@ static uint32_t drm_read(struct vfs_node *node, uint32_t offset,
 static vfs_node_t drm_card_metadata_node;
 static int ascentdrm_card_minor = 0;
 static char ascentdrm_card_name[16] = "card0";
+static bool ascentdrm_card_registered;
 static int virgl_render_minor = -1;
 static void *drm_render_open(void *metadata) {
   (void)metadata;
@@ -2845,7 +2868,7 @@ static struct dirent *drm_dri_readdir(vfs_node_t *dir, uint64_t index) {
     strcpy(entry->name, "..");
     entry->ino = dir->inode;
     entry->d_type = DT_DIR;
-  } else if (index == 2) {
+  } else if (ascentdrm_card_registered && index == 2) {
     strcpy(entry->name, ascentdrm_card_name);
     entry->ino = (226U << 8) | (uint32_t)ascentdrm_card_minor;
     entry->d_type = DT_CHR;
@@ -2853,7 +2876,8 @@ static struct dirent *drm_dri_readdir(vfs_node_t *dir, uint64_t index) {
     /* Minors registered by the imported DRM core (dri/card0,
      * dri/renderD128, ...) live in the LinuxKPI dynamic devnode registry. */
     uint32_t rdev = 0;
-    const char *name = asc_vfs_devnode_name_at("dri", index - 3, &rdev);
+    uint64_t reg_idx = ascentdrm_card_registered ? (index - 3) : (index - 2);
+    const char *name = asc_vfs_devnode_name_at("dri", reg_idx, &rdev);
     if (!name)
       return NULL;
     strncpy(entry->name, name, sizeof(entry->name) - 1);
@@ -2872,13 +2896,34 @@ static struct dirent *drm_dri_readdir(vfs_node_t *dir, uint64_t index) {
 static vfs_node_t *(*drm_dri_base_finddir)(vfs_node_t *, char *);
 
 static vfs_node_t *drm_dri_finddir(vfs_node_t *dir, char *name) {
-  if (strcmp(name, ascentdrm_card_name) == 0)
+  if (ascentdrm_card_registered && strcmp(name, ascentdrm_card_name) == 0)
     return &drm_card_metadata_node;
 
   vfs_node_t *dev = (vfs_node_t *)asc_vfs_devnode_lookup("dri", name);
   if (dev)
     return dev;
   return drm_dri_base_finddir ? drm_dri_base_finddir(dir, name) : NULL;
+}
+
+/* Create /dev/dri and hook the dynamic LinuxKPI devnode registry into it.
+ * Called whether ascentdrm registers its own card or is suppressed in favor
+ * of an imported hardware DRM driver (i915/amdgpu/nouveau). */
+static void drm_dri_ensure_dir(void) {
+  vfs_node_t *dev_dir = vfs_resolve_path("/dev");
+  if (!dev_dir)
+    return;
+  vfs_mkdir(dev_dir, "dri", 0755);
+  vfs_node_t *dri_dir = vfs_resolve_path("/dev/dri");
+  if (!dri_dir)
+    return;
+
+  /* Keep enumeration consistent with the dynamic per-open node factory.
+   * Mesa scans /dev/dri before opening a preferred KMS/render device. */
+  dri_dir->flags |= FS_DENTRY_NOCACHE;
+  if (dri_dir->finddir != drm_dri_finddir)
+    drm_dri_base_finddir = dri_dir->finddir;
+  dri_dir->readdir = drm_dri_readdir;
+  dri_dir->finddir = drm_dri_finddir;
 }
 
 static vfs_node_t *drm_alloc_client_node(void) {
@@ -2967,10 +3012,23 @@ void ascentdrm_init(void) {
 }
 
 int ascentdrm_get_card_minor(void) { return ascentdrm_card_minor; }
+bool ascentdrm_is_card_registered(void) { return ascentdrm_card_registered; }
 
 void ascentdrm_register_vfs(void) {
 #ifdef LINUXKPI_LINUX_IMPORTED
   extern int linuxkpi_ascentdrm_primary_reserve(void);
+  extern int linuxkpi_drm_modeset_registered(void);
+  /* A probed hardware DRM device (i915/amdgpu/nouveau) owns the display
+   * pipe; the firmware GOP framebuffer it displaced must not also appear
+   * as a competing card with a connected connector. The virtio GPU hooks
+   * bind through this driver, so it stays when virtio is the backend.
+   * When the hardware probe failed, no primary minor is registered and
+   * the firmware card remains as the fallback. */
+  if (!virtio_gpu_is_initialized() && linuxkpi_drm_modeset_registered()) {
+    drm_dri_ensure_dir();
+    kprintf("[DRM] Firmware framebuffer card suppressed; hardware DRM present\n");
+    return;
+  }
   int reserved = linuxkpi_ascentdrm_primary_reserve();
   if (reserved >= 0)
     ascentdrm_card_minor = reserved;
@@ -2978,14 +3036,6 @@ void ascentdrm_register_vfs(void) {
   snprintf(ascentdrm_card_name, sizeof(ascentdrm_card_name), "card%d",
            ascentdrm_card_minor);
   global_ascentdrm_dev.name = ascentdrm_card_name;
-
-  vfs_node_t *dev_dir = vfs_resolve_path("/dev");
-  if (!dev_dir)
-    return;
-  vfs_mkdir(dev_dir, "dri", 0755);
-  vfs_node_t *dri_dir = vfs_resolve_path("/dev/dri");
-  if (!dri_dir)
-    return;
 
   vfs_node_init(&drm_card_metadata_node);
   strcpy(drm_card_metadata_node.name, ascentdrm_card_name);
@@ -2996,14 +3046,9 @@ void ascentdrm_register_vfs(void) {
   drm_card_metadata_node.open_instance = drm_open_instance;
   drm_card_metadata_node.refcount = 1;
 
-  /* Keep enumeration consistent with the dynamic per-open node factory.
-   * Mesa scans /dev/dri before opening a preferred KMS/render device. */
-  dri_dir->flags |= FS_DENTRY_NOCACHE;
-  if (dri_dir->finddir != drm_dri_finddir)
-    drm_dri_base_finddir = dri_dir->finddir;
-  dri_dir->readdir = drm_dri_readdir;
-  dri_dir->finddir = drm_dri_finddir;
+  drm_dri_ensure_dir();
 
+  ascentdrm_card_registered = true;
   kprintf("[DRM] Registered /dev/dri/%s (per-client mode)\n", ascentdrm_card_name);
 }
 static vfs_node_t *drm_open_instance(vfs_node_t *metadata) {

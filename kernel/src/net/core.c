@@ -741,6 +741,7 @@ void net_core_start_worker(void) {
       return;
     }
     strcpy(worker->comm, "net-worker");
+    worker->is_net_worker = true;
     sched_set_priority(worker, 0, -2);
     sched_enqueue_thread(worker, target);
     kprintf("%s", ("[NET] rx worker assigned cpu="));

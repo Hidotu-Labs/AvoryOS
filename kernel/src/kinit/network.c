@@ -4,7 +4,6 @@
 #include <ascension/fs/sysfs.h>
 #include "lib/string.h"
 #include "net/core.h"
-#include "net/dhcp.h"
 #include "net/ipv4.h"
 #include "net/ipv6.h"
 #include "net/tcp.h"
@@ -12,7 +11,7 @@
 
 extern const char *kernel_boot_cmdline;
 
-void kinit_network_start(bool enable_dhcp) {
+void kinit_network_start(void) {
   static bool initialized;
   if (initialized)
     return;
@@ -39,8 +38,6 @@ void kinit_network_start(bool enable_dhcp) {
       net_device_put(default_netdev);
     }
     net_phase4_init();
-    if (enable_dhcp)
-      net_phase5_init();
     net_phase6_init();
     ipv4_set_tcp_handler(tcp_input_ipv4);
     net_phase8_init();

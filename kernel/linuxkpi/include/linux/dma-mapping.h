@@ -137,6 +137,8 @@ static inline void dma_unmap_page(struct device *dev, dma_addr_t addr,
   dma_unmap_page_attrs(dev, addr, size, dir, 0);
 }
 
+int dma_map_sg_attrs(struct device *dev, struct scatterlist *sg, int nents,
+                     enum dma_data_direction dir, unsigned long attrs);
 int dma_map_sg(struct device *dev, struct scatterlist *sg,
                 int nents, enum dma_data_direction dir);
 

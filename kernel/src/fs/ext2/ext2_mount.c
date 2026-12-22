@@ -130,6 +130,17 @@ ext2_mount_t *ext2_init_mount(struct block_device *dev) {
   mnt->blocks_count = ext2_sb_blocks_count(&mnt->sb);
   mnt->free_blocks_count = ext2_sb_free_blocks_count(&mnt->sb);
   mnt->reserved_blocks_count = ext2_sb_reserved_blocks_count(&mnt->sb);
+  /* s_inode_size is on-disk and untrusted: it must be a power of two
+   * at least sizeof(ext2_inode_t) and no larger than the block size,
+   * otherwise ext2_read_inode()'s offset-in-block memcpy of a full
+   * inode overruns the block buffer. */
+  if (mnt->inode_size < sizeof(ext2_inode_t) ||
+      (mnt->inode_size & (mnt->inode_size - 1)) ||
+      mnt->inode_size > mnt->block_size) {
+    kprintf("%s", ("[EXT2] Invalid inode size in superblock.\n"));
+    kfree(mnt);
+    return NULL;
+  }
   uint32_t sectors_per_block = mnt->block_size / 512;
   if (!mnt->sb.s_blocks_per_group ||
       mnt->blocks_count <= mnt->sb.s_first_data_block ||

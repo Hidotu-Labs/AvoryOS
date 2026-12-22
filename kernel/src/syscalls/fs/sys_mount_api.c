@@ -187,12 +187,23 @@ static uint64_t parse_size(const char *s, bool *ok) {
     *ok = false;
     return 0;
   }
-  while (*p >= '0' && *p <= '9')
+  while (*p >= '0' && *p <= '9') {
+    if (v > (UINT64_MAX - 9) / 10) {
+      *ok = false;
+      return 0;
+    }
     v = v * 10 + (uint64_t)(*p++ - '0');
+  }
   switch (*p) {
-  case 'k': case 'K': v <<= 10; p++; break;
-  case 'm': case 'M': v <<= 20; p++; break;
-  case 'g': case 'G': v <<= 30; p++; break;
+  case 'k': case 'K':
+    if (v > UINT64_MAX >> 10) { *ok = false; return 0; }
+    v <<= 10; p++; break;
+  case 'm': case 'M':
+    if (v > UINT64_MAX >> 20) { *ok = false; return 0; }
+    v <<= 20; p++; break;
+  case 'g': case 'G':
+    if (v > UINT64_MAX >> 30) { *ok = false; return 0; }
+    v <<= 30; p++; break;
   case '%': *ok = false; return 0;
   default: break;
   }
@@ -210,11 +221,18 @@ static void fs_context_set(fs_context_t *ctx, const char *key,
   if (!value)
     return;
   if (strcmp(key, "mode") == 0) {
-    uint32_t m = 0;
-    for (const char *p = value; *p >= '0' && *p <= '7'; p++)
-      m = m * 8 + (uint32_t)(*p - '0');
-    ctx->mode = m & 07777;
-    ctx->have_mode = true;
+    uint64_t m = 0;
+    bool overflow = false;
+    for (const char *p = value; *p >= '0' && *p <= '7'; p++) {
+      if (m > (UINT64_MAX - 7) / 8)
+        overflow = true;
+      else
+        m = m * 8 + (uint64_t)(*p - '0');
+    }
+    if (!overflow) {
+      ctx->mode = (uint32_t)(m & 07777);
+      ctx->have_mode = true;
+    }
   } else if (strcmp(key, "size") == 0) {
     uint64_t v = parse_size(value, &ok);
     if (ok && v)
@@ -224,15 +242,22 @@ static void fs_context_set(fs_context_t *ctx, const char *key,
     if (ok && v)
       ctx->max_inodes = v;
   } else if (strcmp(key, "uid") == 0 || strcmp(key, "gid") == 0) {
-    uint32_t id = 0;
-    for (const char *p = value; *p >= '0' && *p <= '9'; p++)
-      id = id * 10 + (uint32_t)(*p - '0');
-    if (key[0] == 'u') {
-      ctx->uid = id;
-      ctx->have_uid = true;
-    } else {
-      ctx->gid = id;
-      ctx->have_gid = true;
+    uint64_t id = 0;
+    bool overflow = false;
+    for (const char *p = value; *p >= '0' && *p <= '9'; p++) {
+      if (id > (UINT64_MAX - 9) / 10)
+        overflow = true;
+      else
+        id = id * 10 + (uint64_t)(*p - '0');
+    }
+    if (!overflow && id <= 0xFFFFFFFFULL) {
+      if (key[0] == 'u') {
+        ctx->uid = (uint32_t)id;
+        ctx->have_uid = true;
+      } else {
+        ctx->gid = (uint32_t)id;
+        ctx->have_gid = true;
+      }
     }
   }
   /* source, noswap, huge, ...: accepted, nothing to configure. */

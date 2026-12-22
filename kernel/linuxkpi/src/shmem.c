@@ -204,3 +204,35 @@ struct file *shmem_file_setup(const char *name, loff_t size,
   file->f_mapping = mapping;
   return file;
 }
+
+/* Copy kernel data into an existing anonymous shmem file. Its size is fixed
+ * when created, so this operation cannot extend the backing object. */
+ssize_t linuxkpi_shmem_write(struct file *file, const void *data, size_t length,
+                            loff_t offset) {
+  if (!file || file->f_op != &shmem_file_ops || !file->f_mapping ||
+      offset < 0 || length > SSIZE_MAX)
+    return -EINVAL;
+  loff_t size = file->f_inode->i_size;
+  if (offset > size || length > (u64)(size - offset))
+    return -EINVAL;
+
+  size_t written = 0;
+  while (written < length) {
+    size_t in_page = offset_in_page(offset);
+    size_t chunk = min_t(size_t, PAGE_SIZE - in_page, length - written);
+    struct folio *folio = shmem_read_folio(file->f_mapping, offset >> PAGE_SHIFT);
+    if (IS_ERR(folio))
+      return written ? (ssize_t)written : PTR_ERR(folio);
+
+    folio_lock(folio);
+    memcpy((char *)page_address(&folio->page) + in_page,
+           (const char *)data + written, chunk);
+    folio_mark_dirty(folio);
+    folio_unlock(folio);
+    folio_put(folio);
+    offset += chunk;
+    written += chunk;
+  }
+
+  return (ssize_t)written;
+}

@@ -42,6 +42,14 @@ static inline void ratelimit_state_reset_interval(struct ratelimit_state *rs,
   raw_spin_unlock_irqrestore(&rs->lock, flags);
 }
 
+static inline int ratelimit_state_get_miss(struct ratelimit_state *rs) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+  return atomic_read(&rs->missed);
+#else
+  return READ_ONCE(rs->missed);
+#endif
+}
+
 static inline void ratelimit_state_exit(struct ratelimit_state *rs) {
   /* Nothing to report without a task name. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)

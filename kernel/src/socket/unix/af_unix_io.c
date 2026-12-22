@@ -560,10 +560,6 @@ ssize_t unix_send_impl(socket_t *sock, const void *buf, size_t len, int flags) {
                 peer_sock->state != SS_CONNECTED;
   socket_put(peer_sock);
   if (sent == 0 && closed) {
-    struct thread *cur = sched_get_current();
-    if (cur && strncmp(cur->comm, "Daedaluz", 8) == 0)
-      kprintf("[AF_UNIX-DIAG] send EPIPE tid=%u sock_closing=%d peer_closing=%d\n",
-            cur->tid, sock->closing ? 1 : 0, peer_sock->closing ? 1 : 0);
     return -32; // EPIPE
   }
   return (ssize_t)sent;
@@ -745,12 +741,6 @@ ssize_t unix_recv_impl(socket_t *sock, void *buf, size_t len, int flags) {
 
       if (peer_shut) {
         spinlock_release(&usk->recv_lock);
-        if (received == 0) {
-          struct thread *cur = sched_get_current();
-          if (cur && strncmp(cur->comm, "Daedaluz", 8) == 0)
-            kprintf("[AF_UNIX-DIAG] recv EOF peer_shut tid=%u state=%d\n",
-                  cur->tid, sock->state);
-        }
         return (ssize_t)received;
       }
 
@@ -1971,13 +1961,6 @@ ssize_t unix_recvmsg_impl(socket_t *sock, struct msghdr *msg, int flags) {
   return total_received;
 
 no_data:
-  {
-    struct thread *cur = sched_get_current();
-    if (cur && strncmp(cur->comm, "Daedaluz", 8) == 0)
-      kprintf("[AF_UNIX-DIAG] recvmsg EOF tid=%u state=%d closing=%d read_shut=%d peer=%p\n",
-            cur->tid, sock->state, sock->closing ? 1 : 0,
-            usk->read_shutdown ? 1 : 0, (void *)usk->peer);
-  }
   msg->msg_controllen = 0;
   msg->msg_flags      = 0;
   unix_fill_msg_name(sock, msg);

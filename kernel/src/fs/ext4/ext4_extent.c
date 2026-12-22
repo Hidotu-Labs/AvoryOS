@@ -15,7 +15,6 @@ bool ext4_inode_has_extents(ext2_inode_t *inode) {
     return (inode->i_flags & EXT4_EXTENTS_FL) != 0;
 }
 
-#ifdef USE_RUST_EXT4
 struct rust_ext4_extent_lookup {
     uint64_t pblock;
     uint64_t child_phys;
@@ -33,7 +32,6 @@ extern int rust_ext4_lookup_extent_node(const uint8_t *node, size_t node_bytes,
                                         uint64_t blocks_count,
                                         uint16_t max_depth, uint32_t hole_limit,
                                         struct rust_ext4_extent_lookup *out);
-#endif
 
 uint64_t ext4_get_extent_run_cached(ext2_mount_t *mnt, ext2_inode_t *inode,
                                     uint32_t inode_num, uint32_t logical_block,
@@ -83,7 +81,6 @@ uint64_t ext4_get_extent_run(ext2_mount_t *mnt, ext2_inode_t *inode,
     uint32_t hole_limit = UINT32_MAX - logical_block;
     if (!hole_limit) hole_limit = 1;
 
-#ifdef USE_RUST_EXT4
     const uint8_t *node = (const uint8_t *)inode->i_block;
     size_t node_bytes = sizeof(inode->i_block);
     while (1) {
@@ -123,85 +120,6 @@ uint64_t ext4_get_extent_run(ext2_mount_t *mnt, ext2_inode_t *inode,
         node = buf;
         node_bytes = mnt->block_size;
     }
-#else
-    ext4_extent_header_t *hdr = (ext4_extent_header_t *)inode->i_block;
-    void *entries = (uint8_t *)inode->i_block + sizeof(ext4_extent_header_t);
-
-    if (hdr->eh_magic != EXT4_EXT_MAGIC)
-        goto done;
-
-    while (1) {
-        if (hdr->eh_depth == 0) {
-            ext4_extent_t *exts = (ext4_extent_t *)entries;
-            for (uint16_t i = 0; i < hdr->eh_entries; i++) {
-                ext4_extent_t *ex = &exts[i];
-                uint16_t len = ex->ee_len & 0x7FFF;
-                if (logical_block < ex->ee_block) {
-                    if (out_run_len)
-                        *out_run_len = ex->ee_block - logical_block;
-                    result = 0;
-                    goto done;
-                }
-                if (logical_block >= ex->ee_block && logical_block < ex->ee_block + len) {
-                    uint32_t offset_in_extent = logical_block - ex->ee_block;
-                    if (out_run_len)
-                        *out_run_len = len - offset_in_extent;
-                    if (ex->ee_len > 0x8000) {
-                        result = 0;
-                        goto done;
-                    }
-                    uint64_t pblock = ext4_extent_get_pblock(ex);
-                    if (!pblock || pblock > EXT4_MAX_PHYS_BLOCK ||
-                        pblock >= mnt->blocks_count ||
-                        offset_in_extent >= mnt->blocks_count - pblock) {
-                        result = 0;
-                        goto done;
-                    }
-                    result = pblock + offset_in_extent;
-                    goto done;
-                }
-            }
-            if (out_run_len)
-                *out_run_len = hole_limit;
-            goto done;
-        } else {
-            ext4_extent_idx_t *idxs = (ext4_extent_idx_t *)entries;
-            ext4_extent_idx_t *best = NULL;
-            for (uint16_t i = 0; i < hdr->eh_entries; i++) {
-                if (idxs[i].ei_block <= logical_block)
-                    best = &idxs[i];
-                else if (idxs[i].ei_block - logical_block < hole_limit)
-                    hole_limit = idxs[i].ei_block - logical_block;
-            }
-            /* A hole before the first index must still descend to discover
-             * the first mapped extent rather than assuming a new empty tree. */
-            if (!best && hdr->eh_entries)
-                best = &idxs[0];
-            if (!best || depth_idx >= 4)
-                goto done;
-
-            uint64_t child_phys = ((uint64_t)best->ei_leaf_hi << 32) | best->ei_leaf_lo;
-            if (!buf) {
-                if (mnt->block_size <= sizeof(stack_buf)) {
-                    buf = stack_buf;
-                } else {
-                    dyn_buf = kmalloc(mnt->block_size);
-                    if (!dyn_buf)
-                        goto done;
-                    buf = dyn_buf;
-                }
-            }
-            depth_idx++;
-            if (ext2_read_block(mnt, child_phys, buf) != 0)
-                goto done;
-
-            hdr = (ext4_extent_header_t *)buf;
-            entries = buf + sizeof(ext4_extent_header_t);
-            if (hdr->eh_magic != EXT4_EXT_MAGIC)
-                goto done;
-        }
-    }
-#endif
 
 done:
     if (dyn_buf)

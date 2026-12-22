@@ -31,6 +31,14 @@ case "$PROFILE" in
         PROFILE="native-outputclass"
         cat > "$prepared" <<'EOF'
 Section "OutputClass"
+    Identifier  "GenericDRM"
+    Driver      "modesetting"
+    Option      "AccelMethod" "none"
+    Option      "PageFlip" "false"
+    Option      "SWcursor" "false"
+EndSection
+
+Section "OutputClass"
     Identifier  "AMDPrimary"
     MatchDriver "amdgpu"
     Driver      "modesetting"
@@ -51,10 +59,21 @@ Section "OutputClass"
 EndSection
 
 Section "OutputClass"
+    Identifier  "IntelPrimary"
+    MatchDriver "i915"
+    Driver      "modesetting"
+    Option      "PrimaryGPU" "true"
+    Option      "AccelMethod" "glamor"
+    Option      "PageFlip" "false"
+    Option      "SWcursor" "true"
+EndSection
+
+Section "OutputClass"
     Identifier  "VirtioGPU"
     MatchDriver "virtio-pci"
     Driver      "modesetting"
     Option      "AccelMethod" "glamor"
+    Option      "PageFlip" "true"
     Option      "SWcursor" "true"
 EndSection
 

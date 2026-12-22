@@ -78,6 +78,7 @@ int down_timeout(struct semaphore *sem, long timeout) {
     long ret = wait_event_timeout(sem->wait, __sema_available(sem), timeout);
     if (!ret)
       return -ETIME;
+    timeout = ret;
   }
 }
 

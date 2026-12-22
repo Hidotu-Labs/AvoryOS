@@ -44,6 +44,7 @@ ca-certificates
 openssl-3
 networkmanager
 wpa_supplicant
+switcheroo-control
 pacman
 archlinux-keyring
 xorg-setxkbmap

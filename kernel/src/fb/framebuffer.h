@@ -49,6 +49,10 @@ void fb_swap_buffer_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 /* ── Console / VT Mode Controls ──────────────────────────────────────────── */
 int fb_get_kd_mode(void);
 void fb_set_kd_mode(int mode);
+/* Hand the scanout to a graphics driver without flushing the console
+ * backbuffer: drops any pending swap and switches to KD_GRAPHICS. Safe
+ * from early initcall context where fb_set_kd_mode()'s flush is not. */
+void fb_quiesce_console(void);
 
 /* ── Device Registry & VFS Integration ───────────────────────────────────── */
 struct vfs_node *fb_lookup_device(const char *name);

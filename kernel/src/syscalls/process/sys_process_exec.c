@@ -87,28 +87,6 @@ static void exec_close_cloexec(struct thread *t) {
 
 // sys_execve
 
-/* Keep normal Wine launches quiet. Explicit WINEDEBUG settings still win. */
-static bool exec_wine_debug_env(const char *path, char ***envp, int *envc) {
-  const char *name = strrchr(path, '/');
-  name = name ? name + 1 : path;
-  if (strcmp(name, "wine") && strcmp(name, "wine64") &&
-      strcmp(name, "wine-preloader") && strcmp(name, "wine64-preloader"))
-    return true;
-  for (int i = 0; i < *envc; i++)
-    if (strncmp((*envp)[i], "WINEDEBUG=", 10) == 0) return true;
-  /* Static string: exec_args_free() only frees the array and arena. */
-  static char setting[] = "WINEDEBUG=-all";
-  char **expanded = kmalloc(((size_t)*envc + 2) * sizeof(*expanded));
-  if (!expanded) return false;
-  memcpy(expanded, *envp, (size_t)*envc * sizeof(*expanded));
-  expanded[*envc] = setting;
-  expanded[*envc + 1] = NULL;
-  kfree(*envp);
-  *envp = expanded;
-  (*envc)++;
-  return true;
-}
-
 static bool exec_vector_entry(const char **vector, int index,
                               bool compat32, const char **out) {
   if (compat32) {
@@ -288,38 +266,35 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
     return (uint64_t)-14; // EFAULT
 
   // Snapshot the pathname before inspecting self-exec aliases or switching CR3.
-  char stack_path[256];
-  char *path = stack_path;
-  long path_len = strncpy_from_user(stack_path, user_path, sizeof(stack_path));
-  if (path_len < 0)
-    return (uint64_t)-14;
-  if ((size_t)path_len >= sizeof(stack_path)) {
-    path = kmalloc(4096);
-    if (!path) return (uint64_t)-12;
-    path_len = strncpy_from_user(path, user_path, 4096);
-    if (path_len < 0 || path_len >= 4096) {
-      if (path != stack_path) kfree(path);
-      return path_len < 0 ? (uint64_t)-14 : (uint64_t)-36;
-    }
+  // Heap-allocated: do_execve already runs a deep call chain on the 24 KiB
+  // kernel stack, so a 256-byte on-stack pathname buffer is stack-overflow
+  // bait. Every exit path below kfree()s `path` (see shebang handling for the
+  // one ownership transfer into strs).
+  char *path = kmalloc(4096);
+  if (!path) return (uint64_t)-12;
+  long path_len = strncpy_from_user(path, user_path, 4096);
+  if (path_len < 0 || path_len >= 4096) {
+    kfree(path);
+    return path_len < 0 ? (uint64_t)-14 : (uint64_t)-36;
   }
 
   /* Recording the alias itself as exe_path would make /proc/self/exe point
    * back to itself after exec, breaking the next Chromium service launch. */
   struct thread *exec_caller = sched_get_current();
   if (!path[0] && !(flags & AT_EMPTY_PATH)) {
-    if (path != stack_path) kfree(path);
+    kfree(path);
     return (uint64_t)-2; // ENOENT
   }
   if (!path[0] && (flags & AT_EMPTY_PATH) && dirfd != AT_FDCWD) {
     if (!FD_IN_RANGE(exec_caller, dirfd) || !exec_caller->fds[dirfd]) {
-      if (path != stack_path) kfree(path);
+      kfree(path);
       return (uint64_t)-9; // EBADF
     }
   }
   if (!strcmp(path, "/proc/self/exe") ||
       !strcmp(path, "/proc/thread-self/exe")) {
     if (!exec_caller || !exec_caller->exe_path[0]) {
-      if (path != stack_path) kfree(path);
+      kfree(path);
       return (uint64_t)-2; // ENOENT
     }
     strcpy(path, exec_caller->exe_path);
@@ -331,7 +306,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
   char **k_argv = NULL;
   int vec_rc = exec_copy_user_vector(&strs, user_argv, compat32, &k_argv, &argc);
   if (vec_rc < 0) {
-    if (path != stack_path) kfree(path);
+    kfree(path);
     exec_args_free(&strs, NULL, NULL);
     return (uint64_t)vec_rc;
   }
@@ -340,17 +315,12 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
   char **k_envp = NULL;
   vec_rc = exec_copy_user_vector(&strs, user_envp, compat32, &k_envp, &envc);
   if (vec_rc < 0) {
-    if (path != stack_path) kfree(path);
+    kfree(path);
     exec_args_free(&strs, k_argv, NULL);
     return (uint64_t)vec_rc;
   }
   exec_strings_finish(&strs, k_argv, argc);
   exec_strings_finish(&strs, k_envp, envc);
-  if (!exec_wine_debug_env(path, &k_envp, &envc)) {
-    if (path != stack_path) kfree(path);
-    exec_args_free(&strs, k_argv, k_envp);
-    return (uint64_t)-12;
-  }
   TSC_END(execve_arg_copy);
 
   // Shebang (#!) script interpretation loop (up to 4 levels of recursion)
@@ -410,7 +380,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
         kprintf("%llu", (unsigned long long)((uint64_t)exec_err));
         kprintf("%s", ("\n"));
       }
-      if (path != stack_path) kfree(path);
+      kfree(path);
       exec_args_free(&strs, k_argv, k_envp);
       return (uint64_t)(-exec_err);
     }
@@ -447,7 +417,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
       char *p = header + 2;
       while (*p == ' ' || *p == '\t') p++;
       if (*p == '\0') {
-        if (path != stack_path) kfree(path);
+        kfree(path);
         exec_args_free(&strs, k_argv, k_envp);
         return (uint64_t)-8; // ENOEXEC
       }
@@ -472,7 +442,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
       int new_argc = argc + added;
       char **new_k_argv = kmalloc((new_argc + 1) * sizeof(char *));
       if (!new_k_argv) {
-        if (path != stack_path) kfree(path);
+        kfree(path);
         exec_args_free(&strs, k_argv, k_envp);
         return (uint64_t)-12;
       }
@@ -488,18 +458,16 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
         kfree(arg_copy);
         kfree(next_path);
         kfree(new_k_argv);
-        if (path != stack_path) kfree(path);
+        kfree(path);
         exec_args_free(&strs, k_argv, k_envp);
         return (uint64_t)-12;
       }
       strcpy(bin_copy, interp_bin);
       strcpy(next_path, interp_bin);
       exec_strings_own(&strs, bin_copy);
-      /* Only a heap path is owned.  A short path is still the stack_path
-       * buffer, and exec_args_free() must never kfree() a kernel-stack
-       * address; argv only needs it until this exec returns. */
-      if (path != stack_path)
-        exec_strings_own(&strs, path);
+      /* path is heap-owned (never a stack buffer), so strs owns it from here
+       * on: exec_args_free() releases it, and `path` moves to next_path. */
+      exec_strings_own(&strs, path);
       new_k_argv[0] = bin_copy;
 
       int dst_idx = 1;
@@ -531,7 +499,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
 
   if (!exec_file) {
     // Shebang depth limit reached: the last interpreter was never verified.
-    if (path != stack_path) kfree(path);
+    kfree(path);
     exec_args_free(&strs, k_argv, k_envp);
     return (uint64_t)-8; // ENOEXEC
   }
@@ -540,7 +508,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
   if (!exec_save_absolute_path(saved_exe_path, sizeof(saved_exe_path), path,
                                 exec_caller ? exec_caller->cwd_path : "/")) {
     vfs_close(exec_file);
-    if (path != stack_path) kfree(path);
+    kfree(path);
     exec_args_free(&strs, k_argv, k_envp);
     return (uint64_t)-36; // ENAMETOOLONG: never publish a truncated exe link
   }
@@ -550,7 +518,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
   TSC_END(execve_pml4_create);
   if (!new_pml4) {
     vfs_close(exec_file);
-    if (path != stack_path) kfree(path);
+    kfree(path);
     exec_args_free(&strs, k_argv, k_envp);
     return (uint64_t)-12;
   }
@@ -576,7 +544,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
   struct mm_struct *new_mm = kmalloc(sizeof(struct mm_struct));
   if (!new_mm) {
     vfs_close(exec_file);
-    if (path != stack_path) kfree(path);
+    kfree(path);
     exec_args_free(&strs, k_argv, k_envp);
     return (uint64_t)-12;
   }
@@ -620,7 +588,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
     /* A walker may hold a reference on the candidate mm; whoever drops the
      * last one frees it together with the partially built tables. */
     mm_put(new_mm, (uint64_t)new_pml4);
-    if (path != stack_path) kfree(path);
+    kfree(path);
     exec_args_free(&strs, k_argv, k_envp);
     return (uint64_t)-8; // ENOEXEC
   }
@@ -726,30 +694,6 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
     current->comm[ci] = '\0';
   }
 
-#if !defined(SCHED_POLICY_BACKEND_PULSE)
-  // Automatic desktop interactive prioritization (KDE Plasma, KWin, Xorg)
-  if (strcmp(current->comm, "kwin_x11") == 0 ||
-      strcmp(current->comm, "kwin_x11-bin") == 0 ||
-      strcmp(current->comm, "kwin_wayland") == 0 ||
-      strcmp(current->comm, "kwin") == 0 ||
-      strcmp(current->comm, "plasmashell") == 0 ||
-      strcmp(current->comm, "Xorg") == 0 ||
-      strcmp(current->comm, "Xwayland") == 0) {
-    sched_set_priority(current, process_nice_to_sched_priority(-10), -10);
-    sched_set_slice(current, EEVDF_INTERACTIVE_SLICE_NS);
-  }
-#endif
-
-  if (current->is_forked_child) {
-    klog_proc_exec(current->tid, path);
-#if SYSCALL_LOG == 2
-    if (klog_path_is_browser(path))
-      current->trace_syscalls = true;
-#elif SYSCALL_LOG == 3
-    if (klog_path_is_sddm(path))
-      current->trace_syscalls = true;
-#endif
-  }
 
   // Publish only after successful exec; argv and AT_EXECFN retain the caller path.
   strcpy(current->exe_path, saved_exe_path);
@@ -803,7 +747,7 @@ static uint64_t do_execve(struct syscall_regs *regs, int dirfd,
 
   // Cleanup kernel-side copies
   exec_args_free(&strs, k_argv, k_envp);
-  if (path != stack_path) kfree(path);
+  kfree(path);
 
   // Reset TLS Bases for this process
   wrmsr(IA32_KERNEL_GS_BASE, 0);

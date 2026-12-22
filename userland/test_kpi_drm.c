@@ -26,9 +26,17 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if __has_include(<drm/i915_drm.h>)
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
+#include <drm/i915_drm.h>
+#else
+#include <libdrm/drm.h>
+#include <libdrm/drm_fourcc.h>
+#include <libdrm/drm_mode.h>
+#include <libdrm/i915_drm.h>
+#endif
 
 #ifndef CARD_PATH
 #define CARD_PATH "/dev/dri/card1"
@@ -270,7 +278,7 @@ static int atomic_commit(int fd, struct atomic_req *r, uint32_t flags) {
     return ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &at);
 }
 
-static void test_modeset(int fd) {
+static void test_modeset(int fd, int require_i915, int dry_run) {
     struct drm_set_client_cap cap;
     struct drm_mode_card_res res;
     struct drm_mode_get_plane_res pres;
@@ -323,7 +331,24 @@ static void test_modeset(int fd) {
         return;
     }
     crtc_id = foo[0];
-    conn_id = foo[4];
+    if (require_i915) {
+        uint32_t connector_count = res.count_connectors < 4 ? res.count_connectors : 4;
+        for (uint32_t i = 0; i < connector_count; i++) {
+            struct drm_mode_get_connector candidate = {.connector_id = foo[4 + i]};
+            if (!ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &candidate) &&
+                candidate.connection == 1 && candidate.count_modes) {
+                conn_id = candidate.connector_id;
+                break;
+            }
+        }
+        if (!conn_id) {
+            fail("find a connected output", 0);
+            return;
+        }
+
+    } else {
+        conn_id = foo[4];
+    }
 
     memset(&pres, 0, sizeof(pres));
     pres.plane_id_ptr = (uint64_t)(uintptr_t)foo;
@@ -368,7 +393,7 @@ static void test_modeset(int fd) {
     }
 
     /* Primary plane: first plane whose "type" property is 1. */
-    for (uint32_t i = 0; i < pres.count_planes && !plane_id; i++) {
+    for (uint32_t i = 0; i < pres.count_planes && i < 4 && !plane_id; i++) {
         if (obj_props(fd, foo[i], DRM_MODE_OBJECT_PLANE, &plane_props))
             continue;
         if (prop_find(fd, &plane_props, "type", 0, &type_val))
@@ -394,9 +419,11 @@ static void test_modeset(int fd) {
     }
     pass("atomic property discovery");
 
+    uint32_t width = require_i915 ? modes[0].hdisplay : 64;
+    uint32_t height = require_i915 ? modes[0].vdisplay : 64;
     memset(&cd, 0, sizeof(cd));
-    cd.width = 64;
-    cd.height = 64;
+    cd.width = width;
+    cd.height = height;
     cd.bpp = 32;
     if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) || !cd.handle) {
         fail("CREATE_DUMB(modeset)", errno);
@@ -405,8 +432,8 @@ static void test_modeset(int fd) {
     }
 
     memset(&fb, 0, sizeof(fb));
-    fb.width = 64;
-    fb.height = 64;
+    fb.width = width;
+    fb.height = height;
     fb.pixel_format = DRM_FORMAT_XRGB8888;
     fb.handles[0] = cd.handle;
     fb.pitches[0] = cd.pitch;
@@ -444,18 +471,29 @@ static void test_modeset(int fd) {
     props[n] = p_src_y;
     values[n++] = 0;
     props[n] = p_src_w;
-    values[n++] = 64ULL << 16;
+    values[n++] = (uint64_t)width << 16;
     props[n] = p_src_h;
-    values[n++] = 64ULL << 16;
+    values[n++] = (uint64_t)height << 16;
     props[n] = p_crtc_x;
     values[n++] = 0;
     props[n] = p_crtc_y;
     values[n++] = 0;
     props[n] = p_crtc_w;
-    values[n++] = 64;
+    values[n++] = width;
     props[n] = p_crtc_h;
-    values[n++] = 64;
+    values[n++] = height;
     req_add(&req, plane_id, props, values, n);
+
+    if (require_i915) {
+        if (atomic_commit(fd, &req, DRM_MODE_ATOMIC_TEST_ONLY |
+                                    DRM_MODE_ATOMIC_ALLOW_MODESET)) {
+            fail("atomic test-only modeset", errno);
+            goto out_blob;
+        }
+        pass("atomic test-only modeset");
+        if (dry_run)
+            goto out_blob;
+    }
 
     ret = atomic_commit(fd, &req,
                         DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT);
@@ -531,26 +569,110 @@ out_handle:
     free(modes);
 }
 
-int main(void) {
+/* Check the selected card before acquiring modesetting state. A machine
+ * with two GPUs can assign either driver to card0. */
+static int check_i915_card(int fd) {
+    char name[64] = {0};
+    struct drm_version version = {.name = name, .name_len = sizeof(name) - 1};
+
+    if (ioctl(fd, DRM_IOCTL_VERSION, &version) < 0) {
+        fail("identify selected DRM driver", errno);
+        return -1;
+    }
+    if (strcmp(name, "i915") != 0) {
+        fprintf(stderr, "Selected DRM card uses %s. Select an i915 DRM device.\n",
+                name[0] ? name : "an unknown driver");
+        return -1;
+    }
+    return 0;
+}
+
+static int test_i915_render_node(const char *path) {
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        fail("open target i915 render node", errno);
+        return 1;
+    }
+    if (check_i915_card(fd) != 0) {
+        close(fd);
+        return 1;
+    }
+
+    int value = 0;
+    struct drm_i915_getparam query = {
+        .param = I915_PARAM_CHIPSET_ID, .value = &value,
+    };
+    if (ioctl(fd, DRM_IOCTL_I915_GETPARAM, &query) || value <= 0)
+        fail("i915 GETPARAM(CHIPSET_ID)", errno);
+    else
+        printf("  [PASS] i915 PCI device %04x\n", (unsigned int)value);
+
+    value = 0;
+    query.param = I915_PARAM_HAS_EXECBUF2;
+    if (ioctl(fd, DRM_IOCTL_I915_GETPARAM, &query) || !value)
+        fail("i915 GETPARAM(HAS_EXECBUF2)", errno);
+    else
+        pass("i915 reports execbuffer2 support");
+
+    struct drm_i915_gem_create create = {.size = 4096};
+    if (ioctl(fd, DRM_IOCTL_I915_GEM_CREATE, &create) || !create.handle) {
+        fail("i915 GEM_CREATE", errno);
+    } else {
+        struct drm_gem_close release = {.handle = create.handle};
+        if (ioctl(fd, DRM_IOCTL_GEM_CLOSE, &release))
+            fail("i915 GEM_CLOSE", errno);
+        else
+            pass("i915 GEM_CREATE and GEM_CLOSE");
+    }
+    close(fd);
+    return failures ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
     int fd;
+    const char *card = CARD_PATH;
+    int require_i915 = 0;
+    int dry_run = 0;
 
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 3 && strcmp(argv[1], "--i915-render") == 0)
+        return test_i915_render_node(argv[2]);
+
+    if (argc > 1) {
+        if (argc == 3)
+            dry_run = strcmp(argv[1], "--i915-test-only") == 0;
+        if (argc != 3 || (!dry_run && strcmp(argv[1], "--i915") != 0)) {
+            fprintf(stderr, "Usage: %s [--i915 | --i915-test-only | --i915-render] [device]\n",
+                    argv[0]);
+            return 2;
+        }
+        card = argv[2];
+        require_i915 = 1;
+    }
+
     printf("=== AvoryOS Phase 3 KPI DRM test ===\n");
 
-    test_render_node();
+    if (!require_i915)
+        test_render_node();
 
-    fd = open(CARD_PATH, O_RDWR | O_CLOEXEC);
+    fd = open(card, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         fail("open target DRM card", errno);
     } else {
+        if (require_i915 && check_i915_card(fd) != 0) {
+            close(fd);
+            return 1;
+        }
         test_gem_mmap(fd);
-        test_modeset(fd);
+        test_modeset(fd, require_i915, dry_run);
         close(fd);
         /* Native console ownership can hide serial output during scanout.
          * Report completed checks after closing the display file. */
-        printf("  modeset checks after close: %#x (expected 0xf)\n", modeset_checks);
-        if (modeset_checks != 15)
-            fail("all modeset stages completed", 0);
+        if (!dry_run) {
+            printf("  modeset checks after close: %#x (expected 0xf)\n", modeset_checks);
+            if (modeset_checks != 15)
+                fail("all modeset stages completed", 0);
+        }
     }
 
     printf("\n%s\n", failures ? "=== TESTS FAILED ===" : "=== ALL TESTS PASSED ===");

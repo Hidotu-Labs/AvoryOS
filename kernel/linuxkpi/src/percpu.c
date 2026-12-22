@@ -10,6 +10,7 @@
 #define KPI_MAX_CPUS 64
 extern char __kpi_percpu_start[], __kpi_percpu_end[], __kpi_percpu_copies[];
 unsigned long __per_cpu_offset[NR_CPUS];
+DEFINE_PER_CPU(int, cpu_number);
 static unsigned long kpi_offsets[KPI_MAX_CPUS];
 
 void linuxkpi_percpu_init(void) {
@@ -19,17 +20,23 @@ void linuxkpi_percpu_init(void) {
     memcpy(copy, __kpi_percpu_start, size);
     kpi_offsets[cpu] = (unsigned long)copy - (unsigned long)__kpi_percpu_start;
   }
-  for (unsigned int cpu = 0; cpu < NR_CPUS; cpu++)
+  for (unsigned int cpu = 0; cpu < NR_CPUS; cpu++) {
     __per_cpu_offset[cpu] = kpi_offsets[cpu];
+    per_cpu(cpu_number, cpu) = cpu;
+  }
 }
 
 unsigned long linuxkpi_percpu_offset(unsigned int cpu) {
-  BUG_ON(cpu >= KPI_MAX_CPUS);
+  /* Callers are bounded by NR_CPUS; fall back to CPU 0's copy instead
+   * of BUG_ON if that invariant ever breaks. */
+  if (cpu >= KPI_MAX_CPUS)
+    return kpi_offsets[0];
   return kpi_offsets[cpu];
 }
 
 unsigned int linuxkpi_percpu_cpu(void) {
   int cpu = linuxkpi_cpu_id();
-  BUG_ON(cpu < 0 || cpu >= KPI_MAX_CPUS);
-  return cpu;
+  if (cpu < 0 || cpu >= KPI_MAX_CPUS)
+    return 0;
+  return (unsigned int)cpu;
 }

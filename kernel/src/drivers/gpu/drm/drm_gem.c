@@ -33,9 +33,21 @@ static struct drm_gem_object *gem_object_create_impl(struct drm_device *dev,
     memset(obj, 0, sizeof(struct drm_gem_object));
     obj->dev = dev;
 
-    // Round size up to page boundary
+    /* Round size up to page boundary. Reject sizes whose round-up wraps
+     * or whose page count does not fit the u32 indexing used by the
+     * scatter-gather path (gem_sg_page_phys, chunk counters): truncating
+     * pages to u32 here previously allocated a small buffer and then
+     * memset() the full user-supplied size over it. */
+    if (size > SIZE_MAX - 0xFFF) {
+        kfree(obj);
+        return NULL;
+    }
     size = (size + 0xFFF) & ~0xFFFULL;
-    uint32_t pages = size / 4096;
+    if (size / 4096 > UINT32_MAX) {
+        kfree(obj);
+        return NULL;
+    }
+    size_t pages = size / 4096;
     if (pages == 0) {
         kfree(obj);
         return NULL;
@@ -74,13 +86,13 @@ static struct drm_gem_object *gem_object_create_impl(struct drm_device *dev,
          * chunks, largest first, never smaller than what keeps the run count
          * under that limit (only the tail may be shorter). */
         uint32_t min_chunk = 1;
-        while ((pages + min_chunk - 1) / min_chunk > GEM_SG_MAX_RUNS)
+        while ((pages + (size_t)min_chunk - 1) / min_chunk > GEM_SG_MAX_RUNS)
             min_chunk <<= 1;
         uint32_t chunk = 512;
         if (chunk < min_chunk) chunk = min_chunk;
         uint32_t allocated = 0;
         while (allocated < pages) {
-            uint32_t remaining = pages - allocated;
+            uint32_t remaining = (uint32_t)(pages - allocated);
             uint32_t want = chunk;
             while (want > remaining) want >>= 1;
             void *p = pmm_alloc_pages(want);

@@ -98,7 +98,6 @@ struct platform_device *platform_device_register_full(
 
   device_initialize(&pdev->dev);
   pdev->dev.parent = pdevinfo->parent;
-  pdev->dev.platform_data = pdev->dev.platform_data;
   dev_set_name(&pdev->dev, "%s.%d", pdevinfo->name, pdevinfo->id);
   if (pdevinfo->dma_mask) {
     pdev->dev.dma_mask = pdevinfo->dma_mask;
@@ -129,6 +128,7 @@ void platform_device_unregister(struct platform_device *pdev) {
   kdev = container_of(pdev, struct kpi_platform_device, pdev);
   list_del(&kdev->node);
   device_unregister(&pdev->dev);
+  kfree(pdev->dev.platform_data);
   kfree(pdev->resource);
   kfree(pdev->name);
   kfree(kdev);

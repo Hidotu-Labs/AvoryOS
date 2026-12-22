@@ -823,13 +823,12 @@ static bool sysdiag_is_usr_share_write_probe(uint64_t num, int64_t err,
   return strncmp(path, "/usr/share/", 11) == 0;
 }
 
-static bool sysdiag_is_firefox_userns_probe(uint64_t num, int64_t err,
+static bool sysdiag_is_userns_probe(uint64_t num, int64_t err,
                                            const struct thread *t,
                                            const struct syscall_regs *regs) {
-  /* Mozilla's CanCreateUserNamespace forks only to test kernel support.
+  /* User-namespace support probes fork only to test kernel support.
    * Keep sandbox launches and other clone failures severe. */
   return num == 56 && err == -1 && t && regs &&
-         strcmp(t->comm, "firefox") == 0 &&
          regs->rdi == (CLONE_NEWUSER | 17 /* SIGCHLD */) &&
          !regs->rsi && !regs->rdx && !regs->r10 && !regs->r8;
 }
@@ -940,7 +939,7 @@ void sysdiag_record_syscall_error(uint64_t syscall_num, int64_t error_code,
     severe = false;
   if (sysdiag_is_usr_share_write_probe(syscall_num, error_code, t, regs))
     severe = false;
-  if (sysdiag_is_firefox_userns_probe(syscall_num, error_code, t, regs))
+  if (sysdiag_is_userns_probe(syscall_num, error_code, t, regs))
     severe = false;
   if (sysdiag_is_readonly_rlimit_probe(syscall_num, error_code, t, regs))
     severe = false;
@@ -1361,36 +1360,6 @@ static void sd_hex64(uint64_t v) {
   serial_write_sync(buf, 18);
 }
 
-/* Game-client comms run under Mocktail/Wine with generic worker names; match
- * the distinctive launcher/runtime substrings case-insensitively. */
-static bool sysdiag_comm_is_game(const char *comm) {
-  if (!comm || !comm[0])
-    return false;
-  char low[32];
-  unsigned n = 0;
-  while (n < 31 && comm[n]) {
-    char c = comm[n];
-    low[n] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
-    n++;
-  }
-  low[n] = '\0';
-  const char *tags[] = {"mocktail", "roblox", "wine", "sober"};
-  for (unsigned k = 0; k < 4; k++) {
-    const char *tag = tags[k];
-    unsigned tl = 0;
-    while (tag[tl]) tl++;
-    if (!tl || tl > n)
-      continue;
-    for (unsigned i = 0; i + tl <= n; i++) {
-      unsigned j = 0;
-      while (j < tl && low[i + j] == tag[j]) j++;
-      if (j == tl)
-        return true;
-    }
-  }
-  return false;
-}
-
 /* Join-stall error set from the audit trail: extent-insert EIO, ENOSPC,
  * cross-device rename EXDEV, peer timeout, broken pipe. EAGAIN/EINTR and
  * futex timeouts are ordinary event-loop results and stay out. */
@@ -1398,13 +1367,10 @@ static bool sysdiag_err_is_join_signature(const sysdiag_syscall_error_t *e) {
   if (!e || !e->used)
     return false;
   int err = (int)-e->error_code;
-  /* Apply exclusions before the game-name shortcut. A timed condition wait
-   * expiring or a nonblocking receive finding no data is normal progress,
-   * even in a game worker. Network ETIMEDOUT remains a useful candidate. */
+  /* A timed condition wait expiring or a nonblocking receive finding no
+   * data is normal progress. Network ETIMEDOUT remains a candidate. */
   if (err == 11 || err == 4 || (e->syscall_num == 202 && err == 110))
     return false;
-  if (sysdiag_comm_is_game(e->comm))
-    return true;
   return err == 5 || err == 28 || err == 18 || err == 110 || err == 32;
 }
 

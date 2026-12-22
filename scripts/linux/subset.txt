@@ -60,6 +60,7 @@ drivers/dma-buf
 
 # dma-fence-unwrap.c calls sort(); import the self-contained implementation.
 lib/sort.c
+?lib/bsearch.c
 
 # Phase 3: DRM core headers and sources.  The root glob copies drm.ko's and
 # drm_kms_helper.ko's files plus their private headers without dragging in
@@ -96,6 +97,8 @@ drivers/video/cmdline.c
 
 # Nouveau C2: complete upstream directory; object selection comes from Kbuild.
 drivers/gpu/drm/nouveau
+?drivers/gpu/drm/i915
+?drivers/platform/x86/intel_ips.h
 
 # Nouveau GPU virtual-address range tree and common GPUVM algorithms.
 lib/maple_tree.c

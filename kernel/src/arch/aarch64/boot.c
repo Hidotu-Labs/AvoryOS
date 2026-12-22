@@ -130,6 +130,13 @@ static void draw_boot_screen(void) {
         return;
 
     const struct limine_framebuffer *fb = response->framebuffers[0];
+    /* Firmware pitch/height are untrusted: cap the total framebuffer
+     * size (512 MiB is far beyond any boot display) and reject an
+     * address range that would wrap, before any row arithmetic. */
+    if (!fb->pitch || !fb->height ||
+        fb->pitch > (512ULL << 20) / fb->height ||
+        (uintptr_t)fb->address > UINT64_MAX - fb->pitch * fb->height)
+        return;
     if (!fb->address || fb->memory_model != LIMINE_FRAMEBUFFER_RGB || fb->bpp != 32 ||
         fb->red_mask_size != 8 || fb->green_mask_size != 8 || fb->blue_mask_size != 8 ||
         fb->red_mask_shift > 24 || fb->green_mask_shift > 24 || fb->blue_mask_shift > 24 ||

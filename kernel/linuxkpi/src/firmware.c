@@ -15,10 +15,13 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/firmware.h>
+#include <linux/kernel.h>
+#include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
+#include <linuxkpi/intel_display_platform.h>
 #include <linuxkpi/log.h>
 #include <linuxkpi/native_vfs.h>
 #include <linuxkpi/probe_diag.h>
@@ -101,12 +104,50 @@ static int kpi_request_firmware(const struct firmware **firmware_p, const char *
   unsigned long long file_size;
   void *node;
 
-  (void)device;
   if (!firmware_p)
     return -EINVAL;
   *firmware_p = NULL;
   if (!firmware_name_valid(name, &name_length))
     return -EINVAL;
+
+  /* AvoryOS native sentinel: the i915 vbt_firmware parameter names this
+   * blob in the limine cmdline. The VBT is not a file on this platform;
+   * it lives in the ACPI OpRegion in stolen memory and is read by the
+   * native Intel platform shim. Synthesize the firmware object here so
+   * the unmodified driver's firmware-VBT fallback picks it up first,
+   * without CONFIG_ACPI or any imported-tree change. */
+  if (!strcmp(name, "avoryos/i915-opregion-vbt.bin") && device) {
+    struct pci_dev *pdev = container_of(device, struct pci_dev, dev);
+    const void *vbt = NULL;
+    size_t vbt_size = 0;
+
+    if (pdev->vendor == PCI_VENDOR_ID_INTEL &&
+        (pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
+      vbt = linuxkpi_i915_opregion_vbt(pdev, &vbt_size);
+    if (vbt) {
+      firmware = kzalloc(sizeof(*firmware), GFP_KERNEL);
+      if (firmware) {
+        __atomic_add_fetch(&firmware_live_headers, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&firmware_live_buffers, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&firmware_live_bytes, vbt_size, __ATOMIC_RELEASE);
+      }
+      if (!firmware) {
+        kfree((void *)vbt);
+        return -ENOMEM;
+      }
+      firmware->size = vbt_size;
+      firmware->data = vbt;
+      firmware->priv = NULL;
+      *firmware_p = firmware;
+      __atomic_add_fetch(&firmware_load_count, 1, __ATOMIC_RELEASE);
+      kprintf("[INFO] LinuxKPI: firmware '%s' loaded %zu bytes (OpRegion VBT)\n",
+              name, vbt_size);
+      return 0;
+    }
+    if (warn)
+      kprintf("[INFO] LinuxKPI: firmware '%s' no VBT in OpRegion\n", name);
+    return -ENOENT;
+  }
 
   memcpy(path, LINUX_FIRMWARE_PREFIX, prefix_length);
   memcpy(path + prefix_length, name, name_length + 1);

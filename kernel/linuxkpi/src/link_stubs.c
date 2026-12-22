@@ -83,7 +83,7 @@ unsigned long __default_kernel_pte_mask = ~0UL;
 
 /* ── misc kernel globals ────────────────────────────────────────────────── */
 
-__attribute__((weak)) bool static_key_initialized = false;
+__attribute__((weak)) bool static_key_initialized = true;
 __attribute__((weak)) int oops_in_progress = 0;
 __attribute__((weak)) int overflowuid = 65534;
 __attribute__((weak)) int overflowgid = 65534;
@@ -154,7 +154,10 @@ __attribute__((weak)) char *kstrdup(const char *s, gfp_t gfp) {
 
   if (!s)
     return NULL;
-  len = strlen(s) + 1;
+  len = strlen(s);
+  if (len == (size_t)-1)
+    return NULL;
+  len++;
   p = kmalloc(len, gfp);
   if (p)
     memcpy(p, s, len);
@@ -230,6 +233,8 @@ __attribute__((weak)) bool llist_add_batch(struct llist_node *new_first,
  * hwmon registration still returns -ENODEV (amdgpu_pm tolerates a missing
  * hwmon device). */
 
+static struct backlight_device *kpi_deferred_intel_backlight;
+
 struct backlight_device *
 backlight_device_register(const char *name, struct device *dev, void *devdata,
                           const struct backlight_ops *ops,
@@ -249,10 +254,34 @@ backlight_device_register(const char *name, struct device *dev, void *devdata,
   bd->dev.parent = dev;
   bd->dev.init_name = name;
   dev_set_drvdata(&bd->dev, devdata);
+  /* Defer any zero-brightness raise until after driver probe returns so we
+   * never re-enter i915's modeset/backlight locks from connector register. */
+  if (name && !strcmp(name, "intel_backlight") &&
+      bd->props.brightness == 0 && bd->props.max_brightness > 0 &&
+      ops && ops->update_status)
+    kpi_deferred_intel_backlight = bd;
   return bd;
 }
 
+void linuxkpi_backlight_ensure_on(void) {
+  struct backlight_device *bd = kpi_deferred_intel_backlight;
+  if (!bd)
+    return;
+  kpi_deferred_intel_backlight = NULL;
+  if (bd->props.brightness == 0 && bd->props.max_brightness > 0 &&
+      bd->ops && bd->ops->update_status) {
+    kprintf("[I915] raising zero initial intel_backlight brightness to %d\n",
+            bd->props.max_brightness);
+    bd->props.brightness = bd->props.max_brightness;
+    bd->props.power = BACKLIGHT_POWER_ON;
+    bd->ops->update_status(bd);
+    kprintf("[I915] intel_backlight brightness updated\n");
+  }
+}
+
 void backlight_device_unregister(struct backlight_device *bd) {
+  if (bd == kpi_deferred_intel_backlight)
+    kpi_deferred_intel_backlight = NULL;
   if (bd && !IS_ERR(bd))
     kfree(bd);
 }

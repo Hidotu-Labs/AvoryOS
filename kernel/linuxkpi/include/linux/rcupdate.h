@@ -94,4 +94,14 @@ void linuxkpi_rcu_init(void);
     (void)(s);                                                                 \
   } while (0)
 
+
+/* Fresh callbacks have no linkage until call_rcu() publishes them. */
+unsigned long get_state_synchronize_rcu(void);
+void cond_synchronize_rcu(unsigned long snapshot);
+
+static inline void init_rcu_head(struct rcu_head *head) {
+  head->next = NULL;
+  head->func = NULL;
+}
+
 #endif /* __AVORY_LINUXKPI_RCUPDATE_H */

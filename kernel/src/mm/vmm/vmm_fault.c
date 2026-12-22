@@ -421,6 +421,10 @@ static void vmm_map_cow_cluster(uint64_t *pml4, uint64_t cr2,
     uint64_t page_off = vpage - vma_start;
     if (page_off + PAGE_SIZE > eff_file_size)
       continue; // partial tail: zeros come from the copy-now path
+    /* Page-cache offsets are u32: beyond 4 GiB the truncated offset
+     * aliases an unrelated cached page, so skip clustering there. */
+    if (vma_offset + page_off > UINT32_MAX)
+      continue;
     uint32_t file_off = (uint32_t)(vma_offset + page_off);
     vfs_page_t *p = vfs_pc_tree_lookup(&node->pages, (uint64_t)(file_off >> 12));
     if (p && vfs_cache_page_valid(p) && !p->loading && p->uptodate &&
@@ -451,8 +455,8 @@ static void vmm_map_cow_cluster(uint64_t *pml4, uint64_t cr2,
               batch[i].vpage + PAGE_SIZE <= nv->end &&
               (batch[i].vpage - nv->start) + PAGE_SIZE <= nv_file_size &&
               (void *)nv->file_node == (void *)node &&
-              (uint32_t)(nv->offset + (batch[i].vpage - nv->start)) ==
-                  (uint32_t)(vma_offset + (batch[i].vpage - vma_start));
+              nv->offset + (batch[i].vpage - nv->start) ==
+                  vma_offset + (batch[i].vpage - vma_start);
     if (!ok) {
       pmm_decref((void *)batch[i].phys);
       continue;
@@ -780,7 +784,7 @@ retry_cow:
         /* Permission upgrade only (RO -> RW on the same frame): only the
          * local TLB needs to drop the read-only entry; any other CPU hitting
          * a spurious #PF on a stale RO TLB entry will invalidate locally. */
-        __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+        vmm_flush_tlb(virt);
         return 0;
       }
 
@@ -829,7 +833,7 @@ retry_cow:
         /* Permission upgrade only (RO -> RW on the same frame): only the
          * local TLB needs to drop the read-only entry; any other CPU hitting
          * a spurious #PF on a stale RO TLB entry will invalidate locally. */
-        __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+        vmm_flush_tlb(virt);
         return 0;
       }
 
@@ -879,7 +883,7 @@ retry_cow:
        * with a fresh translation so the non-present fault path can swap the
        * page back in (or reject a genuinely invalid access). */
       WALK_UNLOCK();
-      __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+      vmm_flush_tlb(virt);
       return 0;
     }
 
@@ -892,7 +896,7 @@ retry_cow:
       // Stale TLB: Another thread in this process already broke CoW on this
       // page.
       WALK_UNLOCK();
-      __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+      vmm_flush_tlb(virt);
       return 0;
     }
 
@@ -984,7 +988,7 @@ retry_cow:
         pmm_decref((void *)cow_old_phys);
       } else {
         /* Sole-owner RO -> RW upgrade on the same frame: no remote shootdown. */
-        __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+        vmm_flush_tlb(virt);
       }
       return 0; // fault handled
     }
@@ -1518,6 +1522,12 @@ retry_cow:
       //    on a partial last page the cache frame holds the bytes that follow
       //    the segment in the file, while the mapping must expose zeros there,
       //    so those keep the copy-now path.
+      /* The page cache is keyed by u32 offsets: past 4 GiB the
+       * truncated offset would alias a different file page. Reject
+       * the fault instead of serving the wrong page. */
+      if (vma_offset + page_offset > UINT32_MAX)
+        return PF_REJECT("private file mapping: offset beyond page-cache range",
+                         vma_offset + page_offset, page_offset);
       uint32_t file_offset = (uint32_t)(vma_offset + page_offset);
       vfs_page_t *cached = vfs_cache_lookup(node, file_offset);
       bool irq_state = pf_enable_irqs_for_wait();
@@ -1647,6 +1657,9 @@ retry_cow:
 #undef FILE_HUGE_PAGE_SIZE
       }
       //    Use shared VFS page-cache frame directly.
+      if (vma_offset + page_offset > UINT32_MAX)
+        return PF_REJECT("shared file mapping: offset beyond page-cache range",
+                         vma_offset + page_offset, page_offset);
       uint32_t file_offset = (uint32_t)(vma_offset + page_offset);
       vfs_page_t *cached = vfs_cache_lookup(node, file_offset);
       bool irq_state = pf_enable_irqs_for_wait();
@@ -1721,6 +1734,8 @@ retry_cow:
         if (vpage < vma_start || vpage >= vma_end)
           continue;
 
+        if (vma_offset + (vpage - vma_start) > UINT32_MAX)
+          continue; /* u32 page-cache offsets alias past 4 GiB */
         uint32_t foff = (uint32_t)(vma_offset + (vpage - vma_start));
         vfs_page_t *p = vfs_pc_tree_lookup(&node->pages, (uint64_t)(foff >> 12));
         if (p && vfs_cache_page_valid(p) && !p->loading && p->uptodate &&
@@ -1748,8 +1763,8 @@ retry_cow:
               batch[bi].vpage + PAGE_SIZE <= nv->end &&
               nv_page_off + PAGE_SIZE <= nv_file_size &&
               (void *)nv->file_node == (void *)node &&
-              (uint32_t)(nv->offset + nv_page_off) ==
-                  (uint32_t)(vma_offset + (batch[bi].vpage - vma_start));
+              nv->offset + nv_page_off ==
+                  vma_offset + (batch[bi].vpage - vma_start);
           uint64_t page_flags = ok ? dp_build_flags(nv->prot) : 0;
           /* The fault started in a read-only VMA, but mprotect may have made
            * this neighbour writable while the file cache was being filled.

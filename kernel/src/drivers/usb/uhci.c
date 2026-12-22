@@ -353,6 +353,11 @@ int uhci_control_transfer(struct uhci_controller *hc, uint8_t addr,
       ((uint8_t *)data)[i] = dma_data[i];
   }
 
+  // ActLen is encoded as length - 1 (0x7FF = zero bytes)
+  int actual = data_td ? (int)((data_td->status + 1U) & 0x7FFU) : 0;
+  if (actual > len)
+    actual = len;
+
   // 11. Free TDs
   setup_td->link = TD_LINK_TERMINATE;
   setup_td->status = 0;
@@ -363,7 +368,7 @@ int uhci_control_transfer(struct uhci_controller *hc, uint8_t addr,
     data_td->status = 0;
   }
 
-  return 0;
+  return actual;
 }
 
 static int uhci_hcd_control_transfer(struct usb_hcd *hcd, uint8_t addr,

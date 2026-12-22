@@ -1,0 +1,298 @@
+i915: use AvoryOS mappings and shmem backing operations
+
+--- a/drivers/gpu/drm/i915/gem/i915_gemfs.c
++++ b/drivers/gpu/drm/i915/gem/i915_gemfs.c
+@@ -5,7 +5,9 @@
+ 
+ #include <linux/fs.h>
+ #include <linux/mount.h>
++#if IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)
+ #include <linux/fs_context.h>
++#endif
+ 
+ #include "i915_drv.h"
+ #include "i915_gemfs.h"
+@@ -13,10 +15,12 @@
+ 
+ void i915_gemfs_init(struct drm_i915_private *i915)
+ {
++#if IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)
+ 	struct file_system_type *type;
+ 	struct fs_context *fc;
+ 	struct vfsmount *gemfs;
+ 	int ret;
++#endif
+ 
+ 	/*
+ 	 * By creating our own shmemfs mountpoint, we can pass in
+@@ -33,8 +37,8 @@
+ 	if (GRAPHICS_VER(i915) < 11 && !i915_vtd_active(i915))
+ 		return;
+ 
+-	if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE))
+-		goto err;
++
++#if IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)
+ 
+ 	type = get_fs_type("tmpfs");
+ 	if (!type)
+@@ -57,6 +61,7 @@
+ 	return;
+ 
+ err:
++#endif
+ 	drm_notice(&i915->drm,
+ 		   "Transparent Hugepage support is recommended for optimal performance%s\n",
+ 		   GRAPHICS_VER(i915) >= 11 ? " on this platform!" :
+--- a/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_shmem.c
+@@ -407,53 +407,13 @@
+ 	     const struct drm_i915_gem_pwrite *arg)
+ {
+ 	char __user *user_data = u64_to_user_ptr(arg->data_ptr);
+-	struct file *file = obj->base.filp;
+-	struct kiocb kiocb;
+-	struct iov_iter iter;
+-	ssize_t written;
+-	u64 size = arg->size;
+-
+-	/* Caller already validated user args */
+-	GEM_BUG_ON(!access_ok(user_data, arg->size));
+-
++	/* LinuxKPI has no shmem write_iter. Return to the normal ioctl
++	 * fallback, which pins the backing pages before writing. */
+ 	if (!i915_gem_object_has_struct_page(obj))
+ 		return i915_gem_object_pwrite_phys(obj, arg);
+-
+-	/*
+-	 * Before we instantiate/pin the backing store for our use, we
+-	 * can prepopulate the shmemfs filp efficiently using a write into
+-	 * the pagecache. We avoid the penalty of instantiating all the
+-	 * pages, important if the user is just writing to a few and never
+-	 * uses the object on the GPU, and using a direct write into shmemfs
+-	 * allows it to avoid the cost of retrieving a page (either swapin
+-	 * or clearing-before-use) before it is overwritten.
+-	 */
+-	if (i915_gem_object_has_pages(obj))
+-		return -ENODEV;
+-
+ 	if (obj->mm.madv != I915_MADV_WILLNEED)
+ 		return -EFAULT;
+-
+-	if (size > MAX_RW_COUNT)
+-		return -EFBIG;
+-
+-	if (!file->f_op->write_iter)
+-		return -EINVAL;
+-
+-	init_sync_kiocb(&kiocb, file);
+-	kiocb.ki_pos = arg->offset;
+-	iov_iter_ubuf(&iter, ITER_SOURCE, (void __user *)user_data, size);
+-
+-	written = file->f_op->write_iter(&kiocb, &iter);
+-	BUG_ON(written == -EIOCBQUEUED);
+-
+-	if (written != size)
+-		return -EIO;
+-
+-	if (written < 0)
+-		return written;
+-
+-	return 0;
++	return -ENODEV;
+ }
+ 
+ static int
+@@ -503,13 +463,13 @@
+ 	 * To handle the same error as other code that returns -E2BIG when
+ 	 * the size is too large, we add a code that returns -E2BIG when the
+ 	 * size is larger than the size that can be handled.
+-	 * If BITS_PER_LONG is 32, size > MAX_LFS_FILESIZE is always false,
++	 * If BITS_PER_LONG is 32, size > LLONG_MAX is always false,
+ 	 * so we only needs to check when BITS_PER_LONG is 64.
+ 	 * If BITS_PER_LONG is 32, E2BIG checks are processed when
+ 	 * i915_gem_object_size_2big() is called before init_object() callback
+ 	 * is called.
+ 	 */
+-	if (BITS_PER_LONG == 64 && size > MAX_LFS_FILESIZE)
++	if (BITS_PER_LONG == 64 && size > LLONG_MAX)
+ 		return -E2BIG;
+ 
+ 	if (i915->mm.gemfs)
+@@ -611,7 +571,6 @@
+ {
+ 	struct drm_i915_gem_object *obj;
+ 	struct file *file;
+-	loff_t pos = 0;
+ 	ssize_t err;
+ 
+ 	GEM_WARN_ON(IS_DGFX(i915));
+@@ -622,7 +581,7 @@
+ 	GEM_BUG_ON(obj->write_domain != I915_GEM_DOMAIN_CPU);
+ 
+ 	file = obj->base.filp;
+-	err = kernel_write(file, data, size, &pos);
++	err = linuxkpi_shmem_write(file, data, size, 0);
+ 
+ 	if (err < 0)
+ 		goto fail;
+--- a/drivers/gpu/drm/i915/i915_mm.c
++++ b/drivers/gpu/drm/i915/i915_mm.c
+@@ -30,8 +30,6 @@
+ #include "i915_mm.h"
+ 
+ struct remap_pfn {
+-	struct mm_struct *mm;
+-	unsigned long pfn;
+ 	pgprot_t prot;
+ 
+ 	struct sgt_iter sgt;
+@@ -48,39 +46,9 @@
+ 		return r->sgt.pfn + (r->sgt.curr >> PAGE_SHIFT);
+ }
+ 
+-static int remap_sg(pte_t *pte, unsigned long addr, void *data)
+-{
+-	struct remap_pfn *r = data;
+-
+-	if (GEM_WARN_ON(!r->sgt.sgp))
+-		return -EINVAL;
+-
+-	/* Special PTE are not associated with any struct page */
+-	set_pte_at(r->mm, addr, pte,
+-		   pte_mkspecial(pfn_pte(sgt_pfn(r), r->prot)));
+-	r->pfn++; /* track insertions in case we need to unwind later */
+-
+-	r->sgt.curr += PAGE_SIZE;
+-	if (r->sgt.curr >= r->sgt.max)
+-		r->sgt = __sgt_iter(__sg_next(r->sgt.sgp), use_dma(r->iobase));
+-
+-	return 0;
+-}
+-
+ #define EXPECTED_FLAGS (VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP)
+ 
+ #if IS_ENABLED(CONFIG_X86)
+-static int remap_pfn(pte_t *pte, unsigned long addr, void *data)
+-{
+-	struct remap_pfn *r = data;
+-
+-	/* Special PTE are not associated with any struct page */
+-	set_pte_at(r->mm, addr, pte, pte_mkspecial(pfn_pte(r->pfn, r->prot)));
+-	r->pfn++;
+-
+-	return 0;
+-}
+-
+ /**
+  * remap_io_mapping - remap an IO mapping to userspace
+  * @vma: user vma to map to
+@@ -95,24 +63,19 @@
+ 		     unsigned long addr, unsigned long pfn, unsigned long size,
+ 		     struct io_mapping *iomap)
+ {
+-	struct remap_pfn r;
++	pgprot_t prot = __pgprot((pgprot_val(iomap->prot) & _PAGE_CACHE_MASK) |
++				 (pgprot_val(vma->vm_page_prot) & ~_PAGE_CACHE_MASK));
+ 	int err;
+ 
+ 	GEM_BUG_ON((vma->vm_flags & EXPECTED_FLAGS) != EXPECTED_FLAGS);
++	if (!PAGE_ALIGNED(size) || addr < vma->vm_start ||
++	    addr > vma->vm_end || size > vma->vm_end - addr)
++		return -EINVAL;
+ 
+-	/* We rely on prevalidation of the io-mapping to skip pfnmap tracking. */
+-	r.mm = vma->vm_mm;
+-	r.pfn = pfn;
+-	r.prot = __pgprot((pgprot_val(iomap->prot) & _PAGE_CACHE_MASK) |
+-			  (pgprot_val(vma->vm_page_prot) & ~_PAGE_CACHE_MASK));
+-
+-	err = apply_to_page_range(r.mm, addr, size, remap_pfn, &r);
+-	if (unlikely(err)) {
+-		zap_vma_ptes(vma, addr, (r.pfn - pfn) << PAGE_SHIFT);
+-		return err;
+-	}
+-
+-	return 0;
++	err = remap_pfn_range_notrack(vma, addr, pfn, size, prot);
++	if (err)
++		zap_vma_ptes(vma, addr, size);
++	return err;
+ }
+ #endif
+ 
+@@ -133,7 +96,6 @@
+ 		resource_size_t iobase)
+ {
+ 	struct remap_pfn r = {
+-		.mm = vma->vm_mm,
+ 		.prot = vma->vm_page_prot,
+ 		.sgt = __sgt_iter(sgl, use_dma(iobase)),
+ 		.iobase = iobase,
+@@ -154,10 +116,24 @@
+ 	if (!use_dma(iobase))
+ 		flush_cache_range(vma, addr, size);
+ 
+-	err = apply_to_page_range(r.mm, addr, size, remap_sg, &r);
+-	if (unlikely(err)) {
+-		zap_vma_ptes(vma, addr, r.pfn << PAGE_SHIFT);
+-		return err;
++	if (!PAGE_ALIGNED(size) || addr < vma->vm_start ||
++	    addr > vma->vm_end || size > vma->vm_end - addr)
++		return -EINVAL;
++
++	for (unsigned long mapped = 0; mapped < size; mapped += PAGE_SIZE) {
++		if (!r.sgt.sgp)
++			err = -EINVAL;
++		else
++			err = remap_pfn_range_notrack(vma, addr + mapped,
++						      sgt_pfn(&r), PAGE_SIZE, r.prot);
++		if (err) {
++			if (mapped)
++				zap_vma_ptes(vma, addr, mapped);
++			return err;
++		}
++		r.sgt.curr += PAGE_SIZE;
++		if (r.sgt.curr >= r.sgt.max)
++			r.sgt = __sgt_iter(__sg_next(r.sgt.sgp), use_dma(iobase));
+ 	}
+ 
+ 	return 0;
+--- a/drivers/gpu/drm/i915/gt/intel_llc.c
++++ b/drivers/gpu/drm/i915/gt/intel_llc.c
+@@ -3,8 +3,10 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
+-#include <asm/tsc.h>
++extern unsigned long long tsc_get_freq_khz(void);
++#if IS_ENABLED(CONFIG_CPU_FREQ)
+ #include <linux/cpufreq.h>
++#endif
+ 
+ #include "i915_drv.h"
+ #include "i915_reg.h"
+@@ -29,20 +31,16 @@
+ 
+ static unsigned int cpu_max_MHz(void)
+ {
++	unsigned int max_khz = tsc_get_freq_khz();
++#if IS_ENABLED(CONFIG_CPU_FREQ)
+ 	struct cpufreq_policy *policy;
+-	unsigned int max_khz;
+ 
+ 	policy = cpufreq_cpu_get(0);
+ 	if (policy) {
+ 		max_khz = policy->cpuinfo.max_freq;
+ 		cpufreq_cpu_put(policy);
+-	} else {
+-		/*
+-		 * Default to measured freq if none found, PCU will ensure we
+-		 * don't go over
+-		 */
+-		max_khz = tsc_khz;
+ 	}
++#endif
+ 
+ 	return max_khz / 1000;
+ }

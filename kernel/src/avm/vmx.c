@@ -1126,6 +1126,10 @@ int vmx_vcpu_run(struct avm_vcpu *vcpu) {
     }
     hal_irq_state_t flags = hal_irq_save();
     uint32_t cpu = cpu_get_current()->cpu_id;
+    if (cpu >= MAX_CPUS) {
+      hal_irq_restore(flags);
+      return -EIO;
+    }
     if (vmx_cpu_enable() != 0) {
       hal_irq_restore(flags);
       return -EOPNOTSUPP;

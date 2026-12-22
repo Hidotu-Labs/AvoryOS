@@ -7,6 +7,9 @@
  * can include it cleanly. */
 
 _Bool linuxkpi_drm_console_owns_scanout(void);
+/* The VT entered KD_GRAPHICS: blank the console scanout buffer the display
+ * server will inherit. */
+void linuxkpi_drm_console_enter_graphics(void);
 
 void linuxkpi_drm_console_blit_rect(const void *src_base, unsigned int src_w,
                                     unsigned int src_h, unsigned int src_pitch,
@@ -26,5 +29,7 @@ _Bool linuxkpi_drm_direct_begin(unsigned int *w, unsigned int *h,
 void linuxkpi_drm_direct_put_pixel(unsigned int x, unsigned int y,
                                    unsigned int rgb);
 void linuxkpi_drm_direct_flush(void);
+/* The overlay was dismissed: put the display plane back as the driver had it. */
+void linuxkpi_drm_direct_end(void);
 
 #endif /* LINUXKPI_DRM_CONSOLE_H */

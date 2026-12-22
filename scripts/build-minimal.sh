@@ -114,7 +114,7 @@ install_avory_tools() {
         install -m 0644 "${AXON_SOURCE_DIR}/axon.conf" "${ROOTFS_DIR}/etc/axon/axon.conf"
     fi
     _ktag="$(awk '{print $2; exit}' "${ROOT_DIR}/build/kernel-build-tag" 2>/dev/null || true)"
-    _kver="${BUILD_VERSION:-3.0.0}"; _kver="${_kver//-/.}.0.${_ktag:-0}-1"
+    _kver="${BUILD_VERSION:-3.1.0}"; _kver="${_kver//-/.}.0.${_ktag:-0}-1"
     _kdate="$(date +%s)"
     mkdir -p "${ROOTFS_DIR}/var/lib/pacman/local"
     [ -f "${ROOTFS_DIR}/var/lib/pacman/local/ALPM_DB_VERSION" ] || printf '9\n' > "${ROOTFS_DIR}/var/lib/pacman/local/ALPM_DB_VERSION"
@@ -136,6 +136,13 @@ install_avory_tools() {
         -o "${ROOTFS_DIR}/usr/bin/avory-installer"
     chmod 0755 "${ROOTFS_DIR}/usr/bin/avory-installer"
     ln -sfn avory-installer "${ROOTFS_DIR}/usr/bin/install-avoryos"
+
+    log "Building the LinuxKPI DRM smoke test for AvoryOS Minimal..."
+    "$glibc_cc" -O2 -Wall -Wextra -fno-stack-protector \
+        --sysroot="${ROOTFS_DIR}" -Wl,-T,"${link_ld}" \
+        "${ROOT_DIR}/userland/test_kpi_drm.c" \
+        -o "${ROOTFS_DIR}/usr/bin/test_kpi_drm"
+    chmod 0755 "${ROOTFS_DIR}/usr/bin/test_kpi_drm"
 
     rm -f "${ROOTFS_DIR}/usr/bin/drm-identify" \
           "${ROOTFS_DIR}/usr/bin/drm-pick.sh" \
@@ -690,7 +697,7 @@ if command -v xrandr >/dev/null 2>&1; then
         for _prime_sink in $_prime_sinks; do
             xrandr --setprovideroutputsource "$_prime_sink" "$_prime_src" 2>&1 || true
         done
-        _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" && $1 ~ /^[A-Za-z0-9-]+-[0-9]+-[0-9]+$/ {print $1; exit}')"
+        _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" && $1 !~ /^Virtual-/ && $1 ~ /^[A-Za-z0-9-]+-[0-9]+-[0-9]+$/ {print $1; exit}')"
         [ -n "$_prime_out" ] || _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" && $1 !~ /^Virtual-/ {print $1; exit}')"
         [ -n "$_prime_out" ] || _prime_out="$(xrandr --query 2>/dev/null | awk '$2 == "connected" {print $1; exit}')"
         if [ -n "$_prime_out" ]; then
@@ -716,7 +723,12 @@ EOF
     chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-sddm-display"
 
     # Older images launched SDDM through a wrapper script.
-    rm -f "${ROOTFS_DIR}/usr/local/bin/avory-sddm"
+    rm -f "${ROOTFS_DIR}/usr/local/bin/avory-sddm" \
+          "${ROOTFS_DIR}/usr/local/bin/avory-live-sddm" \
+          "${ROOTFS_DIR}/usr/local/bin/avory-sddm-diagnostics" \
+          "${ROOTFS_DIR}/usr/local/bin/avory-live-xorg" \
+          "${ROOTFS_DIR}/usr/share/avory-xorg/firmware.conf" \
+          "${ROOTFS_DIR}/etc/systemd/system/avory-sddm-diagnostics.service"
 
     # startx fallback from the rescue shell: Cinnamon without SDDM.
     cat > "${ROOTFS_DIR}/root/.xinitrc" <<'EOF'
@@ -755,8 +767,19 @@ EOF
     rm -rf "${ROOTFS_DIR}/root/.icewm"
 
     # Xorg on AvoryOS: native OutputClass matching selects primary render GPU
-    # and binds output-only display sinks via AutoAddGPU/AutoBindGPU.
-    cat > "${ROOTFS_DIR}/etc/X11/xorg.conf.d/10-modesetting.conf" <<'EOF'
+    # and binds output-only display sinks via AutoAddGPU/AutoBindGPU. The
+    # template is installed as-is; avory-xorg-gpu (SDDM ExecStartPre) writes
+    # the live copy for the GPUs present at boot.
+    install -d "${ROOTFS_DIR}/usr/share/avory-xorg"
+    cat > "${ROOTFS_DIR}/usr/share/avory-xorg/10-modesetting.conf" <<'EOF'
+Section "OutputClass"
+    Identifier  "GenericDRM"
+    Driver      "modesetting"
+    Option      "AccelMethod" "none"
+    Option      "PageFlip" "false"
+    Option      "SWcursor" "false"
+EndSection
+
 Section "OutputClass"
     Identifier  "AMDPrimary"
     MatchDriver "amdgpu"
@@ -778,10 +801,21 @@ Section "OutputClass"
 EndSection
 
 Section "OutputClass"
+    Identifier  "IntelPrimary"
+    MatchDriver "i915"
+    Driver      "modesetting"
+    Option      "PrimaryGPU" "true"
+    Option      "AccelMethod" "glamor"
+    Option      "PageFlip" "false"
+    Option      "SWcursor" "true"
+EndSection
+
+Section "OutputClass"
     Identifier  "VirtioGPU"
     MatchDriver "virtio-pci"
     Driver      "modesetting"
     Option      "AccelMethod" "glamor"
+    Option      "PageFlip" "true"
     Option      "SWcursor" "true"
 EndSection
 
@@ -817,14 +851,48 @@ Section "InputDevice"
 EndSection
 EOF
 
+    install -m 0644 "${ROOTFS_DIR}/usr/share/avory-xorg/10-modesetting.conf" \
+        "${ROOTFS_DIR}/etc/X11/xorg.conf.d/10-modesetting.conf"
+    # Hybrid laptops (Intel iGPU drives the panel + AMD/NVIDIA dGPU): only the
+    # Intel GPU may be Xorg's primary screen. With PrimaryGPU on both, Xorg
+    # takes whichever card enumerates first; a display-less dGPU (e.g. AMD
+    # Hainan) then renders the desktop through reverse PRIME and Cinnamon's
+    # panel never appears. The dGPU stays usable for render offload
+    # (switcheroo-control / DRI_PRIME), as on other distros.
+    cat > "${ROOTFS_DIR}/usr/local/bin/avory-xorg-gpu" <<'EOF'
+#!/bin/sh
+tmpl=/usr/share/avory-xorg/10-modesetting.conf
+conf=/etc/X11/xorg.conf.d/10-modesetting.conf
+[ -r "$tmpl" ] || exit 0
+intel=0
+for card in /sys/class/drm/card[0-9]*; do
+    case "${card##*/}" in *-*) continue ;; esac
+    [ "$(cat "$card/device/vendor" 2>/dev/null)" = "0x8086" ] && intel=1
+done
+tmp="$(mktemp)" || exit 0
+if [ "$intel" = 1 ]; then
+    awk '/Identifier/ { sec = $0 }
+         /PrimaryGPU/ && sec ~ /"(AMDPrimary|NouveauPrimary)"/ { next }
+         { print }' "$tmpl" > "$tmp"
+else
+    cat "$tmpl" > "$tmp"
+fi
+mkdir -p "${conf%/*}"
+cmp -s "$tmp" "$conf" 2>/dev/null || cp -f "$tmp" "$conf"
+rm -f "$tmp"
+echo "avory-xorg-gpu: intel_primary=$intel"
+exit 0
+EOF
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-xorg-gpu"
+
     # Write AvoryOS identity to Arch's usr/lib/os-release target.
     cat > "${ROOTFS_DIR}/usr/lib/os-release" <<'EOF'
 NAME="AvoryOS"
 ID=avoryos
 ID_LIKE=arch
-VERSION="3.0.0 Beta"
-VERSION_ID=3.0.0-beta
-PRETTY_NAME="AvoryOS 3.0.0 Beta (bash + Xorg + Cinnamon)"
+VERSION="3.1.0 Release"
+VERSION_ID=3.1.0
+PRETTY_NAME="AvoryOS 3.1.0 Release (bash + Xorg + Cinnamon)"
 HOME_URL="https://github.com/Hidotu-Labs/AvoryOS"
 EOF
     rm -f "${ROOTFS_DIR}/etc/os-release"
@@ -888,10 +956,42 @@ EOF
         ln -sfn /usr/lib/systemd/system/wpa_supplicant.service \
             "${etc}/multi-user.target.wants/wpa_supplicant.service"
     fi
+    # Hybrid graphics the way GNOME/KDE distros do it: the display GPU renders
+    # by default; switcheroo-control lists the GPUs (udev + boot_vga) so
+    # Cinnamon offers "Run with dedicated GPU" in the menu and launches
+    # PrefersNonDefaultGPU=true apps on the other GPU (DRI_PRIME=pci-...).
+    if [ -e "${ROOTFS_DIR}/usr/lib/systemd/system/switcheroo-control.service" ]; then
+        install -d "${etc}/graphical.target.wants"
+        ln -sfn /usr/lib/systemd/system/switcheroo-control.service \
+            "${etc}/graphical.target.wants/switcheroo-control.service"
+        # The unit is ordered before display-manager.service: a stuck start
+        # must not hold SDDM back for the default 90 s.
+        install -d "${etc}/switcheroo-control.service.d"
+        printf '[Service]\nTimeoutStartSec=5\n' \
+            > "${etc}/switcheroo-control.service.d/timeout.conf"
+    fi
 
     # SDDM uses the vendor unit, PAM, logind and the vendor tmpfiles rules.
     install -D -m 0644 "${ROOT_DIR}/config/systemd/sddm.service.d/avoryos.conf" \
         "${etc}/sddm.service.d/avoryos.conf"
+    cat > "${ROOTFS_DIR}/usr/local/bin/avory-sddm-diag" <<'EOF'
+#!/bin/sh
+{
+    echo "=== SDDM exit: result=${SERVICE_RESULT:-unknown} status=${EXIT_STATUS:-unknown} ==="
+    echo "--- /dev/dri ---"
+    ls -la /dev/dri 2>&1 || true
+    echo "--- /sys/class/drm ---"
+    ls -la /sys/class/drm 2>&1 || true
+    if [ -r /var/log/Xorg.0.log ]; then
+        echo "--- /var/log/Xorg.0.log ---"
+        grep -E '\(EE\)|\(WW\)|modesetting|i915|PrimaryGPU|no screens' /var/log/Xorg.0.log 2>/dev/null | tail -n 25 || true
+    else
+        echo "--- /var/log/Xorg.0.log missing ---"
+    fi
+} >/dev/tty1 2>&1 || true
+exit 0
+EOF
+    chmod 0755 "${ROOTFS_DIR}/usr/local/bin/avory-sddm-diag"
     if [ ! -x "${ROOTFS_DIR}/usr/bin/plymouth" ]; then
         for unit in emergency.service rescue.service; do
             install -d "${etc}/${unit}.d"

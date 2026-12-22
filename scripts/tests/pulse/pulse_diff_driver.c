@@ -6,6 +6,9 @@
 #ifdef DIFF_BACKEND_BUCKET
 #define PULSE_RQ_BACKEND_BUCKET 1
 #define DIFF_SYM(name) bkt_##name
+#elif defined(DIFF_BACKEND_VANE)
+#define PULSE_RQ_BACKEND_VANE 1
+#define DIFF_SYM(name) vane_##name
 #else
 #define PULSE_RQ_BACKEND_RBTREE 1
 #define DIFF_SYM(name) rb_##name
@@ -45,6 +48,9 @@
 #define pulse_iter_next       DIFF_SYM(pulse_iter_next)
 
 #include "../../../kernel/src/sched/pulse/pulse.c"
+#ifdef PULSE_RQ_BACKEND_VANE
+#include "../../../kernel/src/sched/pulse/pulse_vane.c"
+#endif
 #include "pulse_diff_ops.h"
 
 struct diff_ctx {
@@ -166,7 +172,11 @@ static void DIFF_SYM(inspect)(void *vc, uint32_t cpu, struct diff_rq_state *out)
     struct pulse_rq *rq = &c->rq[cpu];
     out->nr_running = rq->nr_running;
     out->floor = rq->floor;
+#if defined(PULSE_RQ_SLIM48) || defined(PULSE_RQ_BACKEND_VANE)
+    out->rebase_count = 0;   /* slim48/vane layouts have no counter field */
+#else
     out->rebase_count = rq->rebase_count;
+#endif
     out->boost_budget_ns = rq->boost_budget_ns;
     out->curr_idx = rq->curr ? (int32_t)(rq->curr - c->ents) : -1;
     out->curr_service = rq->curr ? rq->curr->service : 0;
@@ -175,10 +185,14 @@ static void DIFF_SYM(inspect)(void *vc, uint32_t cpu, struct diff_rq_state *out)
     out->peek_service = pk ? pk->service : 0;
     out->iter_count = 0;
     out->iter_xor = 0;
+    out->iter_hash = 1469598103934665603ULL;
     struct pulse_iter it;
     for (struct pulse_entity *se = pulse_iter_begin(rq, &it); se; se = pulse_iter_next(&it)) {
         out->iter_count++;
         out->iter_xor ^= (uint64_t)(se - c->ents) + 0x9e3779b97f4a7c15ULL;
+        out->iter_hash ^= (uint64_t)(se - c->ents) + 0x9e3779b97f4a7c15ULL +
+                          (se->service << 1) + se->fifo_seq;
+        out->iter_hash *= 1099511628211ULL;
     }
 }
 
@@ -190,6 +204,16 @@ static uint64_t DIFF_SYM(ent_runtime)(void *vc, uint32_t idx) {
 static bool DIFF_SYM(ent_on_rq)(void *vc, uint32_t idx) {
     struct diff_ctx *c = vc;
     return c->ents[idx].on_rq;
+}
+
+static uint64_t DIFF_SYM(ent_service)(void *vc, uint32_t idx) {
+    struct diff_ctx *c = vc;
+    return c->ents[idx].service;
+}
+
+static uint64_t DIFF_SYM(ent_fifo)(void *vc, uint32_t idx) {
+    struct diff_ctx *c = vc;
+    return c->ents[idx].fifo_seq;
 }
 
 const struct pulse_diff_ops DIFF_SYM(ops) = {
@@ -207,4 +231,6 @@ const struct pulse_diff_ops DIFF_SYM(ops) = {
     .inspect = DIFF_SYM(inspect),
     .ent_runtime = DIFF_SYM(ent_runtime),
     .ent_on_rq = DIFF_SYM(ent_on_rq),
+    .ent_service = DIFF_SYM(ent_service),
+    .ent_fifo = DIFF_SYM(ent_fifo),
 };

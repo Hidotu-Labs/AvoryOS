@@ -25,6 +25,30 @@ uint64_t pmm_zero_page_phys = 0;
 extern uint64_t kernel_boot_image_phys;
 extern uint64_t kernel_boot_image_size;
 
+/* Limine's response can be reclaimed before PCI drivers register. Keep
+ * reserved ranges by value for late firmware resource validation. */
+static struct pmm_phys_range pmm_reserved_ranges[128];
+static size_t pmm_reserved_range_count;
+
+bool pmm_is_firmware_reserved_range(uint64_t base, uint64_t length) {
+  if (!length || length > UINT64_MAX - base ||
+      ((base | length) & (PAGE_SIZE - 1)))
+    return false;
+
+  for (size_t i = 0; i < pmm_reserved_range_count; i++) {
+    const struct pmm_phys_range *range = &pmm_reserved_ranges[i];
+    if (base < range->base || base - range->base >= range->length ||
+        length > range->length - (base - range->base))
+      continue;
+
+    for (uint64_t offset = 0; offset < length; offset += PAGE_SIZE)
+      if (pmm_is_managed(base + offset))
+        return false;
+    return true;
+  }
+  return false;
+}
+
 void pmm_init_early(uint64_t hhdm_offset) {
   pmm_physical_memory_offset = hhdm_offset;
 }
@@ -32,11 +56,20 @@ void pmm_init_early(uint64_t hhdm_offset) {
 void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
   pmm_physical_memory_offset = hhdm_offset;
   pmm_internal_memmap = memmap;
+  pmm_reserved_range_count = 0;
   pmm_highest_page = 0;
   pmm_lowest_page = 0xFFFFFFFFFFFFFFFF;
 
   for (uint64_t i = 0; i < memmap->entry_count; i++) {
     struct limine_memmap_entry *entry = memmap->entries[i];
+    if (entry->type == LIMINE_MEMMAP_RESERVED && entry->length &&
+        entry->length <= UINT64_MAX - entry->base &&
+        pmm_reserved_range_count < sizeof(pmm_reserved_ranges) /
+                                       sizeof(pmm_reserved_ranges[0])) {
+      pmm_reserved_ranges[pmm_reserved_range_count++] =
+          (struct pmm_phys_range){.base = entry->base, .length = entry->length};
+    }
+
     if (entry->type == LIMINE_MEMMAP_USABLE ||
         entry->type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE ||
         entry->type == LIMINE_MEMMAP_EXECUTABLE_AND_MODULES ||

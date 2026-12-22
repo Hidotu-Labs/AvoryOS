@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <ascension/mm/pcid.h>
+
 #define PAGE_FLAG_PRESENT ((uint64_t)1 << 0)
 #define PAGE_FLAG_RW ((uint64_t)1 << 1)
 #define PAGE_FLAG_RW ((uint64_t)1 << 1)
@@ -144,9 +146,11 @@ bool vmm_split_huge_page(uint64_t *pml4, uint64_t virtual_addr);
 // entries
 void vmm_free_empty_tables(uint64_t *pml4, uint64_t virtual_addr);
 
-// Flush the Translation Lookaside Buffer for a specific page
+// Flush the Translation Lookaside Buffer for a specific page on this CPU.
+// Uses INVPCID (type 0, current CR3's PCID) where the CPU allows it and
+// falls back to INVLPG otherwise - see pcid_flush_local_page().
 static inline void vmm_flush_tlb(uint64_t virtual_addr) {
-  __asm__ volatile("invlpg (%0)" ::"r"(virtual_addr) : "memory");
+  pcid_flush_local_page(virtual_addr);
 }
 
 // Resolve a virtual address to its physical address using the given PML4.

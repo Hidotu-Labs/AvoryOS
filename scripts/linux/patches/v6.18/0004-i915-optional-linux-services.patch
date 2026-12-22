@@ -1,0 +1,436 @@
+i915: select supported services and retain the normal shrinker
+
+--- a/drivers/gpu/drm/i915/gem/i915_gem_userptr.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_userptr.c
+@@ -33,6 +33,9 @@
+  *    Christian König <christian.koenig@amd.com>
+  */
+ 
++#include <linux/errno.h>
++
++#ifdef CONFIG_MMU_NOTIFIER
+ #include <linux/mmu_context.h>
+ #include <linux/mempolicy.h>
+ #include <linux/swap.h>
+@@ -552,3 +555,14 @@
+ #endif
+ }
+ 
++
++#else
++struct drm_device;
++struct drm_file;
++
++int i915_gem_userptr_ioctl(struct drm_device *dev, void *data,
++                           struct drm_file *file)
++{
++	return -EOPNOTSUPP;
++}
++#endif
+--- a/drivers/gpu/drm/i915/gem/i915_gem_shrinker.c
++++ b/drivers/gpu/drm/i915/gem/i915_gem_shrinker.c
+@@ -3,7 +3,7 @@
+  * Copyright © 2008-2015 Intel Corporation
+  */
+ 
+-#include <linux/oom.h>
++
+ #include <linux/sched/mm.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/slab.h>
+@@ -342,89 +342,6 @@
+ 	return sc->nr_scanned ? freed : SHRINK_STOP;
+ }
+ 
+-static int
+-i915_gem_shrinker_oom(struct notifier_block *nb, unsigned long event, void *ptr)
+-{
+-	struct drm_i915_private *i915 =
+-		container_of(nb, struct drm_i915_private, mm.oom_notifier);
+-	struct drm_i915_gem_object *obj;
+-	unsigned long unevictable, available, freed_pages;
+-	intel_wakeref_t wakeref;
+-	unsigned long flags;
+-
+-	freed_pages = 0;
+-	with_intel_runtime_pm(&i915->runtime_pm, wakeref)
+-		freed_pages += i915_gem_shrink(NULL, i915, -1UL, NULL,
+-					       I915_SHRINK_BOUND |
+-					       I915_SHRINK_UNBOUND |
+-					       I915_SHRINK_WRITEBACK);
+-
+-	/* Because we may be allocating inside our own driver, we cannot
+-	 * assert that there are no objects with pinned pages that are not
+-	 * being pointed to by hardware.
+-	 */
+-	available = unevictable = 0;
+-	spin_lock_irqsave(&i915->mm.obj_lock, flags);
+-	list_for_each_entry(obj, &i915->mm.shrink_list, mm.link) {
+-		if (!can_release_pages(obj))
+-			unevictable += obj->base.size >> PAGE_SHIFT;
+-		else
+-			available += obj->base.size >> PAGE_SHIFT;
+-	}
+-	spin_unlock_irqrestore(&i915->mm.obj_lock, flags);
+-
+-	if (freed_pages || available)
+-		pr_info("Purging GPU memory, %lu pages freed, "
+-			"%lu pages still pinned, %lu pages left available.\n",
+-			freed_pages, unevictable, available);
+-
+-	*(unsigned long *)ptr += freed_pages;
+-	return NOTIFY_DONE;
+-}
+-
+-static int
+-i915_gem_shrinker_vmap(struct notifier_block *nb, unsigned long event, void *ptr)
+-{
+-	struct drm_i915_private *i915 =
+-		container_of(nb, struct drm_i915_private, mm.vmap_notifier);
+-	struct i915_vma *vma, *next;
+-	unsigned long freed_pages = 0;
+-	intel_wakeref_t wakeref;
+-	struct intel_gt *gt;
+-	int i;
+-
+-	with_intel_runtime_pm(&i915->runtime_pm, wakeref)
+-		freed_pages += i915_gem_shrink(NULL, i915, -1UL, NULL,
+-					       I915_SHRINK_BOUND |
+-					       I915_SHRINK_UNBOUND |
+-					       I915_SHRINK_VMAPS);
+-
+-	/* We also want to clear any cached iomaps as they wrap vmap */
+-	for_each_gt(gt, i915, i) {
+-		mutex_lock(&gt->ggtt->vm.mutex);
+-		list_for_each_entry_safe(vma, next,
+-					 &gt->ggtt->vm.bound_list, vm_link) {
+-			unsigned long count = i915_vma_size(vma) >> PAGE_SHIFT;
+-			struct drm_i915_gem_object *obj = vma->obj;
+-
+-			if (!vma->iomap || i915_vma_is_active(vma))
+-				continue;
+-
+-			if (!i915_gem_object_trylock(obj, NULL))
+-				continue;
+-
+-			if (__i915_vma_unbind(vma) == 0)
+-				freed_pages += count;
+-
+-			i915_gem_object_unlock(obj);
+-		}
+-		mutex_unlock(&gt->ggtt->vm.mutex);
+-	}
+-
+-	*(unsigned long *)ptr += freed_pages;
+-	return NOTIFY_DONE;
+-}
+-
+ void i915_gem_driver_register__shrinker(struct drm_i915_private *i915)
+ {
+ 	i915->mm.shrinker = shrinker_alloc(0, "drm-i915_gem");
+@@ -439,20 +356,11 @@
+ 		shrinker_register(i915->mm.shrinker);
+ 	}
+ 
+-	i915->mm.oom_notifier.notifier_call = i915_gem_shrinker_oom;
+-	drm_WARN_ON(&i915->drm, register_oom_notifier(&i915->mm.oom_notifier));
+-
+-	i915->mm.vmap_notifier.notifier_call = i915_gem_shrinker_vmap;
+-	drm_WARN_ON(&i915->drm,
+-		    register_vmap_purge_notifier(&i915->mm.vmap_notifier));
++
+ }
+ 
+ void i915_gem_driver_unregister__shrinker(struct drm_i915_private *i915)
+ {
+-	drm_WARN_ON(&i915->drm,
+-		    unregister_vmap_purge_notifier(&i915->mm.vmap_notifier));
+-	drm_WARN_ON(&i915->drm,
+-		    unregister_oom_notifier(&i915->mm.oom_notifier));
+ 	shrinker_free(i915->mm.shrinker);
+ }
+ 
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -31,7 +31,6 @@
+ #include <linux/acpi.h>
+ #include <linux/device.h>
+ #include <linux/module.h>
+-#include <linux/oom.h>
+ #include <linux/pci.h>
+ #include <linux/pm.h>
+ #include <linux/pm_runtime.h>
+--- a/drivers/gpu/drm/i915/i915_switcheroo.c
++++ b/drivers/gpu/drm/i915/i915_switcheroo.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#include <linux/errno.h>
+ #include <linux/vga_switcheroo.h>
+ 
+ #include "display/intel_display_device.h"
+--- a/drivers/gpu/drm/i915/display/intel_dsi_vbt.c
++++ b/drivers/gpu/drm/i915/display/intel_dsi_vbt.c
+@@ -24,6 +24,7 @@
+  *
+  */
+ 
++#include <linux/acpi.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/gpio/machine.h>
+ #include <linux/mfd/intel_soc_pmic.h>
+--- a/drivers/gpu/drm/i915/intel_wakeref.c
++++ b/drivers/gpu/drm/i915/intel_wakeref.c
+@@ -110,8 +110,10 @@
+ 	wf->wakeref = NULL;
+ 
+ 	INIT_DELAYED_WORK(&wf->work, __intel_wakeref_put_work);
++#if IS_ENABLED(CONFIG_LOCKDEP)
+ 	lockdep_init_map(&wf->work.work.lockdep_map,
+ 			 "wakeref.work", &key->work, 0);
++#endif
+ 
+ #if IS_ENABLED(CONFIG_DRM_I915_DEBUG_WAKEREF)
+ 	if (!wf->debug.class)
+--- a/drivers/gpu/drm/i915/i915_mitigations.c
++++ b/drivers/gpu/drm/i915/i915_mitigations.c
+@@ -27,121 +27,5 @@
+ 	return READ_ONCE(mitigations) & BIT(CLEAR_RESIDUALS);
+ }
+ 
+-static int mitigations_set(const char *val, const struct kernel_param *kp)
+-{
+-	unsigned long new = ~0UL;
+-	char *str, *sep, *tok;
+-	bool first = true;
+-	int err = 0;
+-
+-	BUILD_BUG_ON(ARRAY_SIZE(names) >= BITS_PER_TYPE(mitigations));
+-
+-	str = kstrdup(val, GFP_KERNEL);
+-	if (!str)
+-		return -ENOMEM;
+-
+-	for (sep = str; (tok = strsep(&sep, ","));) {
+-		bool enable = true;
+-		int i;
+-
+-		/* Be tolerant of leading/trailing whitespace */
+-		tok = strim(tok);
+-
+-		if (first) {
+-			first = false;
+-
+-			if (!strcmp(tok, "auto"))
+-				continue;
+-
+-			new = 0;
+-			if (!strcmp(tok, "off"))
+-				continue;
+-		}
+-
+-		if (*tok == '!') {
+-			enable = !enable;
+-			tok++;
+-		}
+-
+-		if (!strncmp(tok, "no", 2)) {
+-			enable = !enable;
+-			tok += 2;
+-		}
+-
+-		if (*tok == '\0')
+-			continue;
+-
+-		for (i = 0; i < ARRAY_SIZE(names); i++) {
+-			if (!strcmp(tok, names[i])) {
+-				if (enable)
+-					new |= BIT(i);
+-				else
+-					new &= ~BIT(i);
+-				break;
+-			}
+-		}
+-		if (i == ARRAY_SIZE(names)) {
+-			pr_err("Bad \"%s.mitigations=%s\", '%s' is unknown\n",
+-			       DRIVER_NAME, val, tok);
+-			err = -EINVAL;
+-			break;
+-		}
+-	}
+-	kfree(str);
+-	if (err)
+-		return err;
+-
+-	WRITE_ONCE(mitigations, new);
+-	return 0;
+-}
+-
+-static int mitigations_get(char *buffer, const struct kernel_param *kp)
+-{
+-	unsigned long local = READ_ONCE(mitigations);
+-	int count, i;
+-	bool enable;
+-
+-	if (!local)
+-		return scnprintf(buffer, PAGE_SIZE, "%s\n", "off");
+-
+-	if (local & BIT(BITS_PER_LONG - 1)) {
+-		count = scnprintf(buffer, PAGE_SIZE, "%s,", "auto");
+-		enable = false;
+-	} else {
+-		enable = true;
+-		count = 0;
+-	}
+-
+-	for (i = 0; i < ARRAY_SIZE(names); i++) {
+-		if ((local & BIT(i)) != enable)
+-			continue;
+-
+-		count += scnprintf(buffer + count, PAGE_SIZE - count,
+-				   "%s%s,", enable ? "" : "!", names[i]);
+-	}
+-
+-	buffer[count - 1] = '\n';
+-	return count;
+-}
+-
+-static const struct kernel_param_ops ops = {
+-	.set = mitigations_set,
+-	.get = mitigations_get,
+-};
+-
+-module_param_cb_unsafe(mitigations, &ops, NULL, 0600);
+-MODULE_PARM_DESC(mitigations,
+-"Selectively enable security mitigations for all Intel® GPUs in the system.\n"
+-"\n"
+-"  auto -- enables all mitigations required for the platform [default]\n"
+-"  off  -- disables all mitigations\n"
+-"\n"
+-"Individual mitigations can be enabled by passing a comma-separated string,\n"
+-"e.g. mitigations=residuals to enable only clearing residuals or\n"
+-"mitigations=auto,noresiduals to disable only the clear residual mitigation.\n"
+-"Either '!' or 'no' may be used to switch from enabling the mitigation to\n"
+-"disabling it.\n"
+-"\n"
+-"Active mitigations for Ivybridge, Baytrail, Haswell:\n"
+-"  residuals -- clear all thread-local registers between contexts"
+-);
++/* LinuxKPI does not parse callback parameters. Keep the platform's
++ * default mitigations enabled during bring-up. */
+--- a/drivers/gpu/drm/i915/display/intel_alpm.c
++++ b/drivers/gpu/drm/i915/display/intel_alpm.c
+@@ -546,7 +546,7 @@
+ 	return 0;
+ }
+ 
+-DEFINE_SIMPLE_ATTRIBUTE(i915_edp_lobf_debug_fops,
++DEFINE_DEBUGFS_ATTRIBUTE(i915_edp_lobf_debug_fops,
+ 			i915_edp_lobf_debug_get, i915_edp_lobf_debug_set,
+ 			"%llu\n");
+ 
+--- a/drivers/gpu/drm/i915/display/intel_psr.c
++++ b/drivers/gpu/drm/i915/display/intel_psr.c
+@@ -4277,7 +4277,7 @@
+ 	return -ENODEV;
+ }
+ 
+-DEFINE_SIMPLE_ATTRIBUTE(i915_edp_psr_debug_fops,
++DEFINE_DEBUGFS_ATTRIBUTE(i915_edp_psr_debug_fops,
+ 			i915_edp_psr_debug_get, i915_edp_psr_debug_set,
+ 			"%llu\n");
+ 
+--- a/drivers/gpu/drm/i915/gt/intel_gt_debugfs.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt_debugfs.c
+@@ -56,7 +56,7 @@
+ 	return 0;
+ }
+ 
+-DEFINE_SIMPLE_ATTRIBUTE(reset_fops, __intel_gt_debugfs_reset_show,
++DEFINE_DEBUGFS_ATTRIBUTE(reset_fops, __intel_gt_debugfs_reset_show,
+ 			__intel_gt_debugfs_reset_store, "%llu\n");
+ 
+ static int steering_show(struct seq_file *m, void *data)
+--- a/drivers/gpu/drm/i915/gt/intel_gt_pm_debugfs.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt_pm_debugfs.c
+@@ -580,7 +580,7 @@
+ 	return i915_mmio_reg_valid(intel_gt_perf_limit_reasons_reg(gt));
+ }
+ 
+-DEFINE_SIMPLE_ATTRIBUTE(perf_limit_reasons_fops, perf_limit_reasons_get,
++DEFINE_DEBUGFS_ATTRIBUTE(perf_limit_reasons_fops, perf_limit_reasons_get,
+ 			perf_limit_reasons_clear, "0x%llx\n");
+ 
+ void intel_gt_pm_debugfs_register(struct intel_gt *gt, struct dentry *root)
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_debugfs.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_debugfs.c
+@@ -95,7 +95,7 @@
+ 
+ 	return 0;
+ }
+-DEFINE_SIMPLE_ATTRIBUTE(guc_sched_disable_delay_ms_fops,
++DEFINE_DEBUGFS_ATTRIBUTE_SIGNED(guc_sched_disable_delay_ms_fops,
+ 			guc_sched_disable_delay_ms_get,
+ 			guc_sched_disable_delay_ms_set, "%lld\n");
+ 
+@@ -125,7 +125,7 @@
+ 
+ 	return 0;
+ }
+-DEFINE_SIMPLE_ATTRIBUTE(guc_sched_disable_gucid_threshold_fops,
++DEFINE_DEBUGFS_ATTRIBUTE_SIGNED(guc_sched_disable_gucid_threshold_fops,
+ 			guc_sched_disable_gucid_threshold_get,
+ 			guc_sched_disable_gucid_threshold_set, "%lld\n");
+ 
+--- a/drivers/gpu/drm/i915/gt/uc/intel_guc_log_debugfs.c
++++ b/drivers/gpu/drm/i915/gt/uc/intel_guc_log_debugfs.c
+@@ -101,7 +101,7 @@
+ 	return intel_guc_log_set_level(log, val);
+ }
+ 
+-DEFINE_SIMPLE_ATTRIBUTE(guc_log_level_fops,
++DEFINE_DEBUGFS_ATTRIBUTE(guc_log_level_fops,
+ 			guc_log_level_get, guc_log_level_set,
+ 			"%lld\n");
+ 
+--- a/drivers/gpu/drm/i915/gt/intel_gt_debugfs.h
++++ b/drivers/gpu/drm/i915/gt/intel_gt_debugfs.h
+@@ -6,6 +6,7 @@
+ #ifndef INTEL_GT_DEBUGFS_H
+ #define INTEL_GT_DEBUGFS_H
+ 
++#include <linux/seq_file.h>
+ #include <linux/file.h>
+ 
+ struct intel_gt;
+--- a/drivers/gpu/drm/i915/gt/intel_rc6.c
++++ b/drivers/gpu/drm/i915/gt/intel_rc6.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#include <linux/seq_file.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/string_helpers.h>
+ 
+--- a/drivers/gpu/drm/i915/gt/intel_sseu.c
++++ b/drivers/gpu/drm/i915/gt/intel_sseu.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#include <linux/seq_file.h>
+ #include <linux/string_helpers.h>
+ 
+ #include "i915_drv.h"
+--- a/drivers/gpu/drm/i915/display/intel_display_power.c
++++ b/drivers/gpu/drm/i915/display/intel_display_power.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2019 Intel Corporation
+  */
+ 
++#include <linux/seq_file.h>
+ #include <linux/iopoll.h>
+ #include <linux/string_helpers.h>
+ 

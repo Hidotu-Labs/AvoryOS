@@ -1,7 +1,18 @@
 #include <ascension/fs/fat_internal.h>
 #include "console/klog.h"
 
+static spinlock_t fat_mounts_lock = SPINLOCK_INIT;
+static fat_mount_t *fat_mounts;
+
 void fat_mount_free(fat_mount_t *mnt) {
+  spinlock_acquire(&fat_mounts_lock);
+  for (fat_mount_t **link = &fat_mounts; *link; link = &(*link)->next) {
+    if (*link == mnt) {
+      *link = mnt->next;
+      break;
+    }
+  }
+  spinlock_release(&fat_mounts_lock);
   kfree(mnt->fat_cache_buf);
   kfree(mnt->root_node);
   block_put(mnt->dev);
@@ -19,21 +30,82 @@ static void fat_mount_put(fat_mount_t *mnt) {
     fat_mount_free(mnt);
 }
 
+/* The live node for a directory slot, with a reference, or NULL. */
+fat_node_t *fat_live_ref(fat_mount_t *mnt, fat_dir_slot_t slot) {
+  fat_node_t *fn;
+  fat_nodes_lock(mnt);
+  for (fn = mnt->nodes; fn; fn = fn->next)
+    if (!fn->unlinked && fn->dir_slot.cluster == slot.cluster &&
+        fn->dir_slot.index == slot.index && vfs_node_tryref(&fn->vfs))
+      break;
+  fat_nodes_unlock(mnt);
+  return fn;
+}
+
+/* Free the chains of deleted files closed since.  Mount lock held. */
+void fat_free_orphans(fat_mount_t *mnt) {
+  for (;;) {
+    fat_nodes_lock(mnt);
+    fat_orphan_t *orphan = mnt->orphans;
+    if (orphan)
+      mnt->orphans = orphan->next;
+    fat_nodes_unlock(mnt);
+    if (!orphan)
+      return;
+    fat_free_cluster_chain(mnt, orphan->cluster);
+    kfree(orphan);
+  }
+}
+
 static void fat_node_destroy(vfs_node_t *node) {
   fat_mount_t *mnt = (fat_mount_t *)node->device;
   /* vfs_close() keeps a persistent node alive (something is mounted on
    * it), so that node still references the mount and keeps counting. */
   if (!mnt || ((node->flags & FS_PERSISTENT) && !(node->flags & FS_DELETED)))
     return;
+  fat_node_t *fn = (fat_node_t *)node;
+  fat_orphan_t *orphan = fn->orphan;
+  fat_nodes_lock(mnt);
+  for (fat_node_t **link = &mnt->nodes; *link; link = &(*link)->next) {
+    if (*link == fn) {
+      *link = fn->next;
+      break;
+    }
+  }
+  if (orphan) {
+    orphan->cluster = node->impl;
+    orphan->next = mnt->orphans;
+    mnt->orphans = orphan;
+    fn->orphan = NULL;
+  }
+  fat_nodes_unlock(mnt);
+  /* If this thread already owns the mount (reclaim inside a FAT operation),
+   * its own fat_unlock() frees the queued chain. */
+  bool locked = fat_lock(mnt);
   if (mnt->cursor_node == node)
     mnt->cursor_node = NULL;
+  if (locked)
+    fat_unlock(mnt);
   node->device = NULL;
   fat_mount_put(mnt);
 }
 
+bool fat_node_unlinked(const vfs_node_t *node) {
+  return node->destroy == fat_node_destroy &&
+         ((const fat_node_t *)node)->unlinked;
+}
+
 // Internal Helpers
 
-// Convert FAT date (16-bit) to Unix timestamp (approximate)
+static unsigned fat_month_days(unsigned year, unsigned month) {
+  static const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  bool leap = !(year % 4) && ((year % 100) || !(year % 400));
+  return days[month - 1] + (month == 2 && leap);
+}
+
+// Convert FAT date/time to a Unix timestamp. Invalid fields (e.g. a zeroed
+// entry) yield 0; timestamps beyond the 32-bit range saturate at
+// UINT32_MAX because the VFS node time fields are 32-bit.
 static uint32_t fat_date_to_unix(uint16_t date, uint16_t time) {
   uint32_t year = 1980 + ((date >> 9) & 0x7F);
   uint32_t month = (date >> 5) & 0x0F;
@@ -42,9 +114,49 @@ static uint32_t fat_date_to_unix(uint16_t date, uint16_t time) {
   uint32_t minute = (time >> 5) & 0x3F;
   uint32_t second = (time & 0x1F) * 2;
 
-  // Very rough approximation (ignoring leap years, etc.)
-  uint32_t days = (year - 1970) * 365 + (month - 1) * 31 + day;
-  return days * 86400 + hour * 3600 + minute * 60 + second;
+  if (month < 1 || month > 12 || day < 1 || day > fat_month_days(year, month) ||
+      hour > 23 || minute > 59 || second > 58)
+    return 0;
+
+  uint32_t days = day - 1;
+  for (uint32_t y = 1970; y < year; y++)
+    days += 365 + (fat_month_days(y, 2) == 29);
+  for (uint32_t m = 1; m < month; m++)
+    days += fat_month_days(year, m);
+
+  uint64_t unix_time =
+      (uint64_t)days * 86400 + hour * 3600 + minute * 60 + second;
+  return unix_time > UINT32_MAX ? UINT32_MAX : (uint32_t)unix_time;
+}
+
+// Convert a Unix timestamp to packed FAT date/time fields, clamped to the
+// representable DOS range (1980-01-01 through 2107-12-31, 2-second steps).
+void fat_unix_to_date_time(uint64_t unix_time, uint16_t *date, uint16_t *time) {
+  if (unix_time < 315532800ULL)
+    unix_time = 315532800ULL; /* 1980-01-01 00:00:00 */
+  if (unix_time >= 4354819200ULL)
+    unix_time = 4354819199ULL; /* 2107-12-31 23:59:59 */
+
+  uint32_t days = (uint32_t)(unix_time / 86400);
+  uint32_t secs = (uint32_t)(unix_time % 86400);
+
+  unsigned year = 1970;
+  for (;;) {
+    unsigned days_in_year = 365 + (fat_month_days(year, 2) == 29);
+    if (days < days_in_year)
+      break;
+    days -= days_in_year;
+    year++;
+  }
+  unsigned month = 1;
+  while (days >= fat_month_days(year, month)) {
+    days -= fat_month_days(year, month);
+    month++;
+  }
+
+  *date = (uint16_t)(((year - 1980) << 9) | (month << 5) | (days + 1));
+  *time = (uint16_t)(((secs / 3600) << 11) | (((secs / 60) % 60) << 5) |
+                     ((secs % 60) / 2));
 }
 
 // Create a VFS node from a directory entry
@@ -78,7 +190,16 @@ vfs_node_t *fat_make_vfs_node(fat_mount_t *mnt,
   node->impl = cluster;
   node->length = entry->file_size;
   node->device = mnt;
-  node->inode = cluster; // Use cluster as inode number
+  /* Directories keep their first cluster for life.  A file's changes when it
+   * is truncated and rewritten, and the old number then belongs to another
+   * file; an empty one has none.  Number files apart from any cluster (28
+   * bits) so mv and rename never mistake two of them for one inode. */
+  static uint32_t next_file_ino;
+  node->inode = (entry->attr & FAT_ATTR_DIRECTORY)
+                    ? cluster
+                    : 0x10000000u + __atomic_fetch_add(&next_file_ino, 1,
+                                                       __ATOMIC_RELAXED) %
+                                        0xE0000000u;
 
   // Parse times
   node->atime = fat_date_to_unix(entry->last_access_date, 0);
@@ -121,6 +242,10 @@ vfs_node_t *fat_make_vfs_node(fat_mount_t *mnt,
   node->flags |= FS_AUTODESTROY;
   node->destroy = fat_node_destroy;
   __atomic_add_fetch(&mnt->refs, 1, __ATOMIC_ACQ_REL);
+  fat_nodes_lock(mnt);
+  fn->next = mnt->nodes;
+  mnt->nodes = fn;
+  fat_nodes_unlock(mnt);
 
   return node;
 }
@@ -225,15 +350,24 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
       ((uint32_t)boot->bpb.root_entry_count * 32u +
        boot->bpb.bytes_per_sector - 1u) /
       boot->bpb.bytes_per_sector;
-  uint32_t root_dir_start =
-      boot->bpb.reserved_sectors + boot->bpb.num_fats * fat_size;
-  uint32_t data_start_sector = root_dir_start + root_dir_sectors;
+  /* Compute the layout in u64: reserved + num_fats*fat_size wraps u32
+   * for crafted BPBs, which previously passed the bounds test below
+   * with a bogus (wrapped) data_start_sector. */
+  uint64_t root_dir_start64 =
+      (uint64_t)boot->bpb.reserved_sectors +
+      (uint64_t)boot->bpb.num_fats * fat_size;
+  uint64_t data_start64 = root_dir_start64 + root_dir_sectors;
 
-  if (fat_size == 0 || total_sectors <= data_start_sector) {
+  if (fat_size == 0 || data_start64 >= total_sectors ||
+      (dev->total_sectors != 0 &&
+       (uint64_t)total_sectors * boot->bpb.bytes_per_sector >
+           dev->total_sectors * dev_ss)) {
     kfree(boot_buf);
     kprintf("%s", ("[FAT] Invalid FAT geometry.\n"));
     return -1;
   }
+  uint32_t root_dir_start = (uint32_t)root_dir_start64;
+  uint32_t data_start_sector = (uint32_t)data_start64;
 
   uint32_t data_sectors = total_sectors - data_start_sector;
   uint32_t total_clusters = data_sectors / spc;
@@ -265,6 +399,26 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
     }
   }
 
+  /* The FATs must hold an entry for every claimed cluster: entry
+   * offsets are u32 (cluster*4 for FAT32 wraps at cluster >= 2^30),
+   * and an undersized FAT would alias entries into the root/data
+   * region. Last valid cluster is total_clusters+1. */
+  {
+    uint64_t last_cluster = (uint64_t)total_clusters + 1;
+    uint64_t last_entry_end;
+    if (fat_type == 12)
+      last_entry_end = last_cluster + last_cluster / 2 + 2;
+    else if (fat_type == 16)
+      last_entry_end = last_cluster * 2 + 2;
+    else
+      last_entry_end = last_cluster * 4 + 4;
+    if ((uint64_t)fat_size * boot->bpb.bytes_per_sector < last_entry_end) {
+      kfree(boot_buf);
+      kprintf("%s", ("[FAT] FAT too small for claimed cluster count.\n"));
+      return -1;
+    }
+  }
+
   // Allocate mount context
   fat_mount_t *mnt = kmalloc(sizeof(fat_mount_t));
   if (!mnt) {
@@ -290,6 +444,9 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
   mnt->root_cluster = (fat_type == 32) ? boot->ebpb.root_cluster : 0;
   mnt->next_free_hint = 2;
   mnt->fsinfo_invalidated = false;
+  spinlock_init(&mnt->lock);
+  spinlock_init(&mnt->nodes_lock);
+  wait_queue_init(&mnt->waiters);
   kfree(boot_buf);
 
   kprintf("%s", ("[FAT] Superblock validated (FAT"));
@@ -347,9 +504,28 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
   root_vfs->statfs = fat_statfs_impl;
 
   mnt->root_node = root_vfs;
-
-  mnt->dev = block_ref(dev);
   mnt->refs = 1;
+
+  /* Two mount states on one device share no lock or FAT cache, so either
+   * writer would corrupt the other's view. */
+  bool in_use = false;
+  spinlock_acquire(&fat_mounts_lock);
+  for (fat_mount_t *m = fat_mounts; m; m = m->next)
+    if (m->dev == dev && !(m->read_only && read_only))
+      in_use = true;
+  if (!in_use) {
+    mnt->dev = block_ref(dev);
+    mnt->next = fat_mounts;
+    fat_mounts = mnt;
+  }
+  spinlock_release(&fat_mounts_lock);
+  if (in_use) {
+    kprintf("[FAT] %s is already mounted; refusing a second writable mount.\n",
+            dev->name);
+    kfree(root_vfs);
+    kfree(mnt);
+    return -16; // -EBUSY
+  }
 
   // Wire up the mountpoint. It is usually a directory of another filesystem
   // (the ESP on an ext4 root), so every operation it inherited must go: an
@@ -382,6 +558,36 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
 
   kprintf("%s", ("[OK] FAT filesystem mounted.\n"));
   return 0;
+}
+
+void fat_sync_all(void) {
+  /* Pin each mount while its flush sleeps outside the list lock.  Releasing
+   * the previous one may free it, so take the next reference first. */
+  fat_mount_t *prev = NULL;
+  spinlock_acquire(&fat_mounts_lock);
+  fat_mount_t *mnt = fat_mounts;
+  for (;;) {
+    while (mnt) {
+      uint32_t refs = __atomic_load_n(&mnt->refs, __ATOMIC_RELAXED);
+      while (refs && !__atomic_compare_exchange_n(&mnt->refs, &refs, refs + 1,
+                                                  false, __ATOMIC_ACQUIRE,
+                                                  __ATOMIC_RELAXED))
+        ;
+      if (refs)
+        break;
+      mnt = mnt->next;
+    }
+    spinlock_release(&fat_mounts_lock);
+    if (prev)
+      fat_mount_put(prev);
+    if (!mnt)
+      return;
+    if (!mnt->read_only)
+      block_flush(mnt->dev);
+    prev = mnt;
+    spinlock_acquire(&fat_mounts_lock);
+    mnt = mnt->next;
+  }
 }
 
 int fat_live_nodes(vfs_node_t *root) {

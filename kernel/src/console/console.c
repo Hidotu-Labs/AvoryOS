@@ -1508,6 +1508,17 @@ void console_flush_pending_swap(void) {
   spinlock_release(&console_lock);
 }
 
+/* Drop a pending swap without presenting it. Used when a graphics driver
+ * takes the scanout over from early-init context: the deferred frame is
+ * abandoned rather than copied into a framebuffer the new owner is about
+ * to modeset. */
+void console_drop_pending_swap(void) {
+  spinlock_acquire(&console_lock);
+  console_swap_pending = false;
+  console_swap_pending_writes = 0;
+  spinlock_release(&console_lock);
+}
+
 void console_putchar(char c) {
   if (fb_get_kd_mode() == KD_GRAPHICS)
     return;

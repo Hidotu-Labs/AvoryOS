@@ -80,6 +80,15 @@ void schedule(void) { linuxkpi_thread_block(); }
 
 void yield(void) { linuxkpi_yield(); }
 
+bool cond_resched_lock(spinlock_t *lock) {
+  if (!need_resched())
+    return false;
+  spin_unlock(lock);
+  yield();
+  spin_lock(lock);
+  return true;
+}
+
 long schedule_timeout(long timeout) {
   if (timeout == MAX_SCHEDULE_TIMEOUT) {
     linuxkpi_thread_block();
@@ -225,3 +234,7 @@ void usleep_range_state(unsigned long min, unsigned long max,
 }
 
 void ssleep(unsigned int seconds) { msleep(seconds * 1000U); }
+
+u64 ktime_get_raw_fast_ns(void) { return ktime_get_raw_ns(); }
+
+unsigned long long sched_clock(void) { return ktime_get_ns(); }

@@ -38,6 +38,7 @@ void iounmap(volatile void __iomem *addr);
 
 void *vmap(struct page **pages, unsigned int count, unsigned long flags,
            pgprot_t prot);
+void *vmap_pfn(unsigned long *pfns, unsigned int count, pgprot_t prot);
 void vunmap(const void *addr);
 struct page *vmalloc_to_page(const void *addr);
 unsigned long vmalloc_to_pfn(const void *addr);
@@ -53,6 +54,7 @@ void memunmap(void *addr);
 #define VM_DMA_COHERENT 0x00000010
 #define VM_NO_GUARD 0x00000020
 #define VM_KASAN 0x00000040
+#define VM_MAP_PUT_PAGES 0x00000200
 
 /* memremap() flags (upstream values). */
 #define MEMREMAP_WB (1 << 0)

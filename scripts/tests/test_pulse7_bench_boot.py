@@ -2,9 +2,7 @@
 
 Boots the kernel named by AVORY_TEST_KERNEL (default kernel/bin-x86_64/kernel)
 with the benchmark program as /bin/probe-init. Every measurement is emitted
-as one `P7 {...}` JSON line on serial; the host driver
-(scripts/phase7_run.py) copies serial.log per boot and
-scripts/phase7_analyze.py aggregates trials across boots/configs.
+as one `P7 {...}` JSON line on serial.
 
 The guest program performs its own warmup runs (discarded) and repeated
 measured trials per benchmark. Nothing is benchmarked concurrently.

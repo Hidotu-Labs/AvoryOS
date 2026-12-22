@@ -12,6 +12,7 @@
 
 #define HZ CONFIG_HZ
 #define USER_HZ 100
+#define MAX_JIFFY_OFFSET ((LONG_MAX >> 1) - 1)
 
 extern unsigned long volatile jiffies;
 extern u64 jiffies_64;

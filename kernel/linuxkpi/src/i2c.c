@@ -12,6 +12,7 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/i2c.h>
+#include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/sprintf.h>
 
@@ -74,6 +75,10 @@ static int i2c_kpi_register(struct i2c_adapter *adap, int nr) {
   }
 
   mutex_init(&adap->bus_lock);
+  /* Upstream i2c_register_adapter() default; i2c-algo-bit's SCL-stretch
+   * wait times out after adap->timeout jiffies, so 0 fails every slow ack. */
+  if (!adap->timeout)
+    adap->timeout = HZ;
   if (!adap->lock_ops)
     adap->lock_ops = &i2c_kpi_default_lock_ops;
   adap->nr = id;
@@ -160,6 +165,10 @@ int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num) {
 
 int i2c_transfer_buffer_flags(const struct i2c_client *client, char *buf,
                               int count, u16 flags) {
+  /* msg.len is u16: a count above 0xFFFF would silently truncate to
+   * a short transfer (and a negative count to a huge one). */
+  if (!client || !buf || count < 0 || count > 0xFFFF)
+    return -EINVAL;
   struct i2c_msg msg = {
       .addr = client->addr,
       .flags = flags | (client->flags & I2C_CLIENT_TEN ? I2C_M_TEN : 0),

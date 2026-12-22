@@ -21,6 +21,7 @@
 #include <linux/preempt.h>
 #include <linux/compiler.h>
 #include <linux/types.h>
+#include <linux/atomic.h>
 #include <linux/lockdep.h>
 
 #define DEFINE_SPINLOCK(x) spinlock_t x = __SPIN_LOCK_UNLOCKED(x)
@@ -102,12 +103,44 @@ static __always_inline void spin_unlock_irq(spinlock_t *lock) {
     __kpi_spin_acquire(&(lock)->locked);                                      \
   } while (0)
 
+#define spin_trylock_irqsave(lock, flags)                                     \
+  ({                                                                         \
+    local_irq_save(flags);                                                    \
+    bool acquired = spin_trylock(lock);                                        \
+    if (!acquired)                                                             \
+      local_irq_restore(flags);                                               \
+    acquired;                                                                 \
+  })
+
+static inline bool spin_trylock_irq(spinlock_t *lock) {
+  local_irq_disable();
+  if (spin_trylock(lock))
+    return true;
+  local_irq_enable();
+  return false;
+}
+
 #define spin_unlock_irqrestore(lock, flags)                                   \
   do {                                                                        \
     __kpi_spin_release(&(lock)->locked);                                      \
     local_irq_restore(flags);                                                 \
     preempt_enable_resched();                                                 \
   } while (0)
+
+static inline bool __kpi_atomic_dec_and_lock_irqsave(atomic_t *count,
+                                                     spinlock_t *lock,
+                                                     unsigned long *flags) {
+  if (atomic_add_unless(count, -1, 1))
+    return false;
+  spin_lock_irqsave(lock, *flags);
+  if (atomic_dec_and_test(count))
+    return true;
+  spin_unlock_irqrestore(lock, *flags);
+  return false;
+}
+
+#define atomic_dec_and_lock_irqsave(count, lock, flags)                     \
+  __kpi_atomic_dec_and_lock_irqsave(count, lock, &(flags))
 
 DEFINE_LOCK_GUARD_1(spinlock_irqsave, spinlock_t,
                     spin_lock_irqsave(_T->lock, _T->flags),

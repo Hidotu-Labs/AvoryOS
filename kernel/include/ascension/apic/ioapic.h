@@ -26,7 +26,7 @@ void ioapic_init(uint64_t base_phys, uint32_t gsi_base);
 // Configure a redirection entry to route a GSI (Global System Interrupt) to
 // the given interrupt vector on the specified destination APIC.
 // `flags` encodes MADT ISO polarity/trigger bits (0 = ISA defaults).
-void ioapic_route_irq(uint8_t gsi, uint8_t vector, uint8_t dest_apic_id,
+void ioapic_route_irq(uint32_t gsi, uint8_t vector, uint32_t dest_apic_id,
                       uint16_t flags);
 
 // Mask / unmask a single GSI pin on the I/O APIC.

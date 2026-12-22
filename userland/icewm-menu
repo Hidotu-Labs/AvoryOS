@@ -19,7 +19,6 @@ menu "System" applications-system {
     prog "htop" utilities-system-monitor st -e htop
 }
 menu "Games & Demos" applications-games {
-    prog "ClassiCube" applications-games /bin/classicube
     prog "Pong" applications-games /bin/pong
     prog "Raycaster" applications-games /bin/raycast
 }

@@ -1,4 +1,6 @@
 #include <ascension/fs/fat_internal.h>
+#include "apic/lapic_timer.h"
+#include "drivers/timer/rtc.h"
 
 // Check if a directory entry is the end of the directory
 static bool is_end_of_directory(fat_dir_entry_t *entry) {
@@ -15,11 +17,13 @@ static bool is_lfn_entry(fat_dir_entry_t *entry) {
   return entry->attr == FAT_ATTR_LFN;
 }
 
-// Get current time for directory entry (simplified - use fixed date)
+// Current time for a directory entry: the realtime clock (RTC boot
+// snapshot plus monotonic uptime, as ext2_current_time() does) in DOS
+// format. With no clock data the timestamp is near zero and the
+// conversion clamps it to 1980-01-01, still a valid entry.
 static void get_fat_time(uint16_t *date, uint16_t *time) {
-  // Fixed date: May 6, 2026 = 0x5A06 (year=46, month=5, day=6)
-  *date = (46 << 9) | (5 << 5) | 6;  // Year from 1980, month, day
-  *time = (12 << 11) | (0 << 5) | 0; // Hour, minute, second/2
+  uint64_t now = rtc_get_boot_timestamp() + lapic_timer_get_ms() / 1000;
+  fat_unix_to_date_time(now, date, time);
 }
 
 
@@ -243,7 +247,8 @@ static int fat_dir_mark_deleted(fat_mount_t *mnt,
                                 const fat_dir_slot_t *lfn_slots, int lfn_count,
                                 fat_dir_slot_t sfn_slot);
 static int fat_dir_insert_entry(fat_mount_t *mnt, uint32_t dir_cluster,
-                                const char *name, const fat_dir_entry_t *tpl);
+                                const char *name, const fat_dir_entry_t *tpl,
+                                fat_dir_slot_t *slot_out);
 static bool fat_dir_is_empty(fat_mount_t *mnt, uint32_t dir_cluster);
 
 int fat_update_dir_entry(vfs_node_t *node) {
@@ -251,6 +256,8 @@ int fat_update_dir_entry(vfs_node_t *node) {
   fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
   if (!mnt || mnt->read_only || !fn->has_dir_entry)
     return -1;
+  if (fn->unlinked)
+    return 0; // the slot may already describe another file
 
   fat_dir_entry_t entry;
   if (fat_read_dir_slot(mnt, fn->dir_slot, &entry) != 0)
@@ -273,7 +280,46 @@ int fat_update_dir_entry(vfs_node_t *node) {
 }
 
 
-int fat_unlink_impl(vfs_node_t *parent, char *name) {
+/* Deleting a file somebody still has open must keep its clusters until the
+ * last close, or its writes land in whatever file gets them next.  Prepare
+ * reserves everything that can fail before the directory is touched. */
+typedef struct {
+  fat_node_t *live;
+  fat_orphan_t *orphan;
+} fat_removal_t;
+
+static int fat_removal_prepare(fat_mount_t *mnt, fat_dir_slot_t slot,
+                               fat_removal_t *rm) {
+  rm->orphan = kmalloc(sizeof(*rm->orphan));
+  if (!rm->orphan)
+    return -12; // -ENOMEM
+  rm->live = fat_live_ref(mnt, slot);
+  return 0;
+}
+
+/* The name is gone: hand the chain to the live node, or free it now. */
+static void fat_removal_commit(fat_mount_t *mnt, fat_removal_t *rm,
+                               uint32_t cluster) {
+  if (rm->live) {
+    fat_nodes_lock(mnt);
+    rm->live->orphan = rm->orphan;
+    rm->live->unlinked = true;
+    fat_nodes_unlock(mnt);
+    rm->orphan = NULL;
+  } else if (fat_is_valid_cluster(mnt, cluster)) {
+    fat_free_cluster_chain(mnt, cluster);
+  }
+}
+
+/* After fat_unlock(): the last close takes the mount lock itself. */
+static void fat_removal_finish(fat_removal_t *rm) {
+  kfree(rm->orphan);
+  if (rm->live)
+    vfs_close(&rm->live->vfs);
+}
+
+static int fat_unlink_locked(vfs_node_t *parent, char *name,
+                             fat_removal_t *rm) {
   fat_mount_t *mnt = parent ? (fat_mount_t *)parent->device : NULL;
   if (!mnt || !name)
     return -1;
@@ -292,19 +338,21 @@ int fat_unlink_impl(vfs_node_t *parent, char *name) {
     return -21; // -EISDIR
 
   uint32_t file_cluster = fat_entry_cluster(mnt, &found.sfn_entry);
+  int rc = fat_removal_prepare(mnt, found.sfn_slot, rm);
+  if (rc)
+    return rc;
   if (fat_dir_mark_deleted(mnt, found.lfn_slots, found.lfn_count,
                            found.sfn_slot) != 0)
     return -5; // -EIO
 
-  if (fat_is_valid_cluster(mnt, file_cluster)) {
-    fat_free_cluster_chain(mnt, file_cluster);
-  }
+  fat_removal_commit(mnt, rm, file_cluster);
 
   return 0;
 }
 
 // Delete an empty directory
-int fat_rmdir_impl(vfs_node_t *parent, char *name) {
+static int fat_rmdir_locked(vfs_node_t *parent, char *name,
+                            fat_removal_t *rm) {
   fat_mount_t *mnt = parent ? (fat_mount_t *)parent->device : NULL;
   if (!mnt || !name)
     return -1;
@@ -330,25 +378,28 @@ int fat_rmdir_impl(vfs_node_t *parent, char *name) {
       !fat_dir_is_empty(mnt, dir_cluster))
     return -39; // -ENOTEMPTY
 
+  int rc = fat_removal_prepare(mnt, found.sfn_slot, rm);
+  if (rc)
+    return rc;
   if (fat_dir_mark_deleted(mnt, found.lfn_slots, found.lfn_count,
                            found.sfn_slot) != 0)
     return -5;
 
-  if (fat_is_valid_cluster(mnt, dir_cluster)) {
-    fat_free_cluster_chain(mnt, dir_cluster);
-  }
+  fat_removal_commit(mnt, rm, dir_cluster);
 
   return 0;
 }
 
 
 // Create a new file or directory in `parent`
-static int fat_create_entry(vfs_node_t *parent, char *name, uint8_t attr) {
+static int fat_create_locked(vfs_node_t *parent, char *name, uint8_t attr) {
   fat_mount_t *mnt = parent ? (fat_mount_t *)parent->device : NULL;
   if (!mnt || !fat_validate_filename(name))
     return -22; // -EINVAL
   if (mnt->read_only)
     return -30; // -EROFS
+  if (fat_node_unlinked(parent))
+    return -2; // -ENOENT: directory was removed
 
   uint32_t dir_cluster = parent->impl;
   if (dir_cluster == 0)
@@ -411,7 +462,7 @@ static int fat_create_entry(vfs_node_t *parent, char *name, uint8_t attr) {
     tpl.cluster_low = (uint16_t)(sub & 0xFFFF);
   }
 
-  if (fat_dir_insert_entry(mnt, dir_cluster, name, &tpl) != 0) {
+  if (fat_dir_insert_entry(mnt, dir_cluster, name, &tpl, NULL) != 0) {
     if (sub)
       fat_free_cluster_chain(mnt, sub);
     return -28;
@@ -421,7 +472,23 @@ static int fat_create_entry(vfs_node_t *parent, char *name, uint8_t attr) {
 }
 
 
-int fat_rename_impl(vfs_node_t *dir, char *old_name, char *new_name) {
+/* Repoint the live node of a renamed file at its new directory slot. */
+static void fat_node_moved(fat_mount_t *mnt, fat_dir_slot_t from,
+                           fat_dir_slot_t to, const char *name) {
+  fat_nodes_lock(mnt);
+  for (fat_node_t *fn = mnt->nodes; fn; fn = fn->next) {
+    if (!fn->unlinked && fn->dir_slot.cluster == from.cluster &&
+        fn->dir_slot.index == from.index) {
+      fn->dir_slot = to;
+      strncpy(fn->vfs.name, name, sizeof(fn->vfs.name) - 1);
+      fn->vfs.name[sizeof(fn->vfs.name) - 1] = '\0';
+    }
+  }
+  fat_nodes_unlock(mnt);
+}
+
+static int fat_rename_locked(vfs_node_t *dir, char *old_name, char *new_name,
+                             fat_removal_t *rm) {
   fat_mount_t *mnt = dir ? (fat_mount_t *)dir->device : NULL;
   if (!mnt)
     return -22;
@@ -441,7 +508,7 @@ int fat_rename_impl(vfs_node_t *dir, char *old_name, char *new_name) {
 
   fat_lookup_t new_res;
   uint32_t replaced_cluster = 0;
-  bool delete_new_entry = false;
+  bool replace = false;
   bool same_entry = false;
 
   if (fat_dir_lookup_raw(mnt, dir_cluster, new_name, &new_res) == 0 &&
@@ -465,39 +532,90 @@ int fat_rename_impl(vfs_node_t *dir, char *old_name, char *new_name) {
           return -39; // -ENOTEMPTY
       }
       replaced_cluster = fat_entry_cluster(mnt, &new_res.sfn_entry);
-      delete_new_entry = true;
+      replace = true;
     }
   }
 
+  fat_dir_slot_t slot;
   if (same_entry) {
     if (fat_dir_mark_deleted(mnt, old_res.lfn_slots, old_res.lfn_count,
                              old_res.sfn_slot) != 0)
       return -5;
     if (fat_dir_insert_entry(mnt, dir_cluster, new_name,
-                             &old_res.sfn_entry) != 0)
+                             &old_res.sfn_entry, &slot) != 0)
       return -28;
+    fat_node_moved(mnt, old_res.sfn_slot, slot, new_name);
     return 0;
   }
 
-  if (delete_new_entry) {
-    if (fat_dir_mark_deleted(mnt, new_res.lfn_slots, new_res.lfn_count,
-                             new_res.sfn_slot) != 0)
+  if (replace) {
+    int rc = fat_removal_prepare(mnt, new_res.sfn_slot, rm);
+    if (rc)
+      return rc;
+    /* Point the existing entry at the new contents with one sector write.
+     * Deleting it first would leave no file under this name (such as the
+     * kernel being replaced) if the machine stopped in between. */
+    fat_dir_entry_t entry = old_res.sfn_entry;
+    memcpy(entry.name, new_res.sfn_entry.name, sizeof(entry.name));
+    slot = new_res.sfn_slot;
+    if (fat_write_dir_slot(mnt, slot, &entry) != 0)
       return -5;
-  }
-
-  if (fat_dir_insert_entry(mnt, dir_cluster, new_name, &old_res.sfn_entry) !=
-      0)
+    fat_removal_commit(mnt, rm, replaced_cluster);
+  } else if (fat_dir_insert_entry(mnt, dir_cluster, new_name,
+                                  &old_res.sfn_entry, &slot) != 0) {
     return -28;
+  }
+  /* From here on the file lives at the new slot; its open node must stop
+   * updating the old one, which the next create may reuse. */
+  fat_node_moved(mnt, old_res.sfn_slot, slot, new_name);
 
   if (fat_dir_mark_deleted(mnt, old_res.lfn_slots, old_res.lfn_count,
                            old_res.sfn_slot) != 0)
     return -5;
 
-  if (fat_is_valid_cluster(mnt, replaced_cluster)) {
-    fat_free_cluster_chain(mnt, replaced_cluster);
-  }
-
   return 0;
+}
+
+static int fat_create_entry(vfs_node_t *parent, char *name, uint8_t attr) {
+  fat_mount_t *mnt = parent ? (fat_mount_t *)parent->device : NULL;
+  if (!mnt || !fat_lock(mnt))
+    return -5;
+  int rc = fat_create_locked(parent, name, attr);
+  fat_unlock(mnt);
+  return rc;
+}
+
+int fat_unlink_impl(vfs_node_t *parent, char *name) {
+  fat_mount_t *mnt = parent ? (fat_mount_t *)parent->device : NULL;
+  if (!mnt || !fat_lock(mnt))
+    return -5;
+  fat_removal_t rm = {0};
+  int rc = fat_unlink_locked(parent, name, &rm);
+  fat_unlock(mnt);
+  fat_removal_finish(&rm);
+  return rc;
+}
+
+int fat_rmdir_impl(vfs_node_t *parent, char *name) {
+  fat_mount_t *mnt = parent ? (fat_mount_t *)parent->device : NULL;
+  if (!mnt || !fat_lock(mnt))
+    return -5;
+  fat_removal_t rm = {0};
+  int rc = fat_rmdir_locked(parent, name, &rm);
+  fat_unlock(mnt);
+  fat_removal_finish(&rm);
+  return rc;
+}
+
+int fat_rename_impl(vfs_node_t *dir, char *old_name, char *new_name) {
+  fat_mount_t *mnt = dir ? (fat_mount_t *)dir->device : NULL;
+  if (!mnt || !fat_lock(mnt))
+    return -5;
+  fat_removal_t rm = {0};
+  int rc = fat_rename_locked(dir, old_name, new_name, &rm);
+  fat_unlock(mnt);
+  fat_removal_finish(&rm);
+  return rc;
 }
 
 int fat_create_impl(vfs_node_t *parent, char *name,
@@ -700,7 +818,7 @@ static fat_dir_entry_t *dir_iter_next(dir_iter_t *iter) {
 }
 
 // Read a directory entry
-struct dirent *fat_readdir_impl(vfs_node_t *node, uint64_t index) {
+static struct dirent *fat_readdir_locked(vfs_node_t *node, uint64_t index) {
   fat_mount_t *mnt = (fat_mount_t *)node->device;
   if (!mnt)
     return NULL;
@@ -781,6 +899,15 @@ struct dirent *fat_readdir_impl(vfs_node_t *node, uint64_t index) {
   return dirent;
 }
 
+struct dirent *fat_readdir_impl(vfs_node_t *node, uint64_t index) {
+  fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
+  if (!mnt || !fat_lock(mnt))
+    return NULL;
+  struct dirent *entry = fat_readdir_locked(node, index);
+  fat_unlock(mnt);
+  return entry;
+}
+
 /* Return one on-disk alias pair using the same indexed cursor as readdir.
  * Local result storage avoids the legacy readdir static-buffer race. */
 int fat_read_aliases(vfs_node_t *node, uint32_t index, bool short_only,
@@ -790,9 +917,13 @@ int fat_read_aliases(vfs_node_t *node, uint32_t index, bool short_only,
   fat_mount_t *mnt = node->device;
   if (!mnt)
     return -5;
-  dir_iter_t iter;
-  if (dir_iter_init(&iter, mnt, node->impl ? node->impl : mnt->root_cluster))
+  if (!fat_lock(mnt))
     return -5;
+  dir_iter_t iter;
+  if (dir_iter_init(&iter, mnt, node->impl ? node->impl : mnt->root_cluster)) {
+    fat_unlock(mnt);
+    return -5;
+  }
   memset(result, 0, sizeof(*result) * 2);
   uint32_t ordinal = 0;
   int ret = 0;
@@ -847,6 +978,7 @@ int fat_read_aliases(vfs_node_t *node, uint32_t index, bool short_only,
     iter.lfn_count = 0;
   }
   dir_iter_free(&iter);
+  fat_unlock(mnt);
   return ret;
 }
 
@@ -1100,7 +1232,8 @@ static uint16_t fat_lfn_char(const char *name, int name_len, int idx) {
 
 static int fat_dir_insert_entry(fat_mount_t *mnt, uint32_t dir_cluster,
                                 const char *name,
-                                const fat_dir_entry_t *tpl) {
+                                const fat_dir_entry_t *tpl,
+                                fat_dir_slot_t *slot_out) {
   if (!mnt || mnt->read_only || !name || !tpl)
     return -1;
   bool fixed_root = fat_dir_is_fixed_root(mnt, dir_cluster);
@@ -1207,9 +1340,10 @@ static int fat_dir_insert_entry(fat_mount_t *mnt, uint32_t dir_cluster,
         break;
 
       last_cluster = cur_cluster;
-      uint32_t next = fat_get_next_cluster(mnt, cur_cluster);
-      if (!fat_is_valid_cluster(mnt, next)) {
-        next = fat_alloc_cluster(mnt, last_cluster);
+      uint32_t next = 0;
+      int end = fat_follow(mnt, cur_cluster, &next);
+      if (end) {
+        next = end > 0 ? fat_alloc_cluster(mnt, last_cluster) : 0;
         if (next == 0) {
           kfree(cluster_buf);
           return -1;
@@ -1227,15 +1361,14 @@ static int fat_dir_insert_entry(fat_mount_t *mnt, uint32_t dir_cluster,
     if (fat_write_dir_slot(mnt, slots[i], &entries[i]) != 0)
       return -1;
   }
+  if (slot_out)
+    *slot_out = slots[slots_needed - 1];
   return 0;
 }
 
 // Find a file in a directory
-vfs_node_t *fat_finddir_impl(vfs_node_t *node, char *name) {
-  fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
-  if (!mnt || !name)
-    return NULL;
-
+static vfs_node_t *fat_finddir_locked(fat_mount_t *mnt, vfs_node_t *node,
+                                      char *name) {
   uint32_t cluster = node->impl;
   if (cluster == 0)
     cluster = mnt->root_cluster;
@@ -1244,8 +1377,20 @@ vfs_node_t *fat_finddir_impl(vfs_node_t *node, char *name) {
   if (fat_dir_lookup_raw(mnt, cluster, name, &found) != 0 || !found.found)
     return NULL;
 
+  fat_node_t *live = fat_live_ref(mnt, found.sfn_slot);
+  if (live)
+    return &live->vfs;
+
   uint32_t entry_cluster = fat_entry_cluster(mnt, &found.sfn_entry);
   return fat_make_vfs_node(mnt, &found.sfn_entry, entry_cluster,
                            found.lfn_name, cluster, found.sfn_slot, true);
 }
 
+vfs_node_t *fat_finddir_impl(vfs_node_t *node, char *name) {
+  fat_mount_t *mnt = node ? (fat_mount_t *)node->device : NULL;
+  if (!mnt || !name || !fat_lock(mnt))
+    return NULL;
+  vfs_node_t *found = fat_finddir_locked(mnt, node, name);
+  fat_unlock(mnt);
+  return found;
+}

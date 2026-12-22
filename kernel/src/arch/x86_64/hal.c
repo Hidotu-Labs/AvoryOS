@@ -45,8 +45,12 @@ hal_irq_state_t hal_irq_save(void) {
 }
 
 void hal_irq_restore(hal_irq_state_t state) {
+  /* Restore symmetrically: re-disable if the saved state had IF
+   * clear (an enable between save and restore must not leak). */
   if (state & X86_RFLAGS_IF)
     hal_irq_enable();
+  else
+    hal_irq_disable();
 }
 
 void hal_port_write8(uint16_t port, uint8_t value) {

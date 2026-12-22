@@ -277,6 +277,8 @@ static void page_set_order(struct page *head, unsigned int order) {
  * compound state explicitly so a stale PG_head/PG_tail from the mem_map reuse
  * cannot make compound_head() alias pages. */
 static void page_set_order_plain(struct page *head, unsigned int order) {
+  if (order >= 63)
+    return; /* shift would be UB; callers pass alloc_pages-checked orders */
   unsigned long count = 1UL << order;
 
   for (unsigned long i = 0; i < count; i++) {

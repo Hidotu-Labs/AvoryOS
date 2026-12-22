@@ -10,7 +10,7 @@
  *   single ops  - enq/deq/pick via rdtscp pairs (median/p99, includes the
  *                 ~25-cycle rdtscp measurement overhead)
  * 1 warmup batch + 7 measured trials per cell. Output: one JSON line per
- * trial on stdout (parsed by scripts/phase7_analyze.py). TSC cycles are
+ * trial on stdout. TSC cycles are
  * also converted to ns using a TSC frequency calibrated against
  * CLOCK_MONOTONIC over the run.
  *
@@ -60,6 +60,12 @@ static void calibrate_tsc(void) {
 static const char *pulse_backend_name(void) {
 #ifdef PULSE_RQ_BACKEND_BUCKET
     return "pulse-bucket";
+#elif defined(PULSE_RQ_BACKEND_VANE)
+#ifdef PULSE_VANE_OPT
+    return "pulse-vaneopt";
+#else
+    return "pulse-vane";
+#endif
 #else
     return "pulse-rbtree";
 #endif

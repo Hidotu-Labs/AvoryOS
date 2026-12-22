@@ -246,6 +246,12 @@ static int avm_set_memslot(struct avm_vm *vm,
     return -EINVAL;
   if (r->userspace_addr & (AVM_PAGE_SIZE - 1))
     return -EINVAL;
+  /* gpa+size / hva+size must not wrap: a slot near 2^64 would alias
+   * host pages onto low guest-physical addresses (and wrap the
+   * overlap test below). */
+  if (r->memory_size > UINT64_MAX - r->guest_phys_addr ||
+      r->memory_size > UINT64_MAX - r->userspace_addr)
+    return -EINVAL;
 
   struct avm_slot slot = {
       .id = r->slot,

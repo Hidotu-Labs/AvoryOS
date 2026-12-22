@@ -49,6 +49,9 @@ extern __UINT64_TYPE__ asc_pmm_get_total_memory(void)
     __asm__("pmm_get_total_memory");
 extern __UINT64_TYPE__ asc_pmm_get_managed_memory_end(void)
     __asm__("pmm_get_managed_memory_end");
+extern _Bool asc_pmm_is_firmware_reserved_range(__UINT64_TYPE__ base,
+                                                 __UINT64_TYPE__ length)
+    __asm__("pmm_is_firmware_reserved_range");
 extern _Bool asc_pmm_is_managed(__UINT64_TYPE__ phys) __asm__("pmm_is_managed");
 extern __UINT64_TYPE__ asc_pmm_get_zero_page_phys(void)
     __asm__("pmm_get_zero_page_phys");
@@ -105,8 +108,13 @@ extern void vma_unmap_mapping_range(void *mapping,
  * transitions; mmap/vmap aliases must use the same effective type. */
 extern unsigned long linuxkpi_page_cache_flags(__UINT64_TYPE__ phys);
 
+/* Local single-page invalidation (kernel/src/mm/pcid/pcid.c): INVPCID
+ * type 0 against the loaded CR3's PCID where usable, INVLPG otherwise. */
+extern void asc_pcid_flush_local_page(__UINT64_TYPE__ va)
+    __asm__("pcid_flush_local_page");
+
 static inline void asc_invlpg(__UINT64_TYPE__ va) {
-  __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+  asc_pcid_flush_local_page(va);
 }
 
 /* kernel/src/mm/pmm_pcp.c: return frames parked in the per-CPU and

@@ -14,7 +14,13 @@ The kernel's memory and CPU code is split across `kernel/src/mm/`,
 - **Virtual memory:** the VMM switches from Limine's page tables to a
   kernel-owned address space, manages process mappings and faults, and
   coordinates TLB invalidation across CPUs. PCID support is initialized
-  separately when available.
+  separately when available. Where the CPU enumerates INVPCID and
+  `CR4.PCIDE` is enabled (`invpcid_usable()` in
+  `kernel/src/mm/pcid/pcid.c`), local invalidations use it directly -
+  type 0 for a single address (including for a PCID that is not loaded),
+  type 1 for a whole context, and type 2 for a full flush - with INVLPG
+  and flushing CR3 loads as the fallback elsewhere; the same helpers back
+  `vmm_flush_tlb()` and the LinuxKPI `asc_invlpg()` bridge.
 - **Kernel allocation:** heap, slab-cache, and DMA allocation interfaces sit
   above physical-page management; they have different lifetime and
   addressability requirements.

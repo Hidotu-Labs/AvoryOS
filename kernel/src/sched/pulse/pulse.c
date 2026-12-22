@@ -1,17 +1,12 @@
 #include <ascension/sched/pulse.h>
 #include <ascension/lib/kernel_address.h>
+#ifdef PULSE_RQ_BACKEND_VANE
+#include <ascension/sched/pulse_vane.h>
+#endif
+
 
 static inline bool pulse_ptr_sane(const void *p) {
     return (uint64_t)p >= KERNEL_ADDRESS_MIN;
-}
-
-static inline int pulse_cmp_entity(const struct pulse_entity *a,
-                                   const struct pulse_entity *b) {
-    if (a->service < b->service) return -1;
-    if (a->service > b->service) return 1;
-    if (a->fifo_seq < b->fifo_seq) return -1;
-    if (a->fifo_seq > b->fifo_seq) return 1;
-    return 0;
 }
 
 #ifdef PULSE_RQ_BACKEND_BUCKET
@@ -258,8 +253,12 @@ static void pulse_maybe_rebase(struct pulse_rq *rq) {
         se = next;
     }
     (void)saved_nr;
+#ifndef PULSE_RQ_SLIM48
     rq->rebase_count++;
+#endif
 }
+#elif defined(PULSE_RQ_BACKEND_VANE)
+/* VANE core: see lib/vane_tree.h + pulse_vane.h. */
 #else
 static inline __attribute__((always_inline)) void pulse_update_floor(struct pulse_rq *rq) {
     struct pulse_entity *left = rq->rb_leftmost
@@ -278,15 +277,34 @@ static void pulse_insert_tree(struct pulse_rq *rq, struct pulse_entity *se) {
     struct rb_node **link = &rq->tasks_tree.rb_node;
     struct rb_node *parent = NULL;
     bool leftmost = true;
+    bool rightmost = true;
 
-    while (*link) {
-        parent = *link;
-        struct pulse_entity *curr = rb_entry(parent, struct pulse_entity, rb_node);
-        if (pulse_cmp_entity(se, curr) < 0) {
-            link = &parent->rb_left;
-        } else {
-            link = &parent->rb_right;
-            leftmost = false;
+    if (rq->tasks_tree.rb_node && rq->rb_rightmost &&
+        pulse_cmp_entity(se, rb_entry(rq->rb_rightmost,
+                                      struct pulse_entity, rb_node)) > 0) {
+        /* Rightmost fast path (Phase-2 RB optimization): the cached
+         * maximum has a NULL right child, so the descent is O(1). */
+        parent = rq->rb_rightmost;
+        link = &parent->rb_right;
+        leftmost = false;
+    } else if (rq->tasks_tree.rb_node && rq->rb_leftmost &&
+               pulse_cmp_entity(se, rb_entry(rq->rb_leftmost,
+                                             struct pulse_entity, rb_node)) < 0) {
+        /* Leftmost fast path: same reasoning on the cached minimum. */
+        parent = rq->rb_leftmost;
+        link = &parent->rb_left;
+        rightmost = false;
+    } else {
+        while (*link) {
+            parent = *link;
+            struct pulse_entity *curr = rb_entry(parent, struct pulse_entity, rb_node);
+            if (pulse_cmp_entity(se, curr) < 0) {
+                link = &parent->rb_left;
+                rightmost = false;
+            } else {
+                link = &parent->rb_right;
+                leftmost = false;
+            }
         }
     }
 
@@ -294,6 +312,8 @@ static void pulse_insert_tree(struct pulse_rq *rq, struct pulse_entity *se) {
     rb_insert_color(&se->rb_node, &rq->tasks_tree);
     if (leftmost)
         rq->rb_leftmost = &se->rb_node;
+    if (rightmost)
+        rq->rb_rightmost = &se->rb_node;
 }
 
 static void pulse_maybe_rebase(struct pulse_rq *rq) {
@@ -318,6 +338,7 @@ static void pulse_maybe_rebase(struct pulse_rq *rq) {
     if (any_clamped && rq->nr_running > 1) {
         struct rb_root new_tree = RB_ROOT;
         struct rb_node *new_leftmost = NULL;
+        struct rb_node *new_rightmost = NULL;
         struct rb_node *n = rq->rb_leftmost;
         while (n) {
             struct rb_node *next = rb_next(n);
@@ -329,11 +350,13 @@ static void pulse_maybe_rebase(struct pulse_rq *rq) {
             struct rb_node **link = &new_tree.rb_node;
             struct rb_node *parent = NULL;
             bool leftmost = true;
+            bool rightmost = true;
             while (*link) {
                 parent = *link;
                 struct pulse_entity *c = rb_entry(parent, struct pulse_entity, rb_node);
                 if (pulse_cmp_entity(se, c) < 0) {
                     link = &parent->rb_left;
+                    rightmost = false;
                 } else {
                     link = &parent->rb_right;
                     leftmost = false;
@@ -343,14 +366,19 @@ static void pulse_maybe_rebase(struct pulse_rq *rq) {
             rb_insert_color(&se->rb_node, &new_tree);
             if (leftmost)
                 new_leftmost = &se->rb_node;
+            if (rightmost)
+                new_rightmost = &se->rb_node;
             n = next;
         }
         rq->tasks_tree = new_tree;
         rq->rb_leftmost = new_leftmost;
+        rq->rb_rightmost = new_rightmost;
     }
 
     rq->floor = 0;
+#ifndef PULSE_RQ_SLIM48
     rq->rebase_count++;
+#endif
 }
 #endif
 
@@ -366,17 +394,24 @@ void pulse_rq_init(struct pulse_rq *rq) {
     rq->win_idx = 0;
     rq->overflow_tree = RB_ROOT;
     rq->overflow_leftmost = NULL;
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    vane_init(&rq->vane);
 #else
     rq->tasks_tree = RB_ROOT;
     rq->rb_leftmost = NULL;
+    rq->rb_rightmost = NULL;
 #endif
     rq->floor = 0;
     rq->next_fifo_seq = 1;
     rq->nr_running = 0;
     rq->curr = NULL;
+#if !defined(PULSE_RQ_BACKEND_VANE) && !defined(PULSE_RQ_SLIM) && !defined(PULSE_RQ_SLIM48)
     rq->yield_skip = NULL;
+#endif
     rq->curr_start_exec_ns = 0;
+#if !defined(PULSE_RQ_SLIM48) && !defined(PULSE_RQ_BACKEND_VANE)
     rq->rebase_count = 0;
+#endif
     rq->boost_budget_ns = 0;
     rq->budget_refill_rem = 0;
     rq->curr_boosted = false;
@@ -426,8 +461,18 @@ void pulse_entity_init(struct pulse_entity *se, int nice, uint64_t slice_ns) {
     se->nice_value = (int8_t)nice;
     se->weight = nice_to_weight(nice);
     se->service_rem = 0;
+#ifdef PULSE_ENTITY_SLICE32
+    {
+        uint64_t sl = slice_ns ? slice_ns : eevdf_calc_slice_for_nice(nice);
+        if (sl > UINT32_MAX)
+            sl = UINT32_MAX;
+        se->slice_ns = (uint32_t)sl;
+        se->remaining_ns = (uint32_t)sl;
+    }
+#else
     se->slice_ns = slice_ns ? slice_ns : eevdf_calc_slice_for_nice(nice);
     se->remaining_ns = se->slice_ns;
+#endif
     se->exec_start_ns = 0;
     se->prev_sum_exec_ns = 0;
     se->critical_depth = 0;
@@ -439,6 +484,9 @@ void pulse_entity_init(struct pulse_entity *se, int nice, uint64_t slice_ns) {
     se->exec_start_valid = false;
     se->was_blocked = false;
     se->wake_token = false;
+#ifdef PULSE_RQ_BACKEND_VANE
+    se->vane_in_front = 0;
+#endif
 }
 
 void pulse_set_nice(struct pulse_entity *se, int nice) {
@@ -523,12 +571,15 @@ __attribute__((optimize("O3"))) void pulse_enqueue_entity(struct pulse_rq *rq, s
     se->fifo_seq = rq->next_fifo_seq++;
 #ifdef PULSE_RQ_BACKEND_BUCKET
     pulse_bucket_insert(rq, se);
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    pulse_vane_insert(rq, se);
 #else
-    if (se->rb_node.__rb_parent_color || se->rb_node.rb_left || se->rb_node.rb_right) {
-        se->rb_node.__rb_parent_color = 0;
-        se->rb_node.rb_left = NULL;
-        se->rb_node.rb_right = NULL;
-    }
+    /* Phase-2: the former dirty-node clear here was redundant and is
+     * removed.  pulse_insert_tree always calls rb_link_node(), which
+     * unconditionally overwrites __rb_parent_color, rb_left and rb_right
+     * (kernel/src/lib/rbtree.h) before rb_insert_color() reads them, and
+     * rb_erase()/pulse_dequeue_entity already clear the node on removal.
+     * No path inserts a node without going through rb_link_node(). */
     pulse_insert_tree(rq, se);
 #endif
     rq->nr_running++;
@@ -553,9 +604,15 @@ __attribute__((optimize("O3"))) void pulse_dequeue_entity(struct pulse_rq *rq, s
      * loop finds no overflow). Skip exactly that case. */
     if (rq->overflow_leftmost || rq->win_idx != (rq->floor >> PULSE_BUCKET_SHIFT))
         pulse_bucket_promote(rq);
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    pulse_vane_remove(rq, se);
+    rq->nr_running--;
+    se->on_rq = false;
 #else
     if (rq->rb_leftmost == &se->rb_node)
         rq->rb_leftmost = rb_next(&se->rb_node);
+    if (rq->rb_rightmost == &se->rb_node)
+        rq->rb_rightmost = rb_prev(&se->rb_node);
 
     rb_erase(&se->rb_node, &rq->tasks_tree);
     rq->nr_running--;
@@ -642,6 +699,12 @@ __attribute__((optimize("O3"))) void pulse_update_curr(struct pulse_rq *rq, uint
 void pulse_note_block(struct pulse_rq *rq, struct pulse_entity *se) {
     if (!se)
         return;
+#ifdef PULSE_ENTITY_COMPACT
+    /* Shared slot: exec_start_ns (curr lifetime) must be retired before
+     * block_debt (sleeping lifetime) is written into the same slot. */
+    se->exec_start_ns = 0;
+    se->exec_start_valid = false;
+#endif
     if (rq)
         se->block_debt = (se->service > rq->floor) ? (se->service - rq->floor) : 0;
     se->last_burst_us = se->burst_exec_us;
@@ -655,8 +718,10 @@ void pulse_note_block(struct pulse_rq *rq, struct pulse_entity *se) {
         se->slice_ns = predicted < base ? predicted : base;
     }
     se->burst_exec_us = 0;
+#ifndef PULSE_ENTITY_COMPACT
     se->exec_start_ns = 0;
     se->exec_start_valid = false;
+#endif
 }
 
 void pulse_put_prev_entity(struct pulse_rq *rq, struct pulse_entity *se) {
@@ -740,19 +805,34 @@ static struct pulse_entity *pulse_select_candidate(const struct pulse_rq *rq,
     uint64_t limit = (min_se->service <= UINT64_MAX - PULSE_WINDOW_NS)
                          ? (min_se->service + PULSE_WINDOW_NS) : UINT64_MAX;
 #ifdef PULSE_RQ_BACKEND_BUCKET
+    {
     struct pulse_entity *cand = pulse_bucket_next_entity(rq, min_se);
     for (uint32_t k = 0; k < PULSE_LOOKAHEAD_K && cand;
          k++, cand = pulse_bucket_next_entity(rq, cand)) {
-#else
-    struct rb_node *n = rb_next(&min_se->rb_node);
-    for (uint32_t k = 0; k < PULSE_LOOKAHEAD_K && n; k++, n = rb_next(n)) {
-        struct pulse_entity *cand = rb_entry(n, struct pulse_entity, rb_node);
-#endif
         if (cand->service > limit)
             break;
         if (cand->wake_token && cand->last_burst_us <= PULSE_SHORT_BURST_US)
             return cand;
     }
+    }
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    {
+    struct pulse_entity *cand = pulse_vane_window_candidate(rq, min_se, limit);
+    if (cand)
+        return cand;
+    }
+#else
+    {
+    struct rb_node *n = rb_next(&min_se->rb_node);
+    for (uint32_t k = 0; k < PULSE_LOOKAHEAD_K && n; k++, n = rb_next(n)) {
+        struct pulse_entity *cand = rb_entry(n, struct pulse_entity, rb_node);
+        if (cand->service > limit)
+            break;
+        if (cand->wake_token && cand->last_burst_us <= PULSE_SHORT_BURST_US)
+            return cand;
+    }
+    }
+#endif
 #else
     (void)rq;
 #endif
@@ -764,6 +844,10 @@ struct pulse_entity *pulse_peek_next_entity(struct pulse_rq *rq) {
         return NULL;
 #ifdef PULSE_RQ_BACKEND_BUCKET
     struct pulse_entity *min_se = pulse_bucket_raw_min(rq);
+    if (!min_se)
+        return NULL;
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    struct pulse_entity *min_se = pulse_vane_raw_min(rq);
     if (!min_se)
         return NULL;
 #else
@@ -779,6 +863,10 @@ __attribute__((optimize("O3"))) struct pulse_entity *pulse_pick_next_entity(stru
         return NULL;
 #ifdef PULSE_RQ_BACKEND_BUCKET
     struct pulse_entity *min_se = pulse_bucket_raw_min(rq);
+    if (!min_se)
+        return NULL;
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    struct pulse_entity *min_se = pulse_vane_raw_min(rq);
     if (!min_se)
         return NULL;
 #else
@@ -799,6 +887,9 @@ __attribute__((optimize("O3"))) void pulse_set_next_entity(struct pulse_rq *rq, 
 #ifdef PULSE_RQ_BACKEND_BUCKET
         struct pulse_entity *raw_min = pulse_bucket_raw_min(rq);
         boosted = (raw_min && se != raw_min);
+#elif defined(PULSE_RQ_BACKEND_VANE)
+        struct pulse_entity *raw_min = pulse_vane_raw_min(rq);
+        boosted = (raw_min && se != raw_min);
 #else
         boosted = (rq->rb_leftmost && &se->rb_node != rq->rb_leftmost);
 #endif
@@ -815,6 +906,9 @@ __attribute__((optimize("O3"))) void pulse_set_next_entity(struct pulse_rq *rq, 
                 rq->tr_bkt_head_gt_tail++;
         }
     }
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    struct pulse_entity *raw_min_tr = pulse_vane_raw_min(rq);
+    bool overtook_tr = (raw_min_tr && se != raw_min_tr);
 #else
     bool overtook_tr = (rq->rb_leftmost && &se->rb_node != rq->rb_leftmost);
 #endif
@@ -951,7 +1045,17 @@ void pulse_critical_change(struct pulse_rq *rq, struct pulse_entity *se,
     pulse_set_weight(se, eff_weight);
     se->service = rq->floor;
     se->service_rem = 0;
+#ifdef PULSE_ENTITY_COMPACT
+    /* Curr entity: exec_start_ns is live in the shared slot and
+     * block_debt is dead while running (next note_block rewrites it);
+     * clearing it here would corrupt the running timestamp.  Queued
+     * entities were dequeued above and off-rq entities have no live
+     * exec_start, so the clear is safe exactly when !valid. */
+    if (!se->exec_start_valid)
+        se->block_debt = 0;
+#else
     se->block_debt = 0;
+#endif
     if (queued)
         pulse_enqueue_entity(rq, se);
     else
@@ -1027,14 +1131,19 @@ bool pulse_validate_rq(const struct pulse_rq *rq) {
         }
     }
     return count == rq->nr_running;
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    return pulse_vane_validate(rq);
 #else
     if (!rb_validate_tree(&rq->tasks_tree))
         return false;
     if (rq->tasks_tree.rb_node == NULL)
-        return (rq->nr_running == 0 && rq->rb_leftmost == NULL);
+        return (rq->nr_running == 0 && rq->rb_leftmost == NULL &&
+                rq->rb_rightmost == NULL);
 
     struct rb_node *n = rb_first(&rq->tasks_tree);
     if (n != rq->rb_leftmost)
+        return false;
+    if (rb_last(&rq->tasks_tree) != rq->rb_rightmost)
         return false;
 
     uint32_t count = 0;
@@ -1077,6 +1186,8 @@ struct pulse_entity *pulse_iter_begin(const struct pulse_rq *rq, struct pulse_it
     it->ov_node = rq->overflow_leftmost ? rq->overflow_leftmost
                                         : rb_first(&rq->overflow_tree);
     return it->ov_node ? rb_entry(it->ov_node, struct pulse_entity, rb_node) : NULL;
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    return pulse_vane_iter_begin(rq, it);
 #else
     it->node = rb_first(&rq->tasks_tree);
     return it->node ? rb_entry(it->node, struct pulse_entity, rb_node) : NULL;
@@ -1110,6 +1221,8 @@ struct pulse_entity *pulse_iter_next(struct pulse_iter *it) {
     if (it->ov_node)
         it->ov_node = rb_next(it->ov_node);
     return it->ov_node ? rb_entry(it->ov_node, struct pulse_entity, rb_node) : NULL;
+#elif defined(PULSE_RQ_BACKEND_VANE)
+    return pulse_vane_iter_next(it);
 #else
     if (it->node)
         it->node = rb_next(it->node);

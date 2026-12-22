@@ -169,6 +169,11 @@ void tsc_recalibrate_hpet(void) {
     if (hpet_delta == 0 || tsc_delta == 0)
         return;
 
+    /* A bogus firmware clk_period can make hz astronomically large;
+     * rejecting here keeps tsc_delta*hz from wrapping into the
+     * accepted khz range below and poisoning every timer. */
+    if (tsc_delta > UINT64_MAX / hz)
+        return;
     uint64_t khz = (tsc_delta * hz) / hpet_delta / 1000;
     /* Reject obviously broken ratios instead of poisoning every timer. */
     if (khz < 100000 || khz > 100000000)

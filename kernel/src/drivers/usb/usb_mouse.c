@@ -1061,7 +1061,6 @@ bool usb_mouse_probe(struct usb_device *dev) {
 static bool usb_mouse_probe_with(struct usb_device *dev,
                                  struct mouse_candidate *candidates) {
 
-  kprintf("[USB-MOUSE] driver build %s %s\n", __DATE__, __TIME__);
   kprintf("[USB-MOUSE] probe begin addr=%u port=%u speed=%s hcd=%s vid=0x%04X "
         "pid=0x%04X class=0x%02X\n",
         dev->address, dev->port + 1, usb_speed_name(dev->speed),
@@ -1100,7 +1099,8 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   req.index = 0;
   req.length = 9;
 
-  if (usb_control_transfer(dev, &req, config_buf, 9) < 0) {
+  int header_res = usb_control_transfer(dev, &req, config_buf, 9);
+  if (header_res < 9) {
     kprintf("%s", ("[USB-MOUSE] Failed to get config descriptor header\n"));
     return false;
   }
@@ -1116,10 +1116,13 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
         cfg->attributes, cfg->max_power);
 
   req.length = total_len;
-  if (usb_control_transfer(dev, &req, config_buf, total_len) < 0) {
+  int full_res = usb_control_transfer(dev, &req, config_buf, total_len);
+  if (full_res < 0) {
     kprintf("%s", ("[USB-MOUSE] Failed to get full config descriptor\n"));
     return false;
   }
+  if ((uint16_t)full_res < total_len)
+    total_len = (uint16_t)full_res;
 
   // 2. Walk interfaces and collect HID mouse candidates with their interrupt
   //    IN endpoints.  The report descriptor is deliberately NOT fetched here:
@@ -1135,7 +1138,8 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
 
     if (desc_len == 0)
       break;
-
+    if (desc_len < 2 || offset + desc_len > total_len)
+      break;
 
     if (desc_type == USB_DESC_INTERFACE && desc_len >= 9) {
       struct usb_interface_descriptor_m *iface =
@@ -1510,7 +1514,10 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   return true;
 }
 
+static void usb_mouse_poll_release(void);
+
 void usb_mouse_disconnect(struct usb_device *dev) {
+  bool gated = usb_hid_gate_acquire(&usb_mouse_polling);
   for (int i = 0; i < mouse_count; i++) {
     struct usb_mouse_state *ms = &mice[i];
     if (!ms->active || ms->dev != dev)
@@ -1523,6 +1530,8 @@ void usb_mouse_disconnect(struct usb_device *dev) {
     ms->control_poll_active = false;
     kprintf("%s", ("[USB-MOUSE] Mouse detached\n"));
   }
+  if (gated)
+    usb_mouse_poll_release();
   bool absolute = false;
   for (int i = 0; i < mouse_count; i++)
     absolute |= mice[i].active && mice[i].absolute_pointer;
