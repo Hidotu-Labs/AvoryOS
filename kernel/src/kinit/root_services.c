@@ -79,6 +79,7 @@ void kinit_root_services(bool run_selftests) {
   /* Zones were probed during ACPI bring-up, before /sys existed. */
   acpi_thermal_publish_sysfs();
   cpu_temp_init();
+  cpu_power_init();
   udriver_init();
   evdev_init();
 

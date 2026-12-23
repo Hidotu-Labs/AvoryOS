@@ -12,6 +12,7 @@
  */
 
 #include "usb.h"
+#include "../../lock/spinlock.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -87,6 +88,14 @@ struct uhci_td {
 #define TD_STATUS_C_ERR (3 << 27)
 #define TD_STATUS_SPD (1 << 29)
 
+// Token: MaxLen [31:21], toggle [19], endpoint [18:15], address [14:8], PID.
+// MaxLen and ActLen hold length - 1, so 0x7FF means zero bytes.
+#define TD_TOKEN(len, toggle, ep, addr, pid)                                   \
+  (((((uint32_t)(len) - 1U) & 0x7FFU) << 21) | ((uint32_t)(toggle) << 19) |    \
+   ((uint32_t)(ep) << 15) | ((uint32_t)(addr) << 8) | (uint32_t)(pid))
+#define TD_MAX_LEN(token) ((((token) >> 21) + 1U) & 0x7FFU)
+#define TD_ACT_LEN(status) (((status) + 1U) & 0x7FFU)
+
 #define TD_PID_SETUP 0x2D
 #define TD_PID_IN 0x69
 #define TD_PID_OUT 0xE1
@@ -107,6 +116,45 @@ struct uhci_qh {
 #define PCI_PROGIF_UHCI 0x00
 #define PCI_PROGIF_OHCI 0x10
 
+// USB legacy support register (PCI config space, Intel and VIA)
+#define UHCI_PCI_LEGSUP 0xC0
+#define UHCI_LEGSUP_CLEAR 0x8F00 // Clear the trap status bits, disable all SMIs
+#define UHCI_LEGSUP_PIRQ 0x2000  // Route the controller's interrupt to PCI
+
+#define UHCI_FRAMES 1024
+
+// QH pool: the control QH, one permanent QH per polling interval (1, 2, 4 ...
+// 128 ms), then one QH per interrupt pipe.
+#define UHCI_SKEL_LEVELS 8
+#define UHCI_QH_CONTROL 0
+#define UHCI_QH_SKEL 1
+#define UHCI_QH_INT (UHCI_QH_SKEL + UHCI_SKEL_LEVELS)
+#define UHCI_MAX_INT_PIPES 16
+
+// TD pool: one TD per packet of a control transfer, then one per pipe.
+#define UHCI_CTRL_DATA_OFFSET 64
+#define UHCI_CTRL_MAX_DATA (4096 - UHCI_CTRL_DATA_OFFSET)
+#define UHCI_CTRL_TDS (UHCI_CTRL_MAX_DATA / 8 + 2)
+#define UHCI_TD_INT 512
+#define UHCI_TD_POOL_PAGES 3
+
+struct uhci_controller;
+
+struct uhci_int_pipe {
+  bool active;
+  struct uhci_controller *hc;
+  struct uhci_td *td;
+  uint32_t td_phys;
+  struct uhci_qh *qh;
+  uint32_t qh_phys;
+  uint8_t level;  // Polled every (1 << level) ms
+  uint8_t toggle; // Toggle of the packet now expected
+  uint8_t error_run;
+  bool retry_pending;
+  uint64_t retry_at_ms;
+  struct usb_interrupt_pipe usb_pipe;
+};
+
 // UHCI controller state
 struct uhci_controller {
   uint16_t io_base;   // I/O-space base address
@@ -118,30 +166,23 @@ struct uhci_controller {
   uint16_t device_id; // PCI device ID
   uint8_t num_ports;  // Number of root hub ports (usually 2)
   bool present;       // Controller discovered and initialized
-
-
-  uint32_t *frame_list;     // Virtual address (1024 * 4 bytes)
-  uint32_t frame_list_phys; // Physical address (4KB aligned)
   bool irq_registered;
   uint64_t interrupts;
 
+  spinlock_t lock; // Control transfers and schedule links
 
+  uint32_t *frame_list; // 1024 entries, 4 KB aligned
+  uint32_t frame_list_phys;
   struct uhci_td *td_pool;
   uint32_t td_pool_phys;
   struct uhci_qh *qh_pool;
   uint32_t qh_pool_phys;
-
-  // DMA buffer for control requests and small data transfers
-  void *transfer_buffer;
+  void *transfer_buffer; // Setup packet, then control data
   uint32_t transfer_buffer_phys;
 
+  struct uhci_int_pipe int_pipes[UHCI_MAX_INT_PIPES];
   struct usb_hcd hcd; // Generic host controller interface
 };
-
-struct usb_control_request;
-int uhci_control_transfer(struct uhci_controller *hc, uint8_t addr,
-                          struct usb_control_request *req, void *data,
-                          uint16_t len, bool low_speed);
 
 #define UHCI_MAX_CONTROLLERS 8
 
@@ -156,8 +197,5 @@ int uhci_get_controller_count(void);
 
 // Returns a pointer to a controller by index, or NULL.
 struct uhci_controller *uhci_get_controller(int index);
-
-// Self-test: verifies PCI discovery, register access, and prints diagnostics.
-void uhci_self_test(void);
 
 #endif

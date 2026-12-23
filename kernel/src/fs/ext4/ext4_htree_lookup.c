@@ -18,7 +18,7 @@ static int search_leaf_block(
     for (uint32_t offset = 0; offset < mount->block_size;) {
         ext2_dirent_t *entry = (ext2_dirent_t *)(buffer + offset);
 
-        if (entry->rec_len < 8 || offset + entry->rec_len > mount->block_size)
+        if (!ext2_dirent_valid(mount, buffer, offset))
             break;
 
         if (entry->inode != 0 &&
@@ -71,7 +71,8 @@ int ext4_htree_find_entry(
      */
     for (uint32_t offset = 0; offset < 24;) {
         ext2_dirent_t *entry = (ext2_dirent_t *)(root_buffer + offset);
-        if (entry->rec_len < 8 || offset + entry->rec_len > 24)
+        if (!ext2_dirent_valid(mount, root_buffer, offset) ||
+            offset + entry->rec_len > 24)
             break;
 
         if (entry->inode != 0 &&

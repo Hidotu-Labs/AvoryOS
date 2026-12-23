@@ -195,8 +195,8 @@ vfs_node_t *fat_make_vfs_node(fat_mount_t *mnt,
   // Set name - use LFN if available, otherwise SFN
   if (lfn_name && lfn_name[0]) {
     int _lfn_len = strlen(lfn_name);
-    if (_lfn_len > 127)
-      _lfn_len = 127;
+    if (_lfn_len > VFS_NAME_MAX)
+      _lfn_len = VFS_NAME_MAX;
     memcpy(node->name, lfn_name, _lfn_len);
     node->name[_lfn_len] = '\0';
   } else {

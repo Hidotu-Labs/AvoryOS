@@ -6,6 +6,7 @@
 
 #define EXT4_MAX_PHYS_BLOCK ((1ULL << 48) - 1)
 #define EXT4_EXTENT_STACK_BUF_MAX 4096
+#define EXT4_EXTENT_MAX_DEPTH 5
 
 uint64_t ext4_extent_get_pblock(ext4_extent_t *ex) {
     return ((uint64_t)ex->ee_start_hi << 32) | (uint64_t)ex->ee_start_lo;
@@ -142,6 +143,18 @@ void ext4_extent_init_inode(ext2_inode_t *inode) {
 static uint16_t ext4_extent_block_max(ext2_mount_t *mnt) {
     return (uint16_t)((mnt->block_size - sizeof(ext4_extent_header_t)) /
                       sizeof(ext4_extent_t));
+}
+
+/* Extent nodes come from disk and are untrusted. The editing code below trusts
+ * eh_entries and eh_max, so both must fit the node's real size (60 bytes in
+ * the inode, one block elsewhere) before anything is shifted or copied. An
+ * index node must also have a child to descend into. */
+static bool ext4_extent_node_valid(const ext4_extent_header_t *hdr,
+                                   size_t node_bytes, uint16_t depth) {
+    size_t capacity = (node_bytes - sizeof(*hdr)) / sizeof(ext4_extent_t);
+    return hdr->eh_magic == EXT4_EXT_MAGIC && hdr->eh_depth == depth &&
+           hdr->eh_max != 0 && hdr->eh_max <= capacity &&
+           hdr->eh_entries <= hdr->eh_max && (!depth || hdr->eh_entries);
 }
 
 static void ext4_extent_set_pblock(ext4_extent_t *ex, uint64_t phys_block) {
@@ -403,6 +416,10 @@ static int ext4_extent_add_root_index(ext2_mount_t *mnt,
     }
 
     ext4_extent_header_t *idx_hdr = (ext4_extent_header_t *)idx_buf;
+    if (!ext4_extent_node_valid(idx_hdr, mnt->block_size, 1)) {
+        kfree(idx_buf);
+        return -1;
+    }
     int res = ext4_extent_insert_index_entry(
         idx_hdr, (ext4_extent_idx_t *)(idx_hdr + 1), logical_block, child_block);
     if (res == 0)
@@ -484,7 +501,8 @@ int ext4_extent_insert(ext2_mount_t *mnt, ext2_inode_t *inode,
 
 retry:
     ext4_extent_header_t *root = (ext4_extent_header_t *)inode->i_block;
-    if (root->eh_magic != EXT4_EXT_MAGIC || root->eh_depth > 2)
+    if (root->eh_depth > 2 ||
+        !ext4_extent_node_valid(root, sizeof(inode->i_block), root->eh_depth))
         return -1;
 
     if (root->eh_depth == 0) {
@@ -522,7 +540,7 @@ retry:
         }
 
         ext4_extent_header_t *idx_hdr = (ext4_extent_header_t *)idx_buf;
-        if (idx_hdr->eh_magic != EXT4_EXT_MAGIC || idx_hdr->eh_depth != 1) {
+        if (!ext4_extent_node_valid(idx_hdr, mnt->block_size, 1)) {
             kfree(idx_buf);
             return -1;
         }
@@ -562,7 +580,7 @@ retry:
         }
 
         ext4_extent_header_t *leaf = (ext4_extent_header_t *)leaf_buf;
-        if (leaf->eh_magic != EXT4_EXT_MAGIC || leaf->eh_depth != 0) {
+        if (!ext4_extent_node_valid(leaf, mnt->block_size, 0)) {
             kfree(leaf_buf);
             kfree(idx_buf);
             return -1;
@@ -799,8 +817,10 @@ static uint32_t ext4_extent_first_logical(ext4_extent_header_t *hdr) {
 
 static int ext4_extent_free_node(ext2_mount_t *mnt,
                                  ext4_extent_header_t *hdr,
+                                 size_t node_bytes, uint16_t depth,
                                  ext2_inode_t *inode) {
-    if (hdr->eh_magic != EXT4_EXT_MAGIC)
+    /* The exact depth also bounds the recursion on a tree with a loop. */
+    if (!ext4_extent_node_valid(hdr, node_bytes, depth))
         return -1;
 
     if (hdr->eh_depth == 0) {
@@ -834,7 +854,7 @@ static int ext4_extent_free_node(ext2_mount_t *mnt,
             return -1;
         }
         if (ext4_extent_free_node(mnt, (ext4_extent_header_t *)buf,
-                                  inode) != 0 ||
+                                  mnt->block_size, depth - 1, inode) != 0 ||
             ext2_free_block(mnt, phys) != 0) {
             kfree(buf);
             return -1;
@@ -851,7 +871,9 @@ int ext4_extent_free_all(ext2_mount_t *mnt, ext2_inode_t *inode) {
     if (!mnt || !inode || !ext4_inode_has_extents(inode))
         return -1;
     ext4_extent_header_t *root = (ext4_extent_header_t *)inode->i_block;
-    ext4_extent_free_node(mnt, root, inode);
+    if (root->eh_depth <= EXT4_EXTENT_MAX_DEPTH)
+        ext4_extent_free_node(mnt, root, sizeof(inode->i_block),
+                              root->eh_depth, inode);
     ext4_extent_init_inode(inode);
     inode->i_blocks = 0;
     inode->i_size = 0;
@@ -860,9 +882,10 @@ int ext4_extent_free_all(ext2_mount_t *mnt, ext2_inode_t *inode) {
 
 static int ext4_extent_trim_node(ext2_mount_t *mnt,
                                  ext4_extent_header_t *hdr,
+                                 size_t node_bytes, uint16_t depth,
                                  uint32_t keep_blocks,
                                  ext2_inode_t *inode) {
-    if (hdr->eh_magic != EXT4_EXT_MAGIC)
+    if (!ext4_extent_node_valid(hdr, node_bytes, depth))
         return -1;
 
     if (hdr->eh_depth == 0) {
@@ -923,7 +946,8 @@ static int ext4_extent_trim_node(ext2_mount_t *mnt,
         }
 
         ext4_extent_header_t *child = (ext4_extent_header_t *)buf;
-        if (ext4_extent_trim_node(mnt, child, keep_blocks, inode) != 0) {
+        if (ext4_extent_trim_node(mnt, child, mnt->block_size, depth - 1,
+                                  keep_blocks, inode) != 0) {
             kfree(buf);
             return -1;
         }
@@ -973,7 +997,8 @@ static int ext4_extent_collapse_root(ext2_mount_t *mnt,
     }
 
     ext4_extent_header_t *child = (ext4_extent_header_t *)buf;
-    if (child->eh_magic != EXT4_EXT_MAGIC || child->eh_entries > 4) {
+    if (!ext4_extent_node_valid(child, mnt->block_size, root->eh_depth - 1) ||
+        child->eh_entries > 4) {
         kfree(buf);
         return 0;
     }
@@ -1032,7 +1057,9 @@ int ext4_extent_truncate(ext2_mount_t *mnt, ext2_inode_t *inode,
     }
 
     ext4_extent_header_t *root = (ext4_extent_header_t *)inode->i_block;
-    if (ext4_extent_trim_node(mnt, root, keep_blocks, inode) != 0)
+    if (root->eh_depth > EXT4_EXTENT_MAX_DEPTH ||
+        ext4_extent_trim_node(mnt, root, sizeof(inode->i_block),
+                              root->eh_depth, keep_blocks, inode) != 0)
         return -1;
     if (!root->eh_entries)
         ext4_extent_init_inode(inode);

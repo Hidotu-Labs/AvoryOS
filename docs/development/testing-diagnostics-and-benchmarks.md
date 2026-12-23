@@ -16,6 +16,8 @@ targeted options include:
 - `cpu_driver_selftest=1` — run the CPU driver self-test (temperature
   decoding, cross-CPU dispatch and hwmon sysfs plumbing); also included in
   `boot_selftest=1`.
+- `cpufreq=off`, `cpuidle=off`, `max_cstate=N` — turn off or limit CPU power
+  management; see [CPU power management](../kernel/cpu-power-management.md).
 
 Syscall tracing is a build-time option, not a boot argument. Build the kernel
 with one of the following settings:
@@ -58,6 +60,9 @@ exercises `/dev/cpu/N/{cpuid,msr}`, per-CPU dispatch, permissions and the
 kernel temperature/hwmon self-test (defaults to KVM when `/dev/kvm` exists;
 pass `--accel tcg` for TCG). The scripts test specific boot/service markers,
 not full network throughput or broad hardware compatibility.
+
+`scripts/tests/cpupower/run.sh` checks the frequency and idle-state decisions on
+the host. It does not touch any MSR, so it cannot replace a run on hardware.
 
 Userland tests are individual targets in
 [`userland/GNUmakefile`](../../userland/GNUmakefile); the top-level makefile

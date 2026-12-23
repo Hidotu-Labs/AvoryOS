@@ -419,7 +419,7 @@ static vfs_node_t *ramfs_make_node(char *name, uint16_t perm, uint32_t type) {
     return 0;
   vfs_node_init(n);
 
-  strncpy(n->name, name, 127);
+  strncpy(n->name, name, VFS_NAME_MAX);
   n->mask = perm;
   n->uid = 0;
   n->gid = 0;
@@ -818,7 +818,7 @@ void ramfs_mount_at_type(const char *path, const char *dev_name, const char *fs_
         last_slash = p;
     if (last_slash)
       name = last_slash + 1;
-    strncpy(ram_root->name, name, 127);
+    strncpy(ram_root->name, name, VFS_NAME_MAX);
 
     ramfs_mount_on(ram_root);
     vfs_mount_ex(mountpoint, ram_root, dev_name, fs_type, path);

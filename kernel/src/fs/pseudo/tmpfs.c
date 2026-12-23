@@ -595,8 +595,8 @@ static struct dirent *tmpfs_readdir(vfs_node_t *node, uint64_t index) {
     dir->di.cursor_cookie = curr ? curr->cookie : 0;
 
     if (curr) {
-        strncpy(d->name, curr->node->name, 127);
-        d->name[127] = '\0';
+        strncpy(d->name, curr->node->name, VFS_NAME_MAX);
+        d->name[VFS_NAME_MAX] = '\0';
         d->ino = curr->node->inode;
         d->d_type = vfs_dtype(curr->node->flags);
         d->d_off = curr->cookie;
@@ -706,8 +706,8 @@ static vfs_node_t *tmpfs_make_node(tmpfs_sb_t *sb, const char *name,
         return NULL;
     }
     vfs_node_init(n);
-    strncpy(n->name, name, 127);
-    n->name[127] = '\0';
+    strncpy(n->name, name, VFS_NAME_MAX);
+    n->name[VFS_NAME_MAX] = '\0';
     n->mask      = perm;
     n->uid       = 0;
     n->gid       = 0;
@@ -984,8 +984,8 @@ static int tmpfs_symlink(vfs_node_t *node, char *name, char *target) {
         return -1;
     }
     vfs_node_init(child);
-    strncpy(child->name, name, 127);
-    child->name[127] = '\0';
+    strncpy(child->name, name, VFS_NAME_MAX);
+    child->name[VFS_NAME_MAX] = '\0';
     child->mask      = 0777;
     child->flags     = FS_SYMLINK | FS_PERSISTENT;
     child->inode     = ino;
@@ -1047,8 +1047,8 @@ static int tmpfs_mknod(vfs_node_t *node, char *name, uint16_t permission,
         return -1;
     }
     vfs_node_init(child);
-    strncpy(child->name, name, 127);
-    child->name[127] = '\0';
+    strncpy(child->name, name, VFS_NAME_MAX);
+    child->name[VFS_NAME_MAX] = '\0';
     child->mask      = permission & 0x0FFF;
     child->flags     = (flags & FS_TYPE_MASK) | FS_PERSISTENT;
     child->inode     = ino;
@@ -1234,19 +1234,19 @@ int tmpfs_rename_cross(vfs_node_t *old_parent, char *old_name,
     /* A concurrent create may have repopulated the destination after the
      * pre-lock unlink above; never index two entries under one name. */
     if (vfs_dirindex_find(&ndir->di, new_name)) {
-        strncpy(entry->node->name, old_name, 127);
-        entry->node->name[127] = '\0';
+        strncpy(entry->node->name, old_name, VFS_NAME_MAX);
+        entry->node->name[VFS_NAME_MAX] = '\0';
         vfs_dirindex_insert(&odir->di, (vfs_child_t *)entry);
         return -17; // EEXIST
     }
 
-    strncpy(entry->node->name, new_name, 127);
-    entry->node->name[127] = '\0';
+    strncpy(entry->node->name, new_name, VFS_NAME_MAX);
+    entry->node->name[VFS_NAME_MAX] = '\0';
     if (!vfs_dirindex_insert(&ndir->di, (vfs_child_t *)entry)) {
         /* Only fails when the destination's first bucket array could not
          * be allocated; the source still has its buckets, so roll back. */
-        strncpy(entry->node->name, old_name, 127);
-        entry->node->name[127] = '\0';
+        strncpy(entry->node->name, old_name, VFS_NAME_MAX);
+        entry->node->name[VFS_NAME_MAX] = '\0';
         vfs_dirindex_insert(&odir->di, (vfs_child_t *)entry);
         return -12; // ENOMEM
     }
@@ -1352,8 +1352,8 @@ void tmpfs_mount_at_sized(const char *path, uint64_t max_bytes,
     for (const char *p = path; *p; p++)
         if (*p == '/')
             name = p + 1;
-    strncpy(root->name, name, 127);
-    root->name[127] = '\0';
+    strncpy(root->name, name, VFS_NAME_MAX);
+    root->name[VFS_NAME_MAX] = '\0';
 
     vfs_mount_ex(mountpoint, root, "tmpfs", "tmpfs", path);
 

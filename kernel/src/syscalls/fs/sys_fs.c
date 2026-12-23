@@ -114,7 +114,7 @@ vfs_node_t *resolve_parent_and_name_at(vfs_node_t *dir, const char *path,
                                         char *name_out, size_t name_size) {
     if (!path) return NULL;
     size_t len = strlen(path);
-    if (len == 0 || len >= 256) return NULL;
+    if (len == 0) return NULL;
 
     struct thread *t = sched_get_current();
     vfs_node_t *cwd   = dir ? dir : (t->cwd_node ? t->cwd_node : fs_root);
@@ -133,7 +133,7 @@ vfs_node_t *resolve_parent_and_name_at(vfs_node_t *dir, const char *path,
             parent = fs_root;
             vfs_node_ref(parent);
         } else {
-            char parent_path[256];
+            char parent_path[512];
             if (parent_len >= sizeof(parent_path)) return NULL;
             memcpy(parent_path, path, parent_len);
             parent_path[parent_len] = '\0';
@@ -206,7 +206,7 @@ static uint64_t sys_mkdirat(uint64_t dirfd, uint64_t pathname, uint64_t mode,
         }
     }
 
-    char parent_path[512], dir_name[256];
+    char parent_path[512], dir_name[VFS_NAME_MAX + 1];
 
     TSC_BEGIN(mkdir_resolve);
     const char *slash = 0;
@@ -236,7 +236,7 @@ static uint64_t sys_mkdirat(uint64_t dirfd, uint64_t pathname, uint64_t mode,
             if (parent_owned) vfs_close(parent);
             if (base_owned) vfs_close(base_owned);
             TSC_END(mkdir_resolve);
-            return (uint64_t)-22;
+            return (uint64_t)(dlen ? -36 : -22);
         }
         strcpy(dir_name, slash + 1);
     } else {
@@ -328,7 +328,7 @@ static uint64_t sys_unlinkat(uint64_t dirfd, uint64_t pathname, uint64_t flags,
         }
     }
 
-    char parent_path[256], file_name[128];
+    char file_name[VFS_NAME_MAX + 1];
     size_t len = strlen(path);
     if (len == 0) {
         if (base_owned) vfs_close(base_owned);
@@ -343,32 +343,24 @@ static uint64_t sys_unlinkat(uint64_t dirfd, uint64_t pathname, uint64_t flags,
         }
     }
 
-    const char *slash = 0;
-    for (const char *p = path; *p; p++)
-        if (*p == '/') slash = p;
+    char *slash = strrchr(path, '/');
 
     vfs_node_t *parent = base_dir;
     bool parent_owned = false;
     if (slash) {
-        size_t parent_len = (size_t)(slash - path);
-        if (parent_len == 0) {
+        if (slash == path) {
             parent = fs_root;
         } else {
-            if (parent_len >= sizeof(parent_path)) {
-                if (base_owned) vfs_close(base_owned);
-                return (uint64_t)-14;
-            }
-            for (size_t i = 0; i < parent_len; i++)
-                parent_path[i] = path[i];
-            parent_path[parent_len] = '\0';
-            parent = vfs_resolve_path_at(base_dir, parent_path);
+            *slash = '\0'; /* the path is the parent's for a moment */
+            parent = vfs_resolve_path_at(base_dir, path);
+            *slash = '/';
             parent_owned = parent != NULL;
         }
         size_t flen = strlen(slash + 1);
         if (flen == 0 || flen >= sizeof(file_name)) {
             if (parent_owned) vfs_close(parent);
             if (base_owned) vfs_close(base_owned);
-            return (uint64_t)-22;
+            return (uint64_t)(flen ? -36 : -22);
         }
         strcpy(file_name, slash + 1);
     } else {
@@ -518,63 +510,51 @@ static uint64_t sys_renameat(uint64_t olddfd, uint64_t oldname_ptr,
         }
     }
 
-    char old_bn[128], new_bn[128];
+    char old_bn[VFS_NAME_MAX + 1], new_bn[VFS_NAME_MAX + 1];
     TSC_BEGIN(rename_resolve);
-    char old_pdir[256];
-    size_t old_plen = 0;
-    bool old_had_slash = false;
-    const char *old_slash = strrchr(oldname, '/');
+    char *old_slash = strrchr(oldname, '/');
+    char *new_slash = strrchr(newname, '/');
+    const char *old_last = old_slash ? old_slash + 1 : oldname;
+    const char *new_last = new_slash ? new_slash + 1 : newname;
+    if (strlen(old_last) > VFS_NAME_MAX || strlen(new_last) > VFS_NAME_MAX) {
+        TSC_END(rename_resolve);
+        return (uint64_t)-36; // ENAMETOOLONG
+    }
+    strcpy(old_bn, old_last);
+    strcpy(new_bn, new_last);
+
+    /* Each path is cut at its last slash while its parent is resolved. */
     vfs_node_t *old_parent = old_base;
     bool old_parent_owned = false;
-    if (old_slash) {
-        old_had_slash = true;
-        size_t plen = (size_t)(old_slash - oldname);
-        if (plen == 0) {
-            old_parent = fs_root;
-        } else {
-            if (plen >= sizeof(old_pdir)) return (uint64_t)-14;
-            memcpy(old_pdir, oldname, plen);
-            old_pdir[plen] = '\0';
-            old_plen = plen;
-            old_parent = vfs_resolve_path_at(old_base, old_pdir);
-            old_parent_owned = old_parent != NULL;
-        }
-        strncpy(old_bn, old_slash + 1, sizeof(old_bn) - 1);
-    } else {
-        strncpy(old_bn, oldname, sizeof(old_bn) - 1);
+    if (old_slash == oldname) {
+        old_parent = fs_root;
+    } else if (old_slash) {
+        *old_slash = '\0';
+        old_parent = vfs_resolve_path_at(old_base, oldname);
+        *old_slash = '/';
+        old_parent_owned = old_parent != NULL;
     }
 
-    const char *new_slash = strrchr(newname, '/');
     vfs_node_t *new_parent = new_base;
     bool new_parent_owned = false;
-    if (new_slash) {
-        char new_pdir[256];
+    if (new_slash == newname) {
+        new_parent = fs_root;
+    } else if (new_slash) {
         size_t plen = (size_t)(new_slash - newname);
-        if (plen == 0) {
-            new_parent = fs_root;
+        /* Same-directory fast path: identical parent dirs share one
+         * resolution (the common rename-in-place case).  Bases match
+         * whenever both paths are absolute or were resolved from the
+         * same base above; comparing the dir strings covers both. */
+        if (old_slash && old_parent && old_base == new_base &&
+            plen == (size_t)(old_slash - oldname) &&
+            memcmp(newname, oldname, plen) == 0) {
+            new_parent = old_parent;
         } else {
-            if (plen >= sizeof(new_pdir)) {
-                if (old_parent_owned) vfs_close(old_parent);
-                return (uint64_t)-14;
-            }
-            memcpy(new_pdir, newname, plen);
-            new_pdir[plen] = '\0';
-            /* Same-directory fast path: identical parent dirs share one
-             * resolution (the common rename-in-place case).  Bases match
-             * whenever both paths are absolute or were resolved from the
-             * same base above; comparing the dir strings covers both. */
-            if (old_had_slash && old_parent && plen == old_plen &&
-                old_plen > 0 && memcmp(new_pdir, old_pdir, plen) == 0 &&
-                old_base == new_base) {
-                new_parent = old_parent;
-            } else {
-                new_parent = vfs_resolve_path_at(new_base, new_pdir);
-                new_parent_owned = new_parent != NULL;
-            }
+            *new_slash = '\0';
+            new_parent = vfs_resolve_path_at(new_base, newname);
+            *new_slash = '/';
+            new_parent_owned = new_parent != NULL;
         }
-        strncpy(new_bn, new_slash + 1, sizeof(new_bn) - 1);
-    } else {
-        strncpy(new_bn, newname, sizeof(new_bn) - 1);
     }
     TSC_END(rename_resolve);
 
@@ -659,34 +639,26 @@ static uint64_t do_sys_symlinkat(const char *target_user, int newdirfd, const ch
         }
     }
 
-    char link_name[128];
+    char link_name[VFS_NAME_MAX + 1];
     TSC_BEGIN(symlink_resolve);
-    const char *last_slash = NULL;
-    for (const char *p = linkpath; *p; p++)
-        if (*p == '/') last_slash = p;
+    char *last_slash = strrchr(linkpath, '/');
 
     vfs_node_t *parent = NULL;
     bool parent_owned = false;
     if (last_slash) {
-        size_t parent_len = (size_t)(last_slash - linkpath);
-        if (parent_len == 0) {
+        if (last_slash == linkpath) {
             parent = fs_root;
         } else {
-            char parent_path[256];
-            if (parent_len >= sizeof(parent_path)) {
-                TSC_END(symlink_resolve);
-                return (uint64_t)-14;
-            }
-            memcpy(parent_path, linkpath, parent_len);
-            parent_path[parent_len] = '\0';
-            parent = vfs_resolve_path_at(base_dir, parent_path);
+            *last_slash = '\0';
+            parent = vfs_resolve_path_at(base_dir, linkpath);
+            *last_slash = '/';
             parent_owned = parent != NULL;
         }
         size_t nlen = strlen(last_slash + 1);
         if (nlen == 0 || nlen >= sizeof(link_name)) {
             if (parent_owned) vfs_close(parent);
             TSC_END(symlink_resolve);
-            return (uint64_t)-22;
+            return (uint64_t)(nlen ? -36 : -22);
         }
         strcpy(link_name, last_slash + 1);
     } else {
@@ -772,7 +744,7 @@ static uint64_t do_mknodat(vfs_node_t *dir, uint64_t pathname_ptr,
         default:       return (uint64_t)-22;      // EINVAL (dirs use mkdir)
     }
 
-    char name[128];
+    char name[VFS_NAME_MAX + 1];
     vfs_node_t *parent =
         resolve_parent_and_name_at(dir, path, name, sizeof(name));
     if (!parent) return (uint64_t)-2;
@@ -1024,11 +996,11 @@ static uint64_t sys_link(uint64_t oldpath_ptr, uint64_t newpath_ptr,
 
     // Only the destination *basename* has to fit in file_name[].  The old
     // check compared strlen(newpath) against sizeof(file_name), so any link
-    // whose full destination path was >= 128 bytes failed with ENAMETOOLONG
+    // whose full destination path did not fit in it failed with ENAMETOOLONG
     // even though the name itself was short.  That broke every WebKit cache
     // link: .../WebKitCache/Version 17/Records/<40 hex>/Resource/<40
     // hex>-blob is ~150 bytes with a 45-byte basename.
-    char file_name[128];
+    char file_name[VFS_NAME_MAX + 1];
     const char *dst_slash = NULL;
     for (const char *p = newpath; *p; p++)
         if (*p == '/') dst_slash = p;
@@ -1151,31 +1123,23 @@ static uint64_t sys_linkat(uint64_t olddirfd, uint64_t oldpath_ptr,
     // file_name[] only has to hold the destination *basename*; the full
     // newpath may be much longer (see the comment in sys_link).  The length
     // is validated below, right before the basename is copied into file_name.
-    char file_name[128];
+    char file_name[VFS_NAME_MAX + 1];
 
     // Temporarily override the cwd so resolve_parent_and_name picks up new_base.
     // Instead, parse the new path manually the same way sys_link does.
-    const char *slash = NULL;
-    for (const char *p = newpath; *p; p++)
-        if (*p == '/') slash = p;
+    char *slash = strrchr(newpath, '/');
 
     vfs_node_t *new_parent;
     const char *basename;
     bool new_parent_owned = false;
 
     if (slash) {
-        size_t parent_len = (size_t)(slash - newpath);
-        if (parent_len == 0) {
+        if (slash == newpath) {
             new_parent = fs_root;
         } else {
-            char parent_path[256];
-            if (parent_len >= sizeof(parent_path)) {
-                if (src_owned) vfs_close(src);
-                return (uint64_t)-36;
-            }
-            memcpy(parent_path, newpath, parent_len);
-            parent_path[parent_len] = '\0';
-            new_parent = vfs_resolve_path_at(new_base, parent_path);
+            *slash = '\0';
+            new_parent = vfs_resolve_path_at(new_base, newpath);
+            *slash = '/';
             new_parent_owned = new_parent != NULL;
         }
         basename = slash + 1;

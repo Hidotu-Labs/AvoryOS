@@ -196,7 +196,7 @@ typedef struct vfs_dentry_cache_entry {
   uint64_t name_prefix;
   uint16_t name_len;
   bool valid;
-  char name[128];
+  char name[VFS_NAME_MAX + 1];
 } vfs_dentry_cache_entry_t;
 
 typedef struct vfs_dentry_cache_bucket {
@@ -276,13 +276,15 @@ void vfs_dentry_sync_all(void) {
   }
 }
 
-/* Fast 32-bit FNV-1a hash and register prefix extraction for path components */
+/* Fast 32-bit FNV-1a hash and register prefix extraction for path components.
+ * A name that is too long reports a length above VFS_NAME_MAX, which keeps it
+ * out of the dentry cache instead of matching its own prefix there. */
 static inline uint32_t vfs_component_hash(const char *name, uint16_t *out_len,
                                           uint64_t *out_prefix) {
   uint32_t hash = 2166136261u;
   uint64_t prefix = 0;
   uint16_t len = 0;
-  while (*name && len < 127) {
+  while (*name && len <= VFS_NAME_MAX) {
     uint8_t c = (uint8_t)*name++;
     if (len < 8)
       prefix |= ((uint64_t)c) << (len * 8);
@@ -327,7 +329,7 @@ static vfs_node_t *vfs_dentry_lookup_fast_locked(vfs_node_t *parent, const char 
                                                  uint32_t comp_hash, uint64_t name_prefix,
                                                  bool *negative) {
   *negative = false;
-  if (!parent || !name || (parent->flags & FS_DENTRY_NOCACHE) || len >= 128)
+  if (!parent || !name || (parent->flags & FS_DENTRY_NOCACHE) || len > VFS_NAME_MAX)
     return NULL;
 
   uint32_t slot = hash & VFS_DENTRY_BUCKET_MASK;
@@ -364,7 +366,7 @@ static vfs_node_t *vfs_dentry_lookup_fast(vfs_node_t *parent, const char *name,
                                           uint32_t comp_hash, uint64_t name_prefix,
                                           bool *negative) {
   *negative = false;
-  if (!parent || !name || (parent->flags & FS_DENTRY_NOCACHE) || len >= 128)
+  if (!parent || !name || (parent->flags & FS_DENTRY_NOCACHE) || len > VFS_NAME_MAX)
     return NULL;
 
   if (vfs_dentry_lookup_force_locked || !vfs_rcu_ready())
@@ -466,7 +468,7 @@ static inline vfs_node_t *vfs_dentry_lookup(vfs_node_t *parent, const char *name
 static vfs_node_t *vfs_dentry_insert_fast(vfs_node_t *parent, const char *name,
                                    uint16_t len, uint32_t hash, uint32_t comp_hash,
                                    uint64_t name_prefix, vfs_node_t *child) {
-  if (!parent || !name || len >= 128 || (parent->flags & FS_DENTRY_NOCACHE))
+  if (!parent || !name || len > VFS_NAME_MAX || (parent->flags & FS_DENTRY_NOCACHE))
     return NULL;
 
   uint32_t slot = hash & VFS_DENTRY_BUCKET_MASK;
@@ -969,14 +971,14 @@ static void vfs_path_cache_insert(vfs_node_t *dir, const char *path, vfs_node_t 
  * inside that one bucket, so an entry for a given pair can never live anywhere
  * else.  Scanning all VFS_DENTRY_BUCKETS for it is therefore pure waste, and it
  * is waste paid on every create/unlink/rename - thousands of strcmp() calls
- * against 128-byte name buffers with IRQs masked per bucket.
+ * against whole name buffers with IRQs masked per bucket.
  */
 static void vfs_dentry_bucket_invalidate(vfs_node_t *parent, const char *name) {
   if (!parent || !name)
     return;
 
   size_t len_sz = strlen(name);
-  if (len_sz >= 128)
+  if (len_sz > VFS_NAME_MAX)
     return;
 
   uint16_t len = (uint16_t)len_sz;
@@ -1800,6 +1802,8 @@ static void vfs_dir_changed(vfs_node_t *node) {
 int vfs_create(vfs_node_t *node, char *name, uint16_t permission) {
   if (vfs_mount_readonly(node))
     return -30;
+  if (strlen(name) > VFS_NAME_MAX)
+    return -36; // ENAMETOOLONG
   if ((node->flags & FS_TYPE_MASK) == FS_DIRECTORY && node->create) {
     vfs_readdir_generation_advance(node);
     int result = node->create(node, name, permission);
@@ -1816,6 +1820,8 @@ int vfs_create(vfs_node_t *node, char *name, uint16_t permission) {
 int vfs_mkdir(vfs_node_t *node, char *name, uint16_t permission) {
   if (vfs_mount_readonly(node))
     return -30;
+  if (strlen(name) > VFS_NAME_MAX)
+    return -36; // ENAMETOOLONG
   if ((node->flags & FS_TYPE_MASK) == FS_DIRECTORY && node->mkdir) {
     vfs_readdir_generation_advance(node);
     int result = node->mkdir(node, name, permission);
@@ -1901,6 +1907,8 @@ int vfs_readlink(vfs_node_t *node, char *buf, uint32_t size) {
 int vfs_symlink(vfs_node_t *node, char *name, char *target) {
   if (vfs_mount_readonly(node))
     return -30;
+  if (strlen(name) > VFS_NAME_MAX)
+    return -36; // ENAMETOOLONG
   if ((node->flags & FS_TYPE_MASK) == FS_DIRECTORY && node->symlink) {
     vfs_readdir_generation_advance(node);
     int result = node->symlink(node, name, target);
@@ -1930,6 +1938,8 @@ static void vfs_notify_move(vfs_node_t *old_parent, const char *old_name,
 int vfs_rename(vfs_node_t *node, char *old_name, char *new_name) {
   if (vfs_mount_readonly(node))
     return -30;
+  if (strlen(new_name) > VFS_NAME_MAX)
+    return -36; // ENAMETOOLONG
   if ((node->flags & FS_TYPE_MASK) == FS_DIRECTORY && node->rename) {
     vfs_node_t *source = vfs_finddir(node, old_name);
     vfs_node_t *replaced = vfs_finddir(node, new_name);
@@ -1965,6 +1975,8 @@ int vfs_rename_cross(vfs_node_t *old_parent, char *old_name,
     return -22; // EINVAL
   if (vfs_mount_readonly(old_parent) || vfs_mount_readonly(new_parent))
     return -30; // EROFS
+  if (strlen(new_name) > VFS_NAME_MAX)
+    return -36; // ENAMETOOLONG
   /* ext2/ext4 lookup can return separate VFS handles for the same directory.
    * Pointer inequality does not imply a cross-directory move. Compare the
    * backend, mount and inode before falling back to cross-directory support. */
@@ -2095,6 +2107,8 @@ int vfs_mknod(vfs_node_t *node, char *name, uint16_t permission, uint32_t flags,
               void *device) {
   if (vfs_mount_readonly(node))
     return -30;
+  if (strlen(name) > VFS_NAME_MAX)
+    return -36; // ENAMETOOLONG
   if ((node->flags & FS_TYPE_MASK) == FS_DIRECTORY && node->mknod) {
     vfs_readdir_generation_advance(node);
     int result = node->mknod(node, name, permission, flags, device);
@@ -2258,11 +2272,11 @@ static vfs_node_t *vfs_lookup_cached_path_fast(vfs_node_t *base_dir,
       break;
 
     const char *comp_start = p;
-    char comp[128];
+    char comp[VFS_NAME_MAX + 1];
     uint32_t comp_hash = 2166136261u;
     uint64_t name_prefix = 0;
     int i = 0;
-    while (*p && *p != '/' && i < 127) {
+    while (*p && *p != '/' && i < VFS_NAME_MAX) {
       uint8_t c = (uint8_t)*p++;
       comp[i] = c;
       if (i < 8) {
@@ -2274,8 +2288,10 @@ static vfs_node_t *vfs_lookup_cached_path_fast(vfs_node_t *base_dir,
     comp[i] = '\0';
     uint16_t comp_len = (uint16_t)i;
 
-    /* Only directories can contain another path component. */
-    if ((current->flags & FS_TYPE_MASK) != FS_DIRECTORY ||
+    /* Only directories can contain another path component. An overlong one
+     * is left to the full walk, which rejects it. */
+    if ((*p && *p != '/') ||
+        (current->flags & FS_TYPE_MASK) != FS_DIRECTORY ||
         !vfs_access(current, 1))
       return vfs_cached_walk_abort(resume, current, current_ref, comp_start,
                                    synthetic);
@@ -2432,7 +2448,7 @@ reset_walk: {
   }
 
   while (*p) {
-    char comp[128];
+    char comp[VFS_NAME_MAX + 1];
     uint32_t comp_hash = 2166136261u;
     uint64_t name_prefix = 0;
     int i = 0;
@@ -2442,7 +2458,7 @@ reset_walk: {
     if (*p == '\0')
       break;
 
-    while (*p && *p != '/' && i < 127) {
+    while (*p && *p != '/' && i < VFS_NAME_MAX) {
       uint8_t c = (uint8_t)*p++;
       comp[i] = c;
       if (i < 8) {
@@ -2454,7 +2470,8 @@ reset_walk: {
     comp[i] = '\0';
     uint16_t comp_len = (uint16_t)i;
 
-    if ((current->flags & FS_TYPE_MASK) != FS_DIRECTORY)
+    if ((*p && *p != '/') || /* longer than VFS_NAME_MAX */
+        (current->flags & FS_TYPE_MASK) != FS_DIRECTORY)
       goto fail;
 
     if (__builtin_expect(comp_len == 2 && comp[0] == '.' && comp[1] == '.', 0)) {
@@ -2807,20 +2824,12 @@ static bool vfs_inplace_thread_pins(const vfs_node_t *root, uint64_t mount_id,
   return pinned;
 }
 
-/* Detaches a block filesystem that was mounted in place (no mount namespace). */
-int vfs_inplace_unmount(vfs_node_t *point, unsigned flags) {
-  if (flags & ~(1u | 2u | 8u)) return -22;
-  if (vfs_namespace_active()) return -95;
-  if (!point || point == fs_root) return -22;
-  bool override = (flags & (1u | 2u)) != 0;
-  /* vfs_is_mount_root() takes vfs_mount_lock itself; ask before locking. */
-  bool point_is_root = point->mount_id && vfs_is_mount_root(point);
-
-  spinlock_acquire(&vfs_mount_lock);
-  vfs_mount_entry_t *m = NULL;
+/* Caller holds vfs_mount_lock. */
+static vfs_mount_entry_t *vfs_inplace_find_locked(vfs_node_t *point,
+                                                  bool point_is_root) {
   /* Path lookup may hand back a different node object for the same mount
    * root (dentry cache, ephemeral ext nodes), so also match the mount id of
-   * a node that is that mount's root.  All work below uses the recorded
+   * a node that is that mount's root.  Callers use the recorded
    * target, the node the filesystem actually adopted. */
   for (vfs_mount_entry_t *c = vfs_mount_list; c; c = c->next)
     if (c->saved && (c->target == point ||
@@ -2831,9 +2840,40 @@ int vfs_inplace_unmount(vfs_node_t *point, unsigned flags) {
                      (c->saved->inode == point->inode &&
                       c->saved->device == point->device &&
                       c->saved->mount_id == point->mount_id))) {
-      m = c;
-      break;
+      return c;
     }
+  return NULL;
+}
+
+/* Changing a live ext mount is not supported. Say so instead of claiming a
+ * success that leaves it writable; other mounts keep accepting the call. */
+int vfs_inplace_remount(vfs_node_t *point, bool read_only) {
+  if (!point || point == fs_root)
+    return 0;
+  bool point_is_root = point->mount_id && vfs_is_mount_root(point);
+  int result = 0;
+  spinlock_acquire(&vfs_mount_lock);
+  vfs_mount_entry_t *m = vfs_inplace_find_locked(point, point_is_root);
+  if (m && !strncmp(m->fs_type, "ext", 3)) {
+    bool now = (m->target->flags & FS_READONLY) != 0;
+    if (now != read_only)
+      result = read_only ? -16 : -30; /* EBUSY : EROFS */
+  }
+  spinlock_release(&vfs_mount_lock);
+  return result;
+}
+
+/* Detaches a block filesystem that was mounted in place (no mount namespace). */
+int vfs_inplace_unmount(vfs_node_t *point, unsigned flags) {
+  if (flags & ~(1u | 2u | 8u)) return -22;
+  if (vfs_namespace_active()) return -95;
+  if (!point || point == fs_root) return -22;
+  bool override = (flags & (1u | 2u)) != 0;
+  /* vfs_is_mount_root() takes vfs_mount_lock itself; ask before locking. */
+  bool point_is_root = point->mount_id && vfs_is_mount_root(point);
+
+  spinlock_acquire(&vfs_mount_lock);
+  vfs_mount_entry_t *m = vfs_inplace_find_locked(point, point_is_root);
   if (!m) { spinlock_release(&vfs_mount_lock); return -22; }
   vfs_node_t *root = m->target;
   uint64_t mount_id = m->mount_id;
@@ -3111,8 +3151,8 @@ static vfs_node_t *vfs_probe_node_create(const char *name) {
   if (!node)
     return NULL;
   vfs_node_init(node);
-  strncpy(node->name, name, 127);
-  node->name[127] = '\0';
+  strncpy(node->name, name, VFS_NAME_MAX);
+  node->name[VFS_NAME_MAX] = '\0';
   node->flags = FS_FILE;
   node->mask = 0644;
   return node;
@@ -3539,6 +3579,35 @@ static bool vfs_lockless_selftest(void) {
                       "lockless dentry invalidate drops the entry");
   if (hit)
     vfs_close(hit);
+
+  /* Names of full length: kept apart by their last byte, and one that is too
+   * long never matches the entry it starts with. */
+  char *longest = kmalloc(VFS_NAME_MAX + 2);
+  if (longest) {
+    memset(longest, 'n', VFS_NAME_MAX + 1);
+    longest[VFS_NAME_MAX + 1] = '\0';
+    char last = longest[VFS_NAME_MAX];
+    longest[VFS_NAME_MAX] = '\0';
+    vfs_dentry_insert(parent, longest, child);
+    hit = vfs_dentry_lookup(parent, longest, &negative);
+    vfs_selftest_expect(hit == child, "dentry with the longest name hits");
+    if (hit)
+      vfs_close(hit);
+    longest[VFS_NAME_MAX - 1] = 'm';
+    hit = vfs_dentry_lookup(parent, longest, &negative);
+    vfs_selftest_expect(!hit && !negative, "long names differ in the last byte");
+    if (hit)
+      vfs_close(hit);
+    longest[VFS_NAME_MAX - 1] = 'n';
+    longest[VFS_NAME_MAX] = last;
+    hit = vfs_dentry_lookup(parent, longest, &negative);
+    vfs_selftest_expect(!hit && !negative, "overlong name misses its prefix");
+    if (hit)
+      vfs_close(hit);
+    longest[VFS_NAME_MAX] = '\0';
+    vfs_dentry_invalidate(parent, longest);
+    kfree(longest);
+  }
 
   /* Full-path cache: the same agreement, plus generation invalidation. */
   static const char path[] = "/vfsrcu_selftest";

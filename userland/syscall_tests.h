@@ -1562,6 +1562,15 @@ long ret = syscall(167, "/dev/null", 0);
   return 1;
 }
 
+// Syscall #168: swapoff
+static int test_sc_swapoff_168(void) {
+long ret = syscall(168, "/dev/null");
+  SC_ASSERT(ret == -1 && (errno == EPERM || errno == EINVAL));
+  ret = syscall(168, "/dev/nonexistent_swap");
+  SC_ASSERT(ret == -1 && (errno == EPERM || errno == ENOENT));
+  return 1;
+}
+
 // Syscall #169: reboot
 static int test_sc_reboot_169(void) {
 long ret = syscall(169, 0, 0, 0, NULL);
@@ -3093,6 +3102,7 @@ static const struct single_syscall_test_entry g_all_syscall_tests[] = {
   { 165, "mount", test_sc_mount_165 },
   { 166, "umount2", test_sc_umount2_166 },
   { 167, "swapon", test_sc_swapon_167 },
+  { 168, "swapoff", test_sc_swapoff_168 },
   { 169, "reboot", test_sc_reboot_169 },
   { 170, "sethostname", test_sc_sethostname_170 },
   { 171, "setdomainname", test_sc_setdomainname_171 },

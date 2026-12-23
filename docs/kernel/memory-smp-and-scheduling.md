@@ -25,13 +25,39 @@ The kernel's memory and CPU code is split across `kernel/src/mm/`,
   above physical-page management; they have different lifetime and
   addressability requirements.
 - **Related facilities:** NUMA discovery/migration, page operations, shared
-  memory, zero-page handling, deferred page-table reclamation, and zram.
+  memory, zero-page handling, deferred page-table reclamation, and swap
+  (below).
 
 The code is divided by responsibility rather than one monolithic allocator
 file. For a memory fault, follow the VMA lookup in `mm/vma.c`, page-fault
 handling in `mm/vmm_fault.c`, mapping updates in `mm/vmm_map.c`, and page
 allocation through the PMM. This gives a useful path for tracing where a
 failed user mapping is rejected.
+
+## Swap
+
+`mm/zram/` moves cold private anonymous pages out of memory. A swapped page
+leaves a non-present PTE that holds a slot number, and each such PTE owns one
+reference to its slot. `store.c` keeps the slots, and `zram.c` has reclaim,
+swap-in, and swapoff.
+
+There are two areas:
+
+- **zram** (`/dev/zram0`) stores LZ4-compressed pages in RAM. It is active from
+  boot with priority 100. Boot options: `zram=0` leaves it out, `zram_mb=` sets
+  its logical size, and `zram_limit_mb=` caps the memory it may use.
+- **One disk partition** formatted by `mkswap`, activated by `swapon` with
+  priority -2. It uses at most 4 GiB. Pages that do not compress, or do not fit
+  in zram, go there.
+
+`swapon -p` sets the priority, and the higher-priority area fills first.
+`swapoff` reads every page of an area back before releasing it. It fails with
+`ENOMEM` if they do not fit and `EINTR` on a signal; either way the area stays
+active. Swap files are not supported.
+
+`/proc/swaps` lists the areas, `/proc/meminfo` and `sysinfo()` add them up,
+`/proc/vmstat` has `pswpin` and `pswpout`, and `/proc/zram` has the zram
+counters. `scripts/tests/swap/run.sh` runs this code on the host.
 
 ## CPUs and scheduler
 

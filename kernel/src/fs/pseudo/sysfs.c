@@ -253,7 +253,7 @@ static vfs_node_t *sysfs_mkdir(vfs_node_t *parent, const char *name) {
   if (!dir)
     return NULL;
   vfs_node_init(dir);
-  strncpy(dir->name, name, 127);
+  strncpy(dir->name, name, VFS_NAME_MAX);
   dir->flags = FS_DIRECTORY | FS_PERSISTENT;
   dir->mask = 0555;
   ramfs_mount_on(dir);
@@ -294,7 +294,7 @@ static void sysfs_symlink(vfs_node_t *parent, const char *name,
   if (!sl)
     return;
   vfs_node_init(sl);
-  strncpy(sl->name, name, 127);
+  strncpy(sl->name, name, VFS_NAME_MAX);
   sl->flags = FS_SYMLINK | FS_PERSISTENT;
   sl->mask = 0777;
   sl->readlink = sysfs_readlink_cb;
@@ -648,7 +648,7 @@ static vfs_node_t *sysfs_mkfile(vfs_node_t *parent, const char *name,
   if (!f)
     return NULL;
   vfs_node_init(f);
-  strncpy(f->name, name, 127);
+  strncpy(f->name, name, VFS_NAME_MAX);
   f->flags = FS_FILE | FS_PERSISTENT;
   f->mask = 0444;
 
@@ -689,7 +689,7 @@ static uint32_t zram_attribute_read(vfs_node_t *node, uint32_t offset, uint32_t 
        (unsigned long long)z.peak_bytes, (unsigned long long)z.same_pages);
   else {
     uint64_t value = !strcmp(node->name, "disksize") ? z.capacity_pages * 4096 :
-                     !strcmp(node->name, "mem_limit") ? z.memory_limit : z.enabled;
+                     !strcmp(node->name, "mem_limit") ? z.memory_limit : z.capacity_pages != 0;
     n = snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)value);
   }
   if (offset >= (uint32_t)n) return 0;
@@ -1607,7 +1607,7 @@ static void sysfs_remove_children(vfs_node_t *dir) {
 
     while ((de = vfs_readdir(dir, cookie)) != NULL) {
       cookie = de->d_off;
-      char name[128];
+      char name[VFS_NAME_MAX + 1];
       vfs_node_t *child;
 
       if (strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0) {

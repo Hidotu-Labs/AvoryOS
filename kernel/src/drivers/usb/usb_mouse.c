@@ -18,7 +18,6 @@
  *
  * Interrupt transfers are handled by the HCD:
  *   - xHCI (or any HCD exposing the generic pipe API) via usb_interrupt_open.
- *   - UHCI/OHCI/EHCI through their legacy per-controller pipes.
  *
  * Decoded motion/buttons are handed to mouse_apply_report(), which updates
  * the shared mouse state and pushes evdev events for Xorg.
@@ -34,9 +33,7 @@
 #include <ascension/mm/heap.h>
 #include "../input/mouse.h"
 #include "ehci.h"
-#include "ohci.h"
 #include <ascension/sched/sched.h>
-#include "uhci.h"
 #include "usb.h"
 #include "xhci.h"
 #include <stdbool.h>
@@ -576,12 +573,10 @@ struct usb_mouse_event {
 struct usb_mouse_state {
   bool absolute_pointer;
   struct usb_device *dev;
-  struct uhci_controller *hc; // Non-NULL only for UHCI-backed devices
   uint8_t ep_addr;            // Endpoint address (direction bit + number)
   uint8_t ep_number;          // Endpoint number (0-15)
   uint16_t max_packet;        // Max packet size from endpoint descriptor
   uint8_t interval;           // Polling interval
-  uint8_t data_toggle;        // DATA0/DATA1 toggle for UHCI interrupt IN
   uint8_t interface_number;
 
   // DMA buffer for interrupt transfer data
@@ -597,7 +592,7 @@ struct usb_mouse_state {
   uint32_t reports_decoded;
   bool boot_layout;      // layout was synthesized from the boot protocol
   int8_t halt_result;    // CLEAR_FEATURE(ENDPOINT_HALT) result
-  const char *transport; // "generic", "uhci", "ehci", "ohci" or "none"
+  const char *transport; // "generic", "ehci" or "none"
   uint64_t attach_ms;
   int8_t get_report_result; // GET_REPORT(input) at probe time
   uint8_t get_report[8];
@@ -643,14 +638,7 @@ struct usb_mouse_state {
   bool abs_x_valid;
   bool abs_y_valid;
 
-  // Interrupt transfer scheduling (UHCI path)
-  struct uhci_td *int_td;
-  uint32_t int_td_phys;
-  struct uhci_qh *int_qh;
-  uint32_t int_qh_phys;
-
-  // Interrupt transfer scheduling (OHCI/EHCI paths)
-  struct ohci_int_pipe *ohci_pipe;
+  // Interrupt transfer scheduling
   struct ehci_int_pipe *ehci_pipe;
   struct usb_interrupt_pipe *generic_pipe;
 
@@ -895,85 +883,6 @@ static void usb_mouse_decode(struct usb_mouse_state *ms, const uint8_t *buf,
                        delta.buttons);
 }
 
-// UHCI interrupt transfer setup
-//
-// Uses QH pool indices 8+ to avoid conflicts with keyboard (1-4) and control
-// transfers (0), and TD pool indices starting at 48+ (keyboard uses 32-35).
-
-static void usb_mouse_setup_interrupt_xfer(struct usb_mouse_state *mouse) {
-  struct uhci_controller *hc = mouse->hc;
-
-  int qh_idx = 8 + (int)(mouse - mice);
-  mouse->int_qh = &hc->qh_pool[qh_idx];
-  mouse->int_qh_phys = hc->qh_pool_phys + (qh_idx * sizeof(struct uhci_qh));
-
-  int td_idx = 48 + (int)(mouse - mice);
-  mouse->int_td = &hc->td_pool[td_idx];
-  mouse->int_td_phys = hc->td_pool_phys + (td_idx * sizeof(struct uhci_td));
-
-  uint16_t max_len = mouse->max_packet ? mouse->max_packet - 1 : 7;
-  if (max_len > 0x7FF)
-    max_len = 0x7FF;
-
-  mouse->int_td->link = TD_LINK_TERMINATE;
-  mouse->int_td->status = TD_STATUS_ACTIVE | TD_STATUS_IOC | TD_STATUS_C_ERR;
-  if (usb_speed_is_low(mouse->dev->speed))
-    mouse->int_td->status |= TD_STATUS_LS;
-
-  mouse->int_td->token = ((uint32_t)max_len << 21) |
-                         ((uint32_t)mouse->data_toggle << 19) |
-                         ((uint32_t)mouse->ep_number << 15) |
-                         ((uint32_t)mouse->dev->address << 8) | TD_PID_IN;
-  mouse->int_td->buffer = (uint32_t)mouse->report_buf_phys;
-
-  mouse->int_qh->head = QH_LINK_TERMINATE;
-  mouse->int_qh->element = mouse->int_td_phys;
-
-  uint8_t interval = mouse->interval;
-  if (interval == 0)
-    interval = 8;
-  if (interval > 128)
-    interval = 128;
-
-  uint8_t sched_interval = 1;
-  while (sched_interval < interval && sched_interval < 128)
-    sched_interval <<= 1;
-
-  for (int i = 0; i < 1024; i += sched_interval) {
-    mouse->int_qh->head = hc->frame_list[i];
-    hc->frame_list[i] = mouse->int_qh_phys | TD_LINK_QH;
-  }
-
-  kprintf("%s", ("[USB-MOUSE] Interrupt transfer scheduled (interval="));
-  kprintf("%llu", (unsigned long long)(sched_interval));
-  kprintf("%s", ("ms, endpoint="));
-  kprintf("%llu", (unsigned long long)(mouse->ep_number));
-  kprintf("%s", (")\n"));
-}
-
-static void usb_mouse_resubmit_td(struct usb_mouse_state *mouse) {
-  mouse->data_toggle ^= 1;
-
-  uint16_t max_len = mouse->max_packet ? mouse->max_packet - 1 : 7;
-  if (max_len > 0x7FF)
-    max_len = 0x7FF;
-
-  mouse->int_td->link = TD_LINK_TERMINATE;
-  mouse->int_td->status = TD_STATUS_ACTIVE | TD_STATUS_IOC | TD_STATUS_C_ERR;
-  if (usb_speed_is_low(mouse->dev->speed))
-    mouse->int_td->status |= TD_STATUS_LS;
-
-  mouse->int_td->token = ((uint32_t)max_len << 21) |
-                         ((uint32_t)mouse->data_toggle << 19) |
-                         ((uint32_t)mouse->ep_number << 15) |
-                         ((uint32_t)mouse->dev->address << 8) | TD_PID_IN;
-  mouse->int_td->buffer = (uint32_t)mouse->report_buf_phys;
-
-  __asm__ volatile("mfence" ::: "memory");
-  mouse->int_qh->element = mouse->int_td_phys;
-  __asm__ volatile("mfence" ::: "memory");
-}
-
 // Probe & initialization
 
 struct mouse_candidate {
@@ -1079,16 +988,6 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
     return false;
   kprintf("[USB-MOUSE] using state slot %d (mouse_count=%d)\n", state_index,
         mouse_count);
-
-  // Only cast to uhci_controller if this device is actually on a UHCI HCD.
-  struct uhci_controller *hc = NULL;
-  for (int i = 0; i < uhci_get_controller_count(); i++) {
-    struct uhci_controller *candidate = uhci_get_controller(i);
-    if (candidate && dev->hcd->priv == candidate) {
-      hc = candidate;
-      break;
-    }
-  }
 
   // 1. Read the Configuration Descriptor
   uint8_t config_buf[256];
@@ -1373,7 +1272,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   hid_log_layout(&layout);
 
   // 9. Allocate the DMA report buffer.  Keep it below 4GB: 32-bit-only
-  //    controllers (and the UHCI fallback) would otherwise DMA to a
+  //    controllers (UHCI, OHCI) would otherwise DMA to a
   //    truncated address.
   uint64_t phys;
   void *buf = dma_alloc_page_flags(DMA_FLAG_32BIT, &phys);
@@ -1388,12 +1287,10 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   struct usb_mouse_state *ms = &mice[state_index];
   memset(ms, 0, sizeof(*ms));
   ms->dev = dev;
-  ms->hc = hc;
   ms->ep_addr = chosen->ep_addr;
   ms->ep_number = chosen->ep_number;
   ms->max_packet = chosen->max_packet;
   ms->interval = chosen->interval;
-  ms->data_toggle = 0;
   ms->interface_number = chosen->iface_num;
   ms->report_buf = buf;
   ms->report_buf_phys = phys;
@@ -1458,12 +1355,7 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
   if (ms->generic_pipe) {
     ms->transport = "generic";
     kprintf("%s", ("[USB-MOUSE] Generic HCD interrupt pipe active\n"));
-  } else if (ms->hc != NULL) {
-    ms->transport = "uhci";
-    usb_mouse_setup_interrupt_xfer(ms);
   } else {
-    bool pipe_found = false;
-
     // EHCI path — check if this device is on an EHCI controller
     for (int ci = 0; ci < ehci_get_controller_count(); ci++) {
       struct ehci_controller *ehc = ehci_get_controller(ci);
@@ -1473,28 +1365,9 @@ static bool usb_mouse_probe_with(struct usb_device *dev,
             usb_speed_is_low(dev->speed), ms->report_buf, ms->report_buf_phys);
         if (ms->ehci_pipe) {
           ms->transport = "ehci";
-          pipe_found = true;
         } else
           kprintf("%s", ("[USB-MOUSE] Failed to set up EHCI interrupt pipe\n"));
         break;
-      }
-    }
-
-    // OHCI path — check if this device is on an OHCI controller
-    if (!pipe_found) {
-      for (int ci = 0; ci < ohci_get_controller_count(); ci++) {
-        struct ohci_controller *ohc = ohci_get_controller(ci);
-        if (ohc && dev->hcd->priv == ohc) {
-          ms->ohci_pipe = ohci_setup_int_in(
-              ohc, dev->address, ms->ep_number, ms->max_packet, ms->interval,
-              usb_speed_is_low(dev->speed), ms->report_buf, ms->report_buf_phys);
-          if (ms->ohci_pipe) {
-            ms->transport = "ohci";
-            pipe_found = true;
-          } else
-            kprintf("%s", ("[USB-MOUSE] Failed to set up OHCI interrupt pipe\n"));
-          break;
-        }
       }
     }
   }
@@ -1700,34 +1573,15 @@ static void usb_mouse_poll_locked(void) {
       ehci_int_pipe_resubmit(ms->ehci_pipe);
       continue;
     }
-
-    // OHCI path
-    if (ms->ohci_pipe) {
-      if (!ohci_int_pipe_completed(ms->ohci_pipe))
-        continue;
-      usb_mouse_poll_pipe(ms, ms->ohci_pipe->data_buf, ms->max_packet);
-      ohci_int_pipe_resubmit(ms->ohci_pipe);
-      continue;
-    }
-
-    // UHCI path
-    if (!ms->int_td)
-      continue;
-
-    if (ms->int_td->status & TD_STATUS_ACTIVE)
-      continue;
-
-    if (ms->int_td->status & TD_STATUS_HALTED) {
-      usb_mouse_resubmit_td(ms);
-      continue;
-    }
-
-    uint32_t actual_len = ((ms->int_td->status + 1) & 0x7FF);
-    if (actual_len >= 3 && actual_len <= ms->max_packet)
-      usb_mouse_poll_pipe(ms, ms->report_buf, (uint16_t)actual_len);
-
-    usb_mouse_resubmit_td(ms);
   }
+}
+
+/* UHCI and OHCI mice are also polled by the worker: it covers controllers
+ * whose INTx is misrouted and restarts pipes that are backing off. */
+static bool usb_mouse_on_companion(const struct usb_mouse_state *ms) {
+  return ms->active && ms->generic_pipe && ms->dev && ms->dev->hcd &&
+         (strcmp(ms->dev->hcd->name, "uhci") == 0 ||
+          strcmp(ms->dev->hcd->name, "ohci") == 0);
 }
 
 static uint64_t usb_mouse_poll_fallbacks(void) {
@@ -1742,6 +1596,8 @@ static uint64_t usb_mouse_poll_fallbacks(void) {
         ms->get_report_result < 0 || !ms->dev || !ms->dev->connected)
       continue;
     if (!ms->control_poll_active && xhci_interrupt_pipe_healthy(ms->generic_pipe))
+      continue;
+    if (usb_mouse_on_companion(ms) && ms->generic_pipe->errors == 0)
       continue;
     if (!ms->control_poll_active && now < ms->attach_ms + 3000) {
       uint64_t start_ms = ms->attach_ms + 3000;
@@ -1780,6 +1636,14 @@ static void usb_mouse_worker(void) {
       usb_kbd_poll();
       if (wait_ms > 8)
         wait_ms = 8;
+    }
+    for (int i = 0; i < mouse_count; i++) {
+      if (!usb_mouse_on_companion(&mice[i]))
+        continue;
+      usb_mouse_poll();
+      if (wait_ms > 8)
+        wait_ms = 8;
+      break;
     }
     self->wakeup_ticks = lapic_timer_get_ms() + wait_ms;
     self->state = THREAD_SLEEPING;

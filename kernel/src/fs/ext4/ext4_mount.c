@@ -614,7 +614,7 @@ void ext4_log_flags(ext4_mount_t *mnt) {
     kprintf("%s", (mnt->base.read_only ? " (read-only)\n" : "\n"));
 }
 
-static ext4_mount_t *ext4_init_mount(struct block_device *dev) {
+static ext4_mount_t *ext4_init_mount(struct block_device *dev, bool read_only) {
     uint32_t dev_ss = dev->sector_size ? dev->sector_size : 512;
     if (dev_ss != 512) {
         kprintf("%s", ("[EXT4] Unsupported device sector size.\n"));
@@ -632,8 +632,8 @@ static ext4_mount_t *ext4_init_mount(struct block_device *dev) {
         return NULL;
     }
 
-    bool read_only = false;
-    if (ext4_check_feature_flags(sb, true, &read_only) != 0) {
+    bool features_ro = false;
+    if (ext4_check_feature_flags(sb, true, &features_ro) != 0) {
         return NULL;
     }
 
@@ -647,7 +647,8 @@ static ext4_mount_t *ext4_init_mount(struct block_device *dev) {
 
     base->dev = dev;
     memcpy(&base->sb, sb, sizeof(ext2_superblock_t));
-    base->read_only = read_only;
+    base->read_only = read_only || features_ro;
+    base->no_replay = read_only;
     base->block_size      = 1024 << base->sb.s_log_block_size;
     base->inodes_per_group = base->sb.s_inodes_per_group;
     base->inode_size      = (base->sb.s_rev_level >= 1)
@@ -725,7 +726,7 @@ static ext4_mount_t *ext4_init_mount(struct block_device *dev) {
     return mnt;
 }
 
-int ext4_mount(struct block_device *dev, vfs_node_t *mountpoint) {
+int ext4_mount(struct block_device *dev, vfs_node_t *mountpoint, bool read_only) {
     if (!dev || !mountpoint)
         return -1;
 
@@ -733,7 +734,7 @@ int ext4_mount(struct block_device *dev, vfs_node_t *mountpoint) {
     kprintf("%s", (dev->name));
     kprintf("%s", ("' for ext4 filesystem...\n"));
 
-    ext4_mount_t *mnt = ext4_init_mount(dev);
+    ext4_mount_t *mnt = ext4_init_mount(dev, read_only);
     if (!mnt)
         return -1;
 
@@ -797,7 +798,7 @@ int ext4_mount_root(struct block_device *dev) {
     kprintf("%s", (dev->name));
     kprintf("%s", ("' for ext4 filesystem (as root)...\n"));
 
-    ext4_mount_t *mnt = ext4_init_mount(dev);
+    ext4_mount_t *mnt = ext4_init_mount(dev, false);
     if (!mnt)
         return -1;
 
@@ -908,5 +909,5 @@ int ext4_statfs_impl(vfs_node_t *node, struct statfs_buf *buf) {
 
 int ext4_unmount(vfs_node_t *root) {
   ext2_mount_t *base = root ? (ext2_mount_t *)root->device : NULL;
-  return base ? ext2_flush_metadata(base) : 0;
+  return base ? ext3_commit_mount(base) : 0;
 }

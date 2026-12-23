@@ -553,7 +553,7 @@ static vfs_node_t *finddir(vfs_node_t *node, char *name) {
   if (ready(n->conn)) return NULL;
   if (n->nodeid == 1) inode_nlink(node);
   size_t len = strlen(name);
-  if (!len || len > 127 || strchr(name, '/')) return NULL;
+  if (!len || len > VFS_NAME_MAX || strchr(name, '/')) return NULL;
   struct afuse_entry_out out;
   int got = rpc(n->conn, AFUSE_LOOKUP, n->nodeid, name, len + 1, &out, sizeof(out));
   if (got != sizeof(out) || !out.nodeid) return NULL;
@@ -583,7 +583,7 @@ static struct dirent *readdir(vfs_node_t *node, uint64_t cookie) {
   if (got >= (int)sizeof(struct afuse_dirent)) {
     struct afuse_dirent *d = (void *)data;
     uint32_t record = (sizeof(*d) + d->namelen + 7u) & ~7u;
-    if (d->namelen && d->namelen <= 127 && d->ino <= UINT32_MAX &&
+    if (d->namelen && d->namelen <= VFS_NAME_MAX && d->ino <= UINT32_MAX &&
         d->namelen <= (uint32_t)got - sizeof(*d) &&
         record <= (uint32_t)got &&
         !find_byte(d->name, '/', d->namelen) &&
@@ -616,7 +616,7 @@ static int statfs(vfs_node_t *node, struct statfs_buf *out) {
 static int name_length(const char *name, size_t *out) {
   size_t len = name ? strlen(name) : 0;
   if (!len || strchr(name, '/')) return -22;
-  if (len > 127) return -36; /* vfs_node_t names, as in finddir */
+  if (len > VFS_NAME_MAX) return -36; /* vfs_node_t names, as in finddir */
   *out = len; return 0;
 }
 /* Build `head` followed by NUL-terminated names into one request payload. */
@@ -830,7 +830,7 @@ static vfs_node_t *make_inode(struct fuse_connection *c, uint64_t id,
   if (!n || !node) { kfree(n); kfree(node); return NULL; }
   n->magic = FUSE_INODE_MAGIC; n->conn = c; n->nodeid = id; n->lookup = lookup; n->attrs_valid = lookup; n->nlink = attr->nlink;
   conn_get(c); __atomic_add_fetch(&c->nodes, 1, __ATOMIC_RELAXED);
-  vfs_node_init(node); strncpy(node->name, name, 127);
+  vfs_node_init(node); strncpy(node->name, name, VFS_NAME_MAX);
   bool writable = !(c->mount_flags & 1);
   node->flags = (writable ? 0 : FS_READONLY) | FS_DENTRY_NOCACHE |
       (type == 0040000 ? FS_DIRECTORY : type == 0120000 ? FS_SYMLINK : FS_FILE);

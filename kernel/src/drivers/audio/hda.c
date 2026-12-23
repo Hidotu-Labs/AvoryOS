@@ -22,6 +22,7 @@
 #include <ascension/sched/wait.h>
 #include "../manager/device.h"
 #include "../pci/pci.h"
+#include "../pci/pci_irq.h"
 
 // Cyclic DMA ring.  The whole ring is hardware look-ahead: every byte written
 // is only audible once the ring has drained behind it, so keep it to a few
@@ -78,6 +79,7 @@ static uint16_t hda_slot_bytes[HDA_BDL_ENTRIES];
 // stream started, hda_refill_pos counts descriptors reprogrammed since then,
 // and hda_last_lpib is the raw ring offset at the previous service call.
 static volatile uint32_t hda_last_lpib = 0;
+static uint32_t hda_last_wallclk = 0;
 static volatile uint64_t hda_lpib_pos = 0;
 static volatile uint64_t hda_refill_pos = 0;
 static volatile uint8_t  hda_playing_desc = 0;
@@ -92,6 +94,21 @@ static uint32_t hda_safety_scale = 1;
 static volatile uint64_t hda_last_underrun_ms = 0;
 static uint32_t hda_last_grow_ms = 0;
 static volatile uint32_t hda_queue_limit = HDA_DEFAULT_QUEUE_BYTES;
+
+static struct pci_irq hda_irq;
+
+// Playback health counters, reported by /proc/asound/hda.
+static struct {
+    uint64_t irqs;
+    uint64_t starts;
+    uint64_t underruns;      // descriptors that played some silence
+    uint64_t fifo_errors;    // controller could not fetch samples in time
+    uint64_t desc_errors;
+    uint64_t lpib_backsteps; // position register read lower than before
+    uint64_t missed_laps;    // whole DMA revolutions without service
+    uint64_t reset_timeouts;
+} hda_stats;
+static uint8_t hda_dac_gain, hda_pin_gain;
 
 // Kernel Audio Ring Buffer
 static uint8_t *hda_ring = NULL;
@@ -177,6 +194,52 @@ static inline void hda_sd_write16(uint32_t reg, uint16_t val) {
 
 static inline void hda_sd_write32(uint32_t reg, uint32_t val) {
     *(volatile uint32_t *)(hda_base + hda_stream_offset + reg) = val;
+}
+
+// Write samples back to memory.  A controller that issues no-snoop reads
+// bypasses the CPU caches and would otherwise play stale cache lines.
+static void hda_flush_samples(const void *data, uint32_t bytes) {
+    if (!bytes)
+        return;
+    uintptr_t end = (uintptr_t)data + bytes;
+    for (uintptr_t line = (uintptr_t)data & ~(uintptr_t)63; line < end; line += 64)
+        __asm__ volatile("clflush (%0)" :: "r"(line) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+// Bus-level setup that QEMU does not model.  Must be repeated after S3.
+static void hda_init_pci_link(void) {
+    uint8_t bus = hda_pci->bus, slot = hda_pci->slot, func = hda_pci->func;
+
+    if (hda_pci->vendor_id == 0x8086) {
+        // TCSEL: keep sample fetches on traffic class 0.  Other classes are
+        // not snooped and give static on some boards.
+        uint8_t tcsel = pci_config_read8(bus, slot, func, 0x44);
+        pci_config_write8(bus, slot, func, 0x44, tcsel & ~0x07);
+    } else if (hda_pci->vendor_id == 0x1002 && hda_pci->device_id == 0x4383) {
+        // SB600/700 southbridge: enable snooping.
+        uint8_t misc = pci_config_read8(bus, slot, func, 0x42);
+        pci_config_write8(bus, slot, func, 0x42, (misc & ~0x07) | 0x02);
+    }
+
+    uint8_t pcie = asc_pci_find_capability(hda_pci, 0x10);
+    if (pcie) { // Device Control bit 11: Enable No Snoop
+        uint16_t devctl = pci_config_read16(bus, slot, func, pcie + 8);
+        if (devctl & (1U << 11))
+            pci_config_write16(bus, slot, func, pcie + 8,
+                               devctl & ~(1U << 11));
+    }
+}
+
+// Enable only the output stream interrupt.  Codec wake events are never
+// handled here, so a latched one would hold the interrupt asserted: a storm
+// on INTx, and no further messages on MSI.
+static void hda_enable_interrupts(void) {
+    hda_write16(HDA_REG_WAKEEN, 0);
+    hda_write16(HDA_REG_STATESTS, 0x7FFF);
+    hda_write8(HDA_REG_RIRBSTS, 0x05);
+    hda_sd_write8(HDA_SD_STS, 0x1C);
+    hda_write32(HDA_REG_INTCTL, HDA_INTCTL_GIE | HDA_INTCTL_SIE(hda_iss));
 }
 
 // Immediate Command Execution
@@ -291,15 +354,49 @@ static uint16_t hda_compute_format(uint32_t rate, uint8_t channels, uint8_t bits
     return fmt;
 }
 
+// Clear RUN and wait for the DMA engine to stop.
+static void hda_stop_dma(void) {
+    uint8_t ctl = hda_sd_read8(HDA_SD_CTL);
+    hda_sd_write8(HDA_SD_CTL, ctl & ~HDA_SD_CTL_RUN);
+    for (int i = 0; i < 300 && (hda_sd_read8(HDA_SD_CTL) & HDA_SD_CTL_RUN); i++)
+        io_wait();
+}
+
+// Reset the stream and program its descriptor.  The reset is what moves the
+// DMA engine back to descriptor 0: toggling RUN only pauses and resumes it on
+// real controllers (QEMU rewinds on RUN, which hides the difference).
+static bool hda_program_stream(void) {
+    hda_stop_dma();
+    hda_sd_write8(HDA_SD_CTL, HDA_SD_CTL_SRST);
+    int timeout = 300;
+    while (!(hda_sd_read8(HDA_SD_CTL) & HDA_SD_CTL_SRST) && --timeout)
+        io_wait();
+    hda_sd_write8(HDA_SD_CTL, 0);
+    timeout = 300;
+    while ((hda_sd_read8(HDA_SD_CTL) & HDA_SD_CTL_SRST) && --timeout)
+        io_wait();
+    if (!timeout)
+        hda_stats.reset_timeouts++;
+
+    hda_sd_write8(HDA_SD_STS, 0x1C);
+    hda_sd_write8(HDA_SD_CTL + 2, (1U << 4)); // Stream Tag 1
+    hda_sd_write32(HDA_SD_BDLPL, (uint32_t)hda_bdl_phys);
+    hda_sd_write32(HDA_SD_BDLPU, (uint32_t)(hda_bdl_phys >> 32));
+    hda_sd_write32(HDA_SD_CBL, HDA_HW_BYTES);
+    hda_sd_write16(HDA_SD_LVI, HDA_BDL_ENTRIES - 1);
+    hda_sd_write16(HDA_SD_FMT, hda_compute_format(current_sample_rate,
+                                                 current_channels,
+                                                 current_bits));
+    return timeout != 0;
+}
+
 // Apply Hardware Format
 static void hda_apply_format(uint32_t rate, uint8_t channels, uint8_t bits) {
     if (!hda_present) return;
 
     uint16_t fmt = hda_compute_format(rate, channels, bits);
 
-    uint8_t ctl = hda_sd_read8(HDA_SD_CTL);
-    hda_sd_write8(HDA_SD_CTL, ctl & ~HDA_SD_CTL_RUN);
-
+    hda_stop_dma();
     hda_sd_write16(HDA_SD_FMT, fmt);
 
     if (active_dac_nid) {
@@ -369,6 +466,7 @@ static void hda_refill_future_slots(uint32_t lpib) {
         memcpy(hda_buffers[slot] + offset, hda_ring + ring_tail, first_part);
         if (count > first_part)
             memcpy(hda_buffers[slot] + offset + first_part, hda_ring, count - first_part);
+        hda_flush_samples(hda_buffers[slot] + offset, count);
         ring_tail = (ring_tail + count) % HDA_RING_SIZE;
         ring_count -= count;
         hda_slot_bytes[slot] += count;
@@ -404,22 +502,15 @@ static void hda_note_underrun(void) {
     hda_apply_queue_limit();
 }
 
-// Keep queue headroom stable during continuous playback to avoid abrupt queue shrinkage.
-static void hda_safety_tick(void) {
-    return;
-}
-
 // Prime every descriptor from the staging ring and start the DMA engine.
-// RUN 0->1 restarts the DMA at BDL entry 0: the controller re-parses the BDL
-// and clears LPIB (QEMU's intel_hda_parse_bdl() does exactly this, and the
-// previous refill code relied on it).  Never seed the rotation from the frozen
-// LPIB left by a previous run -- that shifts every refill by one or more
-// descriptors and overwrites slots the DAC has not played yet, which drops
-// whole periods and makes playback stutter.
+// hda_program_stream() puts the DMA engine at BDL entry 0 with LPIB 0, so the
+// slot rotation always starts from zero.
 static void hda_start_stream(void) {
     if (!hda_present)
         return;
 
+    hda_program_stream();
+    hda_stats.starts++;
     hda_last_lpib = 0;
     hda_lpib_pos = 0;
     hda_refill_pos = 0;
@@ -429,26 +520,53 @@ static void hda_start_stream(void) {
     uint32_t pending = 0;
     for (int i = 0; i < HDA_BDL_ENTRIES; i++) {
         uint32_t copied = hda_fill_dma_slot(hda_buffers[i]);
+        hda_flush_samples(hda_buffers[i], HDA_BUFFER_SIZE);
         hda_slot_bytes[i] = (uint16_t)copied;
         pending += copied;
     }
     hda_dma_pending = pending;
 
-    uint8_t ctl = hda_sd_read8(HDA_SD_CTL);
-    hda_sd_write8(HDA_SD_CTL, ctl | HDA_SD_CTL_RUN | HDA_SD_CTL_IOCE |
+    hda_sd_write8(HDA_SD_CTL, HDA_SD_CTL_RUN | HDA_SD_CTL_IOCE |
                               HDA_SD_CTL_FEIE | HDA_SD_CTL_DEIE);
+    hda_last_wallclk = hda_read32(HDA_REG_WALCLK);
     hda_is_playing = true;
 }
 
-// Program every descriptor the DAC has finished since the last call.  LPIB is
-// authoritative within one DMA revolution, including delayed/coalesced IRQs.
-// The live descriptor is excluded from refilling. Longer service gaps cannot
-// be inferred from the modulo LPIB alone. Must hold hda_stream_lock.
+// Bytes played since the last call.  LPIB only gives the position within the
+// DMA ring, so the controller's 24 MHz wall clock settles the two ambiguous
+// cases: a position that briefly reads lower than before (which would look like
+// almost a full revolution and blank the whole ring), and a service gap longer
+// than one revolution.
+static uint32_t hda_advance_position(void) {
+    uint32_t lpib = hda_sd_read32(HDA_SD_LPIB) % HDA_HW_BYTES;
+    uint32_t wallclk = hda_read32(HDA_REG_WALCLK);
+    uint32_t delta = (lpib + HDA_HW_BYTES - hda_last_lpib) % HDA_HW_BYTES;
+    uint64_t byte_rate = (uint64_t)current_sample_rate * current_channels *
+                         (current_bits / 8);
+    uint64_t expected = (uint64_t)(uint32_t)(wallclk - hda_last_wallclk) *
+                        byte_rate / 24000000U;
+
+    if (delta > HDA_HW_BYTES / 2 && expected < delta / 2) {
+        hda_stats.lpib_backsteps++;
+        return 0; // keep the old position until the register passes it
+    }
+    if (expected > delta) {
+        uint32_t laps = (uint32_t)((expected - delta + HDA_HW_BYTES / 4) /
+                                   HDA_HW_BYTES);
+        hda_stats.missed_laps += laps;
+        delta += laps * HDA_HW_BYTES;
+    }
+    hda_last_lpib = lpib;
+    hda_last_wallclk = wallclk;
+    return delta;
+}
+
+// Program every descriptor the DAC has finished since the last call.
+// The live descriptor is excluded from refilling. Must hold hda_stream_lock.
 // This routine never invokes callbacks: callers may be submitting ALSA data.
 static void hda_service_descriptors(void) {
-    uint32_t lpib = hda_sd_read32(HDA_SD_LPIB) % HDA_HW_BYTES;
-    uint32_t delta = (lpib + HDA_HW_BYTES - hda_last_lpib) % HDA_HW_BYTES;
-    hda_last_lpib = lpib;
+    uint32_t delta = hda_advance_position();
+    uint32_t lpib = hda_last_lpib;
 
     if (delta) {
         hda_lpib_pos += delta;
@@ -470,13 +588,18 @@ static void hda_service_descriptors(void) {
 
         if (hda_slot_bytes[slot] < HDA_BUFFER_SIZE) {
             hda_underflow_count++;
+            hda_stats.underruns++;
             hda_note_underrun();
         } else hda_underflow_count = 0;
         hda_slot_bytes[slot] = 0;
         memset(hda_buffers[slot], 0, HDA_BUFFER_SIZE);
+        hda_flush_samples(hda_buffers[slot], HDA_BUFFER_SIZE);
         hda_refill_pos++;
         refills++;
     }
+    // After a gap of more than one revolution every slot has been recycled.
+    if (hda_refill_pos < completed)
+        hda_refill_pos = completed;
 
     if (hda_underflow_count > HDA_BDL_ENTRIES)
         hda_underflow_count = HDA_BDL_ENTRIES;
@@ -490,34 +613,53 @@ static void hda_isr(struct registers *regs) {
         return;
 
     uint32_t intsts = hda_read32(HDA_REG_INTSTS);
-    if (!(intsts & (1U << 31))) {
+    if (intsts == 0xFFFFFFFFU || !(intsts & HDA_INTCTL_SIE(hda_iss)))
         return;
-    }
+
+    const uint8_t events = HDA_SD_STS_BCIS | HDA_SD_STS_FIFOE | HDA_SD_STS_DESE;
+    uint8_t seen = 0, sts;
 
     spinlock_acquire(&hda_stream_lock);
-    uint8_t sts = hda_sd_read8(HDA_SD_STS);
-    if (!(sts & (HDA_SD_STS_BCIS | HDA_SD_STS_FIFOE | HDA_SD_STS_DESE))) {
-        spinlock_release(&hda_stream_lock);
-        return;
+    /* MSI sends a new message only after every cause has been cleared, so
+     * recheck for one that arrived while the first was being acknowledged. */
+    for (int i = 0; i < 4 && (sts = hda_sd_read8(HDA_SD_STS) & events); i++) {
+        hda_sd_write8(HDA_SD_STS, sts);
+        seen |= sts;
     }
-
-    // Clear interrupt status bits
-    hda_sd_write8(HDA_SD_STS, sts);
-
-    if (sts & HDA_SD_STS_BCIS) {
-        if (hda_is_playing) {
+    if (seen) {
+        hda_stats.irqs++;
+        if (seen & HDA_SD_STS_FIFOE) hda_stats.fifo_errors++;
+        if (seen & HDA_SD_STS_DESE) hda_stats.desc_errors++;
+        if ((seen & HDA_SD_STS_BCIS) && hda_is_playing)
             hda_service_descriptors();
-            hda_safety_tick();
-        }
     }
     spinlock_release(&hda_stream_lock);
-    if (sts & HDA_SD_STS_BCIS) {
+    if (seen & HDA_SD_STS_BCIS) {
         if (hda_tick_callback) {
             hda_tick_callback();
         }
         // Wake all threads blocked on wait_queue / poll
         wait_queue_wake_all(&hda_wait_queue);
     }
+}
+
+// Output amplifier step that means 0 dB.  Anything above it is a boost, which
+// clips full-scale samples.
+static uint8_t hda_unity_gain(uint8_t nid) {
+    uint32_t wcap = hda_exec_verb(active_codec, nid, HDA_VERB_GET_PARAM,
+                                  HDA_PARAM_AUDIO_WIDGET_CAP);
+    if (!(wcap & (1U << 2))) // no output amplifier
+        return 0;
+    // Bit 3: the widget overrides the function group's amplifier parameters.
+    uint8_t source = (wcap & (1U << 3)) ? nid : active_afg_nid;
+    return hda_exec_verb(active_codec, source, HDA_VERB_GET_PARAM,
+                         HDA_PARAM_OUTPUT_AMP_CAP) & 0x7F;
+}
+
+// Unmute the output amplifiers on the route at 0 dB, left and right.
+static void hda_apply_gain(void) {
+    hda_exec_verb_16(active_codec, active_pin_nid, 0x3, 0xB000 | hda_pin_gain);
+    hda_exec_verb_16(active_codec, active_dac_nid, 0x3, 0xB000 | hda_dac_gain);
 }
 
 // Discover and Route Codec Audio Path
@@ -608,13 +750,18 @@ static bool hda_setup_codec(void) {
     kprintf("0x%08X", (unsigned)(active_dac_pcm_caps));
     kprintf("%s", ("\n"));
 
-    // Configure Pin Complex: Enable Output + EAPD + 0dB Gain
+    // Configure Pin Complex: Enable Output + EAPD
     hda_exec_verb(active_codec, active_pin_nid, HDA_VERB_SET_PIN_WIDGET_CTRL, 0x40); // Pin Out Enable
     hda_exec_verb(active_codec, active_pin_nid, HDA_VERB_SET_EAPD_BTLENABLE, 0x02);  // EAPD On
-    hda_exec_verb_16(active_codec, active_pin_nid, 0x3, 0xB07F); // Unmute + Max Amp Gain Left/Right
 
-    // Configure DAC: Unmute + Max Gain + Route to Stream 1 Channel 0
-    hda_exec_verb_16(active_codec, active_dac_nid, 0x3, 0xB07F); // Unmute + Max Amp Gain Left/Right
+    hda_pin_gain = hda_unity_gain(active_pin_nid);
+    hda_dac_gain = hda_unity_gain(active_dac_nid);
+    hda_apply_gain();
+    kprintf("[HDA] Route: codec %u DAC 0x%02x (gain 0x%02x) -> pin 0x%02x (gain 0x%02x)\n",
+            active_codec, active_dac_nid, hda_dac_gain, active_pin_nid,
+            hda_pin_gain);
+
+    // Configure DAC: Route to Stream 1 Channel 0
     hda_exec_verb(active_codec, active_dac_nid, HDA_VERB_SET_CONV_STREAM_CHAN, (1 << 4) | 0); // Stream 1, Channel 0
     hda_exec_verb_16(active_codec, active_dac_nid, 0x2, HDA_FMT_48KHZ_16BIT_STEREO);
 
@@ -641,8 +788,7 @@ static bool hda_restore_cached_codec_route(void) {
                   HDA_VERB_SET_PIN_WIDGET_CTRL, 0x40);
     hda_exec_verb(active_codec, active_pin_nid,
                   HDA_VERB_SET_EAPD_BTLENABLE, 0x02);
-    hda_exec_verb_16(active_codec, active_pin_nid, 0x3, 0xB07F);
-    hda_exec_verb_16(active_codec, active_dac_nid, 0x3, 0xB07F);
+    hda_apply_gain();
     hda_exec_verb(active_codec, active_dac_nid,
                   HDA_VERB_SET_CONV_STREAM_CHAN, (1U << 4));
     return true;
@@ -694,7 +840,13 @@ int hda_resume_from_s3(void) {
     uint16_t command = pci_config_read16(hda_pci->bus, hda_pci->slot,
                                          hda_pci->func, 0x04);
     pci_config_write16(hda_pci->bus, hda_pci->slot, hda_pci->func, 0x04,
-                       command | 0x0006);
+                       command | 0x0006 |
+                           (hda_irq.mode == PCI_IRQ_MSI ? (1U << 10) : 0));
+    if (hda_irq.mode == PCI_IRQ_MSI &&
+        !pci_msi_enable(hda_pci, &hda_irq.msi, pci_irq_vector(&hda_irq, 0),
+                        (uint8_t)lapic_get_id()))
+        goto failed;
+    hda_init_pci_link();
     hda_write32(HDA_REG_INTCTL, 0);
 
     uint32_t gctl = hda_read32(HDA_REG_GCTL);
@@ -717,30 +869,11 @@ int hda_resume_from_s3(void) {
     if (!hda_restore_cached_codec_route() && !hda_setup_codec())
         goto failed;
 
-    hda_sd_write8(HDA_SD_CTL, HDA_SD_CTL_SRST);
-    timeout = 100000;
-    while (!(hda_sd_read8(HDA_SD_CTL) & HDA_SD_CTL_SRST) && --timeout)
-        io_wait();
-    if (!timeout)
+    if (!hda_program_stream())
         goto failed;
-    hda_sd_write8(HDA_SD_CTL, 0);
-    timeout = 100000;
-    while ((hda_sd_read8(HDA_SD_CTL) & HDA_SD_CTL_SRST) && --timeout)
-        io_wait();
-    if (!timeout)
-        goto failed;
-
-    hda_sd_write8(HDA_SD_STS, 0x1C);
-    hda_sd_write32(HDA_SD_BDLPL, (uint32_t)hda_bdl_phys);
-    hda_sd_write32(HDA_SD_BDLPU, (uint32_t)(hda_bdl_phys >> 32));
-    hda_sd_write32(HDA_SD_CBL, HDA_BDL_ENTRIES * HDA_BUFFER_SIZE);
-    hda_sd_write16(HDA_SD_LVI, HDA_BDL_ENTRIES - 1);
-    uint16_t format = hda_compute_format(current_sample_rate,
-                                         current_channels, current_bits);
-    hda_sd_write16(HDA_SD_FMT, format);
-    hda_exec_verb_16(active_codec, active_dac_nid, 0x2, format);
-    hda_sd_write8(HDA_SD_CTL + 2, (1U << 4));
-    hda_write32(HDA_REG_INTSTS, 0xFFFFFFFFU);
+    hda_exec_verb_16(active_codec, active_dac_nid, 0x2,
+                     hda_compute_format(current_sample_rate, current_channels,
+                                        current_bits));
 
     hal_irq_state_t irq_flags = hal_irq_save();
     spinlock_acquire(&hda_stream_lock);
@@ -748,13 +881,9 @@ int hda_resume_from_s3(void) {
     hda_lpib_pos = 0;
     hda_refill_pos = 0;
     hda_playing_desc = 0;
+    hda_enable_interrupts();
     if (hda_s3_was_playing)
         hda_start_stream();
-    else
-        hda_sd_write8(HDA_SD_CTL, HDA_SD_CTL_IOCE | HDA_SD_CTL_FEIE |
-                                      HDA_SD_CTL_DEIE);
-    hda_write32(HDA_REG_INTCTL,
-                HDA_INTCTL_GIE | HDA_INTCTL_CIE | (1U << hda_iss));
     hda_s3_was_playing = false;
     hda_s3_suspended = false;
     spinlock_release(&hda_stream_lock);
@@ -820,6 +949,7 @@ void hda_init(void) {
         return;
     }
     hda_base = (volatile uint8_t *)mapped;
+    hda_init_pci_link();
     uint64_t hhdm = pmm_get_hhdm_offset();
 
     // Controller Reset Sequence
@@ -867,40 +997,29 @@ void hda_init(void) {
         hda_bdl[i].length = HDA_BUFFER_SIZE;
         hda_bdl[i].flags = HDA_BDL_FLAG_IOC;
     }
+    hda_flush_samples(hda_bdl, HDA_BDL_ENTRIES * sizeof(*hda_bdl));
 
     // Allocate software ring buffer
     hda_ring = kmalloc(HDA_RING_SIZE);
     if (!hda_ring) return;
     memset(hda_ring, 0, HDA_RING_SIZE);
 
-    // Reset Output Stream
-    hda_sd_write8(HDA_SD_CTL, HDA_SD_CTL_SRST);
-    timeout = 10000;
-    while (!(hda_sd_read8(HDA_SD_CTL) & HDA_SD_CTL_SRST) && --timeout) io_wait();
+    if (!hda_program_stream()) {
+        kprintf("%s", ("[HDA] Output stream reset failed!\n"));
+        return;
+    }
 
-    hda_sd_write8(HDA_SD_CTL, 0);
-    timeout = 10000;
-    while ((hda_sd_read8(HDA_SD_CTL) & HDA_SD_CTL_SRST) && --timeout) io_wait();
-
-    hda_sd_write8(HDA_SD_STS, 0x1C);
-
-    // Program Stream Descriptor
-    hda_sd_write32(HDA_SD_BDLPL, (uint32_t)(hda_bdl_phys & 0xFFFFFFFF));
-    hda_sd_write32(HDA_SD_BDLPU, (uint32_t)(hda_bdl_phys >> 32));
-    hda_sd_write32(HDA_SD_CBL, HDA_BDL_ENTRIES * HDA_BUFFER_SIZE);
-    hda_sd_write16(HDA_SD_LVI, HDA_BDL_ENTRIES - 1);
-    hda_sd_write16(HDA_SD_FMT, HDA_FMT_48KHZ_16BIT_STEREO);
-
-    // Install IRQ Handler (Level-triggered active-low)
-    uint8_t irq = hda_pci->irq_line;
-    irq_install_handler(irq, hda_isr, 0x000F);
-
-    // Enable Controller & Stream Interrupts
-    uint32_t intctl = hda_read32(HDA_REG_INTCTL);
-    hda_write32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE | HDA_INTCTL_CIE | (1U << hda_iss));
-
-    hda_sd_write8(HDA_SD_CTL + 2, (1 << 4)); // Stream Tag 1
-    hda_sd_write8(HDA_SD_CTL, HDA_SD_CTL_IOCE | HDA_SD_CTL_FEIE | HDA_SD_CTL_DEIE);
+    // Prefer MSI: a PCI interrupt line read from config space is only a guess
+    // once the I/O APIC is in use, and it is shared with other devices.
+    const isr_t handler = hda_isr;
+    if (!pci_irq_request_modes(hda_pci, &hda_irq, &handler, 1,
+                               (uint8_t)lapic_get_id(),
+                               PCI_IRQ_MODE_MSI | PCI_IRQ_MODE_INTX))
+        kprintf("%s", ("[HDA] No interrupt available; playback will stutter.\n"));
+    else
+        kprintf("[HDA] Using %s\n",
+                hda_irq.mode == PCI_IRQ_MSI ? "MSI" : "INTx");
+    hda_enable_interrupts();
 
     hda_present = true;
     kprintf("%s", ("[OK] Intel High Definition Audio (HDA) Initialized.\n"));
@@ -917,6 +1036,45 @@ void hda_init(void) {
 
 bool hda_is_present(void) {
     return hda_present;
+}
+
+int hda_format_stats(char *buffer, uint32_t size) {
+    if (!hda_present)
+        return snprintf(buffer, size, "no HDA controller\n");
+    spinlock_acquire(&hda_stream_lock);
+    int n = snprintf(
+        buffer, size,
+        "controller:     %04x:%04x\n"
+        "interrupt:      %s\n"
+        "route:          codec %u dac 0x%02x gain 0x%02x pin 0x%02x gain 0x%02x\n"
+        "format:         %u Hz %u ch %u bit\n"
+        "playing:        %u\n"
+        "queued bytes:   %u of %u\n"
+        "irqs:           %llu\n"
+        "starts:         %llu\n"
+        "underruns:      %llu\n"
+        "fifo errors:    %llu\n"
+        "desc errors:    %llu\n"
+        "lpib backsteps: %llu\n"
+        "missed laps:    %llu\n"
+        "reset timeouts: %llu\n",
+        hda_pci->vendor_id, hda_pci->device_id,
+        hda_irq.mode == PCI_IRQ_MSI    ? "MSI"
+        : hda_irq.mode == PCI_IRQ_INTX ? "INTx"
+                                       : "none",
+        active_codec, active_dac_nid, hda_dac_gain, active_pin_nid,
+        hda_pin_gain, current_sample_rate, current_channels, current_bits,
+        hda_is_playing, ring_count + hda_dma_pending, hda_queue_limit,
+        (unsigned long long)hda_stats.irqs,
+        (unsigned long long)hda_stats.starts,
+        (unsigned long long)hda_stats.underruns,
+        (unsigned long long)hda_stats.fifo_errors,
+        (unsigned long long)hda_stats.desc_errors,
+        (unsigned long long)hda_stats.lpib_backsteps,
+        (unsigned long long)hda_stats.missed_laps,
+        (unsigned long long)hda_stats.reset_timeouts);
+    spinlock_release(&hda_stream_lock);
+    return n;
 }
 
 // HDA_PARAM_PCM_SIZE_RATE of the active DAC (0 if unknown).
@@ -1138,8 +1296,7 @@ void hda_reset_stream(void) {
     hda_refill_pos = 0;
     hda_playing_desc = 0;
     memset(hda_slot_bytes, 0, sizeof(hda_slot_bytes));
-    uint32_t ctl = hda_sd_read32(HDA_SD_CTL);
-    hda_sd_write32(HDA_SD_CTL, ctl & ~HDA_SD_CTL_RUN);
+    hda_stop_dma();
     spinlock_release(&hda_stream_lock);
     wait_queue_wake_all(&hda_wait_queue);
 }

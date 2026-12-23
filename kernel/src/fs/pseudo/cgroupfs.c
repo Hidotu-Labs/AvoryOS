@@ -46,7 +46,7 @@ struct cgroupfs_group {
   struct cgroupfs_group *next_all;
   /* Directory name below the parent; empty for a hierarchy root. Written
    * once before the group is reachable from the filesystem. */
-  char name[128];
+  char name[VFS_NAME_MAX + 1];
   vfs_node_t *events; /* cgroup.events, for IN_MODIFY when empty/frozen */
   bool removed;
 

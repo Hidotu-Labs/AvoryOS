@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ISO9660_NAME_MAX 127
+#define ISO9660_NAME_MAX VFS_NAME_MAX
 #define ISO9660_SYMLINK_MAX 4095
 #define ISO9660_MAX_SUSP_DEPTH 4
 #define ISO9660_MAX_EXTENTS 256

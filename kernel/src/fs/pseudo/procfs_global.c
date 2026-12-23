@@ -1,3 +1,4 @@
+#include <ascension/drivers/cpu/cpu_drivers.h>
 #include "procfs_internal.h"
 
 uint32_t procfs_vmstat_read(vfs_node_t *node, uint32_t offset,
@@ -5,17 +6,22 @@ uint32_t procfs_vmstat_read(vfs_node_t *node, uint32_t offset,
   char buf[512];
   struct vfs_pc_stats s;
   vfs_pc_stats_read(&s);
+  struct zram_stats z;
+  zram_get_stats(&z);
   int len = snprintf(buf, sizeof(buf),
       "kswapd_passes %llu\n"
       "kswapd_reclaimed_pages %llu\n"
       "idle_trim_reclaimed_pages %llu\n"
       "writeback_nodes %llu\n"
-      "writeback_pages %llu\n",
+      "writeback_pages %llu\n"
+      "pswpin %llu\n"
+      "pswpout %llu\n",
       (unsigned long long)s.kswapd_passes,
       (unsigned long long)s.kswapd_reclaimed,
       (unsigned long long)s.idle_reclaimed,
       (unsigned long long)s.writeback_nodes,
-      (unsigned long long)s.writeback_pages);
+      (unsigned long long)s.writeback_pages,
+      (unsigned long long)z.swapins, (unsigned long long)z.swapouts);
 
   node->length = (uint32_t)len;
   if (offset >= (uint32_t)len)
@@ -71,7 +77,8 @@ uint32_t procfs_meminfo_read(vfs_node_t *node, uint32_t offset, uint32_t size,
   uint64_t ksm_shared_kb = kst.pages_shared * 4;
   uint64_t ksm_sharing_kb = (kst.pages_sharing + kst.zero_pages_merged) * 4;
 
-  struct zram_stats zst; zram_get_stats(&zst);
+  uint64_t swap_total, swap_free;
+  zram_swap_totals(&swap_total, &swap_free);
   int len = snprintf(buf, sizeof(buf),
       "MemTotal:       %llu kB\n"
       "MemFree:        %llu kB\n"
@@ -100,8 +107,8 @@ uint32_t procfs_meminfo_read(vfs_node_t *node, uint32_t offset, uint32_t size,
       (unsigned long long)available_kb,
       (unsigned long long)buffers_kb,
       (unsigned long long)cached_kb,
-      (unsigned long long)(zst.enabled ? zst.capacity_pages * 4 : 0),
-      (unsigned long long)(zst.enabled ? (zst.capacity_pages - zst.stored_pages) * 4 : 0),
+      (unsigned long long)(swap_total * 4),
+      (unsigned long long)(swap_free * 4),
       (unsigned long long)anon_kb,
       (unsigned long long)shmem_kb,
       (unsigned long long)sreclaimable_kb,
@@ -128,14 +135,16 @@ uint32_t procfs_zram_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint
   if (!strcmp(node->name, "swaps")) {
     len = snprintf(buf, sizeof(buf), "Filename\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
     if (z.enabled) len += snprintf(buf + len, sizeof(buf) - len,
-      "/dev/zram0\t\tpartition\t%llu\t\t%llu\t\t100\n",
-      (unsigned long long)(z.capacity_pages * 4), (unsigned long long)(z.stored_pages * 4));
+      "/dev/zram0\t\tpartition\t%llu\t\t%llu\t\t%d\n",
+      (unsigned long long)(z.capacity_pages * 4), (unsigned long long)(z.stored_pages * 4),
+      z.priority);
     char dname[32];
     uint64_t dtotal = 0, dused = 0;
-    if (zram_get_disk_swap(dname, sizeof(dname), &dtotal, &dused)) {
+    int dprio = 0;
+    if (zram_get_disk_swap(dname, sizeof(dname), &dtotal, &dused, &dprio)) {
       len += snprintf(buf + len, sizeof(buf) - len,
-        "/dev/%s\t\tpartition\t%llu\t\t%llu\t\t-2\n",
-        dname, (unsigned long long)dtotal, (unsigned long long)dused);
+        "/dev/%s\t\tpartition\t%llu\t\t%llu\t\t%d\n",
+        dname, (unsigned long long)dtotal, (unsigned long long)dused, dprio);
     }
   } else {
     len = snprintf(buf, sizeof(buf),
@@ -539,10 +548,13 @@ uint32_t procfs_cpuinfo_read(vfs_node_t *node, uint32_t offset, uint32_t size,
 
     /* Linux applications such as GoldSrc use this field as a fallback
      * when their userspace TSC timing sample cannot determine a rate. */
-    if (frequency_khz)
+    uint64_t cpu_khz = cpufreq_get_khz(i);
+    if (!cpu_khz)
+      cpu_khz = frequency_khz;
+    if (cpu_khz)
       pos += snprintf(buf + pos, 16384 - pos, "cpu MHz         : %llu.%03llu\n",
-                      (unsigned long long)(frequency_khz / 1000),
-                      (unsigned long long)(frequency_khz % 1000));
+                      (unsigned long long)(cpu_khz / 1000),
+                      (unsigned long long)(cpu_khz % 1000));
 
     uint32_t max_leaf;
     __asm__ volatile("cpuid" : "=a"(max_leaf) : "a"(0));

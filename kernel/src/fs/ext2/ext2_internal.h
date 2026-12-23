@@ -49,6 +49,7 @@ int ext2_write_blocks_batch_nocache(ext2_mount_t *mnt,
 int  ext2_write_superblock(ext2_mount_t *mnt);
 int  ext2_write_bgdt(ext2_mount_t *mnt);
 int  ext2_load_bgdt(ext2_mount_t *mnt);
+int  ext2_reload_metadata(ext2_mount_t *mnt);
 void ext2_free_bgdt(ext2_mount_t *mnt);
 
 /* Lazy metadata counters: allocators mark the mount dirty, the journal commit
@@ -105,6 +106,19 @@ int              ext2_replace_dir_entry(ext2_mount_t *mnt, uint32_t dir_inode_nu
                                         uint8_t file_type);
 bool             ext2_dir_is_empty(ext2_mount_t *mnt, uint32_t inode_num);
 
+/* Directory blocks come from disk and are untrusted. True when the record at
+ * `offset` lies inside its block and is long enough for its own name; only
+ * then may its fields be used to compute sizes or to edit the block. */
+static inline bool ext2_dirent_valid(const ext2_mount_t *mnt,
+                                     const uint8_t *block, uint32_t offset) {
+  if (mnt->block_size - offset < 8)
+    return false;
+  const ext2_dirent_t *entry = (const ext2_dirent_t *)(block + offset);
+  return entry->rec_len >= 8 && (entry->rec_len & 3) == 0 &&
+         entry->rec_len <= mnt->block_size - offset &&
+         entry->name_len <= entry->rec_len - 8;
+}
+
 struct dirent   *ext2_readdir_impl(vfs_node_t *node, uint64_t cookie);
 int ext2_readdir_batch_impl(vfs_node_t *node, uint64_t cookie,
                             readdir_emit_t emit, void *ctx);
@@ -122,8 +136,6 @@ uint32_t ext2_append_impl(vfs_node_t *node, uint32_t size, uint8_t *buffer,
 int      ext2_truncate_impl(vfs_node_t *node, uint32_t new_len);
 int      ext2_fallocate_impl(vfs_node_t *node, int mode, uint32_t offset,
                               uint32_t len);
-uint64_t ext2_mmap_impl(vfs_node_t *node, uint64_t addr, uint64_t length,
-                        uint64_t prot, uint64_t flags, uint64_t offset);
 
 int ext2_unlink_impl(vfs_node_t *node, char *name);
 int ext2_rmdir_impl(vfs_node_t *node, char *name);
@@ -139,6 +151,6 @@ int ext2_utime_impl(vfs_node_t *node, uint32_t atime, uint32_t mtime);
 int ext2_mknod_impl(vfs_node_t *node, char *name, uint16_t permission,
                     uint32_t flags, void *device);
 
-ext2_mount_t *ext2_init_mount(struct block_device *dev);
+ext2_mount_t *ext2_init_mount(struct block_device *dev, bool read_only);
 
 #endif

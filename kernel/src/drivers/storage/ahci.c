@@ -697,7 +697,11 @@ static bool ahci_port_acquire(struct ahci_drive *drive) {
 
   /* Queue once and keep the place across the 5-tick safety wakes, so a
    * spurious wake never sends this waiter back to the tail. Raise priority
-   * before queuing: a reserved port also blocks the next journal writer. */
+   * before queuing: a reserved port also blocks the next journal writer.
+   *
+   * A wake takes the entry off the queue but leaves it on this thread's own
+   * entry list. Adding it again without wait_queue_remove() links it to itself
+   * there, and the list then points into this stack frame after we return. */
   sched_critical_enter();
   wait_queue_entry_t wqe = { .thread = self, .next = NULL };
   wait_queue_entry_t drain_wqe = { .thread = self, .next = NULL };
@@ -734,11 +738,15 @@ static bool ahci_port_acquire(struct ahci_drive *drive) {
       decided = false;
       if (!drive->port_busy && drive->ncq_inflight > 0) {
         if (!drain_linked || !drain_wqe.wq) {
+          if (drain_linked)
+            wait_queue_remove(&drive->ncq_drain_wq, &drain_wqe);
           wait_queue_add_tail(&drive->ncq_drain_wq, &drain_wqe);
           drain_linked = true;
         }
       } else {
         if (!linked || !wqe.wq) {
+          if (linked)
+            wait_queue_remove(&drive->port_wq, &wqe);
           wait_queue_add_tail(&drive->port_wq, &wqe);
           linked = true;
         }
@@ -890,6 +898,8 @@ static int ahci_ncq_acquire_slot(struct ahci_drive *drive) {
     }
     if (!decided) {
       if (!linked || !wqe.wq) {
+        if (linked) /* see ahci_port_acquire() */
+          wait_queue_remove(&drive->ncq_slot_wq, &wqe);
         wait_queue_add_tail(&drive->ncq_slot_wq, &wqe);
         linked = true;
       }

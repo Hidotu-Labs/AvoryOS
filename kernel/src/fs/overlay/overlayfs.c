@@ -60,7 +60,7 @@
 #define OVL_SB_MAGIC 0x4f564c32u /* "OVL2" */
 #define OVL_WHITEOUT_PREFIX ".wh."
 #define OVL_OPAQUE_NAME ".wh..wh..opq"
-#define OVL_WH_MAX_NAME 123 /* 127 (VFS name limit) - strlen(".wh.") */
+#define OVL_WH_MAX_NAME (VFS_NAME_MAX - 4) /* minus strlen(".wh.") */
 #define OVL_COPY_CHUNK 8192
 
 typedef struct overlay_sb {
@@ -73,7 +73,7 @@ typedef struct overlay_sb {
 } overlay_sb_t;
 
 typedef struct overlay_entry {
-  char name[128];
+  char name[VFS_NAME_MAX + 1];
   uint32_t ino;
   uint8_t dtype;
 } overlay_entry_t;
@@ -180,7 +180,7 @@ static void ovl_sb_put(overlay_sb_t *sb) {
 static vfs_node_t *ovl_backend_finddir(vfs_node_t *dir, const char *name) {
   if (!dir || !dir->finddir)
     return NULL;
-  char copy[128];
+  char copy[VFS_NAME_MAX + 1];
   strncpy(copy, name, sizeof(copy) - 1);
   copy[sizeof(copy) - 1] = '\0';
   vfs_node_t *found = dir->finddir(dir, copy);
@@ -273,7 +273,7 @@ static int ovl_collect_dir(vfs_node_t *dir, ovl_entry_list_t *out) {
 static bool ovl_remove_whiteout(vfs_node_t *upper_dir, const char *name) {
   if (strlen(name) > OVL_WH_MAX_NAME)
     return false;
-  char wh[128];
+  char wh[VFS_NAME_MAX + 1];
   snprintf(wh, sizeof(wh), "%s%s", OVL_WHITEOUT_PREFIX, name);
   vfs_node_t *node = ovl_backend_finddir(upper_dir, wh);
   if (!node)
@@ -286,7 +286,7 @@ static bool ovl_remove_whiteout(vfs_node_t *upper_dir, const char *name) {
 static int ovl_create_whiteout(vfs_node_t *upper_dir, const char *name) {
   if (strlen(name) > OVL_WH_MAX_NAME)
     return -OVL_ENAMETOOLONG;
-  char wh[128];
+  char wh[VFS_NAME_MAX + 1];
   snprintf(wh, sizeof(wh), "%s%s", OVL_WHITEOUT_PREFIX, name);
   vfs_node_t *existing = ovl_backend_finddir(upper_dir, wh);
   if (existing) {
@@ -702,7 +702,7 @@ static bool ovl_lookup_child(overlay_inode_t *dir_ino, const char *name,
 
   if (dir_ino->upper) {
     if (strlen(name) <= OVL_WH_MAX_NAME) {
-      char wh[128];
+      char wh[VFS_NAME_MAX + 1];
       snprintf(wh, sizeof(wh), "%s%s", OVL_WHITEOUT_PREFIX, name);
       vfs_node_t *marker = ovl_backend_finddir(dir_ino->upper, wh);
       if (marker) {
@@ -1031,7 +1031,7 @@ static int ovl_copy_tree(vfs_node_t *src, vfs_node_t *dst_parent,
       if (!created) {
         /* Pre-existing upper dir: a whiteout there hides this child. */
         if (strlen(child_name) <= OVL_WH_MAX_NAME) {
-          char wh[128];
+          char wh[VFS_NAME_MAX + 1];
           snprintf(wh, sizeof(wh), "%s%s", OVL_WHITEOUT_PREFIX, child_name);
           vfs_node_t *marker = ovl_backend_finddir(dst, wh);
           if (marker) {
@@ -1117,7 +1117,7 @@ static int ovl_copy_up_tree(vfs_node_t *node) {
    * because children lookups rebuild nothing on this node. */
   uint32_t count = ino->snap_count;
   for (uint32_t i = 0; i < count; i++) {
-    char name[128];
+    char name[VFS_NAME_MAX + 1];
     spinlock_acquire(&ino->snap_lock);
     if (i >= ino->snap_count) {
       spinlock_release(&ino->snap_lock);
@@ -1972,7 +1972,7 @@ int overlay_mount_at(vfs_node_t *point, const char *target,
     vfs_open(root_lowers[i]);
   }
   const char *root_name = "overlay";
-  char name_buf[128];
+  char name_buf[VFS_NAME_MAX + 1];
   if (target && target[0]) {
     const char *slash = strrchr(target, '/');
     const char *base_name = slash ? slash + 1 : target;

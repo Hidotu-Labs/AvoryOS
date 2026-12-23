@@ -304,10 +304,13 @@ vfs_node_t *ext2_finddir_impl(vfs_node_t *node, char *name) {
           ext2_get_block_num(mnt, &dir_inode, logical_block);
       if (disk_block == 0)
         break;
-      ext2_dir_read_block(mnt, &dir_inode, logical_block, disk_block,
-                          block_buf);
+      if (ext2_dir_read_block(mnt, &dir_inode, logical_block, disk_block,
+                              block_buf) != 0)
+        break;
     }
 
+    if (!ext2_dirent_valid(mnt, block_buf, offset_in_block))
+      break;
     ext2_dirent_t *entry = (ext2_dirent_t *)(block_buf + offset_in_block);
 
     if (entry->inode != 0 && entry->name_len == name_len) {
@@ -337,8 +340,6 @@ vfs_node_t *ext2_finddir_impl(vfs_node_t *node, char *name) {
       }
     }
 
-    if (entry->rec_len == 0)
-      break;
     byte_pos += entry->rec_len;
   }
 
@@ -380,12 +381,19 @@ static int ext2_add_dir_entry_raw(ext2_mount_t *mnt, uint32_t dir_inode_num,
           ext2_get_block_num(mnt, &dir_inode, logical_block);
       if (disk_block == 0)
         break;
-      ext2_read_block(mnt, disk_block, block_buf);
+      if (ext2_read_block(mnt, disk_block, block_buf) != 0) {
+        kfree(block_buf);
+        return -5;
+      }
     }
 
+    /* Without this, a record shorter than its name makes `slack` wrap and
+     * the new entry lands past the end of block_buf. */
+    if (!ext2_dirent_valid(mnt, block_buf, offset_in_block)) {
+      kfree(block_buf);
+      return -5;
+    }
     ext2_dirent_t *entry = (ext2_dirent_t *)(block_buf + offset_in_block);
-    if (entry->rec_len == 0)
-      break;
 
     uint32_t real_size = ((8 + entry->name_len) + 3) & ~3u;
     uint32_t slack     = entry->rec_len - real_size;
@@ -477,14 +485,15 @@ static int ext2_remove_dir_entry_raw(ext2_mount_t *mnt, uint32_t dir_inode_num,
           ext2_get_block_num(mnt, &dir_inode, logical_block);
       if (disk_block == 0)
         break;
-      ext2_read_block(mnt, disk_block, block_buf);
+      if (ext2_read_block(mnt, disk_block, block_buf) != 0)
+        break;
       prev_valid           = false;
       current_block_start  = byte_pos;
     }
 
-    ext2_dirent_t *entry = (ext2_dirent_t *)(block_buf + offset_in_block);
-    if (entry->rec_len == 0)
+    if (!ext2_dirent_valid(mnt, block_buf, offset_in_block))
       break;
+    ext2_dirent_t *entry = (ext2_dirent_t *)(block_buf + offset_in_block);
 
     if (entry->inode != 0 && entry->name_len == name_len) {
       bool match = true;
@@ -547,9 +556,7 @@ static int ext2_replace_dir_entry_raw(ext2_mount_t *mnt, uint32_t dir_inode_num,
     }
     for (uint32_t offset = 0; offset < mnt->block_size;) {
       ext2_dirent_t *entry = (ext2_dirent_t *)(buf + offset);
-      if (mnt->block_size - offset < 8 || entry->rec_len < 8 ||
-          (entry->rec_len & 3) || entry->rec_len > mnt->block_size - offset ||
-          entry->name_len > entry->rec_len - 8) {
+      if (!ext2_dirent_valid(mnt, buf, offset)) {
         result = -5;
         goto out;
       }
@@ -611,6 +618,8 @@ int ext2_replace_dir_entry(ext2_mount_t *mnt, uint32_t dir_inode_num,
   return result;
 }
 
+/* The caller deletes the directory on true, so any part that cannot be read or
+ * understood counts as not empty. */
 bool ext2_dir_is_empty(ext2_mount_t *mnt, uint32_t inode_num) {
   ext2_inode_t inode;
   if (ext2_read_inode(mnt, inode_num, &inode))
@@ -629,14 +638,18 @@ bool ext2_dir_is_empty(ext2_mount_t *mnt, uint32_t inode_num) {
 
     if (offset_in_block == 0) {
       uint64_t disk_block = ext2_get_block_num(mnt, &inode, logical_block);
-      if (disk_block == 0)
-        break;
-      ext2_read_block(mnt, disk_block, block_buf);
+      if (disk_block == 0 ||
+          ext2_read_block(mnt, disk_block, block_buf) != 0) {
+        kfree(block_buf);
+        return false;
+      }
     }
 
+    if (!ext2_dirent_valid(mnt, block_buf, offset_in_block)) {
+      kfree(block_buf);
+      return false;
+    }
     ext2_dirent_t *entry = (ext2_dirent_t *)(block_buf + offset_in_block);
-    if (entry->rec_len == 0)
-      break;
 
     if (entry->inode != 0) {
       bool is_dot    = (entry->name_len == 1 && entry->name[0] == '.');

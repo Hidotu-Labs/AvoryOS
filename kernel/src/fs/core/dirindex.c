@@ -196,8 +196,8 @@ void vfs_dirindex_rename_locked(vfs_dirindex_t *di, vfs_child_t *child,
     child->hnext = NULL;
   }
 
-  strncpy(child->node->name, new_name, 127);
-  child->node->name[127] = '\0';
+  strncpy(child->node->name, new_name, VFS_NAME_MAX);
+  child->node->name[VFS_NAME_MAX] = '\0';
 
   if (di->buckets) {
     uint32_t b = dirindex_hash(child->node->name) & (di->nbuckets - 1);
@@ -264,8 +264,8 @@ static vfs_node_t *dirindex_probe_node(const char *name) {
   if (!n)
     return NULL;
   vfs_node_init(n);
-  strncpy(n->name, name, 127);
-  n->name[127] = '\0';
+  strncpy(n->name, name, VFS_NAME_MAX);
+  n->name[VFS_NAME_MAX] = '\0';
   n->flags = FS_FILE;
   return n;
 }

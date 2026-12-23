@@ -1,4 +1,6 @@
 #include <ascension/fs/ext3/ext3.h>
+#include <ascension/fs/ext4/ext4.h>
+#include "drivers/storage/block.h"
 #include "hal/hal.h"
 #include "fs/ext2/ext2_internal.h"
 #include "console/klog.h"
@@ -16,12 +18,72 @@ static ext3_journal_state_t *ext3_journal_state(ext2_mount_t *mnt) {
   return &mnt->journal;
 }
 
-/* Every journaled mount, so a dead owner can be reclaimed without a global
- * mount-list walk. Populated by ext3_init_journal (mount time, one entry per
- * mount); release path only reads. */
-#define JOURNAL_MOUNT_MAX 8
-static ext2_mount_t *g_journal_mounts[JOURNAL_MOUNT_MAX];
-static unsigned g_journal_mount_count;
+/*
+ * Cache flushes.
+ *
+ * A disk with a volatile write cache may persist completed writes in any
+ * order, so the commit sequence needs a flush wherever one step must be on
+ * the medium before the next. The rules that keep a flush from ever hanging
+ * the machine, since the committer holds up every other writer:
+ *
+ *  - Never from a context that cannot sleep. AHCI has to drain all queued
+ *    commands first, and their owners may need this very CPU to finish.
+ *  - A failed flush does not fail the commit: dropping the staged metadata
+ *    would lose more than the missing ordering can. It is reported.
+ *  - After a failure no flush is tried for a while. A sick disk can take the
+ *    full command timeout per flush, and a commit issues several.
+ */
+#define EXT3_FLUSH_RETRY_MS 60000u
+
+static int ext3_flush_device(ext2_mount_t *mnt) {
+  ext3_journal_state_t *trans = &mnt->journal;
+  struct thread *self = sched_get_current();
+  if (block_device_gone(mnt->dev))
+    return -1;
+  if (!self || self->is_idle || !hal_irq_enabled()) {
+    static bool warned;
+    if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
+      kprintf("[JBD2] %s: commit in a context that cannot sleep, "
+              "cache flush skipped\n", mnt->dev->name);
+    return -1;
+  }
+  if (lapic_timer_get_ms() <
+      __atomic_load_n(&trans->flush_retry_ms, __ATOMIC_RELAXED))
+    return -1;
+
+  uint64_t retired = __atomic_load_n(&trans->retire_gen, __ATOMIC_ACQUIRE);
+  int rc = block_flush(mnt->dev);
+  if (rc != 0) {
+    __atomic_store_n(&trans->flush_retry_ms,
+                     lapic_timer_get_ms() + EXT3_FLUSH_RETRY_MS,
+                     __ATOMIC_RELAXED);
+    kprintf("[JBD2] %s: cache flush failed rc=%d, next try in %u s; a power "
+            "cut until then can lose data\n",
+            mnt->dev->name, rc, EXT3_FLUSH_RETRY_MS / 1000);
+    return -1;
+  }
+  uint64_t seen = __atomic_load_n(&trans->retire_flushed_gen, __ATOMIC_RELAXED);
+  while (seen < retired &&
+         !__atomic_compare_exchange_n(&trans->retire_flushed_gen, &seen,
+                                      retired, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED))
+    ;
+  return 0;
+}
+
+extern ext2_mount_t *ext2_active_mounts;
+
+/* Every ext mount since boot, newest first. Mounts are only ever added, and
+ * only once they have succeeded, and are never freed: the list can be walked
+ * without a lock, also by code that sleeps on each entry. */
+static ext2_mount_t *ext3_first_mount(void) {
+  return __atomic_load_n(&ext2_active_mounts, __ATOMIC_ACQUIRE);
+}
+
+static bool ext3_has_journal(const ext2_mount_t *mnt) {
+  return (mnt->sb.s_feature_compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL) != 0;
+}
+
 static uint64_t g_journal_last_stall_report_ms;
 
 /* Capture transient stalls while they still exist. Several writers can warn
@@ -49,24 +111,13 @@ static void ext3_report_stall(ext2_mount_t *mnt, uint32_t waiter) {
   lockdiag_dump_all(reason);
 }
 
-static void journal_register_mount(ext2_mount_t *mnt) {
-  for (unsigned i = 0; i < g_journal_mount_count; i++) {
-    if (g_journal_mounts[i] == mnt)
-      return;
-  }
-  unsigned slot = __atomic_fetch_add(&g_journal_mount_count, 1, __ATOMIC_RELAXED);
-  if (slot < JOURNAL_MOUNT_MAX)
-    __atomic_store_n(&g_journal_mounts[slot], mnt, __ATOMIC_RELEASE);
-}
-
 /* Cumulative independent atomic samples: no journal lock or I/O on read. */
 bool ext3_perf_snapshot(unsigned index, struct block_device **dev,
                          struct storage_latency *wait,
                          struct storage_latency *hold) {
-  if (index >= JOURNAL_MOUNT_MAX || index >=
-      __atomic_load_n(&g_journal_mount_count, __ATOMIC_ACQUIRE))
-    return false;
-  ext2_mount_t *mnt = __atomic_load_n(&g_journal_mounts[index], __ATOMIC_ACQUIRE);
+  ext2_mount_t *mnt = ext3_first_mount();
+  while (mnt && (!ext3_has_journal(mnt) || index-- > 0))
+    mnt = mnt->next;
   if (!mnt) return false;
   *dev = mnt->dev;
   storage_latency_snapshot(&mnt->journal.perf_wait, wait);
@@ -87,12 +138,8 @@ static void ext3_discard_write_set(ext2_mount_t *mnt,
 void ext3_journal_release_owner(uint32_t tid) {
   if (!tid)
     return;
-  unsigned n = __atomic_load_n(&g_journal_mount_count, __ATOMIC_ACQUIRE);
-  if (n > JOURNAL_MOUNT_MAX)
-    n = JOURNAL_MOUNT_MAX;
-  for (unsigned i = 0; i < n; i++) {
-    ext2_mount_t *mnt = __atomic_load_n(&g_journal_mounts[i], __ATOMIC_ACQUIRE);
-    if (!mnt)
+  for (ext2_mount_t *mnt = ext3_first_mount(); mnt; mnt = mnt->next) {
+    if (!ext3_has_journal(mnt))
       continue;
     ext3_journal_state_t *trans = &mnt->journal;
     if (!__atomic_load_n(&trans->active, __ATOMIC_ACQUIRE) ||
@@ -443,6 +490,16 @@ int ext3_init_journal(ext2_mount_t *mnt) {
     supported_journal_incompat |=
         JBD_FEATURE_INCOMPAT_CSUM_V2 | JBD_FEATURE_INCOMPAT_CSUM_V3;
   }
+  if (mnt->no_replay) {
+    /* Nothing uses the journal on this mount, so its format does not matter
+     * either. Refusing instead would lock the user out of a disk they are
+     * trying to rescue. */
+    if (magic == EXT3_JOURNAL_MAGIC_NUMBER && start != 0)
+      kprintf("[EXT3] %s: read-only mount leaves a dirty journal unreplayed; "
+              "the newest changes may be missing\n", mnt->dev->name);
+    kfree(buf);
+    return 0;
+  }
   if (magic != EXT3_JOURNAL_MAGIC_NUMBER ||
       (type != JBD_SUPERBLOCK_V1 && type != JBD_SUPERBLOCK_V2) ||
       block_size != mnt->block_size ||
@@ -479,6 +536,12 @@ int ext3_init_journal(ext2_mount_t *mnt) {
       kfree(buf);
       return -1;
     }
+    /* The replayed blocks must be on the medium before the log that could
+     * replay them again is retired. Flushed directly: at boot this may run
+     * before threads can sleep, and nothing else uses the mount yet. */
+    if (block_flush(mnt->dev) != 0)
+      kprintf("[JBD2] %s: cache flush after recovery failed\n",
+              mnt->dev->name);
     trans->sequence++;
     jsb->s_sequence = __builtin_bswap32(trans->sequence);
     jsb->s_start = 0;
@@ -487,12 +550,17 @@ int ext3_init_journal(ext2_mount_t *mnt) {
       kfree(buf);
       return -1;
     }
+    __atomic_add_fetch(&trans->retire_gen, 1, __ATOMIC_RELEASE);
+    if (ext2_reload_metadata(mnt) != 0) {
+      kprintf("%s", ("[EXT3] Recovered superblock or group table is unusable.\n"));
+      kfree(buf);
+      return -1;
+    }
   } else {
     kprintf("%s", ("[EXT3] Journal is clean.\n"));
   }
 
   kfree(buf);
-  journal_register_mount(mnt);
   return 0;
 }
 
@@ -1131,6 +1199,15 @@ static int ext3_commit_closed(ext2_mount_t *mnt, ext3_journal_state_t *trans) {
     return ext3_commit_done(mnt, trans, -1);
   }
 
+  /* The previous transaction must be retired on the medium before its log
+   * blocks are overwritten, or a power cut would replay a mix of the two.
+   * An fsync since then has usually flushed it already. */
+  if (__atomic_load_n(&trans->retire_flushed_gen, __ATOMIC_ACQUIRE) !=
+      trans->retire_gen) {
+    trans->phase = "commit-flush-retired";
+    (void)ext3_flush_device(mnt);
+  }
+
   /* Journal payloads first: each unique write-set block is copied once, no
    * matter how many times it was restaged during the transaction. A payload
    * whose first word is the journal magic is escaped (zeroed in the log copy,
@@ -1270,6 +1347,11 @@ static int ext3_commit_closed(ext2_mount_t *mnt, ext3_journal_state_t *trans) {
     return ext3_commit_done(mnt, trans, -1);
   }
 
+  /* s_start is what makes recovery look at the log, so everything it leads
+   * to, and the file data this metadata points at, goes to the medium first. */
+  trans->phase = "commit-flush-log";
+  (void)ext3_flush_device(mnt);
+
   /* Publish the log head before any home block is written: a crash from here
    * on is recovered by replaying the images above. */
   uint8_t *sb_buf = trans->super_block_buf;
@@ -1285,6 +1367,10 @@ static int ext3_commit_closed(ext2_mount_t *mnt, ext3_journal_state_t *trans) {
     trans->io_failed = true;
     return ext3_commit_done(mnt, trans, -1);
   }
+
+  /* From here the transaction is durable; home blocks may change. */
+  trans->phase = "commit-flush-publish";
+  (void)ext3_flush_device(mnt);
 
   /* Checkpoint: one home write for each unique block.  These blocks are
    * independent, so they are gathered into batches like the payloads; a
@@ -1319,6 +1405,8 @@ static int ext3_commit_closed(ext2_mount_t *mnt, ext3_journal_state_t *trans) {
    * record is complete, and leaving s_start set would make every later
    * transaction overwrite the same replay region. The failed block is
    * reported to the caller and its dirty state stays recorded for retry. */
+  trans->phase = "commit-flush-home";
+  (void)ext3_flush_device(mnt);
   jsb->s_sequence = __builtin_bswap32(trans->sequence + 1);
   jsb->s_start = 0;
   trans->phase = "commit-super-clear";
@@ -1326,6 +1414,7 @@ static int ext3_commit_closed(ext2_mount_t *mnt, ext3_journal_state_t *trans) {
     trans->io_failed = true;
     return ext3_commit_done(mnt, trans, -1);
   }
+  __atomic_add_fetch(&trans->retire_gen, 1, __ATOMIC_RELEASE);
   trans->sequence++;
   if (home_failed) {
     kprintf("[JBD2] home checkpoint failed after commit, journal retired "
@@ -1406,23 +1495,10 @@ int ext3_journal_stop(ext2_mount_t *mnt) {
   return ext3_journal_stop_impl(mnt, true);
 }
 
-extern ext2_mount_t *ext2_active_mounts;
-extern spinlock_t ext2_mounts_lock;
-
-#define EXT3_FLUSH_MAX_MOUNTS 16u
-
 /* Commit deferred handles: all of them (force) or those older than the idle
  * age.  An empty handle that may not defer closes the chain. */
 static void ext3_commit_deferred(bool force) {
-  ext2_mount_t *mounts[EXT3_FLUSH_MAX_MOUNTS];
-  uint32_t n = 0;
-  spinlock_acquire(&ext2_mounts_lock);
-  for (ext2_mount_t *m = ext2_active_mounts; m && n < EXT3_FLUSH_MAX_MOUNTS;
-       m = m->next)
-    mounts[n++] = m;
-  spinlock_release(&ext2_mounts_lock);
-  for (uint32_t i = 0; i < n; i++) {
-    ext2_mount_t *m = mounts[i];
+  for (ext2_mount_t *m = ext3_first_mount(); m; m = m->next) {
     if (m->read_only)
       continue;
     ext3_journal_state_t *trans = ext3_journal_state(m);
@@ -1438,6 +1514,27 @@ static void ext3_commit_deferred(bool force) {
 
 void ext3_journal_commit_all(void) {
   ext3_commit_deferred(true);
+}
+
+int ext3_commit_mount(ext2_mount_t *mnt) {
+  if (mnt->read_only)
+    return 0;
+  int rc = ext3_journal_start(mnt);
+  return rc ? rc : ext3_journal_stop_impl(mnt, false);
+}
+
+int ext3_sync_node(const vfs_node_t *node) {
+  if (!node || !node->device ||
+      (node->statfs != ext2_statfs_impl && node->statfs != ext4_statfs_impl))
+    return 0;
+  ext2_mount_t *mnt = node->device;
+  return !mnt->read_only && ext3_flush_device(mnt) != 0 ? -5 : 0;
+}
+
+void ext3_sync_all(void) {
+  for (ext2_mount_t *m = ext3_first_mount(); m; m = m->next)
+    if (!m->read_only)
+      (void)ext3_flush_device(m);
 }
 
 static void ext3_flusher_worker(void) {

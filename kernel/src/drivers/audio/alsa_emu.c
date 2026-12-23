@@ -493,6 +493,14 @@ static void alsa_seed_default_mixer(void) {
             c->values[ch] = defaults[d].value;
     }
 }
+/* WirePlumber matches on the resulting card name to pick a queue depth: an
+ * emulated controller needs far more slack than a physical one. */
+static bool alsa_in_virtual_machine(void) {
+    uint32_t eax = 1, ebx, ecx = 0, edx;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    return (ecx >> 31) & 1; // hypervisor present
+}
+
 static int alsa_ctl_ioctl_internal(struct vfs_node *node, uint32_t request, uint64_t arg) {
     struct alsa_card_state *card = node && node->device
                                       ? node->device : &alsa_hda_card;
@@ -519,7 +527,10 @@ static int alsa_ctl_ioctl_internal(struct vfs_node *node, uint32_t request, uint
                 card->dynamic ? card->name : "AvoryOS Audio",
                 sizeof(info->name) - 1);
         strncpy((char *)info->longname,
-                card->dynamic ? "AvoryOS USB Audio Playback" : "AvoryOS HD Audio Controller",
+                card->dynamic ? "AvoryOS USB Audio Playback"
+                : alsa_in_virtual_machine()
+                    ? "AvoryOS HD Audio Controller (virtual)"
+                    : "AvoryOS HD Audio Controller",
                 sizeof(info->longname) - 1);
         strncpy((char *)info->mixername,
                 card->dynamic ? card->name : "AvoryOS Audio Mixer",
@@ -837,6 +848,23 @@ static uint32_t alsa_proc_cards_read(vfs_node_t *node, uint32_t offset,
     return size;
 }
 
+static uint32_t alsa_proc_hda_read(vfs_node_t *node, uint32_t offset,
+                                  uint32_t size, uint8_t *buffer) {
+    (void)node;
+    char text[768];
+    int length = hda_format_stats(text, sizeof(text));
+    if (length < 0)
+        return 0;
+    if ((uint32_t)length >= sizeof(text))
+        length = sizeof(text) - 1;
+    if (offset >= (uint32_t)length)
+        return 0;
+    if (size > (uint32_t)length - offset)
+        size = (uint32_t)length - offset;
+    memcpy(buffer, text + offset, size);
+    return size;
+}
+
 static void alsa_register_proc_cards(void) {
     vfs_node_t *proc_dir = vfs_resolve_path("/proc");
     if (!proc_dir)
@@ -856,6 +884,15 @@ static void alsa_register_proc_cards(void) {
         cards->mask = 0444;
         cards->read = alsa_proc_cards_read;
         ramfs_mount_node(asound_dir, cards);
+    }
+    vfs_node_t *hda = hda_is_present() ? kmalloc(sizeof(vfs_node_t)) : NULL;
+    if (hda) {
+        vfs_node_init(hda);
+        strcpy(hda->name, "hda");
+        hda->flags = FS_FILE | FS_PERSISTENT;
+        hda->mask = 0444;
+        hda->read = alsa_proc_hda_read;
+        ramfs_mount_node(asound_dir, hda);
     }
     vfs_close(asound_dir);
 }
@@ -880,9 +917,17 @@ static uint32_t alsa_supported_formats(struct alsa_card_state *card) {
 // Publish the hardware pointer into the mmap status page.  alsa-lib reads
 // hw_ptr straight from that page to pace writes, so it must advance while the
 // stream plays, not only when an ioctl happens to be issued.
-static void alsa_publish_hw_ptr(struct alsa_card_state *card) {
+//
+// Must hold pump_lock: the pointer is derived from two values (frames handed
+// over and frames still queued), and mixing an old one with a new one makes it
+// jump, so the client writes into the wrong place.
+static void alsa_publish_hw_ptr_locked(struct alsa_card_state *card) {
     uint32_t frame_size = alsa_frame_bytes(card);
     uint64_t delay_frames = 0;
+    uint64_t previous = alsa_hw_ptr;
+    // Writers advance appl_ptr after queueing, without pump_lock.  Sampling it
+    // before the delay can only make the result too low, never too high.
+    uint64_t appl = __atomic_load_n(&alsa_appl_ptr, __ATOMIC_ACQUIRE);
     if (card->dynamic && card->backend_ops.pointer) {
         alsa_hw_ptr = card->backend_ops.pointer(card->backend_ctx);
     } else if (hda_is_present()) {
@@ -895,11 +940,12 @@ static void alsa_publish_hw_ptr(struct alsa_card_state *card) {
         alsa_hw_ptr = (alsa_mmap_consumed > delay_frames)
                           ? (alsa_mmap_consumed - delay_frames) : 0;
     } else if (!card->dynamic) {
-        if (delay_frames > alsa_appl_ptr) {
-            delay_frames = alsa_appl_ptr;
-        }
-        alsa_hw_ptr = alsa_appl_ptr - delay_frames;
+        alsa_hw_ptr = (appl > delay_frames) ? (appl - delay_frames) : 0;
     }
+    // Played frames cannot become unplayed while the stream runs.
+    if (!card->dynamic && alsa_hw_ptr < previous &&
+        (alsa_pcm_state == 3 /* RUNNING */ || alsa_pcm_state == 5 /* DRAINING */))
+        alsa_hw_ptr = previous;
 
     if (alsa_status_page_virt) {
         struct snd_pcm_mmap_status *st = (struct snd_pcm_mmap_status *)alsa_status_page_virt;
@@ -910,6 +956,28 @@ static void alsa_publish_hw_ptr(struct alsa_card_state *card) {
         st->tstamp.tv_sec = ms / 1000;
         st->tstamp.tv_nsec = (ms % 1000) * 1000000;
     }
+}
+
+static void alsa_publish_hw_ptr(struct alsa_card_state *card) {
+    spinlock_acquire(&alsa_pump_lock);
+    alsa_publish_hw_ptr_locked(card);
+    spinlock_release(&alsa_pump_lock);
+}
+
+// Return every stream pointer to zero in one step.  The completion interrupt
+// must not see a cleared appl_ptr next to a stale mmap control page: it would
+// queue the old buffer again.
+static void alsa_reset_pointers(struct alsa_card_state *card, int state) {
+    spinlock_acquire(&alsa_pump_lock);
+    alsa_pcm_state = state;
+    alsa_appl_ptr = 0;
+    alsa_hw_ptr = 0;
+    alsa_mmap_consumed = 0;
+    alsa_mmap_appl_offset = 0;
+    if (alsa_control_page_virt)
+        ((struct snd_pcm_mmap_control *)alsa_control_page_virt)->appl_ptr = 0;
+    alsa_publish_hw_ptr_locked(card);
+    spinlock_release(&alsa_pump_lock);
 }
 
 // Frames that may still be queued without exceeding the negotiated buffer.
@@ -985,7 +1053,7 @@ static void alsa_mmap_pump_locked(struct alsa_card_state *card) {
     }
 
     if (appl <= alsa_mmap_consumed) {
-        alsa_publish_hw_ptr(card);
+        alsa_publish_hw_ptr_locked(card);
         return;
     }
 
@@ -1001,9 +1069,12 @@ static void alsa_mmap_pump_locked(struct alsa_card_state *card) {
         if (pending < cont) {
             cont = pending;
         }
-        uint32_t accepted = alsa_queue_pcm(card,
-                                           alsa_dma_buf_virt + off * frame_size,
-                                           (uint32_t)(cont * frame_size));
+        const uint8_t *samples = alsa_dma_buf_virt + off * frame_size;
+        uint32_t bytes = (uint32_t)(cont * frame_size);
+        uint32_t accepted = card->dynamic
+                                ? alsa_queue_pcm(card, samples, bytes)
+                                : hda_queue_pcm(samples, bytes, alsa_sample_rate,
+                                                alsa_channels, alsa_bits);
         if (accepted < frame_size) {
             break;
         }
@@ -1013,7 +1084,7 @@ static void alsa_mmap_pump_locked(struct alsa_card_state *card) {
     }
 
     alsa_start_if_ready(card);
-    alsa_publish_hw_ptr(card);
+    alsa_publish_hw_ptr_locked(card);
 }
 
 static void alsa_mmap_pump(struct alsa_card_state *card) {
@@ -1314,18 +1385,7 @@ static int alsa_pcm_ioctl_internal(struct vfs_node *node, uint32_t request, uint
                 return -22;
             card->backend_open = true;
         }
-        alsa_pcm_state = 1; // SNDRV_PCM_STATE_SETUP
-        alsa_appl_ptr = 0;
-        alsa_hw_ptr = 0;
-        alsa_mmap_consumed = 0;
-        alsa_mmap_appl_offset = 0;
-        if (alsa_status_page_virt) {
-            ((struct snd_pcm_mmap_status *)alsa_status_page_virt)->state = alsa_pcm_state;
-            ((struct snd_pcm_mmap_status *)alsa_status_page_virt)->hw_ptr = 0;
-        }
-        if (alsa_control_page_virt) {
-            ((struct snd_pcm_mmap_control *)alsa_control_page_virt)->appl_ptr = 0;
-        }
+        alsa_reset_pointers(card, 1 /* SNDRV_PCM_STATE_SETUP */);
         return 0;
     }
 
@@ -1438,15 +1498,7 @@ static int alsa_pcm_ioctl_internal(struct vfs_node *node, uint32_t request, uint
             hda_reset_stream();
             hda_set_autostart(false);
         }
-        alsa_pcm_state = 2; // SNDRV_PCM_STATE_PREPARED
-        alsa_appl_ptr = 0;
-        alsa_hw_ptr = 0;
-        alsa_mmap_consumed = 0;
-        alsa_mmap_appl_offset = 0;
-        alsa_publish_hw_ptr(card);
-        if (alsa_control_page_virt) {
-            ((struct snd_pcm_mmap_control *)alsa_control_page_virt)->appl_ptr = 0;
-        }
+        alsa_reset_pointers(card, 2 /* SNDRV_PCM_STATE_PREPARED */);
         alsa_wake_waiters(card);
         return 0;
     }
@@ -1473,15 +1525,7 @@ static int alsa_pcm_ioctl_internal(struct vfs_node *node, uint32_t request, uint
         if (!card->dynamic && hda_is_present()) {
             hda_reset_stream();
         }
-        alsa_pcm_state = 1; // SNDRV_PCM_STATE_SETUP
-        alsa_appl_ptr = 0;
-        alsa_hw_ptr = 0;
-        alsa_mmap_consumed = 0;
-        alsa_mmap_appl_offset = 0;
-        alsa_publish_hw_ptr(card);
-        if (alsa_control_page_virt) {
-            ((struct snd_pcm_mmap_control *)alsa_control_page_virt)->appl_ptr = 0;
-        }
+        alsa_reset_pointers(card, 1 /* SNDRV_PCM_STATE_SETUP */);
         alsa_wake_waiters(card);
         return 0;
     }
@@ -1493,17 +1537,10 @@ static int alsa_pcm_ioctl_internal(struct vfs_node *node, uint32_t request, uint
         if (!card->dynamic && hda_is_present()) {
             hda_reset_stream();
         }
-        alsa_appl_ptr = 0;
-        alsa_hw_ptr = 0;
-        alsa_mmap_consumed = 0;
-        alsa_mmap_appl_offset = 0;
-        if (alsa_pcm_state != 2 /* PREPARED */ && alsa_pcm_state != 3 /* RUNNING */) {
-            alsa_pcm_state = 1; // SNDRV_PCM_STATE_SETUP
-        }
-        alsa_publish_hw_ptr(card);
-        if (alsa_control_page_virt) {
-            ((struct snd_pcm_mmap_control *)alsa_control_page_virt)->appl_ptr = 0;
-        }
+        alsa_reset_pointers(card, (alsa_pcm_state == 2 /* PREPARED */ ||
+                                   alsa_pcm_state == 3 /* RUNNING */)
+                                      ? alsa_pcm_state
+                                      : 1 /* SETUP */);
         alsa_wake_waiters(card);
         return 0;
     }

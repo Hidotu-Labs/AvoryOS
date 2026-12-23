@@ -12,8 +12,6 @@
 #include "../input/evdev.h"
 #include "../input/keyboard.h"
 #include "ehci.h"
-#include "ohci.h"
-#include "uhci.h"
 #include "usb.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -225,12 +223,10 @@ static bool hid_is_extended(uint8_t usage) {
 
 struct usb_kbd_state {
   struct usb_device *dev;
-  struct uhci_controller *hc; // Non-NULL only for UHCI-backed devices
   uint8_t ep_addr;     // Endpoint address (direction bit + endpoint number)
   uint8_t ep_number;   // Endpoint number (0-15)
   uint16_t max_packet; // Max packet size from endpoint descriptor
   uint8_t interval;    // Polling interval (in ms frames)
-  uint8_t data_toggle; // DATA0/DATA1 toggle for interrupt IN
 
   uint8_t interface_number;
   bool caps_lock;
@@ -241,15 +237,6 @@ struct usb_kbd_state {
 
   // Previous report for detecting press/release transitions
   struct usb_kbd_report prev_report;
-
-  // Interrupt transfer scheduling (UHCI path)
-  struct uhci_td *int_td;
-  uint32_t int_td_phys;
-  struct uhci_qh *int_qh;
-  uint32_t int_qh_phys;
-
-  // Interrupt transfer scheduling (OHCI path)
-  struct ohci_int_pipe *ohci_pipe;
 
   // Interrupt transfer scheduling (EHCI path)
   struct ehci_int_pipe *ehci_pipe;
@@ -618,103 +605,6 @@ static void usb_kbd_update_leds(struct usb_kbd_state *kbd) {
   usb_control_transfer(kbd->dev, &req, &report, 1);
 }
 
-// Interrupt Transfer Setup
-//
-// UHCI schedules interrupt transfers by placing a QH into specific frame list
-// slots. The bInterval from the endpoint descriptor tells us every how many
-// milliseconds to poll. We place our QH in every N-th frame slot.
-//
-// We use QH pool index 1 (index 0 is used for control transfers).
-
-static void usb_kbd_setup_interrupt_xfer(struct usb_kbd_state *kbd) {
-  struct uhci_controller *hc = kbd->hc;
-
-  // Allocate a dedicated QH from the pool (use index 1 + kbd index)
-  int qh_idx = 1 + (int)(kbd - keyboards);
-  kbd->int_qh = &hc->qh_pool[qh_idx];
-  kbd->int_qh_phys = hc->qh_pool_phys + (qh_idx * sizeof(struct uhci_qh));
-
-  // Allocate a TD for the interrupt IN transfer
-  // Use TD pool slots starting at index 32 (to not conflict with control xfers)
-  int td_idx = 32 + (int)(kbd - keyboards);
-  kbd->int_td = &hc->td_pool[td_idx];
-  kbd->int_td_phys = hc->td_pool_phys + (td_idx * sizeof(struct uhci_td));
-
-  // Build the TD for an IN transfer from the interrupt endpoint
-  kbd->int_td->link = TD_LINK_TERMINATE;
-  kbd->int_td->status = TD_STATUS_ACTIVE | TD_STATUS_IOC | TD_STATUS_C_ERR;
-  if (usb_speed_is_low(kbd->dev->speed))
-    kbd->int_td->status |= TD_STATUS_LS;
-
-  uint16_t max_len = kbd->max_packet > 0 ? kbd->max_packet - 1 : 7;
-  if (max_len > 8)
-    max_len = 8; // Boot protocol is 8 bytes (or 9 with leading Report ID)
-
-  kbd->int_td->token = ((uint32_t)max_len << 21) |
-                       ((uint32_t)kbd->data_toggle << 19) |
-                       ((uint32_t)kbd->ep_number << 15) |
-                       ((uint32_t)kbd->dev->address << 8) | TD_PID_IN;
-  kbd->int_td->buffer = (uint32_t)kbd->report_buf_phys;
-
-  // Point QH to our TD
-  kbd->int_qh->head = QH_LINK_TERMINATE; // No horizontal link
-  kbd->int_qh->element = kbd->int_td_phys;
-
-  // Insert our QH into the frame list at every N-th slot
-  // The interval determines how often this gets executed.
-  // UHCI processes one frame every 1ms, so interval=N means every Nms.
-  uint8_t interval = kbd->interval;
-  if (interval == 0)
-    interval = 8; // Default: 8ms if not specified
-  if (interval > 128)
-    interval = 128;
-
-  // Round to power of 2 for cleaner scheduling
-  uint8_t sched_interval = 1;
-  while (sched_interval < interval && sched_interval < 128)
-    sched_interval <<= 1;
-
-  for (int i = 0; i < 1024; i += sched_interval) {
-    // Chain our interrupt QH before the existing control QH.
-    // Current frame list entry points to qh_pool[0] (control QH).
-    // We make it point to our interrupt QH, which chains to qh_pool[0].
-    kbd->int_qh->head = hc->frame_list[i]; // chain to existing
-    hc->frame_list[i] = kbd->int_qh_phys | TD_LINK_QH;
-  }
-
-  kprintf("%s", ("[USB-KBD] Interrupt transfer scheduled (interval="));
-  kprintf("%llu", (unsigned long long)(sched_interval));
-  kprintf("%s", ("ms, endpoint="));
-  kprintf("%llu", (unsigned long long)(kbd->ep_number));
-  kprintf("%s", (")\n"));
-}
-
-// Resubmit the interrupt TD after processing
-static void usb_kbd_resubmit_td(struct usb_kbd_state *kbd) {
-  // Toggle DATA0/DATA1
-  kbd->data_toggle ^= 1;
-
-  uint16_t max_len = kbd->max_packet > 0 ? kbd->max_packet - 1 : 7;
-  if (max_len > 8)
-    max_len = 8;
-
-  kbd->int_td->link = TD_LINK_TERMINATE;
-  kbd->int_td->status = TD_STATUS_ACTIVE | TD_STATUS_IOC | TD_STATUS_C_ERR;
-  if (usb_speed_is_low(kbd->dev->speed))
-    kbd->int_td->status |= TD_STATUS_LS;
-
-  kbd->int_td->token = ((uint32_t)max_len << 21) |
-                       ((uint32_t)kbd->data_toggle << 19) |
-                       ((uint32_t)kbd->ep_number << 15) |
-                       ((uint32_t)kbd->dev->address << 8) | TD_PID_IN;
-  kbd->int_td->buffer = (uint32_t)kbd->report_buf_phys;
-
-  // Re-point QH element to our TD
-  __asm__ volatile("mfence" ::: "memory");
-  kbd->int_qh->element = kbd->int_td_phys;
-  __asm__ volatile("mfence" ::: "memory");
-}
-
 // Probe & Initialization
 
 #define USB_KBD_MAX_CANDIDATES 8
@@ -774,16 +664,6 @@ bool usb_kbd_probe(struct usb_device *dev) {
 }
 
 static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
-
-  // Only cast to uhci_controller if this device is actually on a UHCI HCD.
-  struct uhci_controller *hc = NULL;
-  for (int i = 0; i < uhci_get_controller_count(); i++) {
-    struct uhci_controller *candidate = uhci_get_controller(i);
-    if (candidate && dev->hcd->priv == candidate) {
-      hc = candidate;
-      break;
-    }
-  }
 
   uint8_t *config_buf = kmalloc(USB_KBD_CONFIG_BUF_SIZE);
   if (!config_buf)
@@ -1028,7 +908,7 @@ static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
   }
 
   // 7. Allocate DMA buffer for interrupt transfer reports.  Keep it below
-  // 4GB: some controllers (and the UHCI fallback path) cannot address higher
+  // 4GB: some controllers (UHCI, OHCI) cannot address higher
   // memory, and a truncated 32-bit address silently DMAs to the wrong place.
   uint64_t phys;
   void *buf = dma_alloc_page_flags(DMA_FLAG_32BIT, &phys);
@@ -1043,12 +923,10 @@ static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
   struct usb_kbd_state *kbd = &keyboards[state_index];
   memset(kbd, 0, sizeof(*kbd));
   kbd->dev = dev;
-  kbd->hc = hc;
   kbd->ep_addr = ep_addr;
   kbd->ep_number = ep_addr & 0x0F;
   kbd->max_packet = ep_max_packet;
   kbd->interval = ep_interval;
-  kbd->data_toggle = 0;
   kbd->report_buf = buf;
   kbd->report_buf_phys = phys;
   kbd->interface_number = iface_num;
@@ -1074,10 +952,6 @@ static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
   if (kbd->generic_pipe) {
     pipe_ready = true;
     kprintf("%s", ("[USB-KBD] Generic HCD interrupt pipe active\n"));
-  } else if (kbd->hc != NULL) {
-    // UHCI path
-    usb_kbd_setup_interrupt_xfer(kbd);
-    pipe_ready = true;
   } else {
     // EHCI path — check if this device is on an EHCI controller
     for (int ci = 0; ci < ehci_get_controller_count(); ci++) {
@@ -1091,23 +965,6 @@ static bool usb_kbd_probe_slot(struct usb_device *dev, int state_index) {
         else
           kprintf("%s", ("[USB-KBD] Failed to set up EHCI interrupt pipe\n"));
         break;
-      }
-    }
-
-    // OHCI path — check if this device is on an OHCI controller
-    if (!pipe_ready) {
-      for (int ci = 0; ci < ohci_get_controller_count(); ci++) {
-        struct ohci_controller *ohc = ohci_get_controller(ci);
-        if (ohc && dev->hcd->priv == ohc) {
-          kbd->ohci_pipe = ohci_setup_int_in(
-              ohc, dev->address, kbd->ep_number, kbd->max_packet, kbd->interval,
-              usb_speed_is_low(dev->speed), kbd->report_buf, kbd->report_buf_phys);
-          if (kbd->ohci_pipe)
-            pipe_ready = true;
-          else
-            kprintf("%s", ("[USB-KBD] Failed to set up OHCI interrupt pipe\n"));
-          break;
-        }
       }
     }
   }
@@ -1187,7 +1044,7 @@ const char *usb_kbd_report_format(void) {
 }
 
 // Polling
-// Called from the UHCI/OHCI IRQ handler to check if any keyboard has new data.
+// Called from the HCD IRQ handlers to check if any keyboard has new data.
 
 static void usb_kbd_poll_locked(void);
 
@@ -1216,7 +1073,15 @@ static void usb_kbd_poll_locked(void) {
 
     if (kbd->generic_pipe) {
       if (!usb_interrupt_completed(kbd->generic_pipe)) {
-        usb_kbd_handle_repeat(kbd);
+        if (!kbd->generic_pipe->failing) {
+          usb_kbd_handle_repeat(kbd);
+        } else if (kbd->last_pressed_usage || kbd->prev_report.modifiers) {
+          /* Probably unplugged with a key held: release it. */
+          struct usb_kbd_report released = {0};
+          usb_kbd_process_report(kbd, &released);
+          kbd->last_pressed_usage = 0;
+          kbd->repeat_deadline_ms = 0;
+        }
         continue;
       }
       uint8_t *buf = kbd->generic_pipe->buffer;
@@ -1265,75 +1130,6 @@ static void usb_kbd_poll_locked(void) {
       ehci_int_pipe_resubmit(kbd->ehci_pipe);
       continue;
     }
-
-    // OHCI path
-    if (kbd->ohci_pipe) {
-      if (!ohci_int_pipe_completed(kbd->ohci_pipe)) {
-        usb_kbd_handle_repeat(kbd);
-        continue;
-      }
-
-      uint8_t *buf = (uint8_t *)kbd->ohci_pipe->data_buf;
-      struct usb_kbd_report report;
-      usb_kbd_decode_report(kbd, buf, kbd->max_packet, &report);
-
-      bool changed = (report.modifiers != kbd->prev_report.modifiers);
-      if (!changed) {
-        for (int j = 0; j < 6; j++) {
-          if (report.keys[j] != kbd->prev_report.keys[j]) {
-            changed = true;
-            break;
-          }
-        }
-      }
-
-      if (changed)
-        usb_kbd_process_report(kbd, &report);
-      else
-        usb_kbd_handle_repeat(kbd);
-
-      ohci_int_pipe_resubmit(kbd->ohci_pipe);
-      continue;
-    }
-
-    // UHCI path
-    if (!kbd->int_td)
-      continue;
-
-    if (kbd->int_td->status & TD_STATUS_ACTIVE) {
-      usb_kbd_handle_repeat(kbd);
-      continue;
-    }
-
-    if (kbd->int_td->status & TD_STATUS_HALTED) {
-      kprintf("%s", ("[USB-KBD] Transfer error, retrying...\n"));
-      usb_kbd_resubmit_td(kbd);
-      continue;
-    }
-
-    uint32_t actual_len = ((kbd->int_td->status + 1) & 0x7FF);
-    if (actual_len >= 3 && actual_len <= 9) {
-      struct usb_kbd_report report;
-      usb_kbd_decode_report(kbd, (const uint8_t *)kbd->report_buf,
-                            (uint16_t)actual_len, &report);
-
-      bool changed = (report.modifiers != kbd->prev_report.modifiers);
-      if (!changed) {
-        for (int j = 0; j < 6; j++) {
-          if (report.keys[j] != kbd->prev_report.keys[j]) {
-            changed = true;
-            break;
-          }
-        }
-      }
-
-      if (changed)
-        usb_kbd_process_report(kbd, &report);
-      else
-        usb_kbd_handle_repeat(kbd);
-    }
-
-    usb_kbd_resubmit_td(kbd);
   }
 }
 
@@ -1353,8 +1149,7 @@ void usb_kbd_diag(struct usb_diag *d) {
                     i, kbd->dev ? kbd->dev->address : 0, kbd->interface_number,
                     kbd->ep_addr, kbd->max_packet, kbd->interval,
                     kbd->generic_pipe ? "generic" :
-                    (kbd->ehci_pipe ? "ehci" :
-                     (kbd->ohci_pipe ? "ohci" : "uhci")),
+                    (kbd->ehci_pipe ? "ehci" : "none"),
                     !kbd->report_format_known ? "unknown" :
                     (kbd->report_has_id ? "9-byte+report-id"
                                         : "8-byte boot"));

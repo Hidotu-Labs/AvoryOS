@@ -73,8 +73,14 @@ int smp_call_single(uint32_t cpu_id, smp_call_fn_t fn, void *ctx) {
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   lapic_send_ipi(target->apic_id, (uint8_t)smp_call_vector);
 
-  while (__atomic_load_n(&smp_call_state, __ATOMIC_ACQUIRE) != 2)
+  /* Interrupts are masked here. If the target is itself waiting for this CPU
+   * to acknowledge a TLB shootdown or an RCU barrier, it cannot take our IPI
+   * until we do, so answer those requests while waiting. */
+  while (__atomic_load_n(&smp_call_state, __ATOMIC_ACQUIRE) != 2) {
+    tlb_shootdown_poll();
+    vfs_rcu_poll();
     hal_cpu_relax();
+  }
 
   smp_call_fn = NULL;
   smp_call_ctx = NULL;

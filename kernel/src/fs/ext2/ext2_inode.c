@@ -5,8 +5,6 @@
 extern uint32_t      ext2_read_impl(vfs_node_t *, uint32_t, uint32_t, uint8_t *);
 extern uint32_t      ext2_write_impl(vfs_node_t *, uint32_t, uint32_t, uint8_t *);
 extern int           ext2_truncate_impl(vfs_node_t *, uint32_t);
-extern uint64_t      ext2_mmap_impl(vfs_node_t *, uint64_t, uint64_t, uint64_t,
-                                    uint64_t, uint64_t);
 extern struct dirent *ext2_readdir_impl(vfs_node_t *, uint64_t);
 extern vfs_node_t   *ext2_finddir_impl(vfs_node_t *, char *);
 extern int           ext2_create_impl(vfs_node_t *, char *, uint16_t);
@@ -121,7 +119,19 @@ static void ext2_node_release(vfs_node_t *node) {
   node->close = NULL;
   node->destroy = NULL;
   ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-  if (mnt && ext2_live_put(mnt, node->inode))
+  if (!mnt)
+    return;
+  /* vfs_close() writes pages dirtied through a mapping only after this hook,
+   * when the inode may already be free or belong to another file. Do it while
+   * our registration still keeps the inode; an unlinked file needs no write. */
+  ext2_inode_t inode;
+  if ((node->flags & FS_TYPE_MASK) == FS_FILE) {
+    if (!mnt->read_only && ext2_read_inode(mnt, node->inode, &inode) == 0 &&
+        inode.i_links_count != 0)
+      vfs_cache_sync(node);
+    vfs_cache_clear(node);
+  }
+  if (ext2_live_put(mnt, node->inode))
     ext2_reclaim_unlinked_inode(mnt, node->inode);
 }
 
@@ -212,7 +222,8 @@ vfs_node_t *ext2_make_vfs_node(ext2_mount_t *mnt, uint32_t inode_num,
                          ? ext4_truncate_impl : ext2_truncate_impl;
     node->fallocate = ext2_fallocate_impl;
     node->append = ext2_append_impl;
-    node->mmap     = ext2_mmap_impl;
+    /* No mmap handler: sys_mmap() then maps files through the page cache, where
+     * each PTE owns a frame reference and munmap/msync see dirty pages. */
     node->chmod    = ext2_chmod_impl;
     node->chown    = ext2_chown_impl;
   } else if (type == EXT2_S_IFLNK) {

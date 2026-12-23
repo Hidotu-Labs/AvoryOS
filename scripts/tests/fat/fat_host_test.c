@@ -252,15 +252,34 @@ static void t_unicode(void) {
   vfs_close(f);
 }
 
-/* struct dirent holds 127 bytes: what readdir reports must open. */
+/* Whatever length a name has, what readdir reports must open. */
 static void t_longname(void) {
-  char name[260], shown[128];
+  char name[800], shown[sizeof(((struct dirent *)0)->name)];
   memset(name, 'n', 200);
   name[200] = 0;
   CHECK(!fat_create_impl(&root, name, 0644));
   strncpy(shown, fat_readdir_impl(&root, 0)->name, sizeof(shown));
   CHECK(exists(&root, shown));
   CHECK(!fat_unlink_impl(&root, shown) && !exists(&root, name));
+  /* 255 bytes, two names that differ at the very end */
+  memset(name, 'n', 255);
+  name[255] = 0;
+  CHECK(!fat_create_impl(&root, name, 0644));
+  CHECK(!strcmp(fat_readdir_impl(&root, 0)->name, name));
+  name[254] = 'm';
+  CHECK(!exists(&root, name) && !fat_create_impl(&root, name, 0644));
+  CHECK(!strcmp(fat_readdir_impl(&root, 1)->name, name));
+  CHECK(!fat_unlink_impl(&root, name));
+  name[254] = 'n';
+  CHECK(exists(&root, name) && !fat_unlink_impl(&root, name));
+  /* The limit counts bytes: 85 characters of three fit, 86 do not. */
+  for (int i = 0; i < 86; i++) memcpy(name + 3 * i, "\xE6\x97\xA5", 3);
+  name[258] = 0;
+  CHECK(fat_create_impl(&root, name, 0644));
+  name[255] = 0;
+  CHECK(!fat_create_impl(&root, name, 0644));
+  CHECK(!strcmp(fat_readdir_impl(&root, 0)->name, name));
+  CHECK(exists(&root, name) && !fat_unlink_impl(&root, name));
 }
 
 /* A directory chain that loops must fail, not hang holding the lock. */

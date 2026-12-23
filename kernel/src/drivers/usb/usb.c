@@ -118,11 +118,9 @@ int usb_hid_get_report_descriptor(struct usb_device *dev, uint8_t iface_num,
   req.index = iface_num;
   req.length = len;
 
-  /* The xHCI HCD zero-fills the transfer buffer before the DATA stage, but
-   * UHCI/OHCI copy back the full requested length even when the device sent
-   * less, so the tail would otherwise hold stale transfer-buffer contents.
-   * Callers walk items until they run out of buffer; 0x00 is not a valid item
-   * prefix, so zero padding is inert. */
+  /* The device may send less than requested, and a failed transfer writes
+   * nothing, so clear the tail.  Callers walk items until they run out of
+   * buffer; 0x00 is not a valid item prefix, so zero padding is inert. */
   memset(buf, 0, len);
   int result = usb_control_transfer(dev, &req, buf, len);
   kprintf("[USB-HID] report descriptor iface=%u req_len=%u -> %s\n", iface_num,
@@ -535,11 +533,24 @@ int usb_hub_child_discovered(struct usb_device *hub, uint8_t port,
   return usb_device_attach(hub->hcd, hub, port, 0, speed);
 }
 
-static inline void usb_delay_ms(uint64_t ms) {
-  extern uint64_t lapic_timer_get_ms(void);
+void usb_delay_ms(uint64_t ms) {
   uint64_t until = lapic_timer_get_ms() + ms;
   while (lapic_timer_get_ms() < until)
     __asm__ volatile("pause" ::: "memory");
+}
+
+uint16_t usb_ep0_max_packet(const struct usb_device *dev) {
+  if (usb_speed_is_low(dev->speed))
+    return 8;
+  switch (dev->desc.max_packet_size) {
+  case 8:
+  case 16:
+  case 32:
+  case 64:
+    return dev->desc.max_packet_size;
+  default: /* Not read yet: the first request is 8 bytes, so 64 is safe. */
+    return 64;
+  }
 }
 
 void usb_enumerate_device(struct usb_device *dev) {

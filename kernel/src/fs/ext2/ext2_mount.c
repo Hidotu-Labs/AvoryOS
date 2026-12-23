@@ -4,6 +4,74 @@
 ext2_mount_t *ext2_active_mounts = NULL;
 spinlock_t ext2_mounts_lock = SPINLOCK_INIT;
 
+typedef struct {
+  uint64_t start, end;
+} ext2_meta_range_t;
+
+static void ext2_sift_range(ext2_meta_range_t *r, uint64_t root, uint64_t n) {
+  for (uint64_t child; (child = root * 2 + 1) < n; root = child) {
+    if (child + 1 < n && r[child + 1].start > r[child].start)
+      child++;
+    if (r[root].start >= r[child].start)
+      return;
+    ext2_meta_range_t tmp = r[root];
+    r[root] = r[child];
+    r[child] = tmp;
+  }
+}
+
+/* Every group's bitmaps and inode table are rewritten in place, so a wrong
+ * pointer destroys whatever it names. Refuse pointers outside the filesystem;
+ * when two structures overlap, or one covers the superblock or the descriptor
+ * table, only refuse to write, so that the data can still be copied off. */
+static int ext2_check_bgdt(ext2_mount_t *mnt, uint32_t bgdt_blocks) {
+  uint64_t table_blocks =
+      ((uint64_t)mnt->inodes_per_group * mnt->inode_size + mnt->block_size - 1) /
+      mnt->block_size;
+  uint64_t count = (uint64_t)mnt->groups_count * 3;
+  ext2_meta_range_t *r = kmalloc(count * sizeof(*r));
+  if (!r)
+    return -1;
+  for (uint32_t g = 0; g < mnt->groups_count; g++) {
+    ext2_meta_range_t *group = r + (uint64_t)g * 3;
+    group[0].start = ext2_bgd_block_bitmap(&mnt->bgdt[g]);
+    group[1].start = ext2_bgd_inode_bitmap(&mnt->bgdt[g]);
+    group[2].start = ext2_bgd_inode_table(&mnt->bgdt[g]);
+    for (int i = 0; i < 3; i++) {
+      uint64_t len = i == 2 ? table_blocks : 1;
+      if (group[i].start == 0 || len > mnt->blocks_count ||
+          group[i].start > mnt->blocks_count - len) {
+        kprintf("[EXT2] group %u: metadata pointer %llu is outside the "
+                "filesystem\n", g, (unsigned long long)group[i].start);
+        kfree(r);
+        return -1;
+      }
+      group[i].end = group[i].start + len;
+    }
+  }
+
+  for (uint64_t i = count / 2; i-- > 0;)
+    ext2_sift_range(r, i, count);
+  for (uint64_t n = count; n-- > 1;) {
+    ext2_meta_range_t tmp = r[0];
+    r[0] = r[n];
+    r[n] = tmp;
+    ext2_sift_range(r, 0, n);
+  }
+  uint64_t used_to = (uint64_t)mnt->sb.s_first_data_block + 1 + bgdt_blocks;
+  for (uint64_t i = 0; i < count; i++) {
+    if (r[i].start < used_to) {
+      kprintf("[EXT2] group metadata overlaps at block %llu, mounting "
+              "read-only; run e2fsck\n", (unsigned long long)r[i].start);
+      mnt->read_only = true;
+      break;
+    }
+    used_to = r[i].end;
+  }
+  kfree(r);
+  return 0;
+}
+
 int ext2_load_bgdt(ext2_mount_t *mnt) {
   if (!mnt || !mnt->groups_count || !mnt->block_size)
     return -1;
@@ -54,6 +122,10 @@ int ext2_load_bgdt(ext2_mount_t *mnt) {
     memcpy(&mnt->bgdt[i], mnt->bgdt_raw +
                (size_t)i * mnt->bgdt_desc_size, copy_size);
   }
+  if (ext2_check_bgdt(mnt, bgdt_blocks) != 0) {
+    ext2_free_bgdt(mnt);
+    return -1;
+  }
   return 0;
 }
 
@@ -71,27 +143,54 @@ void ext2_register_mount(ext2_mount_t *mnt) {
     return;
   spinlock_acquire(&ext2_mounts_lock);
   mnt->next = ext2_active_mounts;
-  ext2_active_mounts = mnt;
+  __atomic_store_n(&ext2_active_mounts, mnt, __ATOMIC_RELEASE);
   spinlock_release(&ext2_mounts_lock);
 }
 
-void ext2_unregister_mount(ext2_mount_t *mnt) {
-  if (!mnt)
-    return;
-  spinlock_acquire(&ext2_mounts_lock);
-  ext2_mount_t **curr = &ext2_active_mounts;
-  while (*curr) {
-    if (*curr == mnt) {
-      *curr = mnt->next;
-      mnt->next = NULL;
-      break;
-    }
-    curr = &(*curr)->next;
+/* The superblock and group table are read before the journal is replayed.
+ * Replay may bring newer copies: without this the first commit would write the
+ * old ones back over them. Free counts are summed from the groups, because
+ * Linux does not keep the superblock's totals current either. */
+int ext2_reload_metadata(ext2_mount_t *mnt) {
+  uint8_t sb_buf[1024];
+  if (mnt->dev->read_sectors(mnt->dev, 2, 2, sb_buf))
+    return -1;
+  const ext2_superblock_t *sb = (const ext2_superblock_t *)sb_buf;
+  const ext2_superblock_t *old = &mnt->sb;
+  /* Everything the mount derived from the old copy has to still hold. */
+  if (sb->s_magic != EXT2_MAGIC ||
+      ext2_sb_blocks_count(sb) != mnt->blocks_count ||
+      sb->s_inodes_count != old->s_inodes_count ||
+      sb->s_first_data_block != old->s_first_data_block ||
+      sb->s_log_block_size != old->s_log_block_size ||
+      sb->s_blocks_per_group != old->s_blocks_per_group ||
+      sb->s_inodes_per_group != old->s_inodes_per_group ||
+      sb->s_rev_level != old->s_rev_level ||
+      sb->s_inode_size != old->s_inode_size ||
+      sb->s_desc_size != old->s_desc_size ||
+      sb->s_journal_inum != old->s_journal_inum ||
+      sb->s_feature_compat != old->s_feature_compat ||
+      ((sb->s_feature_incompat ^ old->s_feature_incompat) &
+       ~EXT4_FEATURE_INCOMPAT_RECOVER) ||
+      sb->s_feature_ro_compat != old->s_feature_ro_compat)
+    return -1;
+  memcpy(&mnt->sb, sb, sizeof(mnt->sb));
+  mnt->reserved_blocks_count = ext2_sb_reserved_blocks_count(&mnt->sb);
+
+  ext2_free_bgdt(mnt);
+  if (ext2_load_bgdt(mnt) != 0)
+    return -1;
+  uint64_t blocks = 0, inodes = 0;
+  for (uint32_t g = 0; g < mnt->groups_count; g++) {
+    blocks += ext2_bgd_free_blocks(&mnt->bgdt[g]);
+    inodes += ext2_bgd_free_inodes(&mnt->bgdt[g]);
   }
-  spinlock_release(&ext2_mounts_lock);
+  mnt->free_blocks_count = blocks;
+  mnt->sb.s_free_inodes_count = (uint32_t)inodes;
+  return 0;
 }
 
-ext2_mount_t *ext2_init_mount(struct block_device *dev) {
+ext2_mount_t *ext2_init_mount(struct block_device *dev, bool read_only) {
   uint32_t dev_ss = dev->sector_size ? dev->sector_size : 512;
   if (dev_ss != 512) {
     kprintf("%s", ("[EXT2] Unsupported device sector size.\n"));
@@ -109,8 +208,8 @@ ext2_mount_t *ext2_init_mount(struct block_device *dev) {
     return NULL;
   }
 
-  bool read_only = false;
-  if (ext4_check_feature_flags(sb, false, &read_only) != 0)
+  bool features_ro = false;
+  if (ext4_check_feature_flags(sb, false, &features_ro) != 0)
     return NULL;
 
   ext2_mount_t *mnt = kmalloc(sizeof(ext2_mount_t));
@@ -121,7 +220,8 @@ ext2_mount_t *ext2_init_mount(struct block_device *dev) {
 
   mnt->dev             = dev;
   memcpy(&mnt->sb, sb, sizeof(ext2_superblock_t));
-  mnt->read_only       = read_only;
+  mnt->read_only       = read_only || features_ro;
+  mnt->no_replay       = read_only;
   mnt->block_size      = 1024 << mnt->sb.s_log_block_size;
   mnt->inodes_per_group = mnt->sb.s_inodes_per_group;
   mnt->inode_size      = (mnt->sb.s_rev_level >= 1)
@@ -223,7 +323,7 @@ int ext2_statfs_impl(vfs_node_t *node, struct statfs_buf *buf) {
   return 0;
 }
 
-int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint) {
+int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint, bool read_only) {
   if (!dev || !mountpoint)
     return -1;
 
@@ -231,7 +331,7 @@ int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint) {
   kprintf("%s", (dev->name));
   kprintf("%s", ("' for ext2 filesystem...\n"));
 
-  ext2_mount_t *mnt = ext2_init_mount(dev);
+  ext2_mount_t *mnt = ext2_init_mount(dev, read_only);
   if (!mnt)
     return -1;
 
@@ -292,7 +392,7 @@ int ext2_mount_root(struct block_device *dev) {
   kprintf("%s", (dev->name));
   kprintf("%s", ("' for ext2 filesystem (as root)...\n"));
 
-  ext2_mount_t *mnt = ext2_init_mount(dev);
+  ext2_mount_t *mnt = ext2_init_mount(dev, false);
   if (!mnt)
     return -1;
 
@@ -336,5 +436,5 @@ int ext2_mount_root(struct block_device *dev) {
 
 int ext2_unmount(vfs_node_t *root) {
   ext2_mount_t *mnt = root ? (ext2_mount_t *)root->device : NULL;
-  return mnt ? ext2_flush_metadata(mnt) : 0;
+  return mnt ? ext3_commit_mount(mnt) : 0;
 }

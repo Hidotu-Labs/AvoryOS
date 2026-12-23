@@ -24,6 +24,26 @@ Only UAC1 playback at 48 kHz, stereo, S16_LE is supported. QEMU's EHCI model
 does not process isochronous OUT siTDs, so the EHCI path can only be tested on
 real hardware; `/proc/usb` shows its packet and error counters.
 
+UHCI and OHCI support control transfers and interrupt IN endpoints on root
+ports, which covers keyboards and mice. They have no hotplug, hub, bulk or
+isochronous support. `scripts/tests/usb/run.sh` runs both drivers on the host
+against controller models that enforce packet sizes, data toggles and delayed
+write-backs, which QEMU is not guaranteed to do.
+
+The HDA driver uses MSI when the controller offers it, sets the codec's output
+amplifiers to 0 dB, and resets the output stream before each start.
+`/proc/asound/hda` reports the interrupt type, codec route, gain, and counters
+for underruns, FIFO errors and position-register anomalies. QEMU rewinds the
+DMA engine on every start and always snoops the CPU caches, so it cannot
+reproduce several faults seen on physical controllers;
+`scripts/tests/hda/run.sh` runs the driver on the host against a model that
+does not rewind.
+
+WirePlumber keeps 2048 frames (~43 ms) queued on a physical HDA controller and
+8192 (~171 ms) on every other output, including HDA under a hypervisor. The
+kernel marks the latter with `(virtual)` in the card's long name; see
+`config/wireplumber/20-avoryos-hda.conf`.
+
 Useful QEMU workflows:
 
 ```sh

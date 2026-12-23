@@ -57,6 +57,12 @@ system's default entry when it finds an Intel display controller.
    execbuffer2 support, and GPU buffer allocation and release. Once those
    pass, test the software-rendered desktop and then exercise Mesa Crocus
    with a known OpenGL workload. Record the renderer and rendered output.
+5. Check video decoding after rendering works. Run
+   `LIBVA_DRIVER_NAME=i965 vainfo --display drm --device /dev/dri/renderDN`
+   on the Intel render node. The HD 4000 should list MPEG-2, VC-1 and H.264
+   decode profiles. Then decode an H.264 file through VA-API and check the
+   kernel log for engine resets. Video acceleration has not been confirmed
+   on hardware yet.
 
 See the [i915 implementation plan](../plans/i915-gpu-support.md) for the
 probe, scanout and rendering acceptance criteria.

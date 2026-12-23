@@ -185,7 +185,7 @@ void devfs_setup_chardev(
     return;
 
   vfs_node_init(node);
-  strncpy(node->name, name, 127);
+  strncpy(node->name, name, VFS_NAME_MAX);
   node->flags = FS_CHARDEV | FS_PERSISTENT;
   node->mask = 0666;
   node->length = length;

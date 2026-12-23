@@ -18,6 +18,7 @@
 #include "../smp/smp.h"
 #include <ascension/mm/vmm.h>
 #include "../drivers/serial.h"
+#include <ascension/drivers/cpu/cpu_drivers.h>
 
 
 // PIT constants for calibration
@@ -88,6 +89,8 @@ void lapic_timer_handler(struct registers *regs) {
         cpu->timer_deadline_ms = 0;
         cpu->timer_deadline_ns = 0;
     }
+    if (cpu)
+        cpufreq_update(cpu->cpu_id);
     extern void timerfd_tick(void);
     timerfd_tick();
     if (cpu == cpu_get_bsp()) {

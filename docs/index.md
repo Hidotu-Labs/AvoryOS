@@ -19,6 +19,7 @@ implementation and tests linked from the relevant page.
 ## Kernel and devices
 
 - [Memory, SMP, and scheduling](kernel/memory-smp-and-scheduling.md)
+- [CPU power management](kernel/cpu-power-management.md)
 - [Processes, syscalls, and compatibility](kernel/processes-syscalls-and-compatibility.md)
 - [VFS, storage, and filesystems](kernel/vfs-storage-and-filesystems.md)
 - [Networking](kernel/networking.md)

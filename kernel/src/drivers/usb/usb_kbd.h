@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // USB HID Keyboard Driver
-// Handles USB Boot Protocol keyboards via UHCI Interrupt Transfers.
+// Handles USB Boot Protocol keyboards via interrupt transfers.
 // Translates the 8-byte HID Boot Keyboard report into the kernel's
 // existing keyboard input subsystem (ring buffer + evdev events).
 

@@ -700,7 +700,7 @@ device_vfs_lookup:
   if (!node) {
     if (flags & O_CREAT) {
       char parent_path[512];
-      char file_name[256];
+      char file_name[VFS_NAME_MAX + 1];
       size_t len = strlen(lookup_path);
       if (len == 0 || len >= 4096)
         return (uint64_t)-14;
@@ -732,13 +732,13 @@ device_vfs_lookup:
         }
         if (file_len >= sizeof(file_name)) {
           if (parent_owned) vfs_close(parent);
-          return (uint64_t)-14;
+          return (uint64_t)-36; // ENAMETOOLONG
         }
         strcpy(file_name, slash + 1);
       } else {
         size_t file_len = len;
         if (file_len >= sizeof(file_name))
-          return (uint64_t)-14;
+          return (uint64_t)-36;
         strcpy(file_name, lookup_path);
       }
 
@@ -2739,14 +2739,20 @@ static uint64_t sys_fsync(uint64_t fd, uint64_t a1, uint64_t a2, uint64_t a3,
   (void)a4;
   (void)a5;
   struct thread *t = sched_get_current();
-  if (!t || !FD_IN_RANGE(t, fd) || !fd_is_valid_node(t->fds[fd]))
+  /* Pinned: the flushes below sleep, and another thread may close the fd. */
+  vfs_node_t *node = fd_pin_node(t, fd, NULL, NULL);
+  if (!node)
     return (uint64_t)-9;
-  vfs_node_t *node = t->fds[fd];
   vfs_cache_sync(node);
   /* Metadata may sit in a deferred journal group commit. */
   ext3_journal_commit_all();
-  /* FAT has no journal; its writes are in the device's volatile cache. */
-  return (uint64_t)(int64_t)fat_sync_node(vfs_backing_node(node));
+  /* What was written so far may still be in the device's volatile cache. */
+  vfs_node_t *backing = vfs_backing_node(node);
+  int rc = ext3_sync_node(backing);
+  if (rc == 0)
+    rc = fat_sync_node(backing);
+  vfs_close(node);
+  return (uint64_t)(int64_t)rc;
 }
 
 static uint64_t sys_fdatasync(uint64_t fd, uint64_t a1, uint64_t a2,
@@ -2820,6 +2826,7 @@ static uint64_t sys_sync(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
   (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
   sys_sync_all_open_files();
   ext3_journal_commit_all();
+  ext3_sync_all();
   fat_sync_all();
   return 0;
 }
@@ -3090,8 +3097,8 @@ uint64_t cgroup2_mount_at(const char *target, const char *fstype) {
   for (const char *p = ctarget; *p; p++)
     if (*p == '/')
       name = p + 1;
-  strncpy(root->name, name, 127);
-  root->name[127] = '\0';
+  strncpy(root->name, name, VFS_NAME_MAX);
+  root->name[VFS_NAME_MAX] = '\0';
   // statfs magic decides unified vs legacy in cg_all_unified():
   // tmpfs magic => not unified => ENODATA. Report real cgroup magics.
   if (fstype && strcmp(fstype, "cgroup") == 0)
@@ -3152,7 +3159,9 @@ static bool sys_mount_block_try(struct block_device *dev, vfs_node_t *mountpoint
         return true;
     }
     bool ext4 = strcmp(type, "ext4") == 0;
-    if ((ext4 ? ext4_mount(dev, mountpoint) : ext2_mount(dev, mountpoint)) != 0)
+    bool read_only = (flags & 1) != 0 || dev->read_only || !dev->write_sectors;
+    if ((ext4 ? ext4_mount(dev, mountpoint, read_only)
+              : ext2_mount(dev, mountpoint, read_only)) != 0)
         return false;
     block_ref(dev);
     vfs_mount_inplace(mountpoint, saved, dev, dev->name, type, target, ext4 ? ext4_unmount : ext2_unmount, NULL, NULL);
@@ -3271,12 +3280,15 @@ static uint64_t sys_mount(uint64_t source_ptr, uint64_t target_ptr,
     if (!ns_ok && !capability_has_init_ns(task, CAP_SYS_ADMIN)) return (uint64_t)-1;
     vfs_node_t *base = task && task->cwd_node ? task->cwd_node : fs_root;
     /* MS_REMOUNT (32): systemd-remount-fs remounts / and fstab entries rw;
-     * mounted filesystems are already writable when supported. */
+     * mounted filesystems are already writable when supported. A bind
+     * remount only concerns its own view, never the filesystem. */
     if (flags & 32ULL) {
         vfs_node_t *point = vfs_resolve_path_at(base, target);
         if (!point) return (uint64_t)-2;
+        int result = (flags & 0x1000) || vfs_namespace_active() ? 0 :
+            vfs_inplace_remount(point, (flags & 1) != 0);
         vfs_close(point);
-        return 0;
+        return (uint64_t)(int64_t)result;
     }
     if (fstype && (!strcmp(fstype, "fuse") || !strncmp(fstype, "fuse.", 5))) {
         if (!capability_has_init_ns(task, CAP_SYS_ADMIN)) return (uint64_t)-1;

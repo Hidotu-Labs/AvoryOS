@@ -6,6 +6,7 @@
 #include <ascension/mm/heap.h>
 
 static int insert_into_leaf(
+    const ext2_mount_t *mount,
     uint8_t *block_buffer,
     uint32_t block_size,
     uint32_t inode_number,
@@ -21,10 +22,8 @@ static int insert_into_leaf(
 
         entry = (ext2_dirent_t *)(block_buffer + offset);
 
-        if (entry->rec_len < 8 ||
-            offset + entry->rec_len > block_size) {
+        if (!ext2_dirent_valid(mount, block_buffer, offset))
             return -1;
-        }
 
         /*
          * Reuse an entirely unused directory entry.
@@ -98,10 +97,8 @@ static int collect_leaf_items(
 
         entry = (ext2_dirent_t *)(block_buffer + offset);
 
-        if (entry->rec_len < 8 ||
-            offset + entry->rec_len > block_size) {
+        if (!ext2_dirent_valid(mount, block_buffer, offset))
             return -1;
-        }
 
         if (entry->inode != 0) {
             ext4_dx_item_t *item;
@@ -369,6 +366,7 @@ int ext4_htree_add_entry(
      * First try inserting without splitting the leaf.
      */
     int insert_result = insert_into_leaf(
+        mount,
         leaf_buffer,
         mount->block_size,
         child_inode_number,

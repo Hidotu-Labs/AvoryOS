@@ -13,6 +13,7 @@
 #include <ascension/cpu/isr.h>
 #include <ascension/cpu/tsc.h>
 #include "drivers/timer/pit.h"
+#include <ascension/drivers/cpu/cpu_drivers.h>
 #include <ascension/io/io.h>
 #include "lib/string.h"
 #include "lib/tsc.h"
@@ -604,7 +605,7 @@ __attribute__((no_stack_protector)) void ap_main(struct cpu_info *bootstrap) {
             arm_ms = due;
     }
     lapic_timer_rearm_if_earlier(arm_ms);
-    hal_cpu_halt();
+    cpu_power_idle();
   }
 }
 

@@ -497,7 +497,7 @@ static vfs_node_t *procfs_create_dir_node(const char *name) {
     vfs_node_t *dir = kmalloc(sizeof(vfs_node_t));
     if (!dir) return NULL;
     procfs_node_init(dir);
-    strncpy(dir->name, name, 127);
+    strncpy(dir->name, name, VFS_NAME_MAX);
     dir->flags = FS_DIRECTORY | FS_PERSISTENT;
     dir->mask  = 0555;
     ramfs_mount_on(dir);
@@ -508,7 +508,7 @@ static void procfs_add_file_node(vfs_node_t *parent, const char *name, read_type
     vfs_node_t *n = kmalloc(sizeof(vfs_node_t));
     if (!n) return;
     procfs_node_init(n);
-    strncpy(n->name, name, 127);
+    strncpy(n->name, name, VFS_NAME_MAX);
     n->flags = FS_FILE | FS_PERSISTENT;
     n->mask = 0444;
     n->read = rfunc;

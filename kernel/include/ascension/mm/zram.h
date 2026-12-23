@@ -9,10 +9,13 @@ struct zram_stats {
       memory_limit;
   uint64_t same_pages, peak_bytes, rejected_pages, allocation_failures;
   uint64_t swapouts, swapins, scans, pressure_yields;
-  bool enabled;
+  int priority;
+  bool enabled; /* zram is an active swap area */
 };
 void zram_init(void);
+/* True while reclaim can move pages to some swap area, zram or disk. */
 bool zram_is_enabled(void);
+/* Pages stored in every area, zram and disk. */
 extern uint64_t zram_stored_pages_hint;
 static inline bool zram_has_stored_pages(void) {
   return __atomic_load_n(&zram_stored_pages_hint, __ATOMIC_RELAXED) != 0;
@@ -34,8 +37,21 @@ size_t zram_pageout(struct mm_struct *mm, uint64_t cr3, uint64_t start,
                     uint64_t end);
 /* Caller holds mm->lock; used by mremap's copy while old VMA is stable. */
 int zram_copy_swapped(uint64_t *pml4, uint64_t va, void *page);
-/* Disk-backed swap activation (Linux swap v1 / SWAPSPACE2). */
+/* swapon(2)/swapoff(2). zram0 is active from boot; one disk partition in the
+ * Linux swap v1 format (SWAPSPACE2) can be active beside it. */
 int zram_swapon(const char *path, uint64_t flags);
+int zram_swapoff(const char *path);
 bool zram_get_disk_swap(char *name_out, size_t name_sz, uint64_t *total_kb,
-                        uint64_t *used_kb);
+                        uint64_t *used_kb, int *prio);
+void zram_swap_totals(uint64_t *total_pages, uint64_t *free_pages);
+
+/* Swap areas, for store.c and zram.c. */
+enum { ZRAM_AREA_ZRAM, ZRAM_AREA_DISK };
+int zram_store_swapon(const char *path, uint64_t flags);
+bool zram_store_accepting(void);
+int zram_slot_area(uint32_t slot);
+int zram_area_stop(const char *path);
+void zram_area_resume(int area);
+uint32_t zram_area_used(int area);
+void zram_area_release(int area);
 #endif

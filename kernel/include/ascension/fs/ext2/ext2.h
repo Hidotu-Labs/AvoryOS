@@ -222,6 +222,10 @@ typedef struct {
   uint32_t journal_features_incompat;
   uint8_t journal_uuid[16];
   uint32_t blocks_in_trans;
+  /* Cache flushes. Each log retire gets a number; the log area may only be
+   * overwritten once a flush has covered the latest one. */
+  uint64_t retire_gen, retire_flushed_gen;
+  uint64_t flush_retry_ms; /* after a failed flush: none before this time */
   rawspinlock_t lock;
   /* Fair ownership handoff under lock: the finishing owner keeps `lock`
    * held and grants it to the oldest waiter through granted_tid, so a fresh
@@ -293,8 +297,11 @@ typedef struct ext2_mount {
   uint32_t inodes_per_group;
   uint32_t inode_size;
   /* Set when a filesystem advertises read-only-compatible features this
-   * driver does not implement. All VFS writes and block writes must reject. */
+   * driver does not implement, or was mounted read-only. All VFS writes and
+   * block writes must reject. Decided before the mount is published and never
+   * changed later: a journal owner that saw it change could not let go. */
   bool read_only;
+  bool no_replay; /* read-only by request: never write, not even recovery */
   vfs_node_t *root_node;
   /* All bc_* fields are protected by cache_lock. */
   ext2_bc_entry_t *bc_hash[EXT2_BC_BUCKETS];
@@ -329,8 +336,8 @@ typedef struct ext2_mount {
   ext3_journal_state_t journal;
 } ext2_mount_t;
 
-int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint);
-// Flush cached group-descriptor/superblock state for an in-place mount.  The
+int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint, bool read_only);
+// Commit everything still held in memory for an in-place mount.  The
 // mount struct is not freed: open descriptors may still reference it.
 int ext2_unmount(vfs_node_t *root);
 int ext2_mount_root(struct block_device *dev);
@@ -424,6 +431,5 @@ static inline void ext2_sb_set_reserved_blocks_count(ext2_superblock_t *sb,
 size_t ext2_buffer_cache_total_kb(void);
 size_t ext2_buffer_cache_shrink(size_t max_buffers);
 void ext2_register_mount(ext2_mount_t *mnt);
-void ext2_unregister_mount(ext2_mount_t *mnt);
 
 #endif

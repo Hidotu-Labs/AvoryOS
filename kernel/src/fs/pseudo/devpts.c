@@ -91,8 +91,8 @@ static vfs_node_t *pts_lookup(vfs_node_t *n, char *name) {
   if (!r)
     return NULL;
   vfs_node_init(r);
-  strncpy(r->name, name, 127);
-  r->name[127] = 0;
+  strncpy(r->name, name, VFS_NAME_MAX);
+  r->name[VFS_NAME_MAX] = 0;
   r->flags = FS_CHARDEV | FS_DENTRY_NOCACHE;
   if (!strcmp(name, "ptmx")) {
     instance_get(i);

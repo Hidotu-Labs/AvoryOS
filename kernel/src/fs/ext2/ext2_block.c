@@ -1191,8 +1191,6 @@ uint64_t ext2_get_block_num(ext2_mount_t *mnt, ext2_inode_t *inode,
                             uint32_t logical_block) {
   if (inode->i_flags & EXT4_EXTENTS_FL)
     return ext4_get_block_num(mnt, inode, logical_block);
-  uint32_t ptrs_per_block = mnt->block_size / 4;
-
   if (logical_block < EXT2_DIRECT_BLOCKS) {
     uint32_t result = inode->i_block[logical_block];
     if (result != 0 && result >= mnt->blocks_count) {
@@ -1209,85 +1207,17 @@ uint64_t ext2_get_block_num(ext2_mount_t *mnt, ext2_inode_t *inode,
             (unsigned long long)mnt->blocks_count,
             (ct && ct->comm[0]) ? ct->comm : "?",
             ct ? ct->tid : 0);
+      return 0;
     }
     return result;
   }
 
-  logical_block -= EXT2_DIRECT_BLOCKS;
-
-  if (logical_block < ptrs_per_block) {
-    if (inode->i_block[12] == 0)
-      return 0;
-    uint32_t *indirect = kmalloc(mnt->block_size);
-    if (!indirect)
-      return 0;
-    ext2_read_block(mnt, inode->i_block[12], indirect);
-    uint32_t result = indirect[logical_block];
-    kfree(indirect);
-    return result;
-  }
-
-  logical_block -= ptrs_per_block;
-
-  if (logical_block < ptrs_per_block * ptrs_per_block) {
-    if (inode->i_block[13] == 0)
-      return 0;
-    uint32_t *dindirect = kmalloc(mnt->block_size);
-    if (!dindirect)
-      return 0;
-    ext2_read_block(mnt, inode->i_block[13], dindirect);
-    uint32_t indirect_block = dindirect[logical_block / ptrs_per_block];
-    kfree(dindirect);
-    if (indirect_block == 0)
-      return 0;
-    uint32_t *indirect = kmalloc(mnt->block_size);
-    if (!indirect)
-      return 0;
-    ext2_read_block(mnt, indirect_block, indirect);
-    uint32_t result = indirect[logical_block % ptrs_per_block];
-    kfree(indirect);
-    return result;
-  }
-
-  logical_block -= ptrs_per_block * ptrs_per_block;
-
-  if (logical_block <
-      (uint64_t)ptrs_per_block * ptrs_per_block * ptrs_per_block) {
-    if (inode->i_block[14] == 0)
-      return 0;
-    uint32_t *tindirect = kmalloc(mnt->block_size);
-    if (!tindirect)
-      return 0;
-    ext2_read_block(mnt, inode->i_block[14], tindirect);
-
-    uint32_t idx1          = logical_block / (ptrs_per_block * ptrs_per_block);
-    uint32_t rem           = logical_block % (ptrs_per_block * ptrs_per_block);
-    uint32_t dindirect_blk = tindirect[idx1];
-    kfree(tindirect);
-    if (dindirect_blk == 0)
-      return 0;
-
-    uint32_t *dindirect = kmalloc(mnt->block_size);
-    if (!dindirect)
-      return 0;
-    ext2_read_block(mnt, dindirect_blk, dindirect);
-
-    uint32_t idx2           = rem / ptrs_per_block;
-    uint32_t indirect_block = dindirect[idx2];
-    kfree(dindirect);
-    if (indirect_block == 0)
-      return 0;
-
-    uint32_t *indirect = kmalloc(mnt->block_size);
-    if (!indirect)
-      return 0;
-    ext2_read_block(mnt, indirect_block, indirect);
-    uint32_t result = indirect[rem % ptrs_per_block];
-    kfree(indirect);
-    return result;
-  }
-
-  return 0;
+  /* An unreadable or out-of-range pointer block yields 0, never the contents
+   * of the buffer it should have been read into. */
+  uint64_t block = 0;
+  if (ext2_get_block_num_checked(mnt, inode, logical_block, &block) != 0)
+    return 0;
+  return block;
 }
 
 /* Decode a plain-inode pointer path. At most three pointer blocks are
@@ -1752,52 +1682,41 @@ int ext2_free_inode(ext2_mount_t *mnt, uint32_t inode_num) {
   return 0;
 }
 
-void ext2_free_indirect(ext2_mount_t *mnt, uint64_t indirect_block) {
-  if (indirect_block == 0)
+/* Free a tree of `depth` pointer levels. Its pointers come from disk: when the
+ * pointer block cannot be read nothing below it is known, so leak it rather
+ * than free whatever the buffer held. The pointer block is freed before its
+ * children, and a block that was already free is not walked, so a tree that
+ * points back into itself ends after visiting each block once. */
+static void ext2_free_pointer_tree(ext2_mount_t *mnt, uint64_t block,
+                                   unsigned depth) {
+  if (block == 0 || block >= mnt->blocks_count)
     return;
+  if (depth == 0) {
+    ext2_free_block(mnt, block);
+    return;
+  }
   uint32_t *ptrs = kmalloc(mnt->block_size);
   if (!ptrs)
     return;
-  ext2_read_block(mnt, indirect_block, ptrs);
-  uint32_t ptrs_per_block = mnt->block_size / 4;
-  for (uint32_t i = 0; i < ptrs_per_block; i++) {
-    if (ptrs[i])
-      ext2_free_block(mnt, ptrs[i]);
+  if (ext2_read_block(mnt, block, ptrs) == 0 &&
+      ext2_free_block(mnt, block) == 0) {
+    uint32_t ptrs_per_block = mnt->block_size / 4;
+    for (uint32_t i = 0; i < ptrs_per_block; i++)
+      ext2_free_pointer_tree(mnt, ptrs[i], depth - 1);
   }
   kfree(ptrs);
-  ext2_free_block(mnt, indirect_block);
+}
+
+void ext2_free_indirect(ext2_mount_t *mnt, uint64_t indirect_block) {
+  ext2_free_pointer_tree(mnt, indirect_block, 1);
 }
 
 void ext2_free_dindirect(ext2_mount_t *mnt, uint64_t dindirect_block) {
-  if (dindirect_block == 0)
-    return;
-  uint32_t *ptrs = kmalloc(mnt->block_size);
-  if (!ptrs)
-    return;
-  ext2_read_block(mnt, dindirect_block, ptrs);
-  uint32_t ptrs_per_block = mnt->block_size / 4;
-  for (uint32_t i = 0; i < ptrs_per_block; i++) {
-    if (ptrs[i])
-      ext2_free_indirect(mnt, ptrs[i]);
-  }
-  kfree(ptrs);
-  ext2_free_block(mnt, dindirect_block);
+  ext2_free_pointer_tree(mnt, dindirect_block, 2);
 }
 
 void ext2_free_tindirect(ext2_mount_t *mnt, uint64_t tindirect_block) {
-  if (tindirect_block == 0)
-    return;
-  uint32_t *ptrs = kmalloc(mnt->block_size);
-  if (!ptrs)
-    return;
-  ext2_read_block(mnt, tindirect_block, ptrs);
-  uint32_t ptrs_per_block = mnt->block_size / 4;
-  for (uint32_t i = 0; i < ptrs_per_block; i++) {
-    if (ptrs[i])
-      ext2_free_dindirect(mnt, ptrs[i]);
-  }
-  kfree(ptrs);
-  ext2_free_block(mnt, tindirect_block);
+  ext2_free_pointer_tree(mnt, tindirect_block, 3);
 }
 
 void ext2_free_all_blocks(ext2_mount_t *mnt, ext2_inode_t *inode) {

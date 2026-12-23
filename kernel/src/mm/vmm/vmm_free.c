@@ -314,14 +314,27 @@ void vmm_queue_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas) {
   vmm_defer_push(node);
 }
 
+/* Dropping a shared page-cache mapping can write its dirty pages back. The
+ * drain runs in idle threads, which cannot sleep and may be preempted for good
+ * on a busy CPU while they own a journal transaction or the disk. */
+static bool vmas_may_write_back(const struct vma *v) {
+  if (!v)
+    return false;
+  if (v->file_node && (v->flags & MAP_SHARED) && (v->flags & MAP_PAGECACHE))
+    return true;
+  return vmas_may_write_back(v->left) || vmas_may_write_back(v->right);
+}
+
 /* Hand a last-reference mm_struct (with its CR3, possibly 0) to the drain:
  * the drain runs the page walk, pcid_free, VMA-tree destroy and kfree(mm). */
 void vmm_queue_free_mm(uint64_t cr3, struct mm_struct *mm) {
   if (!mm)
     return;
-  struct vmm_defer_node *node = kmalloc(sizeof(*node));
+  struct vmm_defer_node *node =
+      vmas_may_write_back(mm->vmas.root) ? NULL : kmalloc(sizeof(*node));
   if (!node) {
-    /* OOM: the old inline teardown, exactly as the reaper used to run it. */
+    /* OOM or possible file writeback: tear down here. Callers (exec and the
+     * reaper) run in threads that may block. */
     if (cr3)
       vmm_free_user_pages_vma(cr3, &mm->vmas);
     if (mm->pcid) {

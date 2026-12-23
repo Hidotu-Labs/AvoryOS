@@ -40,6 +40,15 @@ static spinlock_t lock = SPINLOCK_INIT;
 static struct zram_stats stats;
 static uint64_t rejected;
 
+/* A stopping area still serves the slots it holds but accepts no new pages;
+ * swapoff keeps it in that state while it reads them back. */
+enum { AREA_OFF, AREA_ON, AREA_STOPPING };
+#define ZRAM_DEFAULT_PRIO 100
+#define DISK_DEFAULT_PRIO (-2)
+static uint32_t zram_state;              /* writes hold lock */
+static uint32_t zram_busy;               /* slots off the free list; lock */
+static int zram_prio = ZRAM_DEFAULT_PRIO;
+
 /* Disk-backed swap partition (slot IDs have DISK_SWAP_BIT set). */
 #define DISK_SWAP_BIT 0x80000000U
 #define DISK_SWAP_MAX_PAGES 1048576U /* up to 4 GiB per swap partition */
@@ -51,11 +60,17 @@ static uint32_t disk_hint;
 static uint32_t *disk_refs;
 static uint64_t *disk_bitmap;
 static spinlock_t disk_lock = SPINLOCK_INIT;
+static uint32_t disk_state; /* writes hold disk_lock */
+static int disk_prio = DISK_DEFAULT_PRIO;
 
 static uint32_t disk_store_page(const void *page) {
-  if (!disk_dev || !disk_refs || !disk_bitmap || !disk_pages)
+  if (__atomic_load_n(&disk_state, __ATOMIC_ACQUIRE) != AREA_ON)
     return 0;
   spinlock_acquire(&disk_lock);
+  if (disk_state != AREA_ON) {
+    spinlock_release(&disk_lock);
+    return 0;
+  }
   uint32_t words = (disk_pages + 64) / 64;
   uint32_t found = 0;
   for (uint32_t pass = 0; pass < words && !found; pass++) {
@@ -93,29 +108,18 @@ static uint32_t disk_store_page(const void *page) {
     spinlock_release(&disk_lock);
     return 0;
   }
+  /* The fault handler looks for swap entries only while this is nonzero. */
+  __atomic_add_fetch(&zram_stored_pages_hint, 1, __ATOMIC_RELAXED);
   return DISK_SWAP_BIT | found;
 }
 
-int zram_swapon(const char *path, uint64_t flags) {
-  (void)flags;
-  if (!path || !path[0])
-    return -2; /* ENOENT */
-  if (strncmp(path, "/dev/", 5) != 0)
-    return -2; /* ENOENT */
-
-  struct block_device *dev = block_get_by_name(path + 5);
-  if (!dev)
-    return (strcmp(path, "/dev/null") == 0) ? -22 : -2; /* EINVAL or ENOENT */
+static int disk_activate(struct block_device *dev, int prio) {
   if (!dev->read_sectors || !dev->write_sectors || dev->sector_size == 0)
     return -22; /* EINVAL */
   if (4096 % dev->sector_size != 0)
     return -22; /* EINVAL */
-
-  spinlock_acquire(&disk_lock);
-  bool already = (disk_dev != NULL);
-  spinlock_release(&disk_lock);
-  if (already)
-    return -16; /* EBUSY */
+  if (__atomic_load_n(&disk_state, __ATOMIC_ACQUIRE) != AREA_OFF)
+    return -16; /* EBUSY: one disk area at a time */
 
   uint32_t spp = 4096 / dev->sector_size;
   if (dev->total_sectors < (uint64_t)spp * 2)
@@ -146,8 +150,6 @@ int zram_swapon(const char *path, uint64_t flags) {
   uint32_t pages = (last_page > max_dev_pages) ? (uint32_t)max_dev_pages : last_page;
   if (pages > DISK_SWAP_MAX_PAGES)
     pages = DISK_SWAP_MAX_PAGES;
-  if (pages < 1)
-    return -22;
 
   uint32_t *refs = kmalloc(((size_t)pages + 1) * sizeof(uint32_t));
   uint32_t words = (pages + 64) / 64;
@@ -162,7 +164,7 @@ int zram_swapon(const char *path, uint64_t flags) {
   bmap[0] |= 1ull; /* slot 0 is reserved */
 
   spinlock_acquire(&disk_lock);
-  if (disk_dev) {
+  if (disk_state != AREA_OFF) {
     spinlock_release(&disk_lock);
     kfree(refs);
     kfree(bmap);
@@ -174,15 +176,155 @@ int zram_swapon(const char *path, uint64_t flags) {
   disk_used = 0;
   disk_spp = spp;
   disk_hint = 0;
-  disk_dev = dev;
+  disk_prio = prio;
+  disk_dev = block_ref(dev);
+  __atomic_store_n(&disk_state, AREA_ON, __ATOMIC_RELEASE);
   spinlock_release(&disk_lock);
   return 0;
 }
 
-bool zram_get_disk_swap(char *name_out, size_t name_sz, uint64_t *total_kb,
-                        uint64_t *used_kb) {
+/* Swap paths name a registered block device under /dev. */
+static int area_device(const char *path, struct block_device **out) {
+  if (!path || strncmp(path, "/dev/", 5) != 0)
+    return -2; /* ENOENT */
+  *out = block_get_by_name(path + 5);
+  if (*out)
+    return 0;
+  return strcmp(path, "/dev/null") == 0 ? -22 : -2; /* EINVAL or ENOENT */
+}
+
+#define SWAP_FLAG_PRIO_MASK 0x7fffU
+#define SWAP_FLAG_PREFER 0x8000U
+/* The discard flags are hints, as on Linux for a device without TRIM. */
+#define SWAP_FLAGS_VALID 0x7ffffU
+
+int zram_store_swapon(const char *path, uint64_t flags) {
+  if (flags & ~(uint64_t)SWAP_FLAGS_VALID)
+    return -22; /* EINVAL */
+  struct block_device *dev = NULL;
+  int ret = area_device(path, &dev);
+  if (ret)
+    return ret;
+  bool prefer = flags & SWAP_FLAG_PREFER;
+  int prio = (int)(flags & SWAP_FLAG_PRIO_MASK);
+  if (strcmp(dev->name, "zram0") == 0) {
+    spinlock_acquire(&lock);
+    if (!slots)
+      ret = -22; /* EINVAL */
+    else if (zram_state != AREA_OFF)
+      ret = -16; /* EBUSY */
+    else {
+      zram_prio = prefer ? prio : ZRAM_DEFAULT_PRIO;
+      __atomic_store_n(&zram_state, AREA_ON, __ATOMIC_RELEASE);
+    }
+    spinlock_release(&lock);
+  } else
+    ret = disk_activate(dev, prefer ? prio : DISK_DEFAULT_PRIO);
+  block_put(dev);
+  return ret;
+}
+
+/* Stop accepting pages. Returns the area (ZRAM_AREA_*) or a negative errno. */
+int zram_area_stop(const char *path) {
+  struct block_device *dev = NULL;
+  int ret = area_device(path, &dev);
+  if (ret)
+    return ret;
+  ret = -22; /* EINVAL: not an active swap area */
+  if (strcmp(dev->name, "zram0") == 0) {
+    spinlock_acquire(&lock);
+    if (zram_state == AREA_ON) {
+      __atomic_store_n(&zram_state, AREA_STOPPING, __ATOMIC_RELEASE);
+      ret = ZRAM_AREA_ZRAM;
+    }
+    spinlock_release(&lock);
+  } else {
+    spinlock_acquire(&disk_lock);
+    if (disk_state == AREA_ON && disk_dev == dev) {
+      __atomic_store_n(&disk_state, AREA_STOPPING, __ATOMIC_RELEASE);
+      ret = ZRAM_AREA_DISK;
+    }
+    spinlock_release(&disk_lock);
+  }
+  block_put(dev);
+  return ret;
+}
+
+/* swapoff failed part way: the area keeps its remaining pages. */
+void zram_area_resume(int area) {
+  spinlock_t *l = area == ZRAM_AREA_DISK ? &disk_lock : &lock;
+  spinlock_acquire(l);
+  __atomic_store_n(area == ZRAM_AREA_DISK ? &disk_state : &zram_state, AREA_ON,
+                   __ATOMIC_RELEASE);
+  spinlock_release(l);
+}
+
+/* Slots in use, including one a store has reserved but not published yet. */
+uint32_t zram_area_used(int area) {
+  spinlock_t *l = area == ZRAM_AREA_DISK ? &disk_lock : &lock;
+  spinlock_acquire(l);
+  uint32_t used = area == ZRAM_AREA_DISK ? disk_used : zram_busy;
+  spinlock_release(l);
+  return used;
+}
+
+/* Finish a swapoff. The area must be stopping and hold no slot, so no PTE,
+ * reader or writer can still refer to it. The zram table stays allocated for
+ * a later swapon, since /dev/zram0 stays registered. */
+void zram_area_release(int area) {
+  if (area != ZRAM_AREA_DISK) {
+    spinlock_acquire(&lock);
+    __atomic_store_n(&zram_state, AREA_OFF, __ATOMIC_RELEASE);
+    spinlock_release(&lock);
+    return;
+  }
   spinlock_acquire(&disk_lock);
-  if (!disk_dev) {
+  struct block_device *dev = disk_dev;
+  uint32_t *refs = disk_refs;
+  uint64_t *bmap = disk_bitmap;
+  disk_dev = NULL;
+  disk_refs = NULL;
+  disk_bitmap = NULL;
+  disk_pages = 0;
+  __atomic_store_n(&disk_state, AREA_OFF, __ATOMIC_RELEASE);
+  spinlock_release(&disk_lock);
+  kfree(refs);
+  kfree(bmap);
+  block_put(dev);
+}
+
+int zram_slot_area(uint32_t id) {
+  return id & DISK_SWAP_BIT ? ZRAM_AREA_DISK : ZRAM_AREA_ZRAM;
+}
+
+bool zram_store_accepting(void) {
+  return __atomic_load_n(&zram_state, __ATOMIC_ACQUIRE) == AREA_ON ||
+         __atomic_load_n(&disk_state, __ATOMIC_ACQUIRE) == AREA_ON;
+}
+
+/* Every active area together, for /proc/meminfo and sysinfo(). */
+void zram_swap_totals(uint64_t *total_pages, uint64_t *free_pages) {
+  uint64_t total = 0, used = 0;
+  spinlock_acquire(&lock);
+  if (zram_state == AREA_ON) {
+    total += count;
+    used += zram_busy;
+  }
+  spinlock_release(&lock);
+  spinlock_acquire(&disk_lock);
+  if (disk_state == AREA_ON) {
+    total += disk_pages;
+    used += disk_used;
+  }
+  spinlock_release(&disk_lock);
+  *total_pages = total;
+  *free_pages = total - used;
+}
+
+bool zram_get_disk_swap(char *name_out, size_t name_sz, uint64_t *total_kb,
+                        uint64_t *used_kb, int *prio) {
+  spinlock_acquire(&disk_lock);
+  if (disk_state != AREA_ON) {
     spinlock_release(&disk_lock);
     return false;
   }
@@ -194,6 +336,8 @@ bool zram_get_disk_swap(char *name_out, size_t name_sz, uint64_t *total_kb,
     *total_kb = (uint64_t)disk_pages * 4ULL;
   if (used_kb)
     *used_kb = (uint64_t)disk_used * 4ULL;
+  if (prio)
+    *prio = disk_prio;
   spinlock_release(&disk_lock);
   return true;
 }
@@ -219,7 +363,7 @@ bool zram_store_init(uint32_t capacity, uint64_t limit) {
   stats.memory_limit = limit;
   stats.memory_bytes = table_bytes;
   stats.peak_bytes = stats.memory_bytes;
-  stats.enabled = true;
+  __atomic_store_n(&zram_state, AREA_ON, __ATOMIC_RELEASE);
   return true;
 }
 static void link_partial(struct packed_page *p) {
@@ -283,11 +427,11 @@ static void *packed_alloc(size_t n, struct packed_page **pool) {
   *pool = p;
   return (void *)((uint64_t)phys + pmm_get_hhdm_offset());
 }
-uint32_t zram_store_page(const void *page) {
-  if (!page)
+/* Returns 0 when the page does not compress (setting *incompressible) or
+ * zram is off or full. */
+static uint32_t compress_page(const void *page, bool *incompressible) {
+  if (__atomic_load_n(&zram_state, __ATOMIC_ACQUIRE) != AREA_ON)
     return 0;
-  if (!slots)
-    return disk_store_page(page);
   const uint8_t *bytes = page;
   uint64_t pattern;
   memcpy(&pattern, page, 8);
@@ -305,10 +449,7 @@ uint32_t zram_store_page(const void *page) {
   if (!same) {
     uint8_t probe[640];
     if (!zram_lz4_compress(page, 1024, probe, sizeof(probe))) {
-      uint32_t dslot = disk_store_page(page);
-      if (dslot)
-        return dslot;
-      __atomic_add_fetch(&rejected, 1, __ATOMIC_RELAXED);
+      *incompressible = true;
       return 0;
     }
   }
@@ -316,20 +457,22 @@ uint32_t zram_store_page(const void *page) {
   size_t n =
       same ? 0 : zram_lz4_compress(page, 4096, compressed, sizeof(compressed));
   if (!same && !n) {
-    uint32_t dslot = disk_store_page(page);
-    if (dslot)
-      return dslot;
-    __atomic_add_fetch(&rejected, 1, __ATOMIC_RELAXED);
+    *incompressible = true;
     return 0;
   }
   spinlock_acquire(&lock);
+  if (zram_state != AREA_ON) {
+    spinlock_release(&lock);
+    return 0;
+  }
   uint32_t id = free_head;
   if (!id) {
     stats.allocation_failures++;
     spinlock_release(&lock);
-    return disk_store_page(page);
+    return 0;
   }
   free_head = slots[id].next;
+  zram_busy++;
   spinlock_release(&lock);
   struct packed_page *pool = NULL;
   void *data = n ? packed_alloc(n, &pool) : NULL;
@@ -338,8 +481,9 @@ uint32_t zram_store_page(const void *page) {
     stats.allocation_failures++;
     slots[id].next = free_head;
     free_head = id;
+    zram_busy--;
     spinlock_release(&lock);
-    return disk_store_page(page);
+    return 0;
   }
   if (n)
     memcpy(data, compressed, n);
@@ -364,6 +508,23 @@ uint32_t zram_store_page(const void *page) {
     stats.peak_bytes = stats.memory_bytes;
   spinlock_release(&lock);
   return id;
+}
+
+/* Fill the higher-priority area first and fall back to the other. */
+uint32_t zram_store_page(const void *page) {
+  if (!page)
+    return 0;
+  bool incompressible = false;
+  bool disk_first = __atomic_load_n(&disk_prio, __ATOMIC_RELAXED) >
+                    __atomic_load_n(&zram_prio, __ATOMIC_RELAXED);
+  uint32_t slot = disk_first ? disk_store_page(page) : 0;
+  if (!slot)
+    slot = compress_page(page, &incompressible);
+  if (!slot && !disk_first)
+    slot = disk_store_page(page);
+  if (!slot && incompressible)
+    __atomic_add_fetch(&rejected, 1, __ATOMIC_RELAXED);
+  return slot;
 }
 /* Per-slot refcounts. A slot's data and metadata are written before its refs
  * are published, and never change while refs > 0, so readers holding a pin
@@ -406,6 +567,7 @@ void zram_slot_put(uint32_t id) {
                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     if (r - 1)
       return;
+    __atomic_sub_fetch(&zram_stored_pages_hint, 1, __ATOMIC_RELAXED);
     spinlock_acquire(&disk_lock);
     disk_bitmap[idx / 64] &= ~(1ull << (idx % 64));
     if (disk_used > 0)
@@ -449,6 +611,7 @@ void zram_slot_put(uint32_t id) {
   memset(s, 0, sizeof(*s));
   s->next = free_head;
   free_head = id;
+  zram_busy--;
   spinlock_release(&lock);
   if (release) {
     pmm_free_page(release->phys);
@@ -488,6 +651,8 @@ uint64_t zram_stored_pages_hint = 0;
 void zram_store_stats(struct zram_stats *out) {
   spinlock_acquire(&lock);
   *out = stats;
+  out->enabled = zram_state == AREA_ON;
+  out->priority = zram_prio;
   spinlock_release(&lock);
   out->rejected_pages = __atomic_load_n(&rejected, __ATOMIC_RELAXED);
 }

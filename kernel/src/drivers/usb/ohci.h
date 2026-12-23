@@ -2,6 +2,7 @@
 #define DRIVERS_USB_OHCI_H
 
 #include "usb.h"
+#include "../../lock/spinlock.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -35,6 +36,9 @@
 #define OHCI_CTRL_PLE (1 << 2) // Periodic List Enable
 #define OHCI_CTRL_IE (1 << 3)  // Isochronous Enable
 
+#define OHCI_CTRL_IR (1 << 8)  // Interrupt Routing: firmware (SMM) owns the HC
+#define OHCI_CTRL_RWC (1 << 9) // Remote Wakeup Connected (set by firmware)
+
 #define OHCI_CTRL_HCFS_MASK 0xC0 // Host Controller Functional State
 #define OHCI_CTRL_HCFS_RESET 0x00
 #define OHCI_CTRL_HCFS_RESUME 0x40
@@ -44,17 +48,21 @@
 // HcCommandStatus bits
 #define OHCI_CMD_HCR (1 << 0) // Host Controller Reset
 #define OHCI_CMD_CLF (1 << 1) // Control List Filled
+#define OHCI_CMD_OCR (1 << 3) // Ownership Change Request
 
 // HcInterrupt bits
-#define OHCI_INTR_MIE (1 << 31) // Master Interrupt Enable
+#define OHCI_INTR_MIE (1U << 31) // Master Interrupt Enable
 #define OHCI_INTR_WDH (1 << 1)  // Writeback Done Head
 #define OHCI_INTR_RHSC (1 << 6) // Root Hub Status Change
 #define OHCI_INTR_UE (1 << 4)   // Unrecoverable Error
+#define OHCI_INTR_OC (1 << 30)  // Ownership Change
 
 // HcRhDescriptorA bits
 #define OHCI_RHA_NPS (1 << 9)  // No Power Switching
 #define OHCI_RHA_PSM (1 << 8)  // Power Switching Mode
 #define OHCI_RHA_NDP_MASK 0xFF // Number Downstream Ports
+#define OHCI_RHA_POTPGT(a) (((a) >> 24) * 2) // Power-on time, ms
+#define OHCI_MAX_PORTS 15
 
 // HcRhPortStatus bits (read/write-1-to-set/write-1-to-clear)
 #define OHCI_PORT_CCS (1 << 0)   // Current Connect Status (R)
@@ -75,20 +83,21 @@
 #define OHCI_TD_DP_SETUP (0 << 19)
 #define OHCI_TD_DP_OUT (1 << 19)
 #define OHCI_TD_DP_IN (2 << 19)
-// Bits [25:24] = Delay Interrupt (DI): 7 = no interrupt
+// Bits [23:21] = Delay Interrupt (DI): 7 = no interrupt
 #define OHCI_TD_DI_NONE (7 << 21)
 #define OHCI_TD_DI_IMM (0 << 21) // Immediate interrupt
-// Bits [25] = Data Toggle: 0 from ED, 1 from TD
-#define OHCI_TD_TOGGLE_ED (0 << 24) // Get toggle from ED toggleCarry
-#define OHCI_TD_TOGGLE_0 ((1 << 24) | (0 << 25)) // Force DATA0
-#define OHCI_TD_TOGGLE_1 ((1 << 24) | (1 << 25)) // Force DATA1
-// Bit [28] = Buffer Rounding (allow short packets)
+// Bits [25:24] = Data Toggle: 0x = from the ED's toggleCarry, 1x = bit 24
+#define OHCI_TD_TOGGLE_ED (0 << 24)
+#define OHCI_TD_TOGGLE_0 (2 << 24) // Force DATA0
+#define OHCI_TD_TOGGLE_1 (3 << 24) // Force DATA1
+// Bit [18] = Buffer Rounding (allow short packets)
 #define OHCI_TD_ROUNDING (1 << 18)
 // Condition code [31:28] (set by HC, 0xF = not accessed yet)
 #define OHCI_TD_CC_MASK 0xF0000000
 #define OHCI_TD_CC_SHIFT 28
 #define OHCI_TD_CC_NOERR 0x00000000
 #define OHCI_TD_CC_NOT_ACCESSED 0xF0000000
+#define OHCI_TD_CC(control) ((control) >> OHCI_TD_CC_SHIFT)
 
 // ED Control Field bits
 #define OHCI_ED_FA_SHIFT 0       // Function Address [6:0]
@@ -104,6 +113,7 @@
 // Head pointer bits
 #define OHCI_ED_HEAD_HALT (1 << 0)  // Halted
 #define OHCI_ED_HEAD_CARRY (1 << 1) // Toggle carry
+#define OHCI_ED_PTR_MASK 0xFFFFFFF0
 
 // OHCI Structures
 
@@ -132,12 +142,41 @@ struct ohci_td {
   volatile uint32_t buffer_end;
 } __attribute__((packed, aligned(16)));
 
-#define OHCI_MAX_EDS 64
-#define OHCI_MAX_TDS 128
+// ED pool: the control ED, one permanent skipped ED per polling interval
+// (1, 2, 4, 8, 16, 32 ms), then one ED per interrupt pipe.
+#define OHCI_SKEL_LEVELS 6
+#define OHCI_ED_CONTROL 0
+#define OHCI_ED_SKEL 1
+#define OHCI_ED_INT (OHCI_ED_SKEL + OHCI_SKEL_LEVELS)
+#define OHCI_MAX_INT_PIPES 16
+
+// TD pool: setup, data, status and tail of the control ED, then two per pipe.
+#define OHCI_TD_CONTROL 0
+#define OHCI_TD_INT 4
+
+#define OHCI_CTRL_DATA_OFFSET 64
+#define OHCI_CTRL_MAX_DATA (4096 - OHCI_CTRL_DATA_OFFSET)
+
+#define OHCI_MAX_CONTROLLERS 8
+
+struct ohci_controller;
+
+struct ohci_int_pipe {
+  bool active;
+  struct ohci_controller *hc;
+  struct ohci_ed *ed;
+  uint32_t ed_phys;
+  struct ohci_td *td[2]; // One is the transfer, the other the queue tail
+  uint32_t td_phys[2];
+  int cur_idx;   // Which TD is the transfer
+  uint8_t level; // Polled every (1 << level) ms
+  uint8_t error_run;
+  bool retry_pending;
+  uint64_t retry_at_ms;
+  struct usb_interrupt_pipe usb_pipe;
+};
 
 // OHCI Controller State
-#define OHCI_MAX_CONTROLLERS 4
-
 struct ohci_controller {
   uintptr_t mmio_base;
   uint8_t irq_line;
@@ -148,60 +187,20 @@ struct ohci_controller {
   bool irq_registered;
   uint64_t interrupts;
 
+  spinlock_t lock; // Control transfers and schedule links
+
   struct ohci_hcca *hcca;
   uint32_t hcca_phys;
-
   struct ohci_ed *ed_pool;
   uint32_t ed_pool_phys;
-  int ed_used; // Control transfer ED allocation (starts at OHCI_CTRL_ED_START)
-  int int_ed_used; // Interrupt pipe ED allocation (0 .. OHCI_INT_ED_MAX-1)
-
   struct ohci_td *td_pool;
   uint32_t td_pool_phys;
-  int td_used; // Control transfer TD allocation (starts at OHCI_CTRL_TD_START)
-  int int_td_used; // Interrupt pipe TD allocation (0 .. OHCI_INT_TD_MAX-1)
-
-  // DMA buffer for control request data and small transfers
-  void *transfer_buffer;
+  void *transfer_buffer; // Setup packet, then control data
   uint32_t transfer_buffer_phys;
 
+  struct ohci_int_pipe int_pipes[OHCI_MAX_INT_PIPES];
   struct usb_hcd hcd;
 };
-
-// Pool partitioning: interrupt pipes use low indices, control xfers use high
-#define OHCI_INT_ED_MAX 8
-#define OHCI_INT_TD_MAX 16
-#define OHCI_CTRL_ED_START 8
-#define OHCI_CTRL_TD_START 16
-
-// Interrupt Pipe (for persistent interrupt IN endpoints)
-#define OHCI_MAX_INT_PIPES 8
-
-struct ohci_int_pipe {
-  bool active;
-  struct ohci_controller *hc;
-  struct ohci_ed *ed;
-  uint32_t ed_phys;
-  struct ohci_td *td[2]; // Ping-pong TDs
-  uint32_t td_phys[2];
-  int cur_idx; // Which TD is currently active (0 or 1)
-  void *data_buf;
-  uint32_t data_buf_phys;
-  uint16_t max_packet;
-};
-
-// Set up an interrupt IN endpoint. Returns pipe handle or NULL.
-struct ohci_int_pipe *ohci_setup_int_in(struct ohci_controller *hc,
-                                        uint8_t dev_addr, uint8_t ep_num,
-                                        uint16_t max_packet, uint8_t interval,
-                                        bool low_speed, void *buffer,
-                                        uint32_t buffer_phys);
-
-// Returns true if the pipe's current TD has completed.
-bool ohci_int_pipe_completed(struct ohci_int_pipe *pipe);
-
-// Resubmit the pipe for the next transfer.
-void ohci_int_pipe_resubmit(struct ohci_int_pipe *pipe);
 
 // Public API
 void ohci_init(void);

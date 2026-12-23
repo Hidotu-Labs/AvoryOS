@@ -22,6 +22,7 @@
 
 // Immediate Command Registers
 #define HDA_REG_IC          0x60 // Immediate Command Output (32-bit)
+#define HDA_REG_RIRBSTS     0x5D // Response Ring Status (8-bit)
 #define HDA_REG_IR          0x64 // Immediate Response Input (32-bit)
 #define HDA_REG_ICS         0x68 // Immediate Command Status (16-bit)
 
@@ -121,6 +122,8 @@ int hda_suspend_for_s3(void);
 int hda_resume_from_s3(void);
 void hda_register_vfs(void);
 bool hda_is_present(void);
+// Text for /proc/asound/hda; returns the snprintf() length.
+int hda_format_stats(char *buffer, uint32_t size);
 // HDA_PARAM_PCM_SIZE_RATE of the active DAC: bits 0-10 = supported rates,
 // bits 16-20 = supported sample sizes (8/16/20/24/32).
 bool hda_get_pcm_caps(uint32_t *caps);

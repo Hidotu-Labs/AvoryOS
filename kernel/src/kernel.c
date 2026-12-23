@@ -7,6 +7,7 @@
 #include <ascension/fault/panic_screen.h>
 #include "drivers/audio/sb16.h"
 #include "drivers/serial.h"
+#include <ascension/drivers/cpu/cpu_drivers.h>
 #include "fb/framebuffer.h"
 #include "drivers/timer/rtc.h"
 #include <ascension/fs/sysfs.h>
@@ -573,6 +574,6 @@ mount_fail:
     }
     lapic_timer_rearm_if_earlier(arm_ms);
     sched_try_idle_steal();
-    hal_cpu_halt();
+    cpu_power_idle();
   }
 }

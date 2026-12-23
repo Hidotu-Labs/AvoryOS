@@ -46,6 +46,8 @@ struct usb_interrupt_pipe {
   uint32_t zero_length;      // Completions that carried no payload
   uint8_t last_completion;   // HCD completion code of the most recent transfer
   uint16_t last_length;      // Actual length of the most recent transfer
+  bool failing;              // Several errors in a row; the device is probably
+                             // gone (set by the UHCI and OHCI drivers)
 };
 
 /* A caller-owned isochronous OUT packet.  The buffer must remain DMA-valid
@@ -342,6 +344,12 @@ void usb_topology_selftest(void);
  * the xHCI watchdog so a one-off descriptor timeout does not leave a device
  * permanently invisible. */
 void usb_retry_failed_enumerations(void);
+/* Busy-wait; usable before the scheduler runs. */
+void usb_delay_ms(uint64_t ms);
+
+/* EP0 packet size of dev, or a safe default before its descriptor is known. */
+uint16_t usb_ep0_max_packet(const struct usb_device *dev);
+
 /* Take a HID poll gate from teardown. Returns false when it could not be
  * taken (interrupts masked, or the holder is frozen for S3). */
 bool usb_hid_gate_acquire(volatile uint8_t *gate);

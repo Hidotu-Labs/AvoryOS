@@ -274,9 +274,10 @@ static uint64_t sys_sysinfo(uint64_t info_ptr, uint64_t a1, uint64_t a2,
   info.bufferram = ext2_buffer_cache_total_kb ? (uint64_t)ext2_buffer_cache_total_kb() * 1024 : 0;
 
   info.procs = sched_get_thread_count();
-  struct zram_stats z; zram_get_stats(&z);
-  info.totalswap = z.enabled ? z.capacity_pages * PAGE_SIZE : 0;
-  info.freeswap = z.enabled ? (z.capacity_pages - z.stored_pages) * PAGE_SIZE : 0;
+  uint64_t swap_total, swap_free;
+  zram_swap_totals(&swap_total, &swap_free);
+  info.totalswap = swap_total * PAGE_SIZE;
+  info.freeswap = swap_free * PAGE_SIZE;
   info.mem_unit = 1;
   struct thread *current = sched_get_current();
   if (current && current->seccomp_compat_dispatch) {
@@ -2392,12 +2393,11 @@ static uint64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd,
 }
 
 // ---------------------------------------------------------------------------
-// init_module / delete_module / swapon: no-ops with honest errors.
-// This kernel has no loadable-module support and no swap activation, so
-// after validating arguments these fail without side effects:
+// init_module / delete_module: no-ops with honest errors.
+// This kernel has no loadable-module support, so after validating arguments
+// these fail without side effects:
 //   init_module   -> EPERM  (loading is not implemented)
 //   delete_module -> ENOENT (no modules are ever loaded)
-//   swapon        -> EPERM  (swap areas cannot be activated)
 // ---------------------------------------------------------------------------
 
 static uint64_t sys_init_module(uint64_t image_ptr, uint64_t len,
@@ -2430,24 +2430,33 @@ static uint64_t sys_delete_module(uint64_t name_ptr, uint64_t flags,
   return (uint64_t)-2; // ENOENT: no modules are loaded, no name can match
 }
 
+// swapon / swapoff: see kernel/src/mm/zram. Both name a /dev block device.
+static int64_t swap_path_from_user(uint64_t path_ptr, char *kpath, size_t size) {
+  struct thread *cur = sched_get_current();
+  if (!cur || !capability_has_init_ns(cur, CAP_SYS_ADMIN))
+    return -1; /* EPERM */
+  if (!path_ptr || !vmm_is_user_addr_range_valid(path_ptr, 1))
+    return -14; /* EFAULT */
+  long n = strncpy_from_user(kpath, (const char *)path_ptr, size);
+  if (n < 0)
+    return -14; /* EFAULT */
+  return (size_t)n >= size ? -36 : 0; /* ENAMETOOLONG */
+}
+
 static uint64_t sys_swapon(uint64_t path_ptr, uint64_t flags, uint64_t a2,
                            uint64_t a3, uint64_t a4, uint64_t a5) {
-  (void)a2;
-  (void)a3;
-  (void)a4;
-  (void)a5;
-  struct thread *cur = sched_get_current();
-  if (!cur || cur->euid != 0)
-    return (uint64_t)-1; /* EPERM */
-  if (!path_ptr || !vmm_is_user_addr_range_valid(path_ptr, 1))
-    return (uint64_t)-14; /* EFAULT */
+  (void)a2; (void)a3; (void)a4; (void)a5;
   char kpath[256];
-  long n = strncpy_from_user(kpath, (const char *)path_ptr, sizeof(kpath));
-  if (n < 0)
-    return (uint64_t)-14; /* EFAULT */
-  if ((size_t)n >= sizeof(kpath))
-    return (uint64_t)-36; /* ENAMETOOLONG */
-  return (uint64_t)(int64_t)zram_swapon(kpath, flags);
+  int64_t ret = swap_path_from_user(path_ptr, kpath, sizeof(kpath));
+  return (uint64_t)(ret ? ret : zram_swapon(kpath, flags));
+}
+
+static uint64_t sys_swapoff(uint64_t path_ptr, uint64_t a1, uint64_t a2,
+                            uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  char kpath[256];
+  int64_t ret = swap_path_from_user(path_ptr, kpath, sizeof(kpath));
+  return (uint64_t)(ret ? ret : zram_swapoff(kpath));
 }
 
 // ---------------------------------------------------------------------------
@@ -2609,6 +2618,7 @@ void syscall_register_process(void) {
   syscall_register(SYS_INIT_MODULE, sys_init_module);
   syscall_register(SYS_DELETE_MODULE, sys_delete_module);
   syscall_register(SYS_SWAPON, sys_swapon);
+  syscall_register(SYS_SWAPOFF, sys_swapoff);
   syscall_register(SYS_GETCPU, sys_getcpu);
   syscall_register(SYS_CAPGET, sys_capget);
   syscall_register(SYS_CAPSET, sys_capset);

@@ -243,7 +243,7 @@ typedef struct {
   fat_dir_slot_t sfn_slot;
   fat_dir_slot_t lfn_slots[20];
   int lfn_count;
-  char lfn_name[128]; // empty when there is none or it does not fit a node
+  char lfn_name[VFS_NAME_MAX + 1]; // empty when there is none or it does not fit a node
 } fat_lookup_t;
 
 static int fat_dir_lookup_raw(fat_mount_t *mnt, uint32_t dir_cluster,

@@ -143,8 +143,11 @@ static inline bool vfs_page_tryref(vfs_page_t *page) {
   }
 }
 
+/* Longest name of one path component, without the terminator (NAME_MAX). */
+#define VFS_NAME_MAX 255
+
 struct dirent {
-  char name[128];
+  char name[VFS_NAME_MAX + 1];
   uint32_t ino;
   uint8_t d_type; // DT_* value; readdir backends fill this in
   uint64_t d_off; // Opaque cookie to resume after this entry.
@@ -287,7 +290,7 @@ typedef struct vfs_node {
   spinlock_t parent_lock;
   uint64_t mount_id; // Stable VFS mount identity, inherited during lookup
   uint64_t filesystem_mount_flags; // Immutable backing RO/NOSUID/NODEV/NOEXEC policy
-  char name[128];
+  char name[VFS_NAME_MAX + 1];
   uint32_t mask; // Permissions
   uint32_t uid;
   uint32_t gid;
@@ -526,6 +529,7 @@ int vfs_mount_inplace(vfs_node_t *node, vfs_node_t *saved,
                       void (*fs_free)(vfs_node_t *),
                       int (*fs_busy)(vfs_node_t *));
 int vfs_inplace_unmount(vfs_node_t *point, unsigned flags);
+int vfs_inplace_remount(vfs_node_t *point, bool read_only);
 uint64_t vfs_get_mount_generation(void);
 void vfs_mount_changed(void);
 int vfs_statfs(vfs_node_t *node, void *buf);

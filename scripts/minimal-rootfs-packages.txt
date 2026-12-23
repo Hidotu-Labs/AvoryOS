@@ -30,6 +30,11 @@ mesa
 mesa-utils
 vulkan-radeon
 vulkan-nouveau
+# Intel VA-API: i965 for chips before Broadwell, iHD for Broadwell and newer.
+libva-intel-driver
+intel-media-driver
+# Provides vainfo.
+libva-utils
 sed
 shadow
 sudo

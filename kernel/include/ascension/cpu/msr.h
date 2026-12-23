@@ -1,6 +1,7 @@
 #ifndef CPU_MSR_H
 #define CPU_MSR_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define IA32_SPEC_CTRL        0x00000048U

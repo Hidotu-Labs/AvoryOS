@@ -1,3 +1,4 @@
+#include <ascension/drivers/cpu/cpu_drivers.h>
 #include "suspend.h"
 
 #include "../acpi/acpi.h"
@@ -117,6 +118,7 @@ __attribute__((no_stack_protector)) void power_s3_restore_bsp_early(void) {
   isr_set_apic_mode(true);
   irq_manager_sync();
   lapic_timer_resume_from_s3(true);
+  cpufreq_resume();
 }
 
 void power_s3_cancel(void) {

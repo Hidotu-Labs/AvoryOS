@@ -83,6 +83,13 @@ int ext3_journal_start(ext2_mount_t *mnt);
 int ext3_journal_stop(ext2_mount_t *mnt);
 /* Commit every deferred (idle group-commit) handle now: fsync/sync. */
 void ext3_journal_commit_all(void);
+/* The same for one mount, allocator counters included: unmount. */
+int ext3_commit_mount(ext2_mount_t *mnt);
+/* Second half of fsync/sync, after ext3_journal_commit_all(): flush the
+ * device's volatile write cache. 0 or -EIO; nodes of other filesystems and
+ * read-only mounts are 0. May sleep; call without the journal or a lock. */
+int ext3_sync_node(const vfs_node_t *node);
+void ext3_sync_all(void);
 int ext3_journal_block(ext2_mount_t *mnt, uint64_t block_nr, const void *data);
 /* Freed block: drop its staged metadata images (caller owns the journal). */
 void ext3_journal_forget(ext2_mount_t *mnt, uint64_t block_nr);

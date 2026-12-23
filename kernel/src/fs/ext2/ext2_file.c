@@ -325,32 +325,6 @@ uint32_t ext2_write_impl(vfs_node_t *node, uint32_t offset, uint32_t size,
   return ext2_write_staged(node, offset, size, buffer, ext2_write_kernel);
 }
 
-#define EXT2_MAP_FIXED 0x10
-
-uint64_t ext2_mmap_impl(vfs_node_t *node, uint64_t addr, uint64_t length,
-                        uint64_t prot, uint64_t flags, uint64_t offset) {
-  (void)prot; (void)offset;
-
-  if (length == 0)
-    return (uint64_t)-1;
-  if ((node->flags & FS_TYPE_MASK) != FS_FILE) {
-    kprintf("%s", ("[EXT2_MMAP] Error: not a regular file\n"));
-    return (uint64_t)-1;
-  }
-
-  uint64_t aligned_len = (length + 4095) & ~4095ULL;
-  uint64_t vaddr       = addr;
-  if (!(flags & EXT2_MAP_FIXED) || vaddr == 0)
-    vaddr = mm_alloc_mmap_region(aligned_len);
-
-  if (vaddr == 0) {
-    kprintf("%s", ("[EXT2_MMAP] Error: mmap region exhausted\n"));
-    return (uint64_t)-1;
-  }
-
-  return vaddr;
-}
-
 int ext2_readlink_impl(vfs_node_t *node, char *buf, uint32_t size) {
   if (!node || !buf || size == 0)
     return -1;

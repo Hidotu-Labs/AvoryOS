@@ -189,8 +189,8 @@ static vfs_node_t *make_view(vfs_node_t *b, vfs_node_t *parent, uint64_t id) {
   n->inode = b->inode;
   n->device = b->device;
   n->impl = b->impl;
-  strncpy(n->name, b->name, 127);
-  n->name[127] = 0;
+  strncpy(n->name, b->name, VFS_NAME_MAX);
+  n->name[VFS_NAME_MAX] = 0;
   n->flags = (b->flags & ~(FS_PERSISTENT | FS_MOUNTPOINT | FS_PAGE_CACHE)) |
              FS_DENTRY_NOCACHE;
   n->read = view_read;
@@ -228,8 +228,8 @@ vfs_node_t *vfs_namespace_root_view(vfs_node_t *n) {
   vfs_node_t *view =
       make_view(n, n->view_parent, n->mount_id ? n->mount_id : 1);
   if (view) {
-    strncpy(view->name, n->name, 127);
-    view->name[127] = 0;
+    strncpy(view->name, n->name, VFS_NAME_MAX);
+    view->name[VFS_NAME_MAX] = 0;
   }
   return view;
 }
@@ -515,8 +515,8 @@ vfs_node_t *vfs_namespace_finddir(vfs_node_t *dir, char *name) {
     vfs_open(target);
   vfs_node_t *view = make_view(target, dir, id);
   if (view) {
-    strncpy(view->name, name, 127);
-    view->name[127] = 0;
+    strncpy(view->name, name, VFS_NAME_MAX);
+    view->name[VFS_NAME_MAX] = 0;
   }
   vfs_close(target);
   vfs_close(raw);
@@ -565,10 +565,10 @@ vfs_node_t *vfs_namespace_resolve(vfs_node_t *dir, const char *path) {
       p++;
     if (!*p)
       break;
-    char part[128];
+    char part[VFS_NAME_MAX + 1];
     int z = 0;
     while (*p && *p != '/') {
-      if (z >= 127)
+      if (z >= VFS_NAME_MAX)
         goto fail;
       part[z++] = *p++;
     }
