@@ -23,6 +23,7 @@ static tmpfs_sb_t *make_sb(uint64_t max_bytes, uint64_t max_inodes) {
     tmpfs_sb_t *sb = kmalloc(sizeof(tmpfs_sb_t));
     if (!sb)
         return NULL;
+    memset(sb, 0, sizeof(*sb));
     sb->max_bytes   = max_bytes;
     sb->max_inodes  = max_inodes;
     sb->used_bytes  = 0;
@@ -38,8 +39,8 @@ static void test_basic_write_read(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create != NULL);
-    TASSERT(root->create(root, "hello.txt", 0644) == 0);
+    TASSERT(VFS_OP(root, create) != NULL);
+    TASSERT(root->ops->create(root, "hello.txt", 0644) == 0);
 
     vfs_node_t *file = root->finddir(root, "hello.txt");
     TASSERT(file != NULL);
@@ -66,7 +67,7 @@ static void test_cross_page_write_read(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "big.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "big.bin", 0644) == 0);
     vfs_node_t *file = root->finddir(root, "big.bin");
     TASSERT(file != NULL);
     if (!file)
@@ -111,7 +112,7 @@ static void test_overwrite_partial(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "patch.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "patch.bin", 0644) == 0);
     vfs_node_t *file = root->finddir(root, "patch.bin");
     TASSERT(file != NULL);
     if (!file)
@@ -141,7 +142,7 @@ static void test_truncate_shrink(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "shrink.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "shrink.bin", 0644) == 0);
     vfs_node_t *file = root->finddir(root, "shrink.bin");
     TASSERT(file != NULL);
     if (!file)
@@ -159,7 +160,7 @@ static void test_truncate_shrink(tmpfs_sb_t *sb) {
     kfree(buf);
 
     uint64_t bytes_before = sb->used_bytes;
-    int trunc_res = file->truncate(file, 128);
+    int trunc_res = file->ops->truncate(file, 128);
     TASSERT(trunc_res == 0);
     TASSERT(file->length == 128);
     TASSERT(sb->used_bytes < bytes_before);
@@ -179,7 +180,7 @@ static void test_truncate_grow(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "grow.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "grow.bin", 0644) == 0);
     vfs_node_t *file = root->finddir(root, "grow.bin");
     TASSERT(file != NULL);
     if (!file)
@@ -189,7 +190,7 @@ static void test_truncate_grow(tmpfs_sb_t *sb) {
     TASSERT(file->write(file, 0, 4, seed) == 4);
 
     uint32_t new_size = PAGE_SIZE + 512;
-    TASSERT(file->truncate(file, new_size) == 0);
+    TASSERT(file->ops->truncate(file, new_size) == 0);
     TASSERT(file->length == new_size);
 
     uint8_t rbuf[4];
@@ -209,7 +210,7 @@ static void test_truncate_to_zero(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "zero.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "zero.bin", 0644) == 0);
     vfs_node_t *file = root->finddir(root, "zero.bin");
     TASSERT(file != NULL);
     if (!file)
@@ -221,7 +222,7 @@ static void test_truncate_to_zero(tmpfs_sb_t *sb) {
     TASSERT(sb->used_bytes >= PAGE_SIZE * 2);
 
     uint64_t bytes_before = sb->used_bytes;
-    TASSERT(file->truncate(file, 0) == 0);
+    TASSERT(file->ops->truncate(file, 0) == 0);
     TASSERT(file->length == 0);
     TASSERT(sb->used_bytes < bytes_before);
     TASSERT(file->read(file, 0, 1, data) == 0);
@@ -233,7 +234,7 @@ static void test_unlink(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "bye.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "bye.txt", 0644) == 0);
 
     vfs_node_t *f = root->finddir(root, "bye.txt");
     TASSERT(f != NULL);
@@ -246,7 +247,7 @@ static void test_unlink(tmpfs_sb_t *sb) {
 
     uint64_t inodes_before = sb->used_inodes;
     uint64_t bytes_before  = sb->used_bytes;
-    TASSERT(root->unlink(root, "bye.txt") == 0);
+    TASSERT(root->ops->unlink(root, "bye.txt") == 0);
     TASSERT(root->finddir(root, "bye.txt") == NULL);
     TASSERT(sb->used_inodes < inodes_before);
     vfs_close(f);
@@ -259,18 +260,18 @@ static void test_mkdir_and_rmdir(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->mkdir(root, "subdir", 0755) == 0);
+    TASSERT(root->ops->mkdir(root, "subdir", 0755) == 0);
     vfs_node_t *sub = root->finddir(root, "subdir");
     TASSERT(sub != NULL);
     TASSERT((sub->flags & FS_TYPE_MASK) == FS_DIRECTORY);
 
-    TASSERT(sub->create(sub, "inner.txt", 0644) == 0);
+    TASSERT(sub->ops->create(sub, "inner.txt", 0644) == 0);
     TASSERT(sub->finddir(sub, "inner.txt") != NULL);
 
-    TASSERT(root->rmdir(root, "subdir") == -1);
+    TASSERT(root->ops->rmdir(root, "subdir") == -1);
 
-    TASSERT(sub->unlink(sub, "inner.txt") == 0);
-    TASSERT(root->rmdir(root, "subdir") == 0);
+    TASSERT(sub->ops->unlink(sub, "inner.txt") == 0);
+    TASSERT(root->ops->rmdir(root, "subdir") == 0);
     TASSERT(root->finddir(root, "subdir") == NULL);
 }
 
@@ -280,14 +281,14 @@ static void test_rename(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "old.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "old.txt", 0644) == 0);
     vfs_node_t *f = root->finddir(root, "old.txt");
     TASSERT(f != NULL);
 
     uint8_t payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     f->write(f, 0, 8, payload);
 
-    TASSERT(root->rename(root, "old.txt", "new.txt") == 0);
+    TASSERT(root->ops->rename(root, "old.txt", "new.txt") == 0);
     TASSERT(root->finddir(root, "old.txt") == NULL);
 
     vfs_node_t *renamed = root->finddir(root, "new.txt");
@@ -305,14 +306,14 @@ static void test_rename_overwrite(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "src.txt", 0644) == 0);
-    TASSERT(root->create(root, "dst.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "src.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "dst.txt", 0644) == 0);
 
     vfs_node_t *src = root->finddir(root, "src.txt");
     uint8_t data[4] = {0xAB, 0xCD, 0xEF, 0x01};
     src->write(src, 0, 4, data);
 
-    TASSERT(root->rename(root, "src.txt", "dst.txt") == 0);
+    TASSERT(root->ops->rename(root, "src.txt", "dst.txt") == 0);
     TASSERT(root->finddir(root, "src.txt") == NULL);
 
     vfs_node_t *dst = root->finddir(root, "dst.txt");
@@ -328,18 +329,18 @@ static void test_symlink(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->symlink(root, "link.txt", "/tmp/target.txt") == 0);
+    TASSERT(root->ops->symlink(root, "link.txt", "/tmp/target.txt") == 0);
     vfs_node_t *sl = root->finddir(root, "link.txt");
     TASSERT(sl != NULL);
     TASSERT((sl->flags & FS_TYPE_MASK) == FS_SYMLINK);
 
     char buf[64];
     memset(buf, 0, sizeof(buf));
-    int len = sl->readlink(sl, buf, sizeof(buf));
+    int len = sl->ops->readlink(sl, buf, sizeof(buf));
     TASSERT(len > 0);
     TASSERT(strcmp(buf, "/tmp/target.txt") == 0);
 
-    TASSERT(root->unlink(root, "link.txt") == 0);
+    TASSERT(root->ops->unlink(root, "link.txt") == 0);
     TASSERT(root->finddir(root, "link.txt") == NULL);
 }
 
@@ -349,9 +350,9 @@ static void test_readdir(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "a.txt", 0644) == 0);
-    TASSERT(root->create(root, "b.txt", 0644) == 0);
-    TASSERT(root->mkdir(root, "c_dir", 0755) == 0);
+    TASSERT(root->ops->create(root, "a.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "b.txt", 0644) == 0);
+    TASSERT(root->ops->mkdir(root, "c_dir", 0755) == 0);
 
     struct dirent *de;
 
@@ -367,14 +368,14 @@ static void test_readdir(tmpfs_sb_t *sb) {
     de = root->readdir(root, cookie);
     TASSERT(de != NULL && strcmp(de->name, "c_dir") == 0);
     cookie = de->d_off;
-    TASSERT(root->rmdir(root, "c_dir") == 0);
+    TASSERT(root->ops->rmdir(root, "c_dir") == 0);
 
     /* Removing the most recently listed child must not shift the open stream
      * past its remaining siblings. */
     de = root->readdir(root, cookie);
     TASSERT(de != NULL && strcmp(de->name, "b.txt") == 0);
     cookie = de->d_off;
-    TASSERT(root->unlink(root, "b.txt") == 0);
+    TASSERT(root->ops->unlink(root, "b.txt") == 0);
 
     de = root->readdir(root, cookie);
     TASSERT(de != NULL && strcmp(de->name, "a.txt") == 0);
@@ -399,7 +400,7 @@ static void test_statfs(void) {
     struct statfs_buf buf;
     memset(&buf, 0, sizeof(buf));
 
-    int r = root->statfs(root, &buf);
+    int r = root->ops->statfs(root, &buf);
     TASSERT(r == 0);
     TASSERT(buf.f_type == TMPFS_MAGIC);
     TASSERT(buf.f_bsize == PAGE_SIZE);
@@ -409,14 +410,14 @@ static void test_statfs(void) {
     TASSERT(buf.f_files  == (int64_t)sb->max_inodes);
     TASSERT(buf.f_namelen == 255);
 
-    TASSERT(root->create(root, "stat_probe.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "stat_probe.bin", 0644) == 0);
     vfs_node_t *f = root->finddir(root, "stat_probe.bin");
     uint8_t pg[PAGE_SIZE];
     memset(pg, 1, sizeof(pg));
     f->write(f, 0, sizeof(pg), pg);
 
     memset(&buf, 0, sizeof(buf));
-    r = root->statfs(root, &buf);
+    r = root->ops->statfs(root, &buf);
     TASSERT(r == 0);
     TASSERT(buf.f_bfree < buf.f_blocks);
 }
@@ -434,15 +435,15 @@ static void test_inode_quota(void) {
         return;
     }
 
-    TASSERT(root->create(root, "f1.txt", 0644) == 0);
-    TASSERT(root->create(root, "f2.txt", 0644) == 0);
-    TASSERT(root->create(root, "f3.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "f1.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "f2.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "f3.txt", 0644) == 0);
 
-    TASSERT(root->create(root, "f4.txt", 0644) != 0);
+    TASSERT(root->ops->create(root, "f4.txt", 0644) != 0);
     TASSERT(root->finddir(root, "f4.txt") == NULL);
 
-    root->unlink(root, "f1.txt");
-    TASSERT(root->create(root, "f4.txt", 0644) == 0);
+    root->ops->unlink(root, "f1.txt");
+    TASSERT(root->ops->create(root, "f4.txt", 0644) == 0);
     TASSERT(root->finddir(root, "f4.txt") != NULL);
 }
 
@@ -460,8 +461,8 @@ static void test_byte_quota(void) {
         return;
     }
 
-    TASSERT(root->create(root, "quota_a.bin", 0644) == 0);
-    TASSERT(root->create(root, "quota_b.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "quota_a.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "quota_b.bin", 0644) == 0);
 
     vfs_node_t *fa = root->finddir(root, "quota_a.bin");
     vfs_node_t *fb = root->finddir(root, "quota_b.bin");
@@ -483,7 +484,7 @@ static void test_write_at_page_boundary(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "boundary.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "boundary.bin", 0644) == 0);
     vfs_node_t *f = root->finddir(root, "boundary.bin");
     TASSERT(f != NULL);
     if (!f)
@@ -510,16 +511,16 @@ static void test_chmod_chown(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "perms.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "perms.txt", 0644) == 0);
     vfs_node_t *f = root->finddir(root, "perms.txt");
     TASSERT(f != NULL);
     if (!f)
         return;
 
-    TASSERT(f->chmod(f, 0755) == 0);
+    TASSERT(f->ops->chmod(f, 0755) == 0);
     TASSERT((f->mask & 0777) == 0755);
 
-    TASSERT(f->chown(f, 1000, 1000) == 0);
+    TASSERT(f->ops->chown(f, 1000, 1000) == 0);
     TASSERT(f->uid == 1000);
     TASSERT(f->gid == 1000);
 }
@@ -530,7 +531,7 @@ static void test_sparse_read(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "sparse.bin", 0644) == 0);
+    TASSERT(root->ops->create(root, "sparse.bin", 0644) == 0);
     vfs_node_t *f = root->finddir(root, "sparse.bin");
     TASSERT(f != NULL);
     if (!f)
@@ -557,7 +558,7 @@ static void test_read_past_eof(tmpfs_sb_t *sb) {
     if (!root)
         return;
 
-    TASSERT(root->create(root, "eof.txt", 0644) == 0);
+    TASSERT(root->ops->create(root, "eof.txt", 0644) == 0);
     vfs_node_t *f = root->finddir(root, "eof.txt");
     TASSERT(f != NULL);
     if (!f)

@@ -44,6 +44,8 @@ void fb_imageblit(const struct fb_image *image);
 /* ── Dirty Tracking & Double Buffer Swap ─────────────────────────────────── */
 void fb_mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void fb_swap_buffer(void);
+bool fb_damage_is_full(void);
+bool fb_take_full_damage(void);
 void fb_swap_buffer_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 
 /* ── Console / VT Mode Controls ──────────────────────────────────────────── */

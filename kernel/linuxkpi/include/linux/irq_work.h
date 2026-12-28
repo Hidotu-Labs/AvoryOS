@@ -4,9 +4,9 @@
 /* AvoryOS overlay for <linux/irq_work.h>.
  *
  * Upstream runs irq_work callbacks from a hardirq/softirq "lazy" context.
- * Here they run on a dedicated kthread, which is safe from any caller
- * context and matches the "eventually, outside locks" contract.  dma-fence
- * array/chain completion notifications are the only users. */
+ * Here they run on a dedicated kthread with interrupts disabled: callbacks
+ * may share plain spin_lock()s with hard IRQ handlers and must not sleep.
+ * Users: dma-fence array/chain completion, i915 breadcrumbs and requests. */
 
 #include <linux/types.h>
 

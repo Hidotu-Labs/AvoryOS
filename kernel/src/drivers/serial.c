@@ -242,7 +242,15 @@ void serial_flush_sync(void) {
   klog_flush(true);
   if (!serial_buf || !serial_hardware_present)
     return;
-  if (!spinlock_try_acquire(&serial_tx_lock)) {
+  /* Another CPU's drain is short: wait for it, or both print at once and the
+   * end of the log is unreadable. */
+  bool locked = spinlock_try_acquire(&serial_tx_lock);
+  for (uint32_t spin = 0; !locked && spin < 2000000; spin++) {
+    __asm__ volatile("pause" ::: "memory");
+    if (!(spin & 63))
+      locked = spinlock_try_acquire(&serial_tx_lock);
+  }
+  if (!locked) {
     /* Panic on the CPU that holds serial_tx_lock: draining lock-free is the only
      * way out.  Racing another drain can drop bytes; that is fine here. */
     uint32_t guard = 0;

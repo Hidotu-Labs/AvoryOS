@@ -210,13 +210,18 @@ bool signal_pending(struct task_struct *p);
 void yield(void);
 bool cond_resched_lock(spinlock_t *lock);
 
-/* Priority-class helpers: the native scheduler has no scheduling classes, so
- * these are advisory no-ops (documented divergence). */
-static inline void sched_set_fifo(struct task_struct *p) { (void)p; }
-static inline void sched_set_fifo_low(struct task_struct *p) { (void)p; }
+/* The native scheduler has no real-time class for kernel threads. The strongest
+ * nice value stands in for it: such a thread preempts normal tasks soon after
+ * it wakes, but cannot starve them. */
+void set_user_nice(struct task_struct *p, long nice);
+static inline void sched_set_fifo(struct task_struct *p) {
+  set_user_nice(p, -20);
+}
+static inline void sched_set_fifo_low(struct task_struct *p) {
+  set_user_nice(p, -20);
+}
 static inline void sched_set_normal(struct task_struct *p, int nice) {
-  (void)p;
-  (void)nice;
+  set_user_nice(p, nice);
 }
 static inline int sched_setattr_nocheck(struct task_struct *p, void *attr) {
   (void)p;

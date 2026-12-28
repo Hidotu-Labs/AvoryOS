@@ -144,5 +144,6 @@ bool pmm_pcp_free_page(void *ptr);
 size_t pmm_pcp_total_cached(void);
 void pmm_pcp_drain_local(void);
 void pmm_pcp_drain_all(void);
+void pmm_check_low_watermark(void);
 
 #endif

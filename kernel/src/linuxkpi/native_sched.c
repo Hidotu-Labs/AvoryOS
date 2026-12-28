@@ -14,6 +14,11 @@
 #include <ascension/sched/sched.h>
 #include <ascension/sched/wait.h>
 #include "smp/smp.h"
+#include "../../linuxkpi/include/linuxkpi/preempt_count.h"
+
+_Static_assert(offsetof(struct cpu_info, kpi_preempt_count) ==
+                   KPI_PREEMPT_COUNT_OFFSET,
+               "update linuxkpi/preempt_count.h");
 
 struct linuxkpi_kthread_boot {
   void (*fn)(void *);
@@ -23,6 +28,8 @@ struct linuxkpi_kthread_boot {
 /* LinuxKPI time layer (linuxkpi/src/time.c) when the Linux tree is imported;
  * absent in a kernel built without it. */
 extern void linuxkpi_jiffies_sync(void) __attribute__((weak));
+
+extern bool linuxkpi_preempt_allowed(void); /* linuxkpi/src/preempt.c */
 
 #ifndef LINUXKPI_LINUX_IMPORTED
 /* Native mprotect also pins its deferred TLB queue across the unlock/drain
@@ -64,6 +71,12 @@ void linuxkpi_report_stalled_gpu_wait(void) {
 }
 
 void *linuxkpi_current_thread(void) { return sched_get_current(); }
+
+/* True when the caller is an i386 process (its ioctl structs are 32-bit). */
+bool linuxkpi_current_is_compat32(void) {
+  struct thread *t = sched_get_current();
+  return t && t->mm && t->mm->compat32;
+}
 
 void linuxkpi_yield(void) { sched_yield(); }
 
@@ -157,6 +170,17 @@ void *linuxkpi_kthread_create(void (*fn)(void *), void *arg, const char *name) {
   return t;
 }
 
+void linuxkpi_thread_set_nice(void *thread, int nice) {
+  struct thread *t = thread;
+  if (!t)
+    return;
+  if (nice < -20)
+    nice = -20;
+  if (nice > 19)
+    nice = 19;
+  (void)sched_set_priority(t, t->static_priority, (int8_t)nice);
+}
+
 void linuxkpi_kthread_enqueue(void *thread) {
   if (thread)
     sched_enqueue_thread((struct thread *)thread, NULL);
@@ -240,6 +264,37 @@ void linuxkpi_mutex_wait_set(void *mutex) {
   struct thread *t = sched_get_current();
   if (t)
     __atomic_store_n(&t->kpi_wait_mutex, mutex, __ATOMIC_RELEASE);
+}
+
+/* Shorter sleeps cost more than they save; same limit as nanosleep(). */
+#define KPI_SLEEP_MIN_NS 50000ULL
+
+/* Sleeps until the monotonic time `deadline`, whatever wakes the thread before.
+ * False if this context cannot sleep that long or that short: the caller has to
+ * wait in another way. */
+bool linuxkpi_sleep_until_ns(uint64_t deadline) {
+  struct thread *t = sched_get_current();
+  if (!t || t->is_idle || !hal_irq_enabled() || !linuxkpi_preempt_allowed() ||
+      t->kpi_irq_depth)
+    return false;
+  for (;;) {
+    uint64_t now = lapic_timer_get_ns();
+    if (now >= deadline)
+      return true;
+    if (deadline - now < KPI_SLEEP_MIN_NS || sched_thread_killed(t))
+      return false;
+    /* As in sleep_for_ns(): no preemption between publishing and yielding. */
+    hal_irq_state_t irq = hal_irq_save();
+    sched_set_wakeup_ns(t, deadline);
+    __atomic_store_n(&t->state, THREAD_SLEEPING, __ATOMIC_SEQ_CST);
+    sched_yield();
+    thread_state_t sleeping = THREAD_SLEEPING;
+    __atomic_compare_exchange_n(&t->state, &sleeping, THREAD_RUNNING, false,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    t->wakeup_ticks = 0;
+    t->wakeup_ns = 0;
+    hal_irq_restore(irq);
+  }
 }
 
 int linuxkpi_schedule_timeout_ms(unsigned long ms) {
@@ -327,6 +382,12 @@ void linuxkpi_wake_thread(void *thread) {
   struct thread *t = (struct thread *)thread;
   if (!t)
     return;
+
+  /* The caller's condition (kthread should_stop, a ww_mutex wound) must be
+   * visible before we read the sleep state. Otherwise the target can publish
+   * its wait, miss the condition and block while we still see it awake.
+   * Pairs with the seq_cst store in linuxkpi_set_current_state(). */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
   /* Only a published wait owns a notification. Kthread-start and unrelated
    * wakes must not leak into a later mutex wait or schedule_timeout(). */

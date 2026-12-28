@@ -60,6 +60,7 @@ void vfs_rcu_poll(void) {}
 
 // Use the shared buddy allocator directly until per-CPU caches are wired up.
 void *pmm_pcp_alloc_page(void) { return NULL; }
+void *pmm_pcp_steal_page(void) { return NULL; }
 bool pmm_pcp_free_page(void *ptr) { (void)ptr; return false; }
 size_t pmm_pcp_total_cached(void) { return 0; }
 size_t pmm_zero_pool_total_cached(void) { return 0; }

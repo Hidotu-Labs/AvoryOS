@@ -41,7 +41,8 @@ void sched_drain_defer_backlog(void);
 void remove_from_runqueue(struct thread *t);
 void sched_deadline_remove_locked(struct cpu_info *cpu, struct thread *t);
 void sched_deadline_insert_locked(struct cpu_info *cpu, struct thread *t);
-void sched_deadline_expire_locked(struct cpu_info *cpu, uint64_t now);
+void sched_deadline_expire_locked(struct cpu_info *cpu, uint64_t now,
+                                  uint64_t now_ns);
 void sched_arm_next_deadline(struct cpu_info *cpu, struct thread *next_t);
 
 #endif /* SCHED_INTERNAL_H */

@@ -25,6 +25,13 @@ void wait_queue_init(wait_queue_t *wq);
 void wait_queue_add(wait_queue_t *wq, wait_queue_entry_t *entry);
 void wait_queue_add_tail(wait_queue_t *wq, wait_queue_entry_t *entry);
 void wait_queue_remove(wait_queue_t *wq, wait_queue_entry_t *entry);
+/* Queue t on entries[i].wq (set by the caller) for each i < count. The caller
+ * keeps interrupts masked, so t cannot die with only some entries linked. */
+void wait_queue_add_batch(struct thread *t, wait_queue_entry_t *entries,
+                              uint64_t count);
+/* Undo wait_queue_add_batch() with the same entries and count. */
+void wait_queue_remove_batch(struct thread *t, wait_queue_entry_t *entries,
+                                 uint64_t count);
 void wait_queue_cleanup_thread(struct thread *t);
 void wait_queue_wake_all(wait_queue_t *wq);
 void wait_queue_wake_one(wait_queue_t *wq);

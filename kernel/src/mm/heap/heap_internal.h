@@ -98,6 +98,7 @@ void heap_oom_reclaim(void);
 /* Big allocator subsystem */
 void heap_big_init(void);
 void *heap_big_alloc(size_t size, void *caller);
+void *heap_big_try_alloc(size_t size, void *caller);
 bool heap_big_free(void *ptr, uint64_t page_base);
 size_t heap_big_ksize(const void *ptr, uint64_t page_base);
 void heap_big_get_info(char *buf, size_t buf_size);

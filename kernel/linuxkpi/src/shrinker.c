@@ -118,6 +118,11 @@ put:
   return freed;
 }
 
+/* For the native reclaim thread, which has no GFP flags of its own. */
+unsigned long linuxkpi_shrink_background(unsigned long needed) {
+  return linuxkpi_shrink_reclaim(GFP_KERNEL, needed);
+}
+
 int prealloc_shrinker(struct shrinker *shrinker, const char *fmt, ...) {
   (void)fmt;
   if (!shrinker)

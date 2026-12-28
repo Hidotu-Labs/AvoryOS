@@ -34,6 +34,7 @@ When the Linux tree is present, the kernel makefile exposes these selections:
 | `KPI_R8169` | `1` | Imported Realtek wired driver objects |
 | `KPI_RTW89` | `0` | Realtek RTW89 wireless objects |
 | `KPI_RTW88` | `0` | Realtek RTW88 wireless objects |
+| `KPI_BROADCOM_WL` | `1` if the package is present, else `0` | Broadcom `wl` hybrid driver for the BCM43142; see [Networking](../kernel/networking.md#broadcom-wi-fi-wl) |
 
 These are build selections, not device support guarantees. Runtime probe
 gates and kernel command-line parameters are separate controls. For example,
@@ -44,12 +45,26 @@ stolen range, publishes that range as `intel_graphics_stolen_res`, quiesces the
 native firmware-framebuffer console, and then runs the upstream probe with the
 common failed-probe unwind. When a hardware DRM device registers, the native
 `ascentdrm` firmware card is suppressed so Xorg sees one display device. See the
-[i915 implementation plan](../plans/i915-gpu-support.md).
+[G500 test guide](i915-laptop-testing.md).
 
 The imported tree is regenerated from the recorded Linux stable pin. To
 refresh it intentionally, update the baseline and subset inputs, run
 `scripts/linux-import.sh`, then rebuild and test the selected gate. Do not
 edit generated `kernel/linux/` files directly.
+
+## Cost of locks, waits and wake-ups
+
+Drivers take locks thousands of times per frame, so these paths are kept short:
+
+- The preemption count lives in the per-CPU data that GS points at and changes
+  with one instruction (`linuxkpi/preempt_count.h`). Its offset is checked in
+  `native_sched.c`.
+- `usleep_range()` sleeps from 50 us on and spins only what is left. It may be
+  called where sleeping is impossible; it spins all of it then.
+- A wake-up takes the global poll lock only if a file polls that wait queue.
+
+`scripts/tests/test_kpi_selftest_boot.py` runs the kernel's own tests of this
+layer in a guest.
 
 ## Validation and maintenance
 
@@ -63,3 +78,14 @@ Sources: [kernel build gates](../../kernel/GNUmakefile),
 [kernel integration](../../kernel/src/linuxkpi/),
 [triage script](../../scripts/kpi-triage.sh),
 [GPU workflows](display-desktop-and-gpu-support.md).
+
+## Finding busy kworkers
+
+`/proc/kworkers` lists the runs and the CPU time of each work function since
+boot, with the queue it first ran on. Resolve an address with
+`addr2line -f -e kernel/bin-x86_64/kernel ADDRESS`, using the kernel file of the
+same build.
+
+Tasklets run on the `tasklets` queue, so the Broadcom Wi-Fi driver's packet work
+appears there. Allocations without `__GFP_DIRECT_RECLAIM`, such as `GFP_ATOMIC`,
+never reclaim memory. They return NULL when no page is free.

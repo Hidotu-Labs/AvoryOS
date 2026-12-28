@@ -61,6 +61,24 @@ uint32_t hibernate_crc32(const void *data, size_t len);
  * or fall back to the first GPT Linux Swap partition. */
 struct block_device *hibernate_find_target(void);
 
+/* True when `dev` can hold the image: only NVMe stays usable once the other
+ * devices are suspended, and root/ESP partitions are never overwritten. */
+bool hibernate_target_usable(const struct block_device *dev);
+
+/* True when hibernating now would work: there is a usable target with room for
+ * the memory in use, not counting file cache that can be dropped. */
+bool hibernate_available(void);
+
+/* Major:minor of the configured target. False when there is none. */
+bool hibernate_target_devnum(uint32_t *major, uint32_t *minor);
+
+/* Drop file caches if the image would not fit otherwise. May sleep. */
+void hibernate_prepare(void);
+
+/* /sys/power/disk: "platform" enters ACPI S4, "shutdown" powers off (S5). */
+bool hibernate_mode_is_platform(void);
+int hibernate_set_mode_platform(bool platform);
+
 /* Read and validate the hibernation header at sector 0 of `dev`. */
 int hibernate_read_header(struct block_device *dev, struct hibernate_header *out);
 
@@ -72,7 +90,9 @@ int hibernate_write_header(struct block_device *dev,
 bool hibernate_header_valid(const struct hibernate_header *hdr,
                             uint64_t dev_total_sectors, uint32_t sector_size);
 
-/* Durably zero sector 0 on `dev` so a stale image is never replayed. */
+/* Durably zero the header on `dev` so a stale image is never replayed. The
+ * header only uses the first 512 bytes, which the Linux swap format leaves
+ * free, so the partition keeps its swap signature. */
 int hibernate_invalidate_header(struct block_device *dev);
 
 /* Phase 3: Snapshot allocated physical memory to the hibernation target and

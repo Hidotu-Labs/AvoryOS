@@ -66,6 +66,8 @@ struct net_deferred_work {
 };
 
 void net_core_init(void);
+/* True once network cards are activated as soon as they register. */
+bool net_devices_started(void);
 void net_core_start_worker(void);
 void net_core_start_timer(void);
 int net_device_register(struct net_device *);

@@ -1,8 +1,6 @@
 #include "hal/hal.h"
 #include "hal/hal_arch.h"
 
-#define X86_RFLAGS_IF (1UL << 9)
-
 bool hal_arch_init(void) { return true; }
 
 const char *hal_arch_name_impl(void) { return "x86_64"; }
@@ -24,33 +22,6 @@ uint64_t hal_cpu_cycle_count(void) {
 
   __asm__ volatile("rdtsc" : "=a"(low), "=d"(high));
   return ((uint64_t)high << 32) | low;
-}
-
-void hal_irq_enable(void) { __asm__ volatile("sti" ::: "memory"); }
-
-void hal_irq_disable(void) { __asm__ volatile("cli" ::: "memory"); }
-
-bool hal_irq_enabled(void) {
-  uintptr_t flags;
-
-  __asm__ volatile("pushfq; pop %0" : "=r"(flags));
-  return (flags & X86_RFLAGS_IF) != 0;
-}
-
-hal_irq_state_t hal_irq_save(void) {
-  uintptr_t flags;
-
-  __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
-  return flags;
-}
-
-void hal_irq_restore(hal_irq_state_t state) {
-  /* Restore symmetrically: re-disable if the saved state had IF
-   * clear (an enable between save and restore must not leak). */
-  if (state & X86_RFLAGS_IF)
-    hal_irq_enable();
-  else
-    hal_irq_disable();
 }
 
 void hal_port_write8(uint16_t port, uint8_t value) {

@@ -17,6 +17,7 @@
 #define MAP_ANONYMOUS 0x20
 /* Linux mmap hint; its lock is not inherited by a fork child. */
 #define MAP_LOCKED 0x2000
+#define MAP_NORESERVE 0x4000
 #define MAP_GROWSDOWN 0x0100
 /* Linux user-space flag: pthread stacks are created with this.  The kernel
  * stores it verbatim in vma.flags (it is not stripped on mmap) so the fault
@@ -24,6 +25,7 @@
 #define MAP_STACK 0x20000
 #define MAP_HUGETLB 0x40000  /* Linux user-space flag: request huge pages */
 /* Kernel-internal flags — stored in vma.flags, never exposed to user space */
+/* vma->offset is the segment ID << 32 plus the byte offset into the segment. */
 #define MAP_SYSV_SHM 0x100000000ULL
 /* Kernel-internal: use 2 MB huge pages for this anonymous VMA.
  * Set automatically when madvise(MADV_HUGEPAGE) or MAP_HUGETLB is used. */

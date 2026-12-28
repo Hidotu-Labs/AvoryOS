@@ -83,6 +83,16 @@ The default images are `avoryos-x86_64.iso` and `disk.img`. The regular ISO
 expects the disk image as a separate drive; see [QEMU and VFIO](../virtualization/qemu-and-vfio.md)
 and [image installation](../installation/images-and-installer.md).
 
+## Source layout
+
+Hand-written source files stay under about 800 lines. A larger one is divided
+into files in the same directory: the first keeps the original name, the others
+extend it (`tcp.c`, `tcp_input.c`, `tcp_output.c`), and what they share is in
+`<name>_internal.h`. The kernel build finds new `.c` files by itself. The top
+makefile is divided the same way: `scripts/make/run.mk` holds the QEMU targets,
+`disk-image.mk` the desktop image and `minimal.mk` the release image.
+`kernel/linux/` is imported and is never edited or divided.
+
 ## Generated files and cleanup
 
 Build products and downloaded trees live under `build/`, `toolchain/`, and

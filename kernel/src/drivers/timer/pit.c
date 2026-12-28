@@ -41,6 +41,13 @@ void pit_init(uint32_t frequency) {
   outb(PIT_DATA_PORT0, h);
 }
 
+void pit_disable(void) {
+  /* Mode 0 (one-shot terminal count), channel 0, stop periodic IRQ 0. */
+  outb(PIT_CMD_PORT, 0x30);
+  outb(PIT_DATA_PORT0, 0);
+  outb(PIT_DATA_PORT0, 0);
+}
+
 #include "../../apic/lapic_timer.h"
 
 uint64_t pit_get_ticks(void) { return lapic_timer_get_ms() / 10; }

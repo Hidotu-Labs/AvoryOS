@@ -194,6 +194,35 @@ struct ehci_sitd {
 #define EHCI_SITDS_PER_PAGE (4096U / sizeof(struct ehci_sitd))
 #define EHCI_ISOCH_PAGES (EHCI_PERIODIC_FRAME_COUNT / EHCI_SITDS_PER_PAGE)
 
+/* High-speed isochronous TD (EHCI 3.3): the eight microframes of one frame.
+ * Padded to 128 bytes so none crosses a page. */
+struct ehci_itd {
+  volatile uint32_t next;           // 0x00: Next link pointer
+  volatile uint32_t transaction[8]; // 0x04: One word per microframe
+  volatile uint32_t buffer[7];      // 0x24: Pages; low bits hold the endpoint
+  volatile uint32_t ext_buffer[7];  // 0x40: Upper 32 bits (64-bit controllers)
+  uint32_t reserved[9];
+} __attribute__((packed, aligned(32)));
+
+#define ITD_ACTIVE (1U << 31)
+#define ITD_ERRORS (7U << 28) // Buffer error, babble, transaction error
+#define ITD_LENGTH(t) (((t) >> 16) & 0xFFFU)
+#define ITD_IOC (1U << 15)
+#define ITD_PAGE_SHIFT 12
+#define ITD_BUFFER1_IN (1U << 11)
+#define ITD_PAGES 7U
+
+#define EHCI_ITDS_PER_PAGE (4096U / sizeof(struct ehci_itd))
+#define EHCI_ITD_PAGES (EHCI_PERIODIC_FRAME_COUNT / EHCI_ITDS_PER_PAGE)
+#define EHCI_UFRAMES (EHCI_PERIODIC_FRAME_COUNT * 8U)
+#define EHCI_ITD_FIFO 256U
+
+/* A queued high-speed packet and the microframe it was given. */
+struct ehci_itd_slot {
+  struct usb_isoch_packet *packet;
+  uint16_t uframe;
+};
+
 /* One siTD per frame-list entry, linked for the whole life of the stream.
  * An inactive siTD costs the controller one fetch per frame; submitting a
  * packet only fills in the siTD of its frame. */
@@ -209,6 +238,19 @@ struct ehci_isoch_state {
   struct ehci_sitd *sitds[EHCI_ISOCH_PAGES]; // Kept across reopen
   uint32_t sitds_phys[EHCI_ISOCH_PAGES];
   struct usb_isoch_packet *packets[EHCI_PERIODIC_FRAME_COUNT];
+
+  /* High-speed IN streams use iTDs in place of the siTDs above. */
+  bool high_speed;
+  uint16_t uframe_step;  // Service interval in microframes
+  uint16_t next_uframe;  // Microframe the next packet goes to
+  uint16_t open_frame;   // Frame whose iTD is being filled
+  uint8_t open_pages;    // Buffer pages that iTD uses so far
+  uint32_t interval_bytes;
+  uint32_t itd_buffer_flags[3]; // Low bits of the first three buffer words
+  uint32_t fifo_head;    // Oldest queued packet; `inflight` follow it
+  struct ehci_itd_slot fifo[EHCI_ITD_FIFO];
+  struct ehci_itd *itds[EHCI_ITD_PAGES]; // Kept across reopen
+  uint32_t itds_phys[EHCI_ITD_PAGES];
 };
 
 // EHCI controller state
@@ -225,6 +267,7 @@ struct ehci_controller {
   bool present;
   bool irq_registered;
   uint64_t interrupts;
+  uint64_t error_interrupts; // Transactions that failed
 
   // DMA Resources
   struct ehci_qh *async_qh; // Base QH for asynchronous schedule
@@ -249,7 +292,9 @@ struct ehci_controller {
   uint32_t transfer_buffer_phys;
 
   struct usb_hcd hcd;
-  spinlock_t async_lock;
+  /* Async-schedule owner flag, not a spinlock: a transfer waits on the device
+   * for up to its whole timeout and must do so with interrupts enabled. */
+  uint8_t async_busy;
   spinlock_t periodic_lock; // Periodic list links and isochronous streams
 };
 
@@ -259,6 +304,8 @@ struct ehci_controller {
 
 void ehci_init(void);
 void ehci_hand_to_companion(void);
+// Watch the root ports for devices plugged in or out after boot.
+void ehci_start_port_worker(void);
 
 // Controller accessors (for HID drivers to identify EHCI-backed devices)
 int ehci_get_controller_count(void);

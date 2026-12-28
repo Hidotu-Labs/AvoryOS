@@ -79,6 +79,30 @@ void wait_queue_add_tail(wait_queue_t *wq, wait_queue_entry_t *entry) {
   }
 }
 
+/* Take the entry off its queue, unless a waker already did. */
+static inline void wq_unlink_entry(wait_queue_entry_t *entry) {
+  /* Pairs with the release store in wait_queue_wake_all(). */
+  wait_queue_t *queue = __atomic_load_n(&entry->wq, __ATOMIC_ACQUIRE);
+  if (!queue)
+    return;
+
+  LOCKDIAG_WQ_LOCK(queue);
+  wait_queue_entry_t **pp = &queue->head;
+  while (*pp) {
+    wait_queue_entry_t *curr = *pp;
+    if (!wq_entry_ptr_sane(curr))
+      break; /* corrupt list: leave it alone rather than fault */
+    if (curr == entry) {
+      *pp = entry->next;
+      break;
+    }
+    pp = &curr->next;
+  }
+  entry->next = NULL;
+  entry->wq = NULL;
+  LOCKDIAG_WQ_UNLOCK(queue);
+}
+
 void wait_queue_remove(wait_queue_t *wq, wait_queue_entry_t *entry) {
   if (!entry)
     return;
@@ -89,25 +113,7 @@ void wait_queue_remove(wait_queue_t *wq, wait_queue_entry_t *entry) {
    * entry->wq == NULL means "not on any queue anymore": only the thread-list
    * link below is left to clear. */
   (void)wq;
-  wait_queue_t *queue = entry->wq;
-
-  if (queue) {
-    LOCKDIAG_WQ_LOCK(queue);
-    wait_queue_entry_t **pp = &queue->head;
-    while (*pp) {
-      wait_queue_entry_t *curr = *pp;
-      if (!wq_entry_ptr_sane(curr))
-        break; /* corrupt list: leave it alone rather than fault */
-      if (curr == entry) {
-        *pp = entry->next;
-        break;
-      }
-      pp = &curr->next;
-    }
-    entry->next = NULL;
-    entry->wq = NULL;
-    LOCKDIAG_WQ_UNLOCK(queue);
-  }
+  wq_unlink_entry(entry);
 
   struct thread *t = entry->thread;
   if (t) {
@@ -124,6 +130,55 @@ void wait_queue_remove(wait_queue_t *wq, wait_queue_entry_t *entry) {
     entry->thread_next = NULL;
     spinlock_release(&t->wait_entries_lock);
   }
+}
+
+void wait_queue_add_batch(struct thread *t, wait_queue_entry_t *entries,
+                              uint64_t count) {
+  if (!count)
+    return;
+
+  for (uint64_t i = 0; i < count; i++) {
+    wait_queue_entry_t *entry = &entries[i];
+    wait_queue_t *wq = entry->wq;
+    entry->thread = t;
+    entry->thread_prev = i ? entry - 1 : NULL;
+    entry->thread_next = entry + 1;
+    LOCKDIAG_WQ_LOCK(wq);
+    entry->next = wq->head;
+    wq->head = entry;
+    LOCKDIAG_WQ_UNLOCK(wq);
+  }
+  LOCKDIAG_STAT(wq_adds, count);
+
+  wait_queue_entry_t *last = &entries[count - 1];
+  spinlock_acquire(&t->wait_entries_lock);
+  last->thread_next = t->wait_entries_head;
+  if (last->thread_next)
+    last->thread_next->thread_prev = last;
+  t->wait_entries_head = entries;
+  spinlock_release(&t->wait_entries_lock);
+}
+
+void wait_queue_remove_batch(struct thread *t, wait_queue_entry_t *entries,
+                                 uint64_t count) {
+  if (!count)
+    return;
+
+  for (uint64_t i = 0; i < count; i++)
+    wq_unlink_entry(&entries[i]);
+
+  /* New entries only go to the head of the thread's list, so the batch is
+   * still in one piece. */
+  spinlock_acquire(&t->wait_entries_lock);
+  wait_queue_entry_t *prev = entries[0].thread_prev;
+  wait_queue_entry_t *next = entries[count - 1].thread_next;
+  if (prev)
+    prev->thread_next = next;
+  else
+    t->wait_entries_head = next;
+  if (next)
+    next->thread_prev = prev;
+  spinlock_release(&t->wait_entries_lock);
 }
 
 void wait_queue_cleanup_thread(struct thread *t) {
@@ -182,9 +237,11 @@ void wait_queue_wake_all(wait_queue_t *wq) {
     if (!wq_entry_ptr_sane(curr))
       break; /* corrupt/dangling list: stop rather than fault the kernel */
     wait_queue_entry_t *next = curr->next;
-    curr->next = NULL;
-    curr->wq = NULL;
     struct thread *t = curr->thread;
+    curr->next = NULL;
+    /* Last access: once wq is NULL the sleeper may drop its stack frame
+     * without taking the queue lock. */
+    __atomic_store_n(&curr->wq, NULL, __ATOMIC_RELEASE);
     if (t && t->state != THREAD_DEAD && t->state != THREAD_ZOMBIE) {
       t->wakeup_ticks = 0;
       sched_wakeup(t);
@@ -217,7 +274,7 @@ void wait_queue_wake_one(wait_queue_t *wq) {
     if (t && t->state != THREAD_DEAD && t->state != THREAD_ZOMBIE) {
       *pp = curr->next;
       curr->next = NULL;
-      curr->wq = NULL;
+      __atomic_store_n(&curr->wq, NULL, __ATOMIC_RELEASE); /* as in wake_all */
       t->wakeup_ticks = 0;
       sched_wakeup(t);
       LOCKDIAG_STAT(wq_wakes, 1);

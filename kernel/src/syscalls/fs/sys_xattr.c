@@ -29,7 +29,7 @@ static bool user_string_ok(const char *s, long bound) {
 
 static bool xattr_fd_ok(uint64_t fd) {
   struct thread *t = sched_get_current();
-  return FD_IN_RANGE(t, fd) && fd_is_valid_node(t->fds[fd]);
+  return FD_IN_RANGE(t, fd) && fd_is_valid_node(t->files->fds[fd]);
 }
 
 /* Resolve `path` to an owned node, honouring the caller's cwd. Returns NULL
@@ -173,7 +173,7 @@ static uint64_t sys_fsetxattr(uint64_t fd, uint64_t name, uint64_t value,
   }
 
   struct thread *t = sched_get_current();
-  rc = vfs_setxattr(t->fds[fd], kname, kvalue, (uint32_t)size, (int)flags);
+  rc = vfs_setxattr(t->files->fds[fd], kname, kvalue, (uint32_t)size, (int)flags);
   if (kvalue && kvalue != stack_val)
     kfree(kvalue);
   return (uint64_t)rc;
@@ -249,7 +249,7 @@ static uint64_t sys_fgetxattr(uint64_t fd, uint64_t name, uint64_t value,
     return (uint64_t)rc;
 
   struct thread *t = sched_get_current();
-  return xattr_do_get(t->fds[fd], kname, value, size);
+  return xattr_do_get(t->files->fds[fd], kname, value, size);
 }
 
 static uint64_t xattr_do_list(vfs_node_t *node, uint64_t list_ptr,
@@ -311,7 +311,7 @@ static uint64_t sys_flistxattr(uint64_t fd, uint64_t list, uint64_t size,
     return (uint64_t)-XATTR_EINVAL;
 
   struct thread *t = sched_get_current();
-  return xattr_do_list(t->fds[fd], list, size);
+  return xattr_do_list(t->files->fds[fd], list, size);
 }
 
 static uint64_t sys_removexattr(uint64_t path, uint64_t name, uint64_t a2,
@@ -361,7 +361,7 @@ static uint64_t sys_fremovexattr(uint64_t fd, uint64_t name, uint64_t a2,
     return (uint64_t)rc;
 
   struct thread *t = sched_get_current();
-  return (uint64_t)vfs_removexattr(t->fds[fd], kname);
+  return (uint64_t)vfs_removexattr(t->files->fds[fd], kname);
 }
 
 void syscall_register_xattr(void) {

@@ -15,6 +15,8 @@ implementation and tests linked from the relevant page.
 
 - [System overview](architecture/system-overview.md)
 - [Boot and init flow](architecture/boot-and-init.md)
+- [Rave tree](architecture/rave-tree.md)
+- [VANE tree](architecture/vane-tree.md)
 
 ## Kernel and devices
 
@@ -25,7 +27,8 @@ implementation and tests linked from the relevant page.
 - [Networking](kernel/networking.md)
 - [USB and audio](kernel/usb-and-audio.md)
 - [Display, desktop, and GPU support](graphics/display-desktop-and-gpu-support.md)
-- [Intel i915 GPU implementation plan](plans/i915-gpu-support.md)
+- [Lenovo G500 i915 testing](graphics/i915-laptop-testing.md)
+- [ACPI battery, AC adapter, and lid plan](plans/acpi-battery-ac-lid.md)
 - [LinuxKPI driver development](graphics/linuxkpi-driver-development.md)
 
 ## Userland and development

@@ -31,6 +31,7 @@
 #include <linux/workqueue.h>
 
 #include <linuxkpi/drm_console.h>
+#include <linuxkpi/i915_panic.h>
 #include <linuxkpi/log.h>
 
 #include "../../linux/drivers/gpu/drm/drm_internal.h"
@@ -228,6 +229,8 @@ static int kpi_drm_client_setup_modeset(struct kpi_drm_console *con) {
       return ret;
     con->map = map;
     kpi_drm_console_sync_full(con);
+    if (con->clflush && linuxkpi_i915_panic_save)
+      linuxkpi_i915_panic_save(dev, con->buffer->fb);
     spin_lock_irqsave(&kpi_console_lock, flags);
     con->active = true;
     spin_unlock_irqrestore(&kpi_console_lock, flags);
@@ -308,6 +311,8 @@ static int kpi_drm_client_setup_modeset(struct kpi_drm_console *con) {
       drm_client_framebuffer_delete(buffer);
       return ret;
     }
+    if (linuxkpi_i915_panic_save)
+      linuxkpi_i915_panic_save(dev, buffer->fb);
   } else {
     /* Commit before vmap so TTM drivers (amdgpu/bochs) migrate and pin the
      * dumb buffer into its final VRAM scanout location before mapping it. */
@@ -377,6 +382,8 @@ static void kpi_drm_client_unregister(struct drm_client_dev *client) {
   spin_unlock_irqrestore(&kpi_console_lock, flags);
 
   if (con->buffer) {
+    if (con->clflush && linuxkpi_i915_panic_forget)
+      linuxkpi_i915_panic_forget(client->dev);
     if (!iosys_map_is_null(&con->map)) {
       drm_client_buffer_vunmap(con->buffer);
       iosys_map_clear(&con->map);
@@ -514,6 +521,37 @@ void linuxkpi_drm_console_blit_rect(const void *src_base, unsigned int src_w,
   spin_unlock_irqrestore(&kpi_console_lock, flags);
 }
 
+/* The panic path reads the console without its lock: a stopped CPU may hold it,
+ * and every other CPU is halted. */
+_Bool linuxkpi_drm_panic_begin(unsigned int *w, unsigned int *h,
+                               unsigned int *pitch, void **vaddr) {
+  struct kpi_drm_console *con =
+      __atomic_load_n(&kpi_console_client, __ATOMIC_ACQUIRE);
+  if (!con || !con->active || !con->clflush || !con->buffer ||
+      iosys_map_is_null(&con->map) || !linuxkpi_i915_panic_show)
+    return 0;
+  *w = con->width;
+  *h = con->height;
+  if (!linuxkpi_i915_panic_show(con->client.dev, w, h, KPI_PANIC_CHECK))
+    return 0;
+  *pitch = con->pitch;
+  *vaddr = kpi_drm_console_dst(con);
+  return 1;
+}
+
+static void kpi_drm_panic_commit(enum kpi_panic_op op) {
+  struct kpi_drm_console *con =
+      __atomic_load_n(&kpi_console_client, __ATOMIC_ACQUIRE);
+  if (!con)
+    return;
+  unsigned int w = con->width, h = con->height;
+  wmb();
+  kpi_drm_console_flush(con, 0, (size_t)con->pitch * con->height);
+  linuxkpi_i915_panic_show(con->client.dev, &w, &h, op);
+}
+
+void linuxkpi_drm_panic_show(void) { kpi_drm_panic_commit(KPI_PANIC_FINAL); }
+
 static struct drm_scanout_buffer ld_drm_sb;
 /* i915 plane whose panic_flush() must follow the current direct draw. */
 static struct drm_plane *ld_drm_flush_plane;
@@ -521,6 +559,10 @@ static struct drm_plane *ld_drm_flush_plane;
 static void *ld_drm_flush_vaddr;
 static size_t ld_drm_flush_len;
 static bool ld_drm_plane_dirty;
+/* Drawing into the console's own buffer, shown by linuxkpi_drm_direct_flush(). */
+static bool ld_drm_private;
+
+_Bool linuxkpi_drm_direct_is_private(void) { return ld_drm_private; }
 
 _Bool linuxkpi_drm_direct_begin(unsigned int *w, unsigned int *h,
                                 unsigned int *pitch, void **vaddr_out) {
@@ -530,6 +572,20 @@ _Bool linuxkpi_drm_direct_begin(unsigned int *w, unsigned int *h,
   ld_drm_flush_vaddr = NULL;
   if (!con || !con->client.dev)
     return 0;
+
+  /* Not the buffer of the newest commit below: in a game its flip may still
+   * wait for the GPU, or never come, and the GPU may paint over it. */
+  unsigned int pw = 0, ph = 0, ppitch = 0;
+  void *pvaddr = NULL;
+  ld_drm_private = linuxkpi_drm_panic_begin(&pw, &ph, &ppitch, &pvaddr);
+  if (ld_drm_private) {
+    memset(&ld_drm_sb, 0, sizeof(ld_drm_sb));
+    if (w) *w = pw;
+    if (h) *h = ph;
+    if (pitch) *pitch = ppitch;
+    if (vaddr_out) *vaddr_out = pvaddr;
+    return 1;
+  }
 
   struct drm_plane *plane;
   drm_for_each_plane(plane, con->client.dev) {
@@ -593,6 +649,11 @@ void linuxkpi_drm_direct_put_pixel(unsigned int x, unsigned int y,
 }
 
 void linuxkpi_drm_direct_flush(void) {
+  if (ld_drm_private) {
+    kpi_drm_panic_commit(KPI_PANIC_SHOW);
+    __atomic_store_n(&ld_drm_plane_dirty, true, __ATOMIC_RELEASE);
+    return;
+  }
   wmb();
   if (ld_drm_flush_vaddr)
     drm_clflush_virt_range(ld_drm_flush_vaddr, ld_drm_flush_len);
@@ -606,6 +667,14 @@ void linuxkpi_drm_direct_flush(void) {
   ld_drm_flush_vaddr = NULL;
 }
 
+void linuxkpi_drm_direct_hold(void) {
+  struct kpi_drm_console *con =
+      __atomic_load_n(&kpi_console_client, __ATOMIC_ACQUIRE);
+  unsigned int w = 0, h = 0;
+  if (ld_drm_private && con && con->active)
+    linuxkpi_i915_panic_show(con->client.dev, &w, &h, KPI_PANIC_HOLD);
+}
+
 /* Re-commit what each plane shows: i915 rewrites the whole plane control
  * register, tiling included. */
 static void ld_drm_restore_fn(struct work_struct *work) {
@@ -617,8 +686,12 @@ static void ld_drm_restore_fn(struct work_struct *work) {
   if (!__atomic_exchange_n(&ld_drm_plane_dirty, false, __ATOMIC_ACQ_REL))
     return;
   spin_lock_irqsave(&kpi_console_lock, flags);
-  if (kpi_console_client)
+  if (kpi_console_client) {
     dev = kpi_console_client->client.dev;
+    /* On a text console the report was drawn over the text itself. */
+    if (kpi_drm_console_can_blit(kpi_console_client))
+      kpi_drm_console_sync_full(kpi_console_client);
+  }
   spin_unlock_irqrestore(&kpi_console_lock, flags);
   if (!dev || !drm_drv_uses_atomic_modeset(dev))
     return;

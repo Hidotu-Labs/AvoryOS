@@ -65,9 +65,9 @@ static int avm_install_fd(vfs_node_t *node) {
     return t ? -EMFILE : -EINVAL;
   }
 
-  t->fds[fd] = node;
-  t->fd_offsets[fd] = 0;
-  t->fd_flags[fd] = O_RDWR;
+  t->files->fds[fd] = node;
+  t->files->fd_offsets[fd] = 0;
+  t->files->fd_flags[fd] = O_RDWR;
   return fd;
 }
 

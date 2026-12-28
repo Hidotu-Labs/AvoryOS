@@ -16,6 +16,10 @@ void *kmalloc(size_t size);
 // CPU-only buffers that are never handed to a device. kfree() releases both.
 void *kmalloc_fallback(size_t size);
 
+// Like kmalloc, but one attempt only: no cache is dropped to make room and a
+// failure is not logged. For optional big buffers whose caller has another way.
+void *kmalloc_try(size_t size);
+
 // Free an allocated block of memory
 void kfree(void *ptr);
 

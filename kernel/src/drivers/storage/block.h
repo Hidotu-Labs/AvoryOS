@@ -127,6 +127,7 @@ struct block_device {
      * struct stays allocated while anything holds a reference (see `refs`),
      * so /dev nodes, partitions and mounts may keep a pointer to it safely. */
     bool gone;
+    bool nonrotational;         // known to have no seek time; partitions inherit it
     bool removable;             // sysfs removable=1 (USB mass storage)
     bool read_only;             // sysfs ro=1 and BLKROGET, whatever write_sectors says
 
@@ -258,6 +259,8 @@ struct block_device *block_find_by_type(uint8_t partition_type);
 
 // Check if a block device is a partition device.
 bool block_is_partition(const struct block_device *dev);
+// True for a removable (USB) disk and for the partitions on one.
+bool block_on_removable_disk(const struct block_device *dev);
 
 // True when the global mount table references this device.
 bool block_is_mounted(const struct block_device *dev);

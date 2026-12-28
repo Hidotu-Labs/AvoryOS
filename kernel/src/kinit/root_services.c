@@ -1,6 +1,8 @@
 #include "boot_prof.h"
 #include "kinit.h"
 
+#include <ascension/acpi/lid.h>
+#include <ascension/acpi/power_supply.h>
 #include <ascension/acpi/thermal_zone.h>
 #include <ascension/drivers/cpu/cpu_drivers.h>
 #include "console/klog.h"
@@ -63,8 +65,8 @@ void kinit_root_services(bool run_selftests) {
 
   vfs_node_t *dev_dir = vfs_resolve_path("/dev");
   if (dev_dir) {
-    if (dev_dir->mkdir)
-      dev_dir->mkdir(dev_dir, "shm", 01777);
+    if (VFS_OP(dev_dir, mkdir))
+      dev_dir->ops->mkdir(dev_dir, "shm", 01777);
     vfs_close(dev_dir);
   }
   uint64_t shm_bytes = pmm_get_total_memory() / 2;
@@ -78,10 +80,12 @@ void kinit_root_services(bool run_selftests) {
   sysfs_init();
   /* Zones were probed during ACPI bring-up, before /sys existed. */
   acpi_thermal_publish_sysfs();
+  acpi_power_supply_publish_sysfs();
   cpu_temp_init();
   cpu_power_init();
   udriver_init();
   evdev_init();
+  acpi_lid_publish();
 
   block_repopulate_devices();
   loop_init();

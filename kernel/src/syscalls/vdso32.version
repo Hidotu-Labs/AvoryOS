@@ -1,0 +1,12 @@
+LINUX_2.5 {
+    global:
+        __kernel_vsyscall;
+    local: *;
+};
+LINUX_2.6 {
+    global:
+        __vdso_clock_gettime;
+        __vdso_clock_gettime64;
+        __vdso_gettimeofday;
+        __vdso_time;
+};

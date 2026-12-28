@@ -125,6 +125,9 @@ void process_do_exit(uint64_t status) {
   // descriptors still in use by its siblings.
   TSC_BEGIN(exit_files);
   if (current) {
+    /* A fatal signal can end a call that was still inside its hold. */
+    current->file_hold = false;
+    bool held = sched_file_hold_enter();
     sched_release_files(current);
     klog_debug_puts("[EXITDBG] files released\n");
 
@@ -132,6 +135,8 @@ void process_do_exit(uint64_t status) {
       vfs_close(current->cwd_node);
       current->cwd_node = NULL;
     }
+    if (held)
+      sched_file_hold_exit();
     klog_debug_puts("[EXITDBG] cwd released\n");
   }
   TSC_END(exit_files);
@@ -194,8 +199,7 @@ void process_do_exit(uint64_t status) {
         if (!auto_reap &&
             (chld_action->sa_handler == (void *)SIG_DFL || chld_action->sa_handler == NULL) &&
             !parent_group_waiting) {
-          if ((parent->tgid == 1 || parent->tid == 1) &&
-              !sched_init_collects_children(parent)) {
+          if (sched_init_drops_child(parent, current)) {
             auto_reap = true;
           }
         }

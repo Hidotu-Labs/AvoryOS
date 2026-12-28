@@ -13,8 +13,11 @@ struct ipv6_config {
   bool global_valid;
 };
 
+void ipv6_init(void);
 bool net_phase11_init(void);
 const struct ipv6_config *ipv6_get_config(void);
+/* One IPv6 packet that this machine sent to ::1. */
+void ipv6_receive_loopback(const uint8_t *packet, size_t length);
 void ipv6_receive(const uint8_t source_mac[6], const uint8_t *packet,
                   size_t length);
 int ipv6_send_raw(const uint8_t destination[16], uint8_t next_header,

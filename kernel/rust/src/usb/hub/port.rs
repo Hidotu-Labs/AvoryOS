@@ -17,6 +17,11 @@ pub const OVER_CURRENT_BACKOFF_MS: u64 = 1000;
 /// Interval for polling a port that is in a timed phase.
 pub const POLL_MS: u64 = 10;
 
+/// Times a child may fail enumeration before its port is parked.
+pub const ATTACH_ATTEMPTS: u8 = 4;
+/// Pause between a failed enumeration and the next port reset.
+pub const ATTACH_BACKOFF_MS: u64 = 400;
+
 /// Device speed as the C core's `enum usb_speed` sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speed {
@@ -95,6 +100,8 @@ pub enum Phase {
     Attached(Speed),
     /// Over-current; port stays unpowered until `until`.
     Faulted { until: u64 },
+    /// The child never enumerated.  Nothing more happens until it is unplugged.
+    Failed,
 }
 
 /// The one thing the driver must do after a step.
@@ -121,6 +128,7 @@ pub struct PortCounters {
     pub debounce_failures: u32,
     pub over_current: u32,
     pub attached: u32,
+    pub attach_failures: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +136,8 @@ pub struct PortMachine {
     phase: Phase,
     ss: bool,
     next_poll: u64,
+    /// Failed enumerations since the device was plugged in.
+    attach_tries: u8,
     pub counters: PortCounters,
     /// Last raw status and change words read from the hub (diagnostics).
     pub raw_status: u16,
@@ -140,12 +150,14 @@ impl PortMachine {
             phase: Phase::Empty,
             ss,
             next_poll: 0,
+            attach_tries: 0,
             counters: PortCounters {
                 resets: 0,
                 reset_failures: 0,
                 debounce_failures: 0,
                 over_current: 0,
                 attached: 0,
+                attach_failures: 0,
             },
             raw_status: 0,
             raw_change: 0,
@@ -160,9 +172,48 @@ impl PortMachine {
     /// without an interrupt report.
     pub fn poll_due(&self, now: u64) -> bool {
         match self.phase {
-            Phase::Empty | Phase::Attached(_) => false,
+            Phase::Empty | Phase::Attached(_) | Phase::Failed => false,
             Phase::Debounce { .. } | Phase::Reset { .. } => now >= self.next_poll,
             Phase::Recovery { until, .. } | Phase::Faulted { until } => now >= until,
+        }
+    }
+
+    /// True while a reset has been issued and the child has not been handed to
+    /// the core yet, so it answers (or is about to answer) at address 0.
+    pub const fn at_default_address(&self) -> bool {
+        matches!(self.phase, Phase::Reset { .. } | Phase::Recovery { .. })
+    }
+
+    /// Called instead of [`Self::step`] when another port of the hub is at the
+    /// default address.  Returns true when this step would have reset the port;
+    /// the reset is put off and the port is polled again shortly.
+    pub fn defer_reset(&mut self, now: u64, s: PortSample) -> bool {
+        match self.phase {
+            Phase::Debounce { since }
+                if s.connected
+                    && !s.over_current
+                    && now.saturating_sub(since) >= DEBOUNCE_MS =>
+            {
+                self.next_poll = now + POLL_MS;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The core could not enumerate the child just reported as attached.  The
+    /// port is reset again after a pause, a bounded number of times.
+    pub fn attach_failed(&mut self, now: u64) {
+        self.counters.attach_failures += 1;
+        self.attach_tries += 1;
+        if self.attach_tries < ATTACH_ATTEMPTS {
+            // Debounce that starts counting once the pause is over.
+            self.phase = Phase::Debounce {
+                since: now + ATTACH_BACKOFF_MS,
+            };
+            self.next_poll = now + ATTACH_BACKOFF_MS;
+        } else {
+            self.phase = Phase::Failed;
         }
     }
 
@@ -181,6 +232,7 @@ impl PortMachine {
         match self.phase {
             Phase::Empty => {
                 if s.connected {
+                    self.attach_tries = 0;
                     self.phase = Phase::Debounce { since: now };
                     self.next_poll = now + SAMPLE_MS;
                 }
@@ -254,6 +306,12 @@ impl PortMachine {
                     self.phase = Phase::Empty;
                     Action::Detached
                 }
+            }
+            Phase::Failed => {
+                if !s.connected {
+                    self.phase = Phase::Empty;
+                }
+                Action::None
             }
             Phase::Faulted { until } => {
                 if now < until {

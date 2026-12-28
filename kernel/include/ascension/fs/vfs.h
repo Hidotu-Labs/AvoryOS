@@ -37,6 +37,9 @@
  * exceeds this driver's writable support. Unlike per-mount MS_RDONLY, this
  * cannot be cleared by a remount. */
 #define FS_READONLY 0x800
+/* Set together with FS_READONLY when only this file refuses writes (the exFAT
+ * read-only attribute). The mount is writable, so mode and times can change. */
+#define FS_READONLY_FILE 0x10000
 /* FIFO inode on a filesystem that may return several VFS nodes for the same
  * inode (ext2/ext4). node->device belongs to the filesystem, so fifo_open()
  * keys the shared pipe state by (device, inode) instead of storing it there. */
@@ -45,6 +48,9 @@
 #define FS_EXFAT_CONTIG 0x2000
 // Readiness edges are delivered by the producer, even for always-readable files.
 #define FS_POLL_NOTIFY_EDGES 0x4000
+/* Every change that makes this node ready calls epoll_notify_event(), so
+ * epoll needs only an occasional safety rescan (see ep_rescan_items()). */
+#define FS_POLL_NOTIFIES 0x8000
 #define FS_TYPE_MASK 0x0F
 
 /* Live-object markers.  A node or cached page that has been freed has its
@@ -223,6 +229,8 @@ typedef uint64_t (*mmap_type_t)(struct vfs_node *, uint64_t addr,
                                 uint64_t length, uint64_t prot, uint64_t flags,
                                 uint64_t offset);
 typedef int (*poll_type_t)(struct vfs_node *, int events);
+#define FALLOC_FL_KEEP_SIZE  0x01
+#define FALLOC_FL_PUNCH_HOLE 0x02
 typedef int (*fallocate_type_t)(struct vfs_node *, int mode, uint32_t offset,
                                 uint32_t len);
 // statfs structure (Linux x86_64 ABI compatible)
@@ -252,7 +260,7 @@ static inline void vfs_pc_tree_set_defer(vfs_pc_tree_t *t,
   rave_set_deferred_free(t, fn, c);
 }
 static inline void *vfs_pc_tree_lookup(const vfs_pc_tree_t *t, uint64_t k) {
-  return rave_lookup(t, k);
+  return rave_lookup_exclusive(t, k);
 }
 static inline void *vfs_pc_tree_lookup_lockless(const vfs_pc_tree_t *t,
                                                 uint64_t k, bool *stable) {
@@ -281,6 +289,40 @@ static inline bool vfs_pc_tree_validate(const vfs_pc_tree_t *t) {
   return rave_validate(t);
 }
 
+typedef struct vfs_node_ops {
+  /* Optional append operation. Returns the actual end position on success;
+   * disk backends select persistent EOF under their transaction ownership. */
+  uint32_t (*append)(struct vfs_node *, uint32_t, uint8_t *, uint32_t *);
+  create_type_t create;
+  mkdir_type_t mkdir;
+  mknod_type_t mknod;
+  unlink_type_t unlink;
+  rmdir_type_t rmdir;
+  readlink_type_t readlink;
+  struct vfs_node *(*get_link)(struct vfs_node *); /* Owned proc magic-link target. */
+  symlink_type_t symlink;
+  link_type_t link;
+  rename_type_t rename;
+  chmod_type_t chmod;
+  chown_type_t chown;
+  truncate_type_t truncate;
+  uint64_t (*mmap_phys_fault)(struct vfs_node *node, uint64_t file_offset);
+  statfs_type_t statfs;
+  uint32_t (*get_nlink)(struct vfs_node *); // Optional dynamic link count
+  fallocate_type_t fallocate;
+} vfs_node_ops_t;
+
+#define VFS_OP(node, field) ((node)->ops ? (node)->ops->field : NULL)
+
+typedef struct vfs_dir_state {
+  uint64_t readdir_cursor_cookie;
+  uint32_t readdir_cursor_offset;
+  uint32_t readdir_cursor_generation;
+  uint32_t finddir_hint_block;
+  uint32_t readdir_generation;
+  spinlock_t readdir_cursor_lock;
+} vfs_dir_state_t;
+
 typedef struct vfs_node {
   struct vfs_node *view_backing; /* Namespace path view; callbacks use the backing inode. */
   struct vfs_node *view_parent; /* Owned path ancestry, not the backing inode parent. */
@@ -306,9 +348,6 @@ typedef struct vfs_node {
   read_type_t read;
   write_type_t write;
   const struct vfs_io64 *io64;
-  /* Optional append operation. Returns the actual end position on success;
-   * disk backends select persistent EOF under their transaction ownership. */
-  uint32_t (*append)(struct vfs_node *, uint32_t, uint8_t *, uint32_t *);
   open_type_t open;
   close_type_t close;
   close_type_t destroy; // Release device payload once a retired node is final
@@ -316,43 +355,17 @@ typedef struct vfs_node {
   readdir_type_t readdir;
   readdir_batch_type_t readdir_batch; /* optional fast path for getdents */
   finddir_type_t finddir;
-  create_type_t create;
-  mkdir_type_t mkdir;
-  mknod_type_t mknod;
-  unlink_type_t unlink;
-  rmdir_type_t rmdir;
-  readlink_type_t readlink;
-  struct vfs_node *(*get_link)(struct vfs_node *); /* Owned proc magic-link target. */
-  symlink_type_t symlink;
-  link_type_t link;
-  rename_type_t rename;
-  chmod_type_t chmod;
-  chown_type_t chown;
-  truncate_type_t truncate;
   mmap_type_t mmap; // Device-specific mmap handler
-  /* A direct backing-buffer handler cannot supply private CoW ownership.
-   * Route private mappings through the regular file page-cache fault path. */
-  bool mmap_shared_only;
-  /* Direct private mappings take one PMM reference per PTE, including CoW
-   * copies. munmap must release these just like generic file-cache views. */
-  bool mmap_private_pmm_refs;
-  /* Direct shared mappings also take one PMM reference per PTE.  The backing
-   * storage can be released or moved while a mapping is still live (tmpfs
-   * truncate, memfd growth realloc), so a mapping without its own reference
-   * would keep writable PTEs to a frame the PMM has already re-issued. */
-  bool mmap_shared_pmm_refs;
   /* Device-physical mappings installed on demand by the VMA fault path.  When
    * mmap_phys_pte_flags is nonzero, the fault path maps pages through
-   * mmap_phys_fault(node, file_offset) -> physical address (0 = no page).
+   * ops->mmap_phys_fault(node, file_offset) -> physical address (0 = no page).
    * The mmap handler then only validates and registers the VMA; it writes no
    * PTEs up front, so mapping a large framebuffer costs nothing until touched. */
   uint64_t mmap_phys_pte_flags;
-  uint64_t (*mmap_phys_fault)(struct vfs_node *node, uint64_t file_offset);
   poll_type_t poll; // Device-specific poll handler
-  statfs_type_t statfs;
-  uint32_t (*get_nlink)(struct vfs_node *); // Optional dynamic link count
   ioctl_type_t ioctl; // Device-specific ioctl handler
-  fallocate_type_t fallocate;
+  /* Shared table of cold/mutating/rare callbacks (NULL when unused). */
+  const struct vfs_node_ops *ops;
   void *wait_queue; // Pointer to wait_queue_t for poll() wakeups
   /* In-memory extended-attribute list head (fs/xattr.c, opaque
    * xattr_entry_t *). NULL when the node carries no xattrs. vfs_node_init()
@@ -373,9 +386,6 @@ typedef struct vfs_node {
    * somebody was about to read through.  Use the helpers below. */
   uint32_t refcount;
   uint32_t magic; // VFS_NODE_MAGIC while the node is live
-  /* Serializes final-close and explicit retirement so only one path releases
-   * payload state and queues the node for RCU reclamation. */
-  uint32_t reclaim_state;
 
   vfs_pc_tree_t pages;     // Cached pages keyed by file page index
   spinlock_t pages_lock;   // Serializes compound cache/value-lifetime changes
@@ -393,13 +403,28 @@ typedef struct vfs_node {
    * inode lock for this): read f_pos, write, advance as one step. */
   uint32_t write_pos_lock;
   uint32_t fault_ra_window; // async window queued by cold mmap faults
+  uint32_t fault_ra_next;   // where the last one ended (nonrotational only)
+  /* Writers inside vfs_cache_write_begin/end, and a count of everything that
+   * may have made a write's data stale since. Both under pages_lock. */
+  uint32_t pc_writers;
+  uint32_t pc_write_gen;
+  /* Serializes final-close and explicit retirement so only one path releases
+   * payload state and queues the node for RCU reclamation. */
+  uint32_t reclaim_state;
+  /* Packed boolean flags to eliminate alignment holes. */
+  bool mmap_shared_only;
+  bool mmap_private_pmm_refs;
+  bool mmap_shared_pmm_refs;
+  /* Set by a filesystem that keeps all nodes of a file coherent, which makes
+   * it safe to cache what write() stored (vfs_cache_write_end). */
+  bool cache_writes;
+  bool fresh_lookups; /* directory: finddir() builds a new node on each call */
+  bool nonrotational; /* on a disk without seek time */
+  bool pc_registered;
 
-  /* Optional sequential readdir cursor used by filesystems with indexed API. */
-  uint64_t readdir_cursor_cookie;
-  uint32_t readdir_cursor_offset;
-  uint32_t readdir_cursor_generation;
-  uint32_t readdir_generation;
-  spinlock_t readdir_cursor_lock;
+  /* Optional sequential readdir cursor & finddir hint, allocated lazily for
+   * directories only so regular files pay just one NULL pointer. */
+  struct vfs_dir_state *dir_state;
 
   /* Deferred-reclamation link (fs/vfs_rcu.c).  Valid only while the node sits
    * on the free queue after its last reference dropped; overwritten by the
@@ -413,10 +438,11 @@ typedef struct vfs_node {
    * mapping keeps reachable. pc_registered is guarded by pages_lock; pc_link
    * by the registry lock. */
   struct list_head pc_link;
-  bool pc_registered;
   /* lapic ms of the last cache access. The idle trim releases a node's clean
    * pages once this is old enough. */
   uint64_t pc_last_ms;
+  uint8_t pc_skip;      /* kswapd passes that still leave this file out */
+  uint8_t pc_skip_next; /* and how many the next useless scan adds */
 } vfs_node_t;
 
 extern vfs_node_t *fs_root;
@@ -478,6 +504,7 @@ int vfs_readdir_batch(vfs_node_t *node, uint64_t cookie, readdir_emit_t emit,
 void vfs_node_set_nonblock(vfs_node_t *node, bool nonblock);
 struct dirent *vfs_readdir_buffer(void);
 vfs_node_t *vfs_finddir(vfs_node_t *node, char *name);
+vfs_node_t *vfs_finddir_raw(vfs_node_t *dir, char *name);
 vfs_node_t *vfs_finddir_fast(vfs_node_t *node, const char *name, uint16_t len,
                              uint32_t comp_hash, uint64_t name_prefix);
 void vfs_dentry_invalidate(vfs_node_t *parent, const char *name);
@@ -509,6 +536,7 @@ int vfs_poll(vfs_node_t *node, int events);
 void vfs_node_init(vfs_node_t *node);
 /* Set the owned parent used by openat(dirfd, "..") and magic-link walks. */
 void vfs_node_set_parent(vfs_node_t *node, vfs_node_t *parent);
+void vfs_node_release_parent(vfs_node_t *node);
 vfs_node_t *vfs_node_parent_ref(vfs_node_t *node);
 int vfs_mount(vfs_node_t *mountpoint, vfs_node_t *target);
 /* `path` is the mountpoint as userspace sees it ("/run", "/tmp", ...).  It is
@@ -521,6 +549,7 @@ int vfs_mount_ex(vfs_node_t *mountpoint, vfs_node_t *target,
                  const char *dev_name, const char *fs_type,
                  const char *path);
 int vfs_initial_unmount(vfs_node_t *root, unsigned flags);
+bool vfs_initial_is_tmpfs_root(vfs_node_t *node);
 struct block_device;
 int vfs_mount_inplace(vfs_node_t *node, vfs_node_t *saved,
                       struct block_device *dev, const char *dev_name,
@@ -530,8 +559,8 @@ int vfs_mount_inplace(vfs_node_t *node, vfs_node_t *saved,
                       int (*fs_busy)(vfs_node_t *));
 int vfs_inplace_unmount(vfs_node_t *point, unsigned flags);
 int vfs_inplace_remount(vfs_node_t *point, bool read_only);
-uint64_t vfs_get_mount_generation(void);
-void vfs_mount_changed(void);
+/* Wakes the mountinfo watchers of one mount namespace. */
+void vfs_mount_changed(uint32_t namespace_id);
 int vfs_statfs(vfs_node_t *node, void *buf);
 
 /* In-memory extended attributes (fs/xattr.c). Generic per-node store backing
@@ -553,6 +582,8 @@ int vfs_removexattr(vfs_node_t *node, const char *name);
 /* Release every xattr on `node` (NULL-safe). Called from vfs_close() and
  * vfs_node_retire() before the node is freed. */
 void vfs_xattr_clear(vfs_node_t *node);
+int vfs_posix_acl_check(vfs_node_t *node, uint32_t uid, uint32_t requested);
+void vfs_posix_acl_chmod(vfs_node_t *node, uint16_t mode);
 
 typedef struct vfs_mount_info {
   uint64_t mount_id;
@@ -601,6 +632,18 @@ void vfs_pc_stats_read(struct vfs_pc_stats *out);
 void vfs_cache_invalidate(vfs_node_t *node, uint32_t offset);
 void vfs_cache_invalidate_range(vfs_node_t *node, uint32_t offset,
                                 uint32_t length);
+/* For a filesystem that can have several nodes for one file: tell @node about
+ * a write or a resize made through another one. */
+void vfs_cache_peer_write(vfs_node_t *node, uint32_t offset, uint32_t length,
+                          const uint8_t *buffer);
+void vfs_cache_peer_truncate(vfs_node_t *node, uint32_t size);
+/* Bracket a change of a file's data on disk. If nothing else changed the file
+ * in between, vfs_cache_write_end() caches the pages @buffer (kernel memory)
+ * covers, so reading a file back does not go to the disk. Pass length 0 when
+ * there is nothing to cache. */
+uint64_t vfs_cache_write_begin(vfs_node_t *node);
+void vfs_cache_write_end(vfs_node_t *node, uint64_t token, uint32_t offset,
+                         uint32_t length, const uint8_t *buffer);
 void vfs_cache_update_or_invalidate(vfs_node_t *node, uint32_t offset,
                                     uint32_t length, const uint8_t *buffer);
 void vfs_cache_clear(vfs_node_t *node);
@@ -608,13 +651,18 @@ void vfs_cache_clear_unused(vfs_node_t *node);
 void vfs_cache_sync(vfs_node_t *node);
 void vfs_cache_mark_dirty(vfs_node_t *node, uint32_t offset);
 size_t vfs_cache_reclaim(vfs_node_t *node, size_t target);
-// OOM hook for mm (see heap.c heap_oom_reclaim): reclaim up to `target`
-// clean unmapped pages from the current process's mapped files.
+// Reclaim up to `target` clean unmapped file pages. Returns 0 at once for a while
+// after a scan that found little; _now always scans.
 size_t mm_file_cache_reclaim(size_t target);
+size_t mm_file_cache_reclaim_now(size_t target);
 size_t vfs_dentry_reclaim_pages(size_t target);
 // Sync dirty pages of every file the dentry cache holds (sync(2), suspend).
 void vfs_dentry_sync_all(void);
 vfs_page_t *vfs_cache_get_or_create(vfs_node_t *node, uint32_t offset);
+/* As above. On failure *err says why: -ENOMEM and -EAGAIN (the page stayed busy
+ * too long) are temporary, -EIO means the read itself failed. */
+vfs_page_t *vfs_cache_get_or_create_err(vfs_node_t *node, uint32_t offset,
+                                        int *err);
 void vfs_cache_put(vfs_node_t *node, vfs_page_t *page);
 bool vfs_cache_phase3_stress_test(void);
 uint32_t vfs_cache_read(vfs_node_t *node, uint32_t offset, uint32_t size,

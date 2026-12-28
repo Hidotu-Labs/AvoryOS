@@ -1,39 +1,5 @@
-#include <ascension/sched/sched.h>
+#include "sched_reap_internal.h"
 #define TSC_PROBES_ENABLE
-#include "../../lib/tsc.h"
-#include <ascension/sched/sched_internal.h>
-#include <ascension/sched/namespace.h>
-#include <ascension/sched/seccomp.h>
-#include <ascension/sched/pid_namespace.h>
-#include <ascension/sched/net_namespace.h>
-#include <ascension/sched/user_namespace.h>
-#include <ascension/fs/mount_namespace.h>
-#include "../../lib/string.h"
-#include <ascension/sched/wait.h>
-#include "hal/hal.h"
-#include "../../apic/lapic.h"
-#include "../../apic/lapic_timer.h"
-#include "../../console/klog.h"
-#include <ascension/cpu/fpu.h>
-#include "../../drivers/storage/ahci.h"
-#include <ascension/fs/procfs.h>
-#include <ascension/fs/vfs.h>
-#include <ascension/socket/epoll.h>
-#include "lock/spinlock.h"
-#include <ascension/mm/heap.h>
-#include <ascension/mm/pcid.h>
-#include <ascension/mm/pmm.h>
-#include <ascension/mm/vmm.h>
-#include "smp/smp.h"
-
-// Futex waiter records are stack-resident and must be detached before a
-// forced-exit thread stack is released.
-bool futex_remove_thread_waiters(struct thread *thread);
-
-// Wakes poll()/waitid(P_PIDFD) waiters; see sys_process.c.
-void pidfd_wake_waiters(void);
-void pidfd_notify_exit(uint32_t pid);
-void signal_notify_parent_exit(struct thread *child);
 
 // Threads in a CLONE_THREAD group are not wait4() children. Queue them for
 // destruction after they have switched off their kernel stacks.
@@ -45,6 +11,7 @@ static struct thread *reap_worker;
  * after sched_reap_thread() has freed the task. Never dereference it. */
 static uintptr_t reap_inflight;
 static wait_queue_t reap_completed;
+static bool zombie_memory_wanted; /* protected by reap_queue_lock */
 
 /* Caller holds reap_queue_lock. Keep an in-flight victim visible for a later
  * pass without taking a runqueue lock inside the global reap-queue critical
@@ -68,6 +35,7 @@ void sched_queue_reap(struct thread *t) {
    * same thread. A duplicate queue link becomes a dangling pointer after the
    * first reaper frees the thread and can corrupt unrelated scheduler lists. */
   if (__atomic_load_n(&t->reap_queued, __ATOMIC_RELAXED)) {
+    t->reap_requested = true;
     spinlock_release(&reap_queue_lock);
     return;
   }
@@ -101,6 +69,8 @@ void sched_queue_reap_and_wait(struct thread *t) {
   bool claimed = !__atomic_load_n(&t->reap_queued, __ATOMIC_RELAXED);
   if (claimed)
     __atomic_store_n(&t->reap_queued, true, __ATOMIC_RELAXED);
+  else
+    t->reap_requested = true;
   spinlock_release(&reap_queue_lock);
   if (claimed) {
     if (sched_prepare_thread_reap(t) && sched_reap_thread(t))
@@ -131,12 +101,101 @@ void sched_queue_reap_and_wait(struct thread *t) {
   }
 }
 
+/* Free the pages of one exited process that nobody has waited for yet. False
+ * when there is none after *last_tid.
+ *
+ * A zombie used to keep all its memory until its parent collected it. Killing
+ * the largest process then freed nothing while the parent itself needed memory
+ * to get there, and the machine stayed out of memory for good.
+ *
+ * Only the page tables and mappings go. The mm_struct stays until the thread is
+ * reaped, because wait4() reads its counters without a lock. */
+static bool sched_free_zombie_memory(uint32_t *last_tid) {
+  extern struct thread *global_thread_list;
+  extern spinlock_t tid_lock;
+
+  struct thread *z = NULL;
+  spinlock_acquire(&tid_lock);
+  for (struct thread *t = global_thread_list; t; t = t->global_next)
+    if (t->state == THREAD_ZOMBIE && t->mm && t->cr3 && t->tid > *last_tid &&
+        (!z || t->tid < z->tid) &&
+        !__atomic_load_n(&t->reap_queued, __ATOMIC_RELAXED))
+      z = t;
+  if (!z) {
+    spinlock_release(&tid_lock);
+    return false;
+  }
+  *last_tid = z->tid;
+  /* Claim it like a reaper does, so that nobody frees the thread meanwhile. */
+  spinlock_acquire(&reap_queue_lock);
+  bool claimed = !__atomic_load_n(&z->reap_queued, __ATOMIC_RELAXED);
+  if (claimed) {
+    __atomic_store_n(&z->reap_queued, true, __ATOMIC_RELAXED);
+    z->reap_requested = false;
+    reap_inflight = (uintptr_t)z;
+  }
+  spinlock_release(&reap_queue_lock);
+  spinlock_release(&tid_lock);
+  if (!claimed)
+    return true;
+
+  /* Off its CPU, and nothing left that refers to its memory? Otherwise the
+   * next request tries again. */
+  if (sched_prepare_thread_reap(z) && futex_remove_thread_waiters(z)) {
+    tlb_flush_deferred_abandoned(z);
+    ahci_release_thread_grants(z);
+    uint64_t cr3 = 0;
+    struct mm_struct *mm = z->mm;
+    spinlock_acquire(&tid_lock);
+    /* Every other user takes its reference under tid_lock, with the CR3. */
+    if (__atomic_load_n(&mm->ref_count, __ATOMIC_ACQUIRE) == 1) {
+      cr3 = z->cr3;
+      z->cr3 = 0;
+    }
+    spinlock_release(&tid_lock);
+    if (cr3) {
+      struct vma_list vmas;
+      spinlock_acquire(&mm->lock);
+      vmas = mm->vmas;
+      vma_list_init(&mm->vmas);
+      spinlock_release(&mm->lock);
+      vmm_queue_free_vmas(cr3, &vmas);
+    }
+  }
+
+  spinlock_acquire(&reap_queue_lock);
+  reap_inflight = 0;
+  if (z->reap_requested)
+    sched_reap_append_locked(z); /* its parent came for it meanwhile */
+  else
+    __atomic_store_n(&z->reap_queued, false, __ATOMIC_RELAXED);
+  spinlock_release(&reap_queue_lock);
+  wait_queue_wake_all(&reap_completed);
+  return true;
+}
+
+/* Have the reaper free the memory of exited processes. */
+void sched_request_zombie_memory(void) {
+  spinlock_acquire(&reap_queue_lock);
+  zombie_memory_wanted = true;
+  spinlock_release(&reap_queue_lock);
+  sched_kick_reaper();
+}
+
 static void sched_reap_worker(void) {
   struct thread *self = sched_get_current();
   strcpy(self->comm, "reaper");
 
   for (;;) {
     spinlock_acquire(&reap_queue_lock);
+    if (zombie_memory_wanted) {
+      zombie_memory_wanted = false;
+      spinlock_release(&reap_queue_lock);
+      uint32_t last_tid = 0;
+      while (sched_free_zombie_memory(&last_tid))
+        ;
+      continue;
+    }
     if (!reap_queue) {
       self->state = THREAD_BLOCKED;
       spinlock_release(&reap_queue_lock);
@@ -232,10 +291,12 @@ bool sched_reap_thread(struct thread *t) {
   for (struct thread *member = global_thread_list; member;
        member = member->global_next) {
     if (member != t && (member->tgid ? member->tgid : member->tid) == reap_tgid) {
-      member->reaped_user_ms += t->reaped_user_ms +
-          __atomic_load_n(&t->runtime_user_ms, __ATOMIC_RELAXED);
-      member->reaped_system_ms += t->reaped_system_ms +
-          __atomic_load_n(&t->runtime_system_ms, __ATOMIC_RELAXED);
+      member->reaped_utime_cycles += t->reaped_utime_cycles +
+          __atomic_load_n(&t->utime_cycles, __ATOMIC_RELAXED);
+      member->reaped_stime_cycles += t->reaped_stime_cycles +
+          __atomic_load_n(&t->stime_cycles, __ATOMIC_RELAXED);
+      member->children_utime_cycles += t->children_utime_cycles;
+      member->children_stime_cycles += t->children_stime_cycles;
       break;
     }
   }
@@ -296,6 +357,7 @@ bool sched_reap_thread(struct thread *t) {
    * new senders can no longer find this thread, and existing senders drained
    * before it was unlinked. Futex waiters were detached above. It is now safe
    * to dismantle queues and resources without a concurrent wake using them. */
+  tlb_flush_deferred_abandoned(t);
   wait_queue_cleanup_thread(t);
   ahci_release_thread_grants(t);
   epoll_release_thread(t);
@@ -384,323 +446,4 @@ bool sched_reap_thread(struct thread *t) {
 
   klog_debug_puts("[REAP] Done\n");
   return true;
-}
-
-bool sched_terminate_thread(uint32_t tid) {
-  struct thread *t = sched_get_thread_by_tid(tid);
-  if (!t || t->is_idle || t->state == THREAD_DEAD ||
-      t->state == THREAD_ZOMBIE)
-    return false;
-  __atomic_store_n(&t->killed, true, __ATOMIC_RELEASE);
-  __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
-  __atomic_store_n(&t->need_resched, true, __ATOMIC_RELEASE);
-  struct cpu_info *cpu = cpu_get_info(t->cpu_index);
-  if (cpu && cpu->status != CPU_STATUS_OFFLINE &&
-      __atomic_load_n(&cpu->current_thread, __ATOMIC_ACQUIRE) == t)
-    lapic_send_ipi(cpu->apic_id, IPI_VECTOR_RESCHEDULE);
-  sched_queue_reap(t);
-  sched_kick_reaper();
-  return true;
-}
-
-/* execve() in a multi-threaded process: Linux de_thread() semantics. Every
- * sibling in the thread group dies; the group itself (tgid, parent, children)
- * carries on in the exec'ing thread. Without this the old image's threads kept
- * running on the old mm while exec closed the shared table's O_CLOEXEC fds
- * under them: GLib's gmain/gdbus then spun forever on poll()=POLLNVAL +
- * read()=EBADF of their vanished wakeup pipes. Returns the number killed.
- *
- * A non-leader exec'ing thread does not take over the leader's tid here, so
- * the leader is left alone in that case (its exit would end the process);
- * see the caller. */
-uint32_t sched_exec_kill_siblings(struct thread *current) {
-  if (!current)
-    return 0;
-
-  uint32_t killed = 0;
-  spinlock_acquire(&tid_lock);
-  for (struct thread *t = global_thread_list; t; t = t->global_next) {
-    if (t == current || t->tgid != current->tgid || t->is_idle)
-      continue;
-    if (t->tid == current->tgid) /* leader, and not us */
-      continue;
-    if (t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE)
-      continue;
-
-    t->reap_remove_runqueue = true;
-    __atomic_store_n(&t->killed, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->need_resched, true, __ATOMIC_RELEASE);
-
-    struct cpu_info *cpu = cpu_get_info(t->cpu_index);
-    if (cpu && cpu->status != CPU_STATUS_OFFLINE &&
-        __atomic_load_n(&cpu->current_thread, __ATOMIC_ACQUIRE) == t)
-      lapic_send_ipi(cpu->apic_id, IPI_VECTOR_RESCHEDULE);
-
-    sched_queue_reap(t);
-    killed++;
-  }
-  spinlock_release(&tid_lock);
-  if (killed)
-    sched_kick_reaper();
-  return killed;
-}
-
-/* tid_lock held.  Collect every thread of `parent`'s group that is blocked in
- * wait4/waitid, pinning each so it stays valid until the unlocked wake.  Linux
- * wakes all of them (__wake_up_parent); waking only the first could hand the
- * wake to a thread waiting on a different child and strand the right one.
- * A single-threaded parent (the common case) skips the global walk. */
-uint32_t sched_collect_child_waiters_locked(struct thread *parent,
-                                            struct thread **out,
-                                            uint32_t cap) {
-  extern struct thread *global_thread_list;
-  uint32_t n = 0;
-  if (!parent || !cap)
-    return 0;
-  if (parent->waiting_for_child && parent->state == THREAD_BLOCKED) {
-    __atomic_add_fetch(&parent->futex_wake_claims, 1, __ATOMIC_ACQ_REL);
-    out[n++] = parent;
-  }
-  if (parent->mm && parent->mm->ref_count <= 1)
-    return n;
-  for (struct thread *w = global_thread_list; w && n < cap; w = w->global_next) {
-    if (w == parent || w->tgid != parent->tgid || !w->waiting_for_child ||
-        w->state != THREAD_BLOCKED)
-      continue;
-    __atomic_add_fetch(&w->futex_wake_claims, 1, __ATOMIC_ACQ_REL);
-    out[n++] = w;
-  }
-  return n;
-}
-
-/* Wake and unpin what sched_collect_child_waiters_locked() returned. Call
- * without tid_lock. */
-void sched_wake_child_waiters(struct thread **waiters, uint32_t n) {
-  for (uint32_t i = 0; i < n; i++) {
-    sched_wakeup(waiters[i]);
-    __atomic_sub_fetch(&waiters[i]->futex_wake_claims, 1, __ATOMIC_RELEASE);
-  }
-}
-
-void sched_terminate_thread_group(struct thread *current) {
-  if (!current)
-    return;
-  uname_policy_gather_group(current);
-
-  uint32_t killed = 0;
-  struct thread *leader = NULL;
-
-  spinlock_acquire(&tid_lock);
-  for (struct thread *t = global_thread_list; t; t = t->global_next) {
-    if (t == current || t->tgid != current->tgid || t->is_idle)
-      continue;
-
-    // Identify the thread-group leader
-    if (t->tid == current->tgid) {
-      leader = t;
-      continue;
-    }
-
-    if (t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE)
-      continue;
-
-    /* exit_group is process-wide. Mark siblings unschedulable before making
-     * them visible to the asynchronous reaper. The reaper waits until a
-     * running sibling is off-CPU before touching any of its resources. */
-    t->reap_remove_runqueue = true;
-    __atomic_store_n(&t->killed, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->state, THREAD_DEAD, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->need_resched, true, __ATOMIC_RELEASE);
-
-    struct cpu_info *cpu = cpu_get_info(t->cpu_index);
-    if (cpu && cpu->status != CPU_STATUS_OFFLINE &&
-        __atomic_load_n(&cpu->current_thread, __ATOMIC_ACQUIRE) == t)
-      lapic_send_ipi(cpu->apic_id, IPI_VECTOR_RESCHEDULE);
-
-    sched_queue_reap(t);
-    killed++;
-  }
-
-  // If leader was found and is not current, preserve leader as ZOMBIE or auto-reap
-  if (leader && leader != current) {
-    leader->reap_remove_runqueue = true;
-    leader->exit_status = current->exit_status ? current->exit_status : 0;
-    leader->termination_signal = current->termination_signal;
-
-    struct thread *parent = leader->parent;
-    int exit_signal = (int)(leader->clone_flags & 0xff);
-    bool auto_reap = false;
-    if (parent && exit_signal == SIGCHLD) {
-      struct k_sigaction *chld_action =
-          &parent->signal_handlers[SIGCHLD - 1];
-      auto_reap = chld_action->sa_handler == (void *)SIG_IGN ||
-                  (chld_action->sa_flags & SA_NOCLDWAIT) != 0;
-      if (!auto_reap &&
-          (chld_action->sa_handler == (void *)SIG_DFL || chld_action->sa_handler == NULL) &&
-          !parent->waiting_for_child) {
-        if ((parent->tgid == 1 || parent->tid == 1) &&
-            !sched_init_collects_children(parent)) {
-          auto_reap = true;
-        }
-      }
-    }
-
-    if (auto_reap) {
-      __atomic_store_n(&leader->killed, true, __ATOMIC_RELEASE);
-      __atomic_store_n(&leader->state, THREAD_DEAD, __ATOMIC_RELEASE);
-      __atomic_store_n(&leader->need_resched, true, __ATOMIC_RELEASE);
-      if (parent) {
-        if (parent->children == leader) {
-          parent->children = leader->sibling_next;
-        } else {
-          for (struct thread *c = parent->children; c; c = c->sibling_next) {
-            if (c->sibling_next == leader) {
-              c->sibling_next = leader->sibling_next;
-              break;
-            }
-          }
-        }
-        leader->parent = NULL;
-      }
-      struct cpu_info *leader_cpu = cpu_get_info(leader->cpu_index);
-      if (leader_cpu && leader_cpu->status != CPU_STATUS_OFFLINE &&
-          (__atomic_load_n(&leader_cpu->current_thread, __ATOMIC_ACQUIRE) ==
-               leader ||
-           __atomic_load_n(&leader_cpu->switching_from, __ATOMIC_ACQUIRE) ==
-               leader))
-        lapic_send_ipi(leader_cpu->apic_id, IPI_VECTOR_RESCHEDULE);
-
-      sched_queue_reap(leader);
-      killed++;
-      spinlock_release(&tid_lock);
-    } else {
-      __atomic_store_n(&leader->killed, true, __ATOMIC_RELEASE);
-      __atomic_store_n(&leader->state, THREAD_ZOMBIE, __ATOMIC_RELEASE);
-      __atomic_store_n(&leader->need_resched, true, __ATOMIC_RELEASE);
-      struct cpu_info *leader_cpu = cpu_get_info(leader->cpu_index);
-      if (leader_cpu && leader_cpu->status != CPU_STATUS_OFFLINE &&
-          (__atomic_load_n(&leader_cpu->current_thread, __ATOMIC_ACQUIRE) ==
-               leader ||
-           __atomic_load_n(&leader_cpu->switching_from, __ATOMIC_ACQUIRE) ==
-               leader))
-        lapic_send_ipi(leader_cpu->apic_id, IPI_VECTOR_RESCHEDULE);
-
-      struct thread *waiters[16];
-      uint32_t nr_waiters =
-          sched_collect_child_waiters_locked(leader->parent, waiters, 16);
-      /* Pin the leader across the unlocked notification below: once it is
-       * a zombie its parent may reap it at any moment, and the reaper backs
-       * off while a wake claim is held. */
-      __atomic_add_fetch(&leader->futex_wake_claims, 1, __ATOMIC_ACQ_REL);
-      spinlock_release(&tid_lock);
-      /* exit_group from a non-leader thread publishes the leader's zombie
-       * here, and the caller then exits as a plain CLONE_THREAD member, so
-       * neither path sent SIGCHLD.  Parents that reap from a SIGCHLD
-       * handler (sudo's pty monitor, any event loop) never collected the
-       * child and hung forever after the command finished.  Notify exactly
-       * as process_do_exit() does for a leader that exits itself. */
-      pidfd_notify_exit(leader->tid);
-      signal_notify_parent_exit(leader);
-      sched_wake_child_waiters(waiters, nr_waiters);
-      __atomic_sub_fetch(&leader->futex_wake_claims, 1, __ATOMIC_RELEASE);
-    }
-  } else {
-    spinlock_release(&tid_lock);
-  }
-
-  /* The leader is now a zombie and the siblings are DEAD: tell anyone waiting
-   * on a pidfd for this process group. */
-  pidfd_wake_waiters();
-
-  if (killed) {
-    sched_kick_reaper();
-    klog_debug_puts("[EXIT_GROUP] queued sibling threads: ");
-    klog_debug_uint64(killed);
-    klog_debug_puts("\n");
-  }
-}
-
-/* Every idle CPU calls this on each wake-up, and each call walks the whole
- * thread list under tid_lock. With thousands of threads on the list that scan
- * ran on all cores several times a second, even with the game idle. Only one
- * CPU scans per interval; orphans are still reaped within 100 ms. */
-#define ORPHAN_SCAN_INTERVAL_MS 100
-static uint64_t orphan_scan_next_ms;
-
-void sched_reap_orphaned_zombies(void) {
-  extern struct thread *global_thread_list;
-  extern spinlock_t tid_lock;
-
-  uint64_t now = lapic_timer_get_ms();
-  uint64_t next = __atomic_load_n(&orphan_scan_next_ms, __ATOMIC_RELAXED);
-  if (now < next)
-    return;
-  if (!__atomic_compare_exchange_n(&orphan_scan_next_ms, &next,
-                                   now + ORPHAN_SCAN_INTERVAL_MS, false,
-                                   __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-    return;
-
-  bool queued = false;
-  spinlock_acquire(&tid_lock);
-  for (struct thread *t = global_thread_list; t; t = t->global_next) {
-    if (t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD)
-      continue;
-    if (t->is_idle)
-      continue;
-    if (__atomic_load_n(&t->reap_queued, __ATOMIC_RELAXED))
-      continue;
-
-    struct thread *parent = t->parent;
-    bool can_reap = false;
-    if (!parent || t->state == THREAD_DEAD) {
-      /* DEAD is auto-reap: exit marked it as not waitable. A live,
-       * non-waiting parent used to keep it on the list forever, so exited
-       * JVM threads piled up (5000+ entries) and every walk of the list
-       * under tid_lock slowed the whole machine. */
-      can_reap = true;
-    } else {
-      if (parent->state == THREAD_DEAD || parent->state == THREAD_ZOMBIE) {
-        can_reap = true;
-      } else if (!parent->waiting_for_child) {
-        if ((parent->tgid == 1 || parent->tid == 1) &&
-            !sched_init_collects_children(parent)) {
-          struct k_sigaction *chld_action = &parent->signal_handlers[SIGCHLD - 1];
-          if (chld_action->sa_handler == (void *)SIG_DFL ||
-              chld_action->sa_handler == NULL ||
-              chld_action->sa_handler == (void *)SIG_IGN ||
-              (chld_action->sa_flags & SA_NOCLDWAIT) != 0) {
-            can_reap = true;
-          }
-        }
-      }
-    }
-
-    if (can_reap) {
-      if (parent) {
-        if (parent->children == t) {
-          parent->children = t->sibling_next;
-        } else {
-          for (struct thread *c = parent->children; c; c = c->sibling_next) {
-            if (c->sibling_next == t) {
-              c->sibling_next = t->sibling_next;
-              break;
-            }
-          }
-        }
-        t->parent = NULL;
-      }
-      t->state = THREAD_DEAD;
-      t->sibling_next = NULL;
-      /* Claim the victim before dropping tid_lock. A temporary sibling
-       * chain outside this lock can be overwritten by another idle CPU's
-       * orphan scan, or freed by a reaper before we consume its next link.
-       * The reaper takes tid_lock before unlinking/freeing a queued task. */
-      sched_queue_reap(t);
-      queued = true;
-    }
-  }
-  spinlock_release(&tid_lock);
-  if (queued)
-    sched_kick_reaper();
 }

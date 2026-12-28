@@ -175,9 +175,8 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
           uint64_t bar_size = 0;
           bool in_bar = false;
           if (cap.bar < 6) {
-            if (vdev->bar_virt[cap.bar] == 0)
-              vdev->bar_virt[cap.bar] =
-                  map_bar(pci, cap.bar, &vdev->bar_size[cap.bar]);
+            if (vdev->bar_size[cap.bar] == 0)
+              vdev->bar_size[cap.bar] = pci_bar_size(pci, cap.bar);
             bar_size = vdev->bar_size[cap.bar];
             in_bar = bar_size != 0 && bar_phys <= UINT64_MAX - bar_size &&
                      shm_offset <= bar_size &&
@@ -193,7 +192,10 @@ bool virtio_pci_init(struct virtio_pci_device *vdev, struct pci_device *pci) {
             continue;
           }
           uint64_t shm_phys = bar_phys + shm_offset;
-          void *mapped = pci_map_mmio(shm_phys, shm_length);
+          void *mapped = vdev->bar_virt[cap.bar] != 0
+                             ? (void *)(uintptr_t)(vdev->bar_virt[cap.bar] +
+                                                   shm_offset)
+                             : pci_map_mmio(shm_phys, shm_length);
           if (mapped) {
             vdev->shm_phys = shm_phys;
             vdev->shm_size = shm_length;

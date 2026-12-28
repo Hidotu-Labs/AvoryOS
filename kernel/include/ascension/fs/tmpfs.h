@@ -56,10 +56,20 @@ typedef struct tmpfs_sb {
     spinlock_t lock;
     /* cgroup2 hierarchy: every directory carries stub control files. */
     bool       cgroupfs;
+    /* Nodes whose payload points here. Once the root of an unmounted tmpfs is
+     * gone (private), the last of them frees the superblock: a file that is
+     * still open outlives the tree it was in. */
+    uint32_t   payloads;
+    bool       private;
 } tmpfs_sb_t;
 
 bool tmpfs_is_shmem(vfs_node_t *node);
-uint64_t tmpfs_fault_page(vfs_node_t *node, uint64_t offset);
+bool tmpfs_user_io(vfs_node_t *node, bool write);
+/* True for any file, directory or symlink that lives in a tmpfs. */
+bool tmpfs_owns_node(const vfs_node_t *node);
+uint64_t tmpfs_fault_page(vfs_node_t *node, uint64_t offset, bool *no_memory);
+/* Whether phys is still the file's page at offset. */
+bool tmpfs_page_is_current(vfs_node_t *node, uint64_t offset, uint64_t phys);
 vfs_node_t *tmpfs_create_memfd(const char *name);
 
 uint64_t    tmpfs_default_max_bytes(void);
@@ -70,6 +80,11 @@ vfs_node_t *tmpfs_create_root(tmpfs_sb_t *sb);
 struct cgroupfs_group *tmpfs_cgroup_of(vfs_node_t *dir);
 void tmpfs_cgroup_populate_group(vfs_node_t *dir, struct cgroupfs_group *group);
 vfs_node_t *tmpfs_create_private_root(void);
+/* Unmounting a tmpfs from the initial namespace. busy: something below the
+ * root is in use, with base_refs references expected on the root itself.
+ * detach: the mount is gone, so the last user of the tree frees it. */
+bool tmpfs_tree_busy(vfs_node_t *root, uint32_t base_refs);
+void tmpfs_tree_detach(vfs_node_t *root);
 
 /* Cross-directory rename within a single tmpfs instance (both parents must
  * be directories of the same mount).  Directories themselves are refused

@@ -1,12 +1,5 @@
-#include <ascension/fs/ext4/ext4_extent.h>
-#include "drivers/storage/block.h"
-#include "fs/ext2/ext2_internal.h"
-#include "console/klog.h"
-#include <ascension/mm/heap.h>
-
-#define EXT4_MAX_PHYS_BLOCK ((1ULL << 48) - 1)
+#include "ext4_extent_internal.h"
 #define EXT4_EXTENT_STACK_BUF_MAX 4096
-#define EXT4_EXTENT_MAX_DEPTH 5
 
 uint64_t ext4_extent_get_pblock(ext4_extent_t *ex) {
     return ((uint64_t)ex->ee_start_hi << 32) | (uint64_t)ex->ee_start_lo;
@@ -16,23 +9,11 @@ bool ext4_inode_has_extents(ext2_inode_t *inode) {
     return (inode->i_flags & EXT4_EXTENTS_FL) != 0;
 }
 
-struct rust_ext4_extent_lookup {
-    uint64_t pblock;
-    uint64_t child_phys;
-    uint32_t run_len;
-    uint32_t hole_limit;
-};
-
 #define RUST_EXT4_LOOKUP_ERR     0
 #define RUST_EXT4_LOOKUP_HIT     1
 #define RUST_EXT4_LOOKUP_HOLE    2
 #define RUST_EXT4_LOOKUP_DESCEND 3
-
-extern int rust_ext4_lookup_extent_node(const uint8_t *node, size_t node_bytes,
-                                        uint32_t logical_block,
-                                        uint64_t blocks_count,
-                                        uint16_t max_depth, uint32_t hole_limit,
-                                        struct rust_ext4_extent_lookup *out);
+#define RUST_EXT4_LOOKUP_UNWRITTEN 4
 
 uint64_t ext4_get_extent_run_cached(ext2_mount_t *mnt, ext2_inode_t *inode,
                                     uint32_t inode_num, uint32_t logical_block,
@@ -58,7 +39,10 @@ uint64_t ext4_get_extent_run_cached(ext2_mount_t *mnt, ext2_inode_t *inode,
     if (out_run_len)
         *out_run_len = run_len;
 
-    if (run_len > 0) {
+    /* Only real mappings are remembered. A gap or reserved space can be filled
+     * between the lookup above and this store, after the writer has dropped
+     * the entry, and the file would read as zeros there from then on. */
+    if (pblock && run_len > 0) {
         spinlock_acquire(&mnt->ecache_lock);
         mnt->ecache[slot].inode_num = inode_num;
         mnt->ecache[slot].lblock = logical_block;
@@ -72,60 +56,72 @@ uint64_t ext4_get_extent_run_cached(ext2_mount_t *mnt, ext2_inode_t *inode,
 
 uint64_t ext4_get_extent_run(ext2_mount_t *mnt, ext2_inode_t *inode,
                              uint32_t logical_block, uint32_t *out_run_len) {
+    bool unwritten = false;
+    uint64_t block = ext4_get_extent_state(mnt, inode, logical_block,
+                                           out_run_len, &unwritten);
+    return unwritten ? 0 : block;
+}
+
+/* One step of the lookup. Returns true when it is finished; otherwise *lk names
+ * the child block to continue in. */
+static bool extent_step(ext2_mount_t *mnt, const uint8_t *node,
+                        size_t node_bytes, uint32_t logical_block,
+                        uint32_t hole_limit, uint32_t *out_run_len,
+                        bool *out_unwritten, uint64_t *result,
+                        struct rust_ext4_extent_lookup *lk) {
+    int status = rust_ext4_lookup_extent_node(node, node_bytes, logical_block,
+                                              mnt->blocks_count, 5, hole_limit,
+                                              lk);
+    if (status == RUST_EXT4_LOOKUP_DESCEND)
+        return false;
+    if (status == RUST_EXT4_LOOKUP_HIT || status == RUST_EXT4_LOOKUP_UNWRITTEN ||
+        status == RUST_EXT4_LOOKUP_HOLE) {
+        *out_unwritten = status == RUST_EXT4_LOOKUP_UNWRITTEN;
+        if (out_run_len)
+            *out_run_len = lk->run_len;
+        *result = status == RUST_EXT4_LOOKUP_HOLE ? 0 : lk->pblock;
+    }
+    return true;
+}
+
+/* Not inlined: files whose extents fit in the inode never need this 4 KB. */
+static __attribute__((noinline)) uint64_t
+extent_descend(ext2_mount_t *mnt, uint32_t logical_block, uint32_t *out_run_len,
+               bool *out_unwritten, struct rust_ext4_extent_lookup *lk) {
+    uint8_t stack_buf[EXT4_EXTENT_STACK_BUF_MAX] __attribute__((aligned(8)));
+    uint8_t *buf = mnt->block_size <= sizeof(stack_buf)
+                       ? stack_buf : kmalloc(mnt->block_size);
+    uint64_t result = 0;
+    if (!buf)
+        return 0;
+    for (int depth = 0; depth < 4; depth++) {
+        uint32_t hole_limit = lk->hole_limit;
+        if (ext2_read_block(mnt, lk->child_phys, buf) != 0 ||
+            extent_step(mnt, buf, mnt->block_size, logical_block, hole_limit,
+                        out_run_len, out_unwritten, &result, lk))
+            break;
+    }
+    if (buf != stack_buf)
+        kfree(buf);
+    return result;
+}
+
+uint64_t ext4_get_extent_state(ext2_mount_t *mnt, ext2_inode_t *inode,
+                               uint32_t logical_block, uint32_t *out_run_len,
+                               bool *out_unwritten) {
     if (out_run_len)
         *out_run_len = 1;
-    uint8_t stack_buf[EXT4_EXTENT_STACK_BUF_MAX] __attribute__((aligned(8)));
-    uint8_t *dyn_buf = NULL;
-    uint8_t *buf = NULL;
-    int depth_idx = 0;
-    uint64_t result = 0;
+    *out_unwritten = false;
     uint32_t hole_limit = UINT32_MAX - logical_block;
     if (!hole_limit) hole_limit = 1;
 
-    const uint8_t *node = (const uint8_t *)inode->i_block;
-    size_t node_bytes = sizeof(inode->i_block);
-    while (1) {
-        struct rust_ext4_extent_lookup lk;
-        int status = rust_ext4_lookup_extent_node(
-            node, node_bytes, logical_block, mnt->blocks_count, 5, hole_limit,
-            &lk);
-        if (status == RUST_EXT4_LOOKUP_HIT) {
-            if (out_run_len)
-                *out_run_len = lk.run_len;
-            result = lk.pblock;
-            goto done;
-        }
-        if (status == RUST_EXT4_LOOKUP_HOLE) {
-            if (out_run_len)
-                *out_run_len = lk.run_len;
-            result = 0;
-            goto done;
-        }
-        if (status != RUST_EXT4_LOOKUP_DESCEND || depth_idx >= 4)
-            goto done;
-
-        hole_limit = lk.hole_limit;
-        if (!buf) {
-            if (mnt->block_size <= sizeof(stack_buf)) {
-                buf = stack_buf;
-            } else {
-                dyn_buf = kmalloc(mnt->block_size);
-                if (!dyn_buf)
-                    goto done;
-                buf = dyn_buf;
-            }
-        }
-        depth_idx++;
-        if (ext2_read_block(mnt, lk.child_phys, buf) != 0)
-            goto done;
-        node = buf;
-        node_bytes = mnt->block_size;
-    }
-
-done:
-    if (dyn_buf)
-        kfree(dyn_buf);
-    return result;
+    struct rust_ext4_extent_lookup lk;
+    uint64_t result = 0;
+    if (extent_step(mnt, (const uint8_t *)inode->i_block,
+                    sizeof(inode->i_block), logical_block, hole_limit,
+                    out_run_len, out_unwritten, &result, &lk))
+        return result;
+    return extent_descend(mnt, logical_block, out_run_len, out_unwritten, &lk);
 }
 
 uint64_t ext4_get_block_num(ext2_mount_t *mnt, ext2_inode_t *inode, uint32_t logical_block) {
@@ -149,7 +145,7 @@ static uint16_t ext4_extent_block_max(ext2_mount_t *mnt) {
  * eh_entries and eh_max, so both must fit the node's real size (60 bytes in
  * the inode, one block elsewhere) before anything is shifted or copied. An
  * index node must also have a child to descend into. */
-static bool ext4_extent_node_valid(const ext4_extent_header_t *hdr,
+bool ext4_extent_node_valid(const ext4_extent_header_t *hdr,
                                    size_t node_bytes, uint16_t depth) {
     size_t capacity = (node_bytes - sizeof(*hdr)) / sizeof(ext4_extent_t);
     return hdr->eh_magic == EXT4_EXT_MAGIC && hdr->eh_depth == depth &&
@@ -157,28 +153,19 @@ static bool ext4_extent_node_valid(const ext4_extent_header_t *hdr,
            hdr->eh_entries <= hdr->eh_max && (!depth || hdr->eh_entries);
 }
 
-static void ext4_extent_set_pblock(ext4_extent_t *ex, uint64_t phys_block) {
-    ex->ee_start_lo = (uint32_t)phys_block;
-    ex->ee_start_hi = (uint16_t)(phys_block >> 32);
-}
-
-static uint64_t ext4_idx_get_pblock(ext4_extent_idx_t *idx) {
-    return ((uint64_t)idx->ei_leaf_hi << 32) | idx->ei_leaf_lo;
-}
-
 static void ext4_idx_set_pblock(ext4_extent_idx_t *idx, uint64_t phys_block) {
     idx->ei_leaf_lo = (uint32_t)phys_block;
     idx->ei_leaf_hi = (uint16_t)(phys_block >> 32);
 }
 
-static int ext4_extent_write_node(ext2_mount_t *mnt, uint64_t block,
+int ext4_extent_write_node(ext2_mount_t *mnt, uint64_t block,
                                   void *buffer) {
     /* Extent nodes belong to the same transaction as their inode/bitmap
      * changes. ext2_read_block() consults the staged journal images before
      * the evictable block cache, so later tree walks see new leaves without
      * a synchronous home write and device-wide flush for each insertion.
      * Repeated changes collapse into the transaction's final block image. */
-    if (mnt->journal.active)
+    if (mnt->journal.active && mnt->journal.journal_blocks)
         return ext3_journal_block(mnt, block, buffer);
 
     /* Unjournaled mounts still need the original synchronous visibility and
@@ -190,30 +177,38 @@ static int ext4_extent_write_node(ext2_mount_t *mnt, uint64_t block,
     return block_flush(mnt->dev);
 }
 
-static int ext4_extent_insert_leaf_entry(ext4_extent_header_t *hdr,
+int ext4_extent_insert_leaf_entry(ext4_extent_header_t *hdr,
                                          ext4_extent_t *exts,
                                          uint32_t logical_block,
-                                         uint64_t phys_block, uint16_t len) {
+                                         uint64_t phys_block,
+                                         uint16_t raw_len) {
+    bool unwritten = ext4_extent_len_unwritten(raw_len);
+    uint16_t flag = unwritten ? EXT4_EXT_INIT_MAX_LEN : 0;
+    uint32_t len = ext4_extent_len_blocks(raw_len);
     uint16_t pos = 0;
     while (pos < hdr->eh_entries && exts[pos].ee_block < logical_block)
         pos++;
 
     if (pos > 0) {
         ext4_extent_t *left = &exts[pos - 1];
-        uint16_t left_len = left->ee_len & 0x7FFF;
+        uint32_t left_len = ext4_extent_len_blocks(left->ee_len);
         uint64_t left_phys = ext4_extent_get_pblock(left);
         if (left->ee_block + left_len > logical_block)
             return -1;
         if (left->ee_block + left_len == logical_block &&
-            left_phys + left_len == phys_block && left_len + len <= 0x7FFF) {
-            left->ee_len = left_len + len;
+            ext4_extent_len_unwritten(left->ee_len) == unwritten &&
+            left_phys + left_len == phys_block &&
+            left_len + len <= EXT4_EXT_MERGE_MAX_LEN) {
+            left_len += len;
+            left->ee_len = (uint16_t)(left_len | flag);
             if (pos < hdr->eh_entries) {
                 ext4_extent_t *right = &exts[pos];
-                uint16_t right_len = right->ee_len & 0x7FFF;
+                uint32_t right_len = ext4_extent_len_blocks(right->ee_len);
                 if (logical_block + len == right->ee_block &&
+                    ext4_extent_len_unwritten(right->ee_len) == unwritten &&
                     phys_block + len == ext4_extent_get_pblock(right) &&
-                    left->ee_len + right_len <= 0x7FFF) {
-                    left->ee_len += right_len;
+                    left_len + right_len <= EXT4_EXT_MERGE_MAX_LEN) {
+                    left->ee_len = (uint16_t)((left_len + right_len) | flag);
                     for (uint16_t i = pos; i + 1 < hdr->eh_entries; i++)
                         exts[i] = exts[i + 1];
                     hdr->eh_entries--;
@@ -225,13 +220,15 @@ static int ext4_extent_insert_leaf_entry(ext4_extent_header_t *hdr,
 
     if (pos < hdr->eh_entries) {
         ext4_extent_t *right = &exts[pos];
+        uint32_t right_len = ext4_extent_len_blocks(right->ee_len);
         if (logical_block + len > right->ee_block)
             return -1;
         if (logical_block + len == right->ee_block &&
+            ext4_extent_len_unwritten(right->ee_len) == unwritten &&
             phys_block + len == ext4_extent_get_pblock(right) &&
-            (right->ee_len & 0x7FFF) + len <= 0x7FFF) {
+            right_len + len <= EXT4_EXT_MERGE_MAX_LEN) {
             right->ee_block = logical_block;
-            right->ee_len = (right->ee_len & 0x7FFF) + len;
+            right->ee_len = (uint16_t)((right_len + len) | flag);
             ext4_extent_set_pblock(right, phys_block);
             return 0;
         }
@@ -244,7 +241,7 @@ static int ext4_extent_insert_leaf_entry(ext4_extent_header_t *hdr,
         exts[i] = exts[i - 1];
     memset(&exts[pos], 0, sizeof(*exts));
     exts[pos].ee_block = logical_block;
-    exts[pos].ee_len = len;
+    exts[pos].ee_len = raw_len;
     ext4_extent_set_pblock(&exts[pos], phys_block);
     hdr->eh_entries++;
     return 0;
@@ -491,10 +488,11 @@ static int ext4_extent_split_leaf(ext2_mount_t *mnt, ext2_inode_t *inode,
 int ext4_extent_insert(ext2_mount_t *mnt, ext2_inode_t *inode,
                        uint32_t inode_num, uint32_t logical_block,
                        uint64_t phys_block, uint16_t len) {
-    (void)inode_num;
-    if (!mnt || !inode || !len || len > 0x7FFF ||
+    /* len is the raw on-disk length, so it can name an unwritten extent. */
+    uint16_t blocks = ext4_extent_len_blocks(len);
+    if (!mnt || !inode || !blocks || blocks > EXT4_EXT_MERGE_MAX_LEN ||
         phys_block > EXT4_MAX_PHYS_BLOCK ||
-        (uint64_t)len - 1 > EXT4_MAX_PHYS_BLOCK - phys_block)
+        (uint64_t)blocks - 1 > EXT4_MAX_PHYS_BLOCK - phys_block)
         return -1;
     if (!ext4_inode_has_extents(inode))
         ext4_extent_init_inode(inode);
@@ -721,350 +719,18 @@ retry:
     return result;
 }
 
-int ext4_alloc_extent(ext2_mount_t *mnt, ext2_inode_t *inode,
-                      uint32_t inode_num, uint32_t logical_block,
-                      uint32_t num_blocks, uint64_t *out_phys) {
-    if (!mnt || !inode || !out_phys || !num_blocks || num_blocks > 0x7FFF)
-        return -1;
-
-    int fail_reason = 0;
-    if (ext3_journal_start(mnt) != 0)
-        return -1;
-
-    /* A reservation must end at the next logical extent, even when enough
-     * physical blocks are free. Sparse cache/database writes otherwise ask
-     * insert to overlap the mapping on the far side of the hole. */
-    uint32_t hole_blocks;
-    if (ext4_get_extent_run(mnt, inode, logical_block, &hole_blocks)) {
-        ext3_journal_stop(mnt);
-        return -5;
-    }
-    if (num_blocks > hole_blocks)
-        num_blocks = hole_blocks;
-
-    uint64_t goal = 0;
+uint64_t ext4_alloc_goal(ext2_mount_t *mnt, ext2_inode_t *inode,
+                         uint32_t inode_num, uint32_t logical_block) {
     if (logical_block > 0) {
-        uint64_t prev_phys = ext4_get_block_num(mnt, inode, logical_block - 1);
-        if (prev_phys)
-            goal = prev_phys + 1;
+        bool unwritten;
+        uint64_t prev = ext4_get_extent_state(mnt, inode, logical_block - 1,
+                                              NULL, &unwritten);
+        if (prev)
+            return prev + 1;
     }
-    if (!goal && inode_num) {
-        uint32_t group = (inode_num - 1) / mnt->inodes_per_group;
-        goal = group * mnt->sb.s_blocks_per_group + mnt->sb.s_first_data_block +
-               ((inode_num % 64) * 64);
-    }
-
-    /* One reservation publishes all bits in a contiguous run together.
-     * The allocator may return a shorter run on fragmentation or a group
-     * boundary; the write loop will request the remaining blocks later. */
-    uint32_t count = 0;
-    int result = -1;
-    uint64_t first = ext2_alloc_run_hint(mnt, goal, num_blocks, &count);
-    if (!first)
-        count = 0;
-
-    if (count == 0) {
-        if (!fail_reason) fail_reason = 2;
-        result = -28;
-        goto done;
-    }
-
-    int insert_err = ext4_extent_insert(mnt, inode, inode_num, logical_block,
-                                        first, (uint16_t)count);
-    if (insert_err != 0) {
-        fail_reason = 3; /* Extent tree insert failed */
-        result = -5;
-        goto done;
-    }
-
-    inode->i_blocks += count * (mnt->block_size / 512);
-    *out_phys = first;
-    result = 0;
-
-done:
-    if (result != 0) {
-        kprintf("%s", ("[EXT4] alloc_extent FAILED inode="));
-        kprintf("%llu", (unsigned long long)(inode_num));
-        kprintf("%s", (" logical="));
-        kprintf("%llu", (unsigned long long)(logical_block));
-        kprintf("%s", (" reason="));
-        kprintf("%llu", (unsigned long long)(fail_reason));
-        if (fail_reason == 2) {
-            kprintf("%s", (" fs_free="));
-            kprintf("%llu", (unsigned long long)(mnt->free_blocks_count));
-        }
-        kprintf("%s", ("\n"));
-        for (uint32_t i = 0; i < count; i++)
-            ext2_free_block(mnt, first + i);
-    }
-    if (ext3_journal_stop(mnt) != 0)
-        result = -1;
-    return result;
-}
-static void ext4_extent_unaccount(ext2_mount_t *mnt, ext2_inode_t *inode,
-                                  uint32_t blocks) {
-    uint32_t sectors = blocks * (mnt->block_size / 512);
-    inode->i_blocks = inode->i_blocks > sectors ? inode->i_blocks - sectors : 0;
-}
-
-static uint32_t ext4_extent_first_logical(ext4_extent_header_t *hdr) {
-    if (!hdr->eh_entries)
+    if (!inode_num)
         return 0;
-    if (hdr->eh_depth == 0)
-        return ((ext4_extent_t *)(hdr + 1))[0].ee_block;
-    return ((ext4_extent_idx_t *)(hdr + 1))[0].ei_block;
-}
-
-static int ext4_extent_free_node(ext2_mount_t *mnt,
-                                 ext4_extent_header_t *hdr,
-                                 size_t node_bytes, uint16_t depth,
-                                 ext2_inode_t *inode) {
-    /* The exact depth also bounds the recursion on a tree with a loop. */
-    if (!ext4_extent_node_valid(hdr, node_bytes, depth))
-        return -1;
-
-    if (hdr->eh_depth == 0) {
-        ext4_extent_t *exts = (ext4_extent_t *)(hdr + 1);
-        for (uint16_t i = 0; i < hdr->eh_entries; i++) {
-            uint16_t len = exts[i].ee_len & 0x7FFF;
-            uint64_t phys = ext4_extent_get_pblock(&exts[i]);
-            if (!phys || phys > EXT4_MAX_PHYS_BLOCK ||
-                (uint64_t)len - 1 > EXT4_MAX_PHYS_BLOCK - phys)
-                return -1;
-            for (uint16_t block = 0; block < len; block++) {
-                if (ext2_free_block(mnt, phys + block) != 0)
-                    return -1;
-            }
-            ext4_extent_unaccount(mnt, inode, len);
-        }
-        hdr->eh_entries = 0;
-        return 0;
-    }
-
-    ext4_extent_idx_t *idxs = (ext4_extent_idx_t *)(hdr + 1);
-    uint8_t *buf = kmalloc(mnt->block_size);
-    if (!buf)
-        return -1;
-
-    for (uint16_t i = 0; i < hdr->eh_entries; i++) {
-        uint64_t phys = ext4_idx_get_pblock(&idxs[i]);
-        if (!phys || phys > EXT4_MAX_PHYS_BLOCK ||
-            ext2_read_block(mnt, phys, buf) != 0) {
-            kfree(buf);
-            return -1;
-        }
-        if (ext4_extent_free_node(mnt, (ext4_extent_header_t *)buf,
-                                  mnt->block_size, depth - 1, inode) != 0 ||
-            ext2_free_block(mnt, phys) != 0) {
-            kfree(buf);
-            return -1;
-        }
-        ext4_extent_unaccount(mnt, inode, 1);
-    }
-
-    hdr->eh_entries = 0;
-    kfree(buf);
-    return 0;
-}
-
-int ext4_extent_free_all(ext2_mount_t *mnt, ext2_inode_t *inode) {
-    if (!mnt || !inode || !ext4_inode_has_extents(inode))
-        return -1;
-    ext4_extent_header_t *root = (ext4_extent_header_t *)inode->i_block;
-    if (root->eh_depth <= EXT4_EXTENT_MAX_DEPTH)
-        ext4_extent_free_node(mnt, root, sizeof(inode->i_block),
-                              root->eh_depth, inode);
-    ext4_extent_init_inode(inode);
-    inode->i_blocks = 0;
-    inode->i_size = 0;
-    return 0;
-}
-
-static int ext4_extent_trim_node(ext2_mount_t *mnt,
-                                 ext4_extent_header_t *hdr,
-                                 size_t node_bytes, uint16_t depth,
-                                 uint32_t keep_blocks,
-                                 ext2_inode_t *inode) {
-    if (!ext4_extent_node_valid(hdr, node_bytes, depth))
-        return -1;
-
-    if (hdr->eh_depth == 0) {
-        ext4_extent_t *exts = (ext4_extent_t *)(hdr + 1);
-        uint16_t index = 0;
-        while (index < hdr->eh_entries) {
-            ext4_extent_t *ex = &exts[index];
-            uint16_t len = ex->ee_len & 0x7FFF;
-            uint32_t end = ex->ee_block + len;
-            uint16_t free_from = len;
-
-            if (ex->ee_block >= keep_blocks)
-                free_from = 0;
-            else if (end > keep_blocks)
-                free_from = (uint16_t)(keep_blocks - ex->ee_block);
-
-            if (free_from == len) {
-                index++;
-                continue;
-            }
-
-            uint64_t phys = ext4_extent_get_pblock(ex);
-            if (!phys || phys > EXT4_MAX_PHYS_BLOCK ||
-                (uint64_t)len - 1 > EXT4_MAX_PHYS_BLOCK - phys)
-                return -1;
-            uint16_t free_count = len - free_from;
-            for (uint16_t block = free_from; block < len; block++) {
-                if (ext2_free_block(mnt, phys + block) != 0)
-                    return -1;
-            }
-            ext4_extent_unaccount(mnt, inode, free_count);
-
-            if (free_from) {
-                ex->ee_len = (ex->ee_len & 0x8000) | free_from;
-                index++;
-            } else {
-                for (uint16_t move = index;
-                     move + 1 < hdr->eh_entries; move++)
-                    exts[move] = exts[move + 1];
-                hdr->eh_entries--;
-            }
-        }
-        return 0;
-    }
-
-    ext4_extent_idx_t *idxs = (ext4_extent_idx_t *)(hdr + 1);
-    uint8_t *buf = kmalloc(mnt->block_size);
-    if (!buf)
-        return -1;
-
-    uint16_t index = 0;
-    while (index < hdr->eh_entries) {
-        uint64_t phys = ext4_idx_get_pblock(&idxs[index]);
-        if (!phys || phys > EXT4_MAX_PHYS_BLOCK ||
-            ext2_read_block(mnt, phys, buf) != 0) {
-            kfree(buf);
-            return -1;
-        }
-
-        ext4_extent_header_t *child = (ext4_extent_header_t *)buf;
-        if (ext4_extent_trim_node(mnt, child, mnt->block_size, depth - 1,
-                                  keep_blocks, inode) != 0) {
-            kfree(buf);
-            return -1;
-        }
-
-        if (!child->eh_entries) {
-            if (ext2_free_block(mnt, phys) != 0) {
-                kfree(buf);
-                return -1;
-            }
-            ext4_extent_unaccount(mnt, inode, 1);
-            for (uint16_t move = index;
-                 move + 1 < hdr->eh_entries; move++)
-                idxs[move] = idxs[move + 1];
-            hdr->eh_entries--;
-            continue;
-        }
-
-        idxs[index].ei_block = ext4_extent_first_logical(child);
-        if (ext4_extent_write_node(mnt, phys, buf) != 0) {
-            kfree(buf);
-            return -1;
-        }
-        index++;
-    }
-
-    kfree(buf);
-    return 0;
-}
-
-static int ext4_extent_collapse_root(ext2_mount_t *mnt,
-                                     ext2_inode_t *inode) {
-    ext4_extent_header_t *root = (ext4_extent_header_t *)inode->i_block;
-    if (!root->eh_depth || root->eh_entries != 1)
-        return 0;
-
-    ext4_extent_idx_t *idx = (ext4_extent_idx_t *)(root + 1);
-    uint64_t phys = ext4_idx_get_pblock(idx);
-    if (!phys || phys > EXT4_MAX_PHYS_BLOCK)
-        return -1;
-
-    uint8_t *buf = kmalloc(mnt->block_size);
-    if (!buf)
-        return -1;
-    if (ext2_read_block(mnt, phys, buf) != 0) {
-        kfree(buf);
-        return -1;
-    }
-
-    ext4_extent_header_t *child = (ext4_extent_header_t *)buf;
-    if (!ext4_extent_node_valid(child, mnt->block_size, root->eh_depth - 1) ||
-        child->eh_entries > 4) {
-        kfree(buf);
-        return 0;
-    }
-
-    uint16_t entries = child->eh_entries;
-    uint16_t depth = child->eh_depth;
-    uint32_t generation = child->eh_generation;
-    memset(inode->i_block, 0, sizeof(inode->i_block));
-    root = (ext4_extent_header_t *)inode->i_block;
-    root->eh_magic = EXT4_EXT_MAGIC;
-    root->eh_entries = entries;
-    root->eh_max = 4;
-    root->eh_depth = depth;
-    root->eh_generation = generation;
-    memcpy(root + 1, child + 1, entries * sizeof(ext4_extent_t));
-
-    int result = ext2_free_block(mnt, phys);
-    if (result == 0)
-        ext4_extent_unaccount(mnt, inode, 1);
-    kfree(buf);
-    return result;
-}
-
-int ext4_extent_truncate(ext2_mount_t *mnt, ext2_inode_t *inode,
-                         uint32_t new_len) {
-    if (!mnt || !inode || !ext4_inode_has_extents(inode))
-        return -1;
-    if (new_len >= inode->i_size) {
-        inode->i_size = new_len;
-        return 0;
-    }
-
-    if (!new_len)
-        return ext4_extent_free_all(mnt, inode);
-
-    uint32_t keep_blocks = (new_len + mnt->block_size - 1) / mnt->block_size;
-    uint32_t tail = new_len % mnt->block_size;
-    if (tail) {
-        uint64_t disk_block =
-            ext4_get_block_num(mnt, inode, keep_blocks - 1);
-        if (disk_block) {
-            uint8_t *buf = kmalloc(mnt->block_size);
-            if (!buf)
-                return -1;
-            if (ext2_read_block(mnt, disk_block, buf) != 0) {
-                kfree(buf);
-                return -1;
-            }
-            memset(buf + tail, 0, mnt->block_size - tail);
-            if (ext2_write_block(mnt, disk_block, buf) != 0) {
-                kfree(buf);
-                return -1;
-            }
-            kfree(buf);
-        }
-    }
-
-    ext4_extent_header_t *root = (ext4_extent_header_t *)inode->i_block;
-    if (root->eh_depth > EXT4_EXTENT_MAX_DEPTH ||
-        ext4_extent_trim_node(mnt, root, sizeof(inode->i_block),
-                              root->eh_depth, keep_blocks, inode) != 0)
-        return -1;
-    if (!root->eh_entries)
-        ext4_extent_init_inode(inode);
-    else if (ext4_extent_collapse_root(mnt, inode) != 0)
-        return -1;
-    inode->i_size = new_len;
-    return 0;
+    uint64_t group = (inode_num - 1) / mnt->inodes_per_group;
+    return group * mnt->sb.s_blocks_per_group + mnt->sb.s_first_data_block +
+           ((inode_num % 64) * 64);
 }

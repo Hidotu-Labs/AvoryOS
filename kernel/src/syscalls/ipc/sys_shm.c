@@ -15,6 +15,7 @@
 #include <ascension/mm/shm.h>
 #include <ascension/mm/vma.h>
 #include <ascension/mm/vmm.h>
+#include <ascension/sched/elf.h>
 #include <ascension/sched/sched.h>
 #include <ascension/sched/namespace.h>
 #include <ascension/syscalls/syscall.h>
@@ -60,6 +61,7 @@ static uint64_t shm_now(void) {
 static spinlock_t shm_lock = SPINLOCK_INIT;
 static struct shm_segment shm_table[SHM_MAX_SEGMENTS];
 static uint32_t shm_next_id = 1;
+static uint64_t shm_resident_pages;
 
 /* Called with shm_lock held after the last attachment has gone away. The
  * segment owns the initial reference returned by pmm_alloc_page(); mappings
@@ -72,6 +74,7 @@ static void shm_destroy_segment(struct shm_segment *seg) {
     if (seg->phys_pages && seg->phys_pages[i]) {
       pmm_decref((void *)seg->phys_pages[i]);
       seg->phys_pages[i] = 0;
+      __atomic_sub_fetch(&shm_resident_pages, 1, __ATOMIC_RELAXED);
     }
   }
   if (seg->phys_pages) {
@@ -83,6 +86,36 @@ static void shm_destroy_segment(struct shm_segment *seg) {
   seg->num_pages = 0;
   seg->size = 0;
   seg->nattch = 0;
+}
+
+/* fork() or a split copied an attached mapping. Called with mm->lock held;
+ * nothing takes mm->lock under shm_lock. */
+void shm_vma_open(uint32_t shmid) {
+  spinlock_acquire(&shm_lock);
+  for (int i = 0; i < SHM_MAX_SEGMENTS; i++) {
+    if (shm_table[i].active && shm_table[i].shmid == shmid) {
+      shm_table[i].nattch++;
+      break;
+    }
+  }
+  spinlock_release(&shm_lock);
+}
+
+/* An attached mapping went away without shmdt(): exit, exec or munmap. */
+void shm_vma_close(uint32_t shmid) {
+  spinlock_acquire(&shm_lock);
+  for (int i = 0; i < SHM_MAX_SEGMENTS; i++) {
+    struct shm_segment *seg = &shm_table[i];
+    if (!seg->active || seg->shmid != shmid)
+      continue;
+    if (seg->nattch > 0)
+      seg->nattch--;
+    seg->detach_time = shm_now();
+    if (seg->marked_destroy && seg->nattch == 0)
+      shm_destroy_segment(seg);
+    break;
+  }
+  spinlock_release(&shm_lock);
 }
 
 // Initialization
@@ -299,12 +332,12 @@ int64_t sys_shmat(uint64_t shmid, uint64_t shmaddr, uint64_t shmflg,
     spinlock_acquire(&t->mm->lock);
     if (find_gap) {
       vaddr = vma_find_gap(&t->mm->vmas, aligned_size,
-                           t->mm->compat32 ? 0x50000000ULL : SHM_MMAP_REGION_BASE,
-                           t->mm->compat32 ? 0xb0000000ULL : SHM_MMAP_REGION_LIMIT);
+                           t->mm->compat32 ? ELF32_MMAP_BASE : SHM_MMAP_REGION_BASE,
+                           t->mm->compat32 ? ELF32_MMAP_LIMIT : SHM_MMAP_REGION_LIMIT);
     }
     if (vaddr != 0) {
       vma_ok = (vma_add(&t->mm->vmas, vaddr, vaddr + aligned_size, prot,
-                        MAP_SHARED | MAP_SYSV_SHM, -1, (uint64_t)seg_id,
+                        MAP_SHARED | MAP_SYSV_SHM, -1, (uint64_t)seg_id << 32,
                         NULL, 0) == 0);
     }
     spinlock_release(&t->mm->lock);
@@ -362,6 +395,7 @@ uint64_t shm_get_or_alloc_page(uint32_t shmid, uint32_t page_idx) {
     memset(PHYS_TO_VIRT((uint64_t)page), 0, PAGE_SIZE);
     phys = (uint64_t)page;
     seg->phys_pages[page_idx] = phys;
+    __atomic_add_fetch(&shm_resident_pages, 1, __ATOMIC_RELAXED);
     // Initial refcount (1) is held by seg->phys_pages
   }
 
@@ -408,7 +442,7 @@ int64_t sys_shmdt(uint64_t shmaddr, uint64_t a1, uint64_t a2, uint64_t a3,
 
   uint64_t size = v->end - v->start;
   uint32_t num_pages = (uint32_t)(size / PAGE_SIZE);
-  uint32_t shmid = (uint32_t)v->offset;
+  uint32_t shmid = (uint32_t)(v->offset >> 32);
   v->prot = PROT_NONE;
   v->flags &= ~MAP_SYSV_SHM;
   spinlock_release(&t->mm->lock);
@@ -717,17 +751,5 @@ void shm_namespace_destroy(uint32_t id) {
 }
 
 uint64_t shm_total_pages(void) {
-  uint64_t total = 0;
-  spinlock_acquire(&shm_lock);
-  for (uint32_t i = 0; i < SHM_MAX_SEGMENTS; i++) {
-    if (shm_table[i].active && shm_table[i].phys_pages) {
-      for (uint32_t p = 0; p < shm_table[i].num_pages; p++) {
-        if (shm_table[i].phys_pages[p] != 0) {
-          total++;
-        }
-      }
-    }
-  }
-  spinlock_release(&shm_lock);
-  return total;
+  return __atomic_load_n(&shm_resident_pages, __ATOMIC_RELAXED);
 }

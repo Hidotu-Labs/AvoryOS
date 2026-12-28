@@ -173,7 +173,8 @@ void usb_rust_kfree(void *ptr) {
 }
 
 /* Yield-based mutex: the owner flag is an atomic test-and-set; contenders
- * sched_yield() until it clears.  Safe to hold across sleeping transfers. */
+ * sched_yield() until it clears.  Safe to hold across sleeping transfers.
+ * The owner is in a scheduler hold, so it cannot be killed with the mutex. */
 struct usb_rust_mutex {
   int locked;
 };
@@ -190,14 +191,17 @@ void usb_rust_mutex_lock(void *mutex) {
   struct usb_rust_mutex *m = (struct usb_rust_mutex *)mutex;
   if (!m)
     return;
+  sched_hold_enter();
   while (__atomic_test_and_set(&m->locked, __ATOMIC_ACQUIRE))
     sched_yield();
 }
 
 void usb_rust_mutex_unlock(void *mutex) {
   struct usb_rust_mutex *m = (struct usb_rust_mutex *)mutex;
-  if (m)
-    __atomic_clear(&m->locked, __ATOMIC_RELEASE);
+  if (!m)
+    return;
+  __atomic_clear(&m->locked, __ATOMIC_RELEASE);
+  sched_hold_exit();
 }
 
 void usb_rust_mutex_destroy(void *mutex) {

@@ -275,6 +275,7 @@ uint64_t stack_chk_gen_canary(void) {
 __attribute__((no_stack_protector, noreturn)) void __stack_chk_fail(void) {
   __asm__ volatile("cli");
   kprintf("%s", ("KERNEL PANIC: stack smashing detected\n"));
-  for (;;)
-    __asm__ volatile("hlt");
+  /* Enter the panic screen through #UD: a bare halt looks like a freeze. Its
+   * stack list names the function that overflowed. */
+  __builtin_trap();
 }

@@ -44,6 +44,28 @@ static struct block_device *find_requested_root(const char *spec) {
   return block_get_by_name(spec);
 }
 
+/* Try every partition, then every whole disk, in registration order. */
+static bool mount_first_root(bool removable) {
+  for (int pass = 0; pass < 2; pass++) {
+    bool want_partition = pass == 0;
+    for (int i = 0; i < block_count(); i++) {
+      struct block_device *dev = block_get(i);
+      if (!dev)
+        continue;
+      if (block_on_removable_disk(dev) == removable &&
+          block_is_partition(dev) == want_partition) {
+        kprintf(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
+                " Attempting to mount root from %s: %s...\n",
+                want_partition ? "partition" : "raw device", dev->name);
+        if (ext4_mount_root(dev) == 0 || ext2_mount_root(dev) == 0)
+          return true;
+      }
+      block_put(dev);
+    }
+  }
+  return false;
+}
+
 bool kinit_mount_root(void) {
   bool waited_storage = false;
   bool waited_usb = false;
@@ -117,41 +139,28 @@ retry_mount:
     block_put(boot_dev);
   }
 
-  for (int i = 1; i < block_count(); i++) {
-    boot_dev = block_get(i);
-    if (!boot_dev)
-      continue;
-    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
-                             " Attempting to mount root from partition: "));
-    kprintf("%s", (boot_dev->name));
-    kprintf("%s", ("...\n"));
-    if (ext4_mount_root(boot_dev) == 0 || ext2_mount_root(boot_dev) == 0)
-      goto mount_success;
-    block_put(boot_dev);
-  }
-
-  boot_dev = block_get(0);
-  if (boot_dev) {
-    kprintf("%s", (KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
-                             " Attempting to mount root from raw device: "));
-    kprintf("%s", (boot_dev->name));
-    kprintf("%s", ("...\n"));
-    if (ext4_mount_root(boot_dev) == 0 || ext2_mount_root(boot_dev) == 0)
-      goto mount_success;
-    block_put(boot_dev);
-  }
-
-  if (!waited_storage && !kinit_storage_is_done()) {
+  /* Nothing says which device is the root, so the first one that mounts wins.
+   * Guess only once every internal disk is known: SATA is probed on its own
+   * thread, and the winner must not depend on how far it got. */
+  if (!waited_storage) {
     waited_storage = true;
-    kinit_wait_storage_ready();
-    goto retry_mount;
+    if (!kinit_storage_is_done()) {
+      kinit_wait_storage_ready();
+      goto retry_mount;
+    }
   }
+
+  if (mount_first_root(false))
+    goto mount_success;
 
   if (!waited_usb && !kinit_usb_is_done()) {
     waited_usb = true;
     kinit_wait_usb_ready();
     goto retry_mount;
   }
+
+  if (mount_first_root(true))
+    goto mount_success;
 
   kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
                          " Failed to mount root filesystem on any device.\n"));

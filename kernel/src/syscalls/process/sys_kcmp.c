@@ -112,7 +112,7 @@ static vfs_node_t *kcmp_fd_node(struct thread *t, uint64_t idx) {
     spinlock_release(&t->files->lock);
     return NULL;
   }
-  vfs_node_t *node = t->fds[fd];
+  vfs_node_t *node = t->files->fds[fd];
   spinlock_release(&t->files->lock);
   if (!node || node == FD_RESERVED)
     return NULL;
@@ -141,7 +141,7 @@ static uint64_t kcmp_epoll_target(struct thread *t1, struct thread *t2,
     spinlock_release(&t2->files->lock);
     return (uint64_t)-KCMP_EBADF;
   }
-  vfs_node_t *ep_node = t2->fds[slot->efd];
+  vfs_node_t *ep_node = t2->files->fds[slot->efd];
   if (!ep_node || ep_node == FD_RESERVED) {
     spinlock_release(&t2->files->lock);
     return (uint64_t)-KCMP_EBADF;

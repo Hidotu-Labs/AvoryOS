@@ -10,7 +10,11 @@
 
 #include <ascension/io/io.h>
 
+#include <ascension/acpi/hotkeys.h>
+#include <ascension/acpi/lid.h>
+#include <ascension/acpi/power_supply.h>
 #include <ascension/acpi/thermal_zone.h>
+#include <ascension/acpi/video.h>
 #include "drivers/input/evdev.h"
 #include "drivers/manager/device.h"
 #include "drivers/serial.h"
@@ -280,19 +284,11 @@ bool acpi_parse_fadt(void) {
 
 /* ── Full subsystem ──────────────────────────────────────────────────────── */
 
-#define ACPI_KEY_POWER 116
-
 static uacpi_interrupt_ret acpi_power_button(uacpi_handle ctx) {
   (void)ctx;
   /* Report it like a keyboard power key; systemd-logind acts on it. */
-  evdev_device_t *kbd = evdev_get_keyboard();
   kprintf("[ACPI] power button pressed\n");
-  if (kbd) {
-    evdev_report_key(kbd, ACPI_KEY_POWER, true);
-    evdev_sync(kbd);
-    evdev_report_key(kbd, ACPI_KEY_POWER, false);
-    evdev_sync(kbd);
-  }
+  evdev_tap_key(evdev_get_keyboard(), KEY_POWER);
   return UACPI_INTERRUPT_HANDLED;
 }
 
@@ -349,6 +345,22 @@ void acpi_subsystem_init(void) {
    * probing zones and their _TMP methods is safe. Sysfs publishing is
    * deferred to kinit_root_services(), after sysfs_init(). */
   acpi_thermal_init();
+  if (cmdline_option("acpi_battery=0"))
+    kprintf("[ACPI] battery and AC adapter support disabled by acpi_battery=0\n");
+  else
+    acpi_power_supply_init();
+  if (cmdline_option("acpi_lid=0"))
+    kprintf("[ACPI] lid switch support disabled by acpi_lid=0\n");
+  else
+    acpi_lid_init();
+  if (cmdline_option("acpi_video=0"))
+    kprintf("[ACPI] brightness keys disabled by acpi_video=0\n");
+  else
+    acpi_video_init();
+  if (cmdline_option("acpi_hotkeys=0"))
+    kprintf("[ACPI] hotkeys disabled by acpi_hotkeys=0\n");
+  else
+    acpi_hotkeys_init();
 
   char states[16];
   size_t pos = 0;
@@ -434,6 +446,7 @@ void acpi_leave_s3(void) {
       "S3 wake prepare");
   (void)acpi_step(uacpi_wake_from_sleep_state(UACPI_SLEEP_STATE_S3),
                   "S3 wake");
+  acpi_video_resume();
   acpi_host_set_atomic(false);
 }
 

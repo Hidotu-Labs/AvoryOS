@@ -3,6 +3,8 @@
 #include <ascension/fs/vfs.h>
 struct thread;
 struct mount_namespace;
+/* Id of the namespace of tasks that have no private mount namespace. */
+#define VFS_INITIAL_NAMESPACE_ID 0x4e530003u
 vfs_node_t *vfs_task_root(void);
 vfs_node_t *vfs_namespace_root_view(vfs_node_t *node);
 bool vfs_namespace_node_path(vfs_node_t *node, char *buffer, size_t size);
@@ -35,12 +37,16 @@ int vfs_get_mounts_task(struct thread *task, vfs_mount_info_t *buffer,
                         int count);
 int vfs_initial_mounts_get(vfs_mount_info_t *buffer, int count);
 uint64_t vfs_mount_flags(vfs_node_t *node);
+/* The contents cannot be written: a read-only mount or a read-only file. */
 bool vfs_mount_readonly(vfs_node_t *node);
+/* Mode and times cannot be changed: only a read-only mount says so. */
+bool vfs_attributes_readonly(vfs_node_t *node);
 vfs_node_t *vfs_backing_node(vfs_node_t *node);
 /* Snapshot boot mounts when the first private mount namespace is created. */
 vfs_node_t *vfs_initial_filesystem(const char *type);
 int vfs_initial_mounts_copy(struct mount_namespace *ns);
 int vfs_namespace_seed(struct mount_namespace *ns, vfs_node_t *point,
                        vfs_node_t *target, uint64_t id, const char *source,
-                       const char *type, const char *path);
+                       const char *type, const char *path,
+                       const vfs_node_t *covered);
 #endif

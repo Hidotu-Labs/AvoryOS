@@ -384,7 +384,7 @@ static void slab_free_to_cache_locked(struct slab_cache *c, struct slab *s, void
           (unsigned long long)(uintptr_t)ptr);
     return;
   }
-  uint32_t idx = offset / c->obj_size;
+  uint32_t idx = (uint32_t)offset / (uint32_t)c->obj_size;
   if (idx >= s->total_count) {
     kprintf("[WARN] kfree: slab object index out of range ptr=0x%016llX\n",
           (unsigned long long)(uintptr_t)ptr);
@@ -560,8 +560,8 @@ bool heap_slab_free(void *ptr, uint64_t page_base) {
             (unsigned long long)(uintptr_t)ptr);
       return false;
     }
-    uint32_t idx = offset / c->obj_size;
-    if (__builtin_expect(idx >= s->total_count, 0)) {
+    /* The offset is a multiple of the size, so this needs no division. */
+    if (__builtin_expect(offset >= (uint64_t)s->total_count * c->obj_size, 0)) {
       kprintf("[WARN] kfree: slab object index out of range ptr=0x%016llX\n",
             (unsigned long long)(uintptr_t)ptr);
       return false;

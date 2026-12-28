@@ -18,7 +18,7 @@
  * page tables) under us.  The VMA ranges are collected under mm->lock and the
  * PTEs are zapped after dropping it - a TLB shootdown waits for other CPUs, and
  * a CPU faulting into this address space waits on mm->lock with interrupts
- * masked, so zapping under that lock can deadlock.  vmm_unmap_page() runs the
+ * masked, so zapping under that lock can deadlock.  vmm_unmap_user_range() runs the
  * deferred shootdowns itself when it releases vmm_lock.
  */
 
@@ -126,8 +126,9 @@ void vma_unmap_mapping_range(void *mapping, uint64_t file_begin,
       spinlock_release(&mm->lock);
 
       for (k = 0; k < n; k++) {
-        for (uint64_t va = starts[k]; va < ends[k]; va += PAGE_SIZE)
-          vmm_unmap_page((uint64_t *)cr3, va);
+        /* Not the munmap gather: that one releases frames, and these belong
+         * to the driver. */
+        vmm_unmap_user_range((uint64_t *)cr3, starts[k], ends[k]);
       }
 
       if (n < VMA_UNMAP_BATCH)

@@ -1,8 +1,10 @@
 #include <ascension/mm/devframe.h>
 #include <ascension/mm/zram.h>
 #include <ascension/mm/vmm.h>
+#include "vmm_internal.h"
 #include "../apic/lapic_timer.h"
 #include "../console/klog.h"
+#include <ascension/fs/mount_namespace.h>
 #include <ascension/fs/vfs.h>
 #include <ascension/sched/sched.h>
 #include <ascension/mm/heap.h>
@@ -23,7 +25,7 @@ static void reclaim_unmapped_file_cache(struct vma *v) {
   reclaim_unmapped_file_cache(v->left);
   reclaim_unmapped_file_cache(v->right);
   if (v->file_node) {
-    vfs_node_t *node = (vfs_node_t *)v->file_node;
+    vfs_node_t *node = vfs_backing_node((vfs_node_t *)v->file_node);
     if (vfs_node_is_alive(node) &&
         ((node->flags & FS_PAGE_CACHE) || (v->flags & MAP_PAGECACHE)))
       vfs_cache_clear_unused(node);
@@ -77,7 +79,6 @@ void vmm_free_user_pages(uint64_t cr3) {
         uint64_t  pt_phys = pd_virt[k] & PAGE_MASK;
         uint64_t *pt_virt = (uint64_t *)(hhdm + pt_phys);
 
-        uint64_t vdso_phys = vmm_get_vsyscall_page_phys();
         for (size_t l = 0; l < 512; l++) {
           if (zram_pte_slot(pt_virt[l])) {
             zram_slot_put(zram_pte_slot(pt_virt[l]));
@@ -86,7 +87,7 @@ void vmm_free_user_pages(uint64_t cr3) {
           }
           if (pt_virt[l] & PAGE_FLAG_PRESENT) {
             uint64_t frame = pt_virt[l] & PAGE_MASK;
-            if (frame != vdso_phys)
+            if (!vmm_is_vdso_frame(frame))
               pmm_free_page((void *)frame);
           }
         }
@@ -98,6 +99,50 @@ void vmm_free_user_pages(uint64_t cr3) {
   }
 
   pmm_free_page((void *)cr3);
+}
+
+uint64_t vmm_count_user_pt_pages(uint64_t *huge) {
+  uint64_t hhdm = pmm_get_hhdm_offset();
+  uint64_t total = 0;
+  *huge = 0;
+  struct mm_struct *mm = NULL;
+  uint64_t cr3 = 0;
+  while ((mm = vmm_pin_next_mm(mm, &cr3))) {
+    spinlock_acquire(&mm->lock);
+    if (cr3) {
+      uint64_t *pml4 = (uint64_t *)(hhdm + (cr3 & PAGE_MASK));
+      total++; /* PML4 */
+      for (size_t i = 0; i < 256; i++) {
+        uint64_t pml4e = pml4[i];
+        if (!(pml4e & PAGE_FLAG_PRESENT))
+          continue;
+        uint64_t *pdpt = (uint64_t *)(hhdm + (pml4e & PAGE_MASK));
+        total++; /* PDPT */
+        for (size_t j = 0; j < 512; j++) {
+          uint64_t pdpte = pdpt[j];
+          if (!(pdpte & PAGE_FLAG_PRESENT) || (pdpte & PAGE_FLAG_PS))
+            continue;
+          uint64_t *pd = (uint64_t *)(hhdm + (pdpte & PAGE_MASK));
+          total++; /* PD */
+          for (size_t k = 0; k < 512; k++) {
+            uint64_t pde = pd[k];
+            if (!(pde & PAGE_FLAG_PRESENT))
+              continue;
+            if (pde & PAGE_FLAG_PS) {
+              /* File contents are mapped with neither bit. */
+              if (pde & (PAGE_FLAG_RW | PAGE_FLAG_COW))
+                (*huge)++;
+              continue;
+            }
+            total++; /* PT */
+          }
+        }
+      }
+    }
+    spinlock_release(&mm->lock);
+    mm_put(mm, cr3);
+  }
+  return total;
 }
 
 void vmm_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas) {
@@ -118,7 +163,6 @@ void vmm_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas) {
 
   uint64_t  hhdm     = pmm_get_hhdm_offset();
   uint64_t *pml4_virt = (uint64_t *)(hhdm + cr3);
-  uint64_t  vdso_phys = vmm_get_vsyscall_page_phys();
 
   for (size_t i = 0; i < 256; i++) {
     if (!(pml4_virt[i] & PAGE_FLAG_PRESENT))
@@ -173,17 +217,42 @@ void vmm_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas) {
             continue;
 
           uint64_t frame = pt_virt[l] & PAGE_MASK;
-          if (frame == vdso_phys)
+          if (vmm_is_vdso_frame(frame))
             continue;
-          /* Teardown of a device-range leaf drops its reference. */
-          devframe_pte_remove(((uint64_t)i << 39) | ((uint64_t)j << 30) |
-                              ((uint64_t)k << 21) | ((uint64_t)l << 12), frame);
-
           uint64_t va = ((uint64_t)i << 39) | ((uint64_t)j << 30) |
                         ((uint64_t)k << 21) | ((uint64_t)l << 12);
           if (!cached_vma || va < cached_vma->start || va >= cached_vma->end)
             cached_vma = vma_find(vmas, va);
           struct vma *v = cached_vma;
+
+          /* Private pages only own their frame reference, so neighbours with
+           * contiguous frames (either direction) are released together. */
+          if (v && !(v->flags & (MAP_SHARED | MAP_SYSV_SHM)) &&
+              pmm_is_managed(frame)) {
+            size_t run = 1;
+            uint64_t step = 0;
+            for (; l + run < 512 && va + run * PAGE_SIZE < v->end; run++) {
+              uint64_t next = pt_virt[l + run];
+              uint64_t phys = next & PAGE_MASK;
+              if (!(next & PAGE_FLAG_PRESENT) || vmm_is_vdso_frame(phys))
+                break;
+              uint64_t delta = phys - (pt_virt[l + run - 1] & PAGE_MASK);
+              if (run == 1 &&
+                  (delta == PAGE_SIZE || delta == -(uint64_t)PAGE_SIZE))
+                step = delta;
+              if (!step || delta != step)
+                break;
+            }
+            uint64_t lowest = step == -(uint64_t)PAGE_SIZE
+                                  ? frame - (run - 1) * PAGE_SIZE : frame;
+            if (pmm_free_range(lowest, run)) {
+              l += run - 1;
+              continue;
+            }
+          }
+
+          /* Teardown of a device-range leaf drops its reference. */
+          devframe_pte_remove(va, frame);
           if (v && (v->flags & MAP_SYSV_SHM)) {
             pmm_free_page((void *)frame);
             continue;
@@ -194,7 +263,7 @@ void vmm_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas) {
              * page-cache frame, which teardown must drop.  A shared write goes
              * straight into that frame, so flag it for writeback while the
              * dirty bit is still visible. */
-            vfs_node_t *file = (vfs_node_t *)v->file_node;
+            vfs_node_t *file = vfs_backing_node((vfs_node_t *)v->file_node);
             if ((v->flags & MAP_SHARED) && (pt_virt[l] & PAGE_FLAG_D) &&
                 vfs_node_is_alive(file)) {
               uint32_t file_offset = (uint32_t)(v->offset + va - v->start);
@@ -325,6 +394,17 @@ static bool vmas_may_write_back(const struct vma *v) {
   return vmas_may_write_back(v->left) || vmas_may_write_back(v->right);
 }
 
+/* The same for the pages and mappings of an exited process that its parent has
+ * not collected. *vmas is consumed. The caller may block. */
+void vmm_queue_free_vmas(uint64_t cr3, struct vma_list *vmas) {
+  if (!vmas_may_write_back(vmas->root)) {
+    vmm_queue_free_user_pages_vma(cr3, vmas);
+    return;
+  }
+  vmm_free_user_pages_vma(cr3, vmas);
+  vma_list_destroy(vmas);
+}
+
 /* Hand a last-reference mm_struct (with its CR3, possibly 0) to the drain:
  * the drain runs the page walk, pcid_free, VMA-tree destroy and kfree(mm). */
 void vmm_queue_free_mm(uint64_t cr3, struct mm_struct *mm) {
@@ -354,8 +434,12 @@ void vmm_queue_free_mm(uint64_t cr3, struct mm_struct *mm) {
 /* Pop and finish up to max_nodes deferred teardowns (<= 0 means all).
  * Each node is popped under the lock and finished outside it, so two drainers
  * (idle CPU + claimant) never overlap on the same node. */
+extern void vfree_drain_deferred(void) __attribute__((weak));
+
 int vmm_defer_drain(int max_nodes) {
   int done = 0;
+  if (vfree_drain_deferred)
+    vfree_drain_deferred();
   while (max_nodes <= 0 || done < max_nodes) {
     spinlock_acquire(&vmm_defer_lock);
     struct vmm_defer_node *node = vmm_defer_head;
@@ -403,8 +487,7 @@ void vmm_defer_sync(void) {
     if (complete)
       return;
     struct thread *self = sched_get_current();
-    self->state = THREAD_SLEEPING;
-    self->wakeup_ticks = lapic_timer_get_ticks() + 1;
+    sched_prepare_sleep(self, lapic_timer_get_ticks() + 1);
     sched_yield();
     self->wakeup_ticks = 0;
     self->state = THREAD_RUNNING;

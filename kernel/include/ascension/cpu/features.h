@@ -31,6 +31,8 @@ bool cpu_has_md_clear(void);
 bool cpu_has_arch_capabilities(void);
 extern bool cpu_has_ibrs_flag;
 extern bool cpu_has_ibpb_flag;
+/* spectre_v2_user=on: barrier on every address-space change. */
+extern bool cpu_ibpb_always;
 extern bool cpu_has_stibp_flag;
 extern uint8_t cpu_md_clear_active;
 extern uint16_t cpu_verw_ds;
@@ -42,6 +44,10 @@ static inline bool cpu_has_xsaveopt_fast(void) {
 /* XCR0 components enabled by cpu_features_init(); XSAVE/XRSTOR masks must
  * never request bits outside this mask. */
 extern uint64_t cpu_xsave_mask;
+/* Bytes XSAVE writes for the enabled features, a multiple of 64. Set once by
+ * the boot CPU before any thread exists. */
+#define CPU_FPU_AREA_MAX 4096
+extern uint32_t cpu_fpu_area_size;
 
 /* True once CR4.SMAP has been enabled on the BSP.  stac/clac are #UD on CPUs
  * that do not enumerate SMAP, so every stac/clac site gates on this flag. */

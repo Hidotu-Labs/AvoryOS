@@ -3,17 +3,23 @@
 #include "lib/string.h"
 #include <ascension/mm/heap.h>
 
-static int search_leaf_block(
+/* Not inlined: its buffer must not stay on the stack during the block lookup. */
+static __attribute__((noinline)) int scan_leaf(
     ext2_mount_t *mount,
-    ext2_inode_t *dir_inode,
-    uint8_t *buffer,
-    uint32_t logical_block,
+    uint64_t phys_block,
     const char *name,
     uint32_t name_length)
 {
-    uint64_t phys_block = ext2_get_block_num(mount, dir_inode, logical_block);
-    if (phys_block == 0 || ext2_read_block(mount, phys_block, buffer) != 0)
+    uint8_t stack_buf[4096] __attribute__((aligned(8)));
+    uint8_t *buffer = mount->block_size > sizeof(stack_buf)
+                          ? kmalloc(mount->block_size) : stack_buf;
+    int found = 0;
+    if (!buffer)
         return -1;
+    if (ext2_read_block(mount, phys_block, buffer) != 0) {
+        found = -1;
+        goto out;
+    }
 
     for (uint32_t offset = 0; offset < mount->block_size;) {
         ext2_dirent_t *entry = (ext2_dirent_t *)(buffer + offset);
@@ -24,13 +30,28 @@ static int search_leaf_block(
         if (entry->inode != 0 &&
             entry->name_len == name_length &&
             memcmp(entry->name, name, name_length) == 0) {
-            return (int)entry->inode;
+            found = (int)entry->inode;
+            break;
         }
 
         offset += entry->rec_len;
     }
 
-    return 0;
+out:
+    if (buffer != stack_buf)
+        kfree(buffer);
+    return found;
+}
+
+static int search_leaf_block(
+    ext2_mount_t *mount,
+    ext2_inode_t *dir_inode,
+    uint32_t logical_block,
+    const char *name,
+    uint32_t name_length)
+{
+    uint64_t phys_block = ext2_get_block_num(mount, dir_inode, logical_block);
+    return phys_block ? scan_leaf(mount, phys_block, name, name_length) : -1;
 }
 
 int ext4_htree_find_entry(
@@ -44,18 +65,11 @@ int ext4_htree_find_entry(
         return -1;
     }
 
-    uint8_t root_stack[4096];
-    uint8_t leaf_stack[4096];
+    uint8_t root_stack[4096] __attribute__((aligned(8)));
     bool heap_used = (mount->block_size > sizeof(root_stack));
     uint8_t *root_buffer = heap_used ? kmalloc(mount->block_size) : root_stack;
-    uint8_t *leaf_buffer = heap_used ? kmalloc(mount->block_size) : leaf_stack;
-    if (!root_buffer || !leaf_buffer) {
-        if (heap_used) {
-            if (root_buffer) kfree(root_buffer);
-            if (leaf_buffer) kfree(leaf_buffer);
-        }
+    if (!root_buffer)
         return -1;
-    }
 
     int found_inode = -1;
 
@@ -140,7 +154,6 @@ int ext4_htree_find_entry(
         int res = search_leaf_block(
             mount,
             dir_inode,
-            leaf_buffer,
             leaf_logical,
             name,
             name_length
@@ -164,7 +177,6 @@ int ext4_htree_find_entry(
             res = search_leaf_block(
                 mount,
                 dir_inode,
-                leaf_buffer,
                 next_leaf,
                 name,
                 name_length
@@ -191,16 +203,17 @@ int ext4_htree_find_entry(
         }
 
         uint32_t node_logical = entries[target_index].block & 0x0fffffffu;
+        /* The root is not needed any more: the node takes its buffer. */
         uint64_t node_phys = ext2_get_block_num(mount, dir_inode, node_logical);
-        if (node_phys == 0 || ext2_read_block(mount, node_phys, leaf_buffer) != 0) {
+        if (node_phys == 0 || ext2_read_block(mount, node_phys, root_buffer) != 0) {
             found_inode = -1;
             goto cleanup;
         }
 
         ext4_dx_count_limit_t *node_cl =
-            (ext4_dx_count_limit_t *)(leaf_buffer + 8);
+            (ext4_dx_count_limit_t *)(root_buffer + 8);
         ext4_dx_entry_t *node_entries =
-            (ext4_dx_entry_t *)(leaf_buffer + 8);
+            (ext4_dx_entry_t *)(root_buffer + 8);
 
         if (node_cl->count == 0 ||
             node_cl->count > node_cl->limit ||
@@ -220,7 +233,6 @@ int ext4_htree_find_entry(
         int res = search_leaf_block(
             mount,
             dir_inode,
-            root_buffer,
             leaf_logical,
             name,
             name_length
@@ -241,7 +253,6 @@ int ext4_htree_find_entry(
             res = search_leaf_block(
                 mount,
                 dir_inode,
-                root_buffer,
                 next_leaf,
                 name,
                 name_length
@@ -261,7 +272,6 @@ int ext4_htree_find_entry(
 cleanup:
     if (heap_used) {
         kfree(root_buffer);
-        kfree(leaf_buffer);
     }
     return found_inode;
 }

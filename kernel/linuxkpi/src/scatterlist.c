@@ -1,7 +1,7 @@
 /* LinuxKPI scatterlist allocator (header: linux/scatterlist.h).
  *
  * Deliberately simpler than upstream lib/scatterlist.c: tables are single
- * contiguous arrays (no chaining), but the page_link tag layout matches, so
+ * arrays (no chaining; big ones may be vmalloc memory), but the page_link tag layout matches, so
  * sg_next()/sg_is_last()/for_each_sg() behave identically.  Import the
  * upstream file when a driver needs sg_miter or chain allocation. */
 
@@ -79,7 +79,9 @@ int sg_alloc_table(struct sg_table *table, unsigned int nents, gfp_t gfp_mask) {
   if (!nents)
     return -EINVAL;
 
-  sgl = kcalloc(nents, sizeof(*sgl), gfp_mask);
+  /* 32 bytes per page: a full-screen buffer needs over 32 KB. As one physical
+   * run that failed on fragmented memory with plenty of it free. */
+  sgl = kvcalloc(nents, sizeof(*sgl), gfp_mask);
   if (!sgl)
     return -ENOMEM;
 
@@ -139,7 +141,7 @@ int sg_alloc_table_from_pages(struct sg_table *sgt, struct page **pages,
 
 void sg_free_table(struct sg_table *table) {
   if (table->sgl) {
-    kfree(table->sgl);
+    kvfree(table->sgl);
     table->sgl = NULL;
   }
   table->nents = table->orig_nents = 0;

@@ -90,6 +90,7 @@ struct sockaddr_nl {
 #define SO_DOMAIN 39
 #define SO_PROTOCOL 38
 #define SO_ACCEPTCONN 30
+#define SO_PEERPIDFD 77
 
 // Socket Flags
 #define SOCK_CLOEXEC 0x080000 // Close on exec
@@ -287,6 +288,9 @@ typedef struct socket {
 
 // Socket Subsystem Initialization
 void socket_init(void);
+/* Free the receive rings of AF_UNIX sockets that are empty and got nothing
+ * since the previous call. Returns the bytes freed. */
+size_t unix_trim_idle_buffers(void);
 
 // Socket Creation/ Destruction
 socket_t *socket_create(int domain, int type, int protocol);
@@ -303,6 +307,10 @@ int socket_listen(socket_t *sock, int backlog);
 int socket_accept(socket_t *sock, socket_t **newsock);
 ssize_t socket_send(socket_t *sock, const void *buf, size_t len, int flags);
 ssize_t socket_recv(socket_t *sock, void *buf, size_t len, int flags);
+ssize_t socket_datagram_sendmsg(socket_t *sock, struct msghdr *msg, int flags,
+                                size_t max);
+ssize_t socket_datagram_recvmsg(socket_t *sock, struct msghdr *msg, int flags,
+                                size_t max);
 ssize_t socket_sendto(socket_t *sock, const void *buf, size_t len, int flags,
                       struct sockaddr *dest_addr, int addrlen);
 ssize_t socket_recvfrom(socket_t *sock, void *buf, size_t len, int flags,

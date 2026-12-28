@@ -5,10 +5,16 @@
 #include <stdbool.h>
 
 #define ELF_MAGIC 0x464C457F
-#define ELF32_STACK_TOP 0xBFFFE000ULL
-#define ELF32_INTERP_BASE 0x70000000ULL
-#define ELF32_USER_LIMIT 0xC0000000ULL
-#define ELF32_SIGRETURN_PAGE 0xBFFFF000ULL
+/* i386 programs get the 4 GiB layout they have on 64-bit Linux, where the
+ * kernel takes no part of it. Games built for that run out of addresses in the
+ * 3 GiB of a 32-bit kernel. The loader sits at the bottom of the mmap area, so
+ * the rest of the area is one piece. */
+#define ELF32_USER_LIMIT 0xFFFFE000ULL
+#define ELF32_SIGRETURN_PAGE 0xFFFFD000ULL
+#define ELF32_STACK_TOP 0xFFFFC000ULL
+#define ELF32_MMAP_BASE 0x40000000ULL
+#define ELF32_MMAP_LIMIT (ELF32_STACK_TOP - 0x1000000ULL) /* stack growth */
+#define ELF32_INTERP_BASE ELF32_MMAP_BASE
 #define ELF32_SIGRETURN (ELF32_SIGRETURN_PAGE + 0xF00)
 #define ELF32_RT_SIGRETURN (ELF32_SIGRETURN_PAGE + 0xF10)
 
@@ -88,7 +94,10 @@ typedef struct {
 #define AT_BASE 7      // Base address of interpreter
 #define AT_FLAGS 8     // Flags
 #define AT_RANDOM 25   // Address of 16 random bytes
+#define AT_HWCAP2 26   // More hardware capabilities
+#define HWCAP2_FSGSBASE (1U << 1) // user code may use {RD,WR}{FS,GS}BASE
 #define AT_EXECFN 31   // Executable filename string address
+#define AT_SYSINFO 32      // i386 system call entry
 #define AT_SYSINFO_EHDR 33 // vDSO ELF header address
 
 // ELF metadata passed from loader to stack builder

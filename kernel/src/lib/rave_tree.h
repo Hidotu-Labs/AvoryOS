@@ -146,12 +146,12 @@ struct rave_tree {
   uint64_t entries;
   uint64_t nodes;
   spinlock_t lock;
-  struct rave_allocator allocator;
-  struct rave_cost_policy policy;
+  const struct rave_allocator *allocator;
+  const struct rave_cost_policy *policy;
   void (*deferred_free)(void *node, void *context);
   void *deferred_free_context;
-  /* Write-side stats & cold metadata (never touched on read path) */
-  uint8_t root_bits;
+#if defined(RAVE_TREE_STATS) || defined(RAVE_HOST_TEST)
+  /* Write-side stats (never touched on read path) */
   uint64_t nodes_4;
   uint64_t nodes_16;
   uint64_t nodes_64;
@@ -159,6 +159,7 @@ struct rave_tree {
   uint64_t merges;
   uint64_t root_grows;
   uint64_t root_shrinks;
+#endif
 };
 
 struct rave_cursor_frame {
@@ -193,6 +194,8 @@ void rave_set_deferred_free(struct rave_tree *tree,
                             void *context);
 
 void *rave_lookup(const struct rave_tree *tree, uint64_t key);
+/* Without the tree's lock: the caller's own lock keeps out every writer. */
+void *rave_lookup_exclusive(const struct rave_tree *tree, uint64_t key);
 void *rave_lookup_lockless(const struct rave_tree *tree, uint64_t key,
                            bool *stable);
 uint32_t rave_lookup_contig_lockless(const struct rave_tree *tree,

@@ -67,11 +67,11 @@ static inline vfs_node_t *fd_node_get_with_flags(struct thread *t, uint64_t fd,
     spinlock_release(&t->files->lock);
     return NULL;
   }
-  vfs_node_t *node = t->fds[fd];
+  vfs_node_t *node = t->files->fds[fd];
   if (fd_is_valid_node(node)) {
     vfs_node_ref(node);
     if (flags)
-      *flags = t->fd_flags[fd];
+      *flags = t->files->fd_flags[fd];
   } else {
     node = NULL;
   }

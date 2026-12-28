@@ -151,7 +151,7 @@ def main():
     for d in disks:
         r = subprocess.run(['e2fsck', '-fn', d], capture_output=True, text=True)
         print(f'e2fsck {d.name} rc={r.returncode} ' + ' | '.join(r.stdout.splitlines()[-4:])[:300])
-        failed |= a.fs == 'ext4' and r.returncode != 0
+        failed |= r.returncode != 0
     if failed:
         raise SystemExit('FAIL')
     print('PASS')

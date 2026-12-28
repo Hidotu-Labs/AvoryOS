@@ -76,6 +76,9 @@ void lapic_init(uint64_t base_phys);
 
 // Signal End-of-Interrupt to the Local APIC.
 void lapic_send_eoi(void);
+/* Stop the hypervisor from writing to this CPU's EOI flag, before the memory
+ * that holds it is replaced. */
+void lapic_pv_eoi_stop(void);
 
 // Raw LAPIC register access.  Transparently uses the MMIO interface or the
 // x2APIC MSR interface, depending on the mode the LAPIC is running in.

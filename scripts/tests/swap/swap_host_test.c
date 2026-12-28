@@ -46,7 +46,17 @@ void lockdiag_spin_end(const void *l) { (void)l; }
 void tlb_shootdown_page_for_pcid(uint64_t va, uint64_t cr3, uint16_t p) {
   (void)va; (void)cr3; (void)p;
 }
-void tlb_shootdown_context_for(uint64_t cr3) { (void)cr3; }
+static unsigned tlb_ctx_flushes, tlb_ctx_pcid_flushes;
+static uint16_t tlb_ctx_last_pcid;
+void tlb_shootdown_context_for(uint64_t cr3) {
+  (void)cr3;
+  tlb_ctx_flushes++;
+}
+void tlb_shootdown_context_for_pcid(uint64_t cr3, uint16_t p) {
+  (void)cr3;
+  tlb_ctx_pcid_flushes++;
+  tlb_ctx_last_pcid = p;
+}
 static struct thread self_thread, daemon_stub;
 struct thread *global_thread_list;
 uint32_t global_thread_count;
@@ -107,7 +117,7 @@ bool pmm_is_managed(uint64_t p) { (void)p; return true; }
 void pmm_mark_anon(void *p, size_t n) { (void)p; (void)n; }
 uint64_t pmm_get_hhdm_offset(void) { return 0; }
 uint64_t pmm_get_zero_page_phys(void) { return 0; }
-uint64_t vmm_get_vsyscall_page_phys(void) { return 0; }
+uint64_t vmm_vdso_phys, vmm_vdso32_phys;
 uint64_t pmm_get_free_pages_including_pcp(void) { return frames_free; }
 uint64_t pmm_get_total_memory(void) { return 256ull << 20; }
 void pmm_pcp_drain_all(void) {}
@@ -136,6 +146,11 @@ static uint64_t *walk(uint64_t cr3, uint64_t va, bool create) {
   }
   return &t[(va >> 12) & 511];
 }
+/* Only 4 KB pages here; test_huge_pages_boot.py swaps 2 MB ones. */
+bool vmm_is_huge_page(uint64_t *cr3, uint64_t va) { return false; }
+bool vmm_huge_page_test_cold(uint64_t *cr3, uint64_t va) { return false; }
+bool vmm_split_huge_page(uint64_t *cr3, uint64_t va) { return true; }
+
 uint64_t *vmm_get_pte_ptr(uint64_t *cr3, uint64_t va) {
   return walk((uint64_t)cr3, va, false);
 }
@@ -318,9 +333,14 @@ static void diskonly(void) {
   CHECK(zram_swapon(DISK, 0) == 0 && zram_is_enabled());
   struct space *s = filled();
   CHECK(out(s) == N && zram_has_stored_pages());
+  /* Hibernation may write its image from here on: slots are 1..N. */
+  struct block_device *dev = block_get_by_name(DISK + 5), other = *dev;
+  CHECK(zram_disk_swap_end(dev) == N + 1 && zram_disk_swap_end(&other) == 0);
   CHECK(zram_fault(&s->mm, s->cr3, BASE, false, false) == 1);
   verify(s, BASE, 0);
   CHECK(zram_swapoff(DISK) == 0);
+  CHECK(zram_disk_swap_end(dev) == 0);
+  block_put(dev);
   verify_all(s);
   CHECK(!zram_has_stored_pages());
   space_free(s);
@@ -511,13 +531,143 @@ static void stress(void) {
   }
 }
 
+/* An i386 process maps the shared vDSO frame at ELF32_SIGRETURN_PAGE as an
+ * ordinary-looking private anonymous page. Neither reclaim path may swap it
+ * out: every other process still executes the frame. The second mapping, at a
+ * plain address, checks the frame comparison without the address check. */
+static void vdso(void) {
+  static const uint64_t at[] = {ELF32_SIGRETURN_PAGE, BASE};
+  for (int i = 0; i < 2; i++) {
+    struct space *s = space_new(at[i], 1);
+    fill(s, at[i], 1);
+    vmm_vdso_phys = *walk(s->cr3, at[i], false) & PAGE_MASK;
+    for (int pass = 0; pass < 4; pass++)
+      CHECK(zram_reclaim(1) == 0);
+    CHECK(out(s) == 0);
+    verify(s, at[i], 1);
+    CHECK(pmm_get_ref((void *)vmm_vdso_phys) == 1);
+    vmm_vdso_phys = 0;
+    space_free(s);
+  }
+}
+
+/* An incompressible writable page rejected by zram_reclaim() or zram_pageout()
+ * must have PAGE_FLAG_RW restored and PAGE_FLAG_COW cleared so subsequent
+ * writes do not take spurious CoW faults. */
+static void fill_incompressible(struct space *s, uint64_t va, unsigned n) {
+  uint32_t x = 0x12345678u;
+  for (unsigned i = 0; i < n; i++) {
+    fill(s, va + i * 4096, i + 1);
+    uint64_t *pte = walk(s->cr3, va + i * 4096, false);
+    CHECK(pte && (*pte & PAGE_FLAG_PRESENT));
+    uint32_t *w = (uint32_t *)(uintptr_t)(*pte & PAGE_MASK);
+    for (unsigned j = 0; j < 1024; j++) {
+      x ^= x << 13;
+      x ^= x >> 17;
+      x ^= x << 5;
+      w[j] = x;
+    }
+  }
+}
+
+static void reject_rw(void) {
+  struct space *s = space_new(BASE, 4);
+  s->mm.pcid = 7;
+  fill_incompressible(s, BASE, 4);
+  for (unsigned i = 0; i < 4; i++) {
+    uint64_t *pte = walk(s->cr3, BASE + i * 4096, false);
+    *pte &= ~PAGE_FLAG_A;
+    CHECK((*pte & PAGE_FLAG_RW) && !(*pte & PAGE_FLAG_COW));
+  }
+  CHECK(zram_reclaim(4) == 0);
+  for (unsigned i = 0; i < 4; i++) {
+    uint64_t *pte = walk(s->cr3, BASE + i * 4096, false);
+    CHECK((*pte & PAGE_FLAG_PRESENT) && (*pte & PAGE_FLAG_RW) &&
+          !(*pte & PAGE_FLAG_COW));
+  }
+  CHECK(zram_pageout(&s->mm, s->cr3, BASE, BASE + 4 * 4096) == 0);
+  for (unsigned i = 0; i < 4; i++) {
+    uint64_t *pte = walk(s->cr3, BASE + i * 4096, false);
+    CHECK((*pte & PAGE_FLAG_PRESENT) && (*pte & PAGE_FLAG_RW) &&
+          !(*pte & PAGE_FLAG_COW));
+  }
+  space_free(s);
+}
+
+/* Cold pages are flushed via the mm's PCID (never the all-PCID fallback),
+ * while an A-bit-only scan clears PAGE_FLAG_A without an extra shootdown. */
+static void pcid_flush(void) {
+  struct space *s = space_new(BASE, 2);
+  s->mm.pcid = 13;
+  for (unsigned i = 0; i < 2; i++) {
+    fill(s, BASE + i * 4096, i + 1);
+    uint64_t *pte = walk(s->cr3, BASE + i * 4096, false);
+    *pte |= PAGE_FLAG_A;
+  }
+  tlb_ctx_flushes = 0;
+  tlb_ctx_pcid_flushes = 0;
+  tlb_ctx_last_pcid = 0;
+  CHECK(zram_reclaim(2) == 0);
+  CHECK(tlb_ctx_flushes == 0 && tlb_ctx_pcid_flushes == 0);
+  for (unsigned i = 0; i < 2; i++) {
+    uint64_t *pte = walk(s->cr3, BASE + i * 4096, false);
+    CHECK((*pte & PAGE_FLAG_PRESENT) && !(*pte & PAGE_FLAG_A));
+  }
+  CHECK(zram_reclaim(2) == 2);
+  CHECK(tlb_ctx_flushes == 0 && tlb_ctx_pcid_flushes >= 1 &&
+        tlb_ctx_last_pcid == 13);
+  space_free(s);
+}
+
+/* LZ4 compressor/decompressor round-trip across compressible, repetitive,
+ * incompressible/random, and boundary-length buffers. */
+extern size_t zram_lz4_compress(const void *src, size_t n, void *dst, size_t cap);
+extern int zram_lz4_decompress(const void *src, size_t n, void *dst, size_t expected);
+static void lz4_roundtrip(void) {
+  uint8_t src[4096], cmp[4096], out[4096];
+  static const size_t sizes[] = {1, 11, 12, 16, 63, 255, 1024, 4096};
+  for (unsigned si = 0; si < sizeof(sizes) / sizeof(*sizes); si++) {
+    size_t sz = sizes[si];
+    /* All zeros */
+    memset(src, 0, sz);
+    size_t n = zram_lz4_compress(src, sz, cmp, sizeof(cmp));
+    CHECK(n > 0);
+    memset(out, 0xAA, sz);
+    CHECK(zram_lz4_decompress(cmp, n, out, sz) == 0 && !memcmp(src, out, sz));
+    /* Repetitive pattern */
+    for (size_t i = 0; i < sz; i++)
+      src[i] = (uint8_t)((i % 13) + 'A');
+    n = zram_lz4_compress(src, sz, cmp, sizeof(cmp));
+    CHECK(n > 0);
+    memset(out, 0x55, sz);
+    CHECK(zram_lz4_decompress(cmp, n, out, sz) == 0 && !memcmp(src, out, sz));
+  }
+  /* Incompressible 4 KiB page must be rejected when cap is 2048. */
+  uint32_t x = 0x9E3779B9u;
+  for (size_t i = 0; i < 4096; i++) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    src[i] = (uint8_t)x;
+  }
+  CHECK(zram_lz4_compress(src, 4096, cmp, 2048) == 0);
+  /* Mixed compressible text-like 4 KiB page */
+  for (size_t i = 0; i < 4096; i++)
+    src[i] = (uint8_t)((i & 31) == 0 ? '\n' : 'a' + ((i / 32) & 7));
+  size_t n = zram_lz4_compress(src, 4096, cmp, 2048);
+  CHECK(n > 0 && n <= 2048);
+  memset(out, 0, sizeof(out));
+  CHECK(zram_lz4_decompress(cmp, n, out, 4096) == 0 && !memcmp(src, out, 4096));
+}
+
 int main(int argc, char **argv) {
   static const struct { const char *name; void (*run)(void); } tests[] = {
       {"roundtrip", roundtrip}, {"diskonly", diskonly}, {"fork", fork_},
       {"protection", protection}, {"nomem", nomem}, {"signal", signal_},
       {"priority", priority}, {"errors", errors}, {"sparse", sparse},
       {"late", late}, {"header", header}, {"ioerror", ioerror},
-      {"stress", stress}};
+      {"stress", stress}, {"vdso", vdso}, {"reject_rw", reject_rw},
+      {"pcid_flush", pcid_flush}, {"lz4_roundtrip", lz4_roundtrip}};
   host_cpu.current_thread = &self_thread;
   alarm(120);
   pool = aligned_alloc(4096, (size_t)MAX_FRAMES * 4096);
@@ -534,7 +684,11 @@ int main(int argc, char **argv) {
     zram_init();
     tests[i].run();
     CHECK(!zram_area_used(ZRAM_AREA_ZRAM) && !zram_area_used(ZRAM_AREA_DISK));
-    CHECK(top == MAX_FRAMES); /* every frame came back */
+    /* Every frame came back, except the slot table: zram grows it on demand
+     * and keeps it. With nothing stored it is all that memory_bytes counts. */
+    struct zram_stats st;
+    zram_store_stats(&st);
+    CHECK(top + st.memory_bytes / 4096 == MAX_FRAMES);
     CHECK(disk.refs == 1 && (!zdev || zdev->refs == 1));
     printf("ok %s\n", argv[1]);
     return 0;

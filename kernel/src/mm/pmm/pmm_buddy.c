@@ -39,13 +39,21 @@ static void buddy_publish_free_pages(struct buddy_zone *zone) {
   __atomic_store_n(&zone->free_pages, zone->free_pages_in_lists, __ATOMIC_RELAXED);
 }
 
+#define BUDDY_4G 0x100000000ULL
+
 /* Link a block header into a free list.  magic marks the header as "linked
  * in this boot"; see struct buddy_block in pmm_internal.h. */
 static void buddy_list_link(struct buddy_zone *zone, struct buddy_block *block,
                             size_t order) {
   block->order = order;
   block->magic = zone->magic;
-  list_add_tail(&block->node, &zone->free_list[order]);
+  /* In every list, blocks above 4 GB come before those below. Ordinary
+   * allocations take the first and so leave memory below 4 GB to devices that
+   * can reach no other, and those find it at the end. */
+  if (buddy_to_phys(block) >= BUDDY_4G)
+    list_add(&block->node, &zone->free_list[order]);
+  else
+    list_add_tail(&block->node, &zone->free_list[order]);
   buddy_list_account(zone, order, zone->free_blocks[order] + 1);
 }
 
@@ -492,17 +500,22 @@ void *buddy_alloc_pages_range(struct buddy_zone *zone, size_t count,
     uint64_t target_phys = 0;
     struct list_head *pos;
 
-    /* Validate only the head entry, as the unconstrained path does. Walking
-     * the whole free list here made every allocation O(free_list length)
-     * while holding the zone lock with interrupts masked; the Broadcom wl
-     * driver hits this path for every RX/TX skb (GFP_DMA32 order-0 pages),
-     * so fragmented free lists turned packet traffic into a CPU burn. */
     if (!buddy_list_nonempty(zone, cur_order))
       continue;
 
-    list_for_each(pos, &zone->free_list[cur_order]) {
+    /* From the end, where the blocks below 4 GB are. The Broadcom wl driver
+     * comes here for every packet, with the zone lock held and interrupts
+     * masked. Walking past every free block above 4 GB cost it 100 us and more
+     * once programs had filled the memory below. */
+    for (pos = zone->free_list[cur_order].prev;
+         pos != &zone->free_list[cur_order]; pos = pos->prev) {
+      /* The check above covers the first entry only. */
+      if (!buddy_zone_node_valid(zone, pos, cur_order))
+        break;
       struct buddy_block *block = list_entry(pos, struct buddy_block, node);
       uint64_t phys = buddy_to_phys(block);
+      if (phys >= BUDDY_4G && max_phys_addr <= BUDDY_4G)
+        break; /* only higher ones from here on */
       uint64_t block_end = phys + (1ULL << cur_order) * PAGE_SIZE;
       uint64_t allocation_size = (1ULL << order) * PAGE_SIZE;
       uint64_t candidate = phys > min_phys_addr ? phys : min_phys_addr;

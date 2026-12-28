@@ -48,6 +48,8 @@ void process_pidfd_publish(struct thread *t, int fd, vfs_node_t *node,
                            uint32_t pid, uint64_t flags);
 void process_pidfd_abort(struct thread *t, int fd, vfs_node_t *node);
 int process_pidfd_target(struct thread *t, uint32_t fd, uint32_t *pid_out);
+/* True if pid still names the process that held it at since_ms. */
+bool process_pidfd_task_since(uint32_t pid, uint64_t since_ms);
 wait_queue_t *process_pidfd_wait_queue(void);
 void pidfd_wake_waiters(void);
 void pidfd_notify_exit(uint32_t pid);

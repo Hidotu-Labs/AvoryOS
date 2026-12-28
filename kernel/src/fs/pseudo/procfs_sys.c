@@ -85,7 +85,7 @@ extern void uname_policy_remove(const char *path);
 static uint32_t procfs_sys_uname_linux_read(vfs_node_t *node, uint32_t offset,
                                             uint32_t size, uint8_t *buffer) {
     const uint32_t cap = 128 * 257;
-    char *tmp = kmalloc(cap);
+    char *tmp = kmalloc_fallback(cap);
     if (!tmp) return (uint32_t)-12;
     uint32_t len = uname_policy_dump(tmp, cap);
     if (node) node->length = len;
@@ -122,8 +122,9 @@ static uint32_t procfs_sys_uname_linux_write(vfs_node_t *node, uint32_t offset,
 static uint32_t procfs_sys_osrelease_read(vfs_node_t *node, uint32_t offset,
                                           uint32_t size, uint8_t *buffer) {
     (void)node;
-    const char *val = "3.0.0-beta\n";
-    uint32_t len = 11;
+    /* The same version uname -r reports. */
+    static const char val[] = AVORY_BUILD_VERSION "\n";
+    uint32_t len = sizeof(val) - 1;
     if (offset >= len) return 0;
     if (offset + size > len) size = len - offset;
     memcpy(buffer, val + offset, size);
@@ -384,11 +385,14 @@ static uint32_t procfs_sys_drop_caches_write(vfs_node_t *node, uint32_t offset,
     return size;
 }
 
-static uint32_t procfs_sys_thp_enabled_read(vfs_node_t *node, uint32_t offset,
-                                            uint32_t size, uint8_t *buffer) {
+/* Also /sys/kernel/mm/transparent_hugepage/enabled, where programs look. */
+uint32_t procfs_sys_thp_enabled_read(vfs_node_t *node, uint32_t offset,
+                                     uint32_t size, uint8_t *buffer) {
     (void)node;
-    const char *val = vmm_thp_mode() == THP_MODE_ALWAYS ? "[always] madvise\n"
-                                                        : "always [madvise]\n";
+    int mode = vmm_thp_mode();
+    const char *val = mode == THP_MODE_ALWAYS  ? "[always] madvise never\n"
+                      : mode == THP_MODE_NEVER ? "always madvise [never]\n"
+                                               : "always [madvise] never\n";
     uint32_t len = (uint32_t)strlen(val);
     if (offset >= len) return 0;
     if (size > len - offset) size = len - offset;
@@ -396,13 +400,15 @@ static uint32_t procfs_sys_thp_enabled_read(vfs_node_t *node, uint32_t offset,
     return size;
 }
 
-static uint32_t procfs_sys_thp_enabled_write(vfs_node_t *node, uint32_t offset,
-                                             uint32_t size, uint8_t *buffer) {
+uint32_t procfs_sys_thp_enabled_write(vfs_node_t *node, uint32_t offset,
+                                      uint32_t size, uint8_t *buffer) {
     (void)node;
     (void)offset;
     if (!buffer || size == 0) return 0;
     if (buffer[0] == 'a') vmm_set_thp_mode(THP_MODE_ALWAYS);
     else if (buffer[0] == 'm') vmm_set_thp_mode(THP_MODE_MADVISE);
+    else if (buffer[0] == 'n') vmm_set_thp_mode(THP_MODE_NEVER);
+    else return (uint32_t)-22;
     return size;
 }
 

@@ -4,7 +4,6 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/errno.h>
-#include <linux/spinlock.h>
 
 #include <linuxkpi/native_mm.h>
 
@@ -13,92 +12,6 @@ struct kmem_cache {
   const char *name;
   unsigned int size;
 };
-
-struct kpi_cache_object {
-  struct kpi_cache_object *next;
-  const void *object;
-  void *native_cache;
-  size_t size;
-};
-
-#define KPI_CACHE_OBJECT_BUCKETS 4096
-
-static DEFINE_SPINLOCK(kpi_cache_objects_lock);
-static struct kpi_cache_object *kpi_cache_objects[KPI_CACHE_OBJECT_BUCKETS];
-
-static size_t kpi_cache_object_bucket(const void *object) {
-  return ((uintptr_t)object >> 8) & (KPI_CACHE_OBJECT_BUCKETS - 1);
-}
-
-static bool kpi_cache_object_register(const void *object, void *native_cache,
-                                      size_t size) {
-  struct kpi_cache_object *entry = asc_kmalloc(sizeof(*entry));
-  unsigned long flags;
-  size_t bucket;
-
-  if (!entry)
-    return false;
-  entry->object = object;
-  entry->native_cache = native_cache;
-  entry->size = size;
-  bucket = kpi_cache_object_bucket(object);
-
-  spin_lock_irqsave(&kpi_cache_objects_lock, flags);
-  entry->next = kpi_cache_objects[bucket];
-  kpi_cache_objects[bucket] = entry;
-  spin_unlock_irqrestore(&kpi_cache_objects_lock, flags);
-  return true;
-}
-
-static struct kpi_cache_object *kpi_cache_object_remove(const void *object,
-                                                        void *native_cache) {
-  struct kpi_cache_object **link;
-  struct kpi_cache_object *entry = NULL;
-  unsigned long flags;
-  size_t bucket = kpi_cache_object_bucket(object);
-
-  spin_lock_irqsave(&kpi_cache_objects_lock, flags);
-  for (link = &kpi_cache_objects[bucket]; *link; link = &(*link)->next) {
-    if ((*link)->object != object ||
-        (native_cache && (*link)->native_cache != native_cache))
-      continue;
-    entry = *link;
-    *link = entry->next;
-    break;
-  }
-  spin_unlock_irqrestore(&kpi_cache_objects_lock, flags);
-  return entry;
-}
-
-static size_t kpi_cache_object_size(const void *object) {
-  struct kpi_cache_object *entry;
-  unsigned long flags;
-  size_t size = 0;
-  size_t bucket = kpi_cache_object_bucket(object);
-
-  spin_lock_irqsave(&kpi_cache_objects_lock, flags);
-  for (entry = kpi_cache_objects[bucket]; entry; entry = entry->next) {
-    if (entry->object == object) {
-      size = entry->size;
-      break;
-    }
-  }
-  spin_unlock_irqrestore(&kpi_cache_objects_lock, flags);
-  return size;
-}
-
-static void *kpi_kmem_cache_alloc_tracked(struct kmem_cache *cache) {
-  void *object;
-
-  if (!cache)
-    return NULL;
-  object = asc_kmem_cache_alloc(cache->native);
-  if (object && !kpi_cache_object_register(object, cache->native, cache->size)) {
-    asc_kmem_cache_free(cache->native, object);
-    return NULL;
-  }
-  return object;
-}
 
 struct slab_sheaf {
   struct kmem_cache *cache;
@@ -173,11 +86,24 @@ void *kmem_cache_alloc_from_sheaf(struct kmem_cache *cache, gfp_t gfp,
 
 /* ── kmalloc family ─────────────────────────────────────────────────────── */
 
+/* Callers that must not wait, such as a tasklet holding a spinlock, may not walk
+ * the caches for memory. As on Linux, they get NULL sooner. */
+static void *kpi_native_alloc(size_t size, gfp_t flags) {
+  if (flags & __GFP_DIRECT_RECLAIM)
+    return asc_kmalloc(size);
+  void *p = asc_kmalloc_try(size);
+  if (!p) {
+    asc_pmm_drain_cached_frames();
+    p = asc_kmalloc_try(size);
+  }
+  return p;
+}
+
 void *__kpi_kmalloc(size_t size, gfp_t flags) {
   if (size == 0)
     return ZERO_SIZE_PTR;
 
-  void *p = asc_kmalloc(size);
+  void *p = kpi_native_alloc(size, flags);
   if (p && (flags & __GFP_ZERO))
     __builtin_memset(p, 0, size);
   return p;
@@ -191,7 +117,7 @@ void *__kpi_kcalloc(size_t num, size_t size, gfp_t flags) {
   if (bytes == 0)
     return ZERO_SIZE_PTR;
 
-  void *p = asc_kmalloc(bytes);
+  void *p = kpi_native_alloc(bytes, flags);
   if (p)
     __builtin_memset(p, 0, bytes);
   return p;
@@ -220,17 +146,9 @@ void *__kpi_krealloc(const void *ptr, size_t new_size, gfp_t flags) {
 }
 
 void __kpi_kfree(const void *ptr) {
-  struct kpi_cache_object *entry;
-
   if (ZERO_OR_NULL_PTR(ptr))
     return;
-  entry = kpi_cache_object_remove(ptr, NULL);
-  if (entry) {
-    asc_kmem_cache_free(entry->native_cache, (void *)ptr);
-    asc_kfree(entry);
-    return;
-  }
-  asc_kfree((void *)ptr);
+  asc_kfree((void *)ptr); /* also takes kmem_cache objects */
 }
 
 void __kpi_kfree_sensitive(const void *ptr) {
@@ -242,13 +160,8 @@ void __kpi_kfree_sensitive(const void *ptr) {
 }
 
 size_t __kpi_ksize(const void *ptr) {
-  size_t size;
-
   if (ZERO_OR_NULL_PTR(ptr))
     return 0;
-  size = kpi_cache_object_size(ptr);
-  if (size)
-    return size;
   return asc_heap_ksize(ptr);
 }
 
@@ -317,7 +230,7 @@ int __kpi_kmem_cache_shrink(struct kmem_cache *s) {
 void *__kpi_kmem_cache_alloc(struct kmem_cache *s, gfp_t flags) {
   if (!s)
     return NULL;
-  void *obj = kpi_kmem_cache_alloc_tracked(s);
+  void *obj = asc_kmem_cache_alloc(s->native);
   if (obj && (flags & __GFP_ZERO))
     __builtin_memset(obj, 0, s->size);
   return obj;
@@ -332,21 +245,16 @@ void *__kpi_kmem_cache_zalloc(struct kmem_cache *s, gfp_t flags) {
   (void)flags;
   if (!s)
     return NULL;
-  void *obj = kpi_kmem_cache_alloc_tracked(s);
+  void *obj = asc_kmem_cache_alloc(s->native);
   if (obj)
     __builtin_memset(obj, 0, s->size);
   return obj;
 }
 
 void __kpi_kmem_cache_free(struct kmem_cache *s, void *obj) {
-  struct kpi_cache_object *entry;
-
   if (!s || !obj)
     return;
-  entry = kpi_cache_object_remove(obj, s->native);
   asc_kmem_cache_free(s->native, obj);
-  if (entry)
-    asc_kfree(entry);
 }
 
 /* Bulk allocation is all-or-nothing, matching the Linux slab contract. */

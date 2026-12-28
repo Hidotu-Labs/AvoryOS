@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ['fat', 'fat_dir', 'fat_file', 'fat_table', 'fat_lock',
+SOURCES = ['fat', 'fat_dir', 'fat_lfn', 'fat_dir_insert', 'fat_file', 'fat_table', 'fat_lock',
            'fat12', 'fat16', 'fat32']
 # kind -> (image bytes, mkfs.fat options)
 IMAGES = {

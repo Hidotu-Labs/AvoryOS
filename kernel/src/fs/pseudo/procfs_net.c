@@ -133,11 +133,11 @@ static uint32_t procfs_net_tcp_read(vfs_node_t *node, uint32_t offset,
                                     uint32_t size, uint8_t *buffer) {
     if (sched_get_current() && sched_get_current()->net_ns)
       return procfs_private_net_read(node, offset, size, buffer, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
-    struct tcp_entry_snapshot *snaps = kmalloc(sizeof(struct tcp_entry_snapshot) * TCP_MAX_CONNECTIONS);
+    struct tcp_entry_snapshot *snaps = kmalloc_fallback(sizeof(struct tcp_entry_snapshot) * TCP_MAX_CONNECTIONS);
     if (!snaps) return 0;
     int n = tcp_get_snapshot(snaps, TCP_MAX_CONNECTIONS);
 
-    char *buf = kmalloc(256 + n * 176);
+    char *buf = kmalloc_fallback(256 + n * 176);
     if (!buf) {
         kfree(snaps);
         return 0;
@@ -181,11 +181,11 @@ static uint32_t procfs_net_udp_read(vfs_node_t *node, uint32_t offset,
     if (sched_get_current() && sched_get_current()->net_ns)
       return procfs_private_net_read(node, offset, size, buffer, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     struct udp_entry_snapshot *snaps =
-        kmalloc(sizeof(struct udp_entry_snapshot) * UDP_MAX_SOCKETS);
+        kmalloc_fallback(sizeof(struct udp_entry_snapshot) * UDP_MAX_SOCKETS);
     if (!snaps) return 0;
     int n = udp_get_snapshot(snaps, UDP_MAX_SOCKETS);
 
-    char *buf = kmalloc(256 + n * 128);
+    char *buf = kmalloc_fallback(256 + n * 128);
     if (!buf) {
         kfree(snaps);
         return 0;
@@ -285,14 +285,14 @@ static uint32_t procfs_net_sockstat_read(vfs_node_t *node, uint32_t offset,
                                          uint32_t size, uint8_t *buffer) {
     if (sched_get_current() && sched_get_current()->net_ns)
       return procfs_private_net_read(node, offset, size, buffer, "sockets: used 0\nTCP: inuse 0 orphan 0 tw 0 alloc 0 mem 0\nUDP: inuse 0 mem 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n");
-    struct tcp_entry_snapshot *tcp_snaps = kmalloc(sizeof(struct tcp_entry_snapshot) * TCP_MAX_CONNECTIONS);
+    struct tcp_entry_snapshot *tcp_snaps = kmalloc_fallback(sizeof(struct tcp_entry_snapshot) * TCP_MAX_CONNECTIONS);
     int tcp_n = 0;
     if (tcp_snaps) {
         tcp_n = tcp_get_snapshot(tcp_snaps, TCP_MAX_CONNECTIONS);
     }
 
     struct udp_entry_snapshot *udp_snaps =
-        kmalloc(sizeof(struct udp_entry_snapshot) * UDP_MAX_SOCKETS);
+        kmalloc_fallback(sizeof(struct udp_entry_snapshot) * UDP_MAX_SOCKETS);
     int udp_n = 0;
     if (udp_snaps)
         udp_n = udp_get_snapshot(udp_snaps, UDP_MAX_SOCKETS);

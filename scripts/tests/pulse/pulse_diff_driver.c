@@ -48,6 +48,7 @@
 #define pulse_iter_next       DIFF_SYM(pulse_iter_next)
 
 #include "../../../kernel/src/sched/pulse/pulse.c"
+#include "../../../kernel/src/sched/pulse/pulse_pick.c"
 #ifdef PULSE_RQ_BACKEND_VANE
 #include "../../../kernel/src/sched/pulse/pulse_vane.c"
 #endif

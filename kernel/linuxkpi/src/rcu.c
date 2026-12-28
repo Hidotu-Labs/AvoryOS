@@ -2,8 +2,8 @@
  *
  * Read side is a global atomic reader count (preempt-disable plus counter):
  * the counter is shared, so readers on different CPUs do bounce its cache
- * line, but the preempt_disable() already required for correctness means the
- * lock/unlock pair is a full barrier and the semantics stay simple.
+ * line, but its atomic updates make lock and unlock full barriers and the
+ * semantics stay simple. preempt_disable() alone is not a barrier.
  *
  * The counter and zero-transition generation share one atomic word. A grace
  * period remembers that generation and waits for it to change: new readers

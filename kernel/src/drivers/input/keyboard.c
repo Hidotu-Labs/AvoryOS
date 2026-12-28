@@ -1,6 +1,7 @@
 #include "drivers/input/keyboard.h"
 #include "../../lock/lockdiag.h"
 #include "hal/hal.h"
+#include "../../apic/lapic_timer.h"
 #include "../../console/console.h"
 #include "../../console/klog.h"
 #include <ascension/cpu/irq.h>
@@ -111,6 +112,28 @@ void keyboard_push_bytes(const char *bytes, uint32_t len) {
 }
 
 bool keyboard_has_char(void) { return kbd_head != kbd_tail; }
+
+bool keyboard_wait_char(uint64_t timeout_ms) {
+  struct thread *thread = sched_get_current();
+  uint64_t deadline = lapic_timer_get_ms() + timeout_ms;
+  while (!keyboard_has_char()) {
+    if (!thread || lapic_timer_get_ms() >= deadline)
+      return false;
+    /* Same register-then-recheck order as keyboard_get_char(). */
+    wait_queue_entry_t entry = {.thread = thread};
+    hal_irq_state_t flags = hal_irq_save();
+    thread->wakeup_ticks = deadline;
+    thread->state = THREAD_BLOCKED;
+    wait_queue_add(&keyboard_wait_queue, &entry);
+    if (!keyboard_has_char())
+      sched_yield();
+    thread->state = THREAD_RUNNING;
+    thread->wakeup_ticks = 0;
+    wait_queue_remove(&keyboard_wait_queue, &entry);
+    hal_irq_restore(flags);
+  }
+  return true;
+}
 
 char keyboard_get_char(void) {
   while (kbd_head == kbd_tail) {

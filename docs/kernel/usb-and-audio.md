@@ -24,6 +24,52 @@ Only UAC1 playback at 48 kHz, stereo, S16_LE is supported. QEMU's EHCI model
 does not process isochronous OUT siTDs, so the EHCI path can only be tested on
 real hardware; `/proc/usb` shows its packet and error counters.
 
+Playback keeps up to 64 ms of real samples queued on the controller and never
+queues silence behind them, except for 4 ms once the stream has run dry. On
+xHCI the interrupt handler refills the queue; the `usb-audio` thread does it on
+EHCI, which raises no interrupt per packet. While interrupts refill a stream,
+the thread only checks on it every 5 ms; if they stop, it takes over and refills
+every millisecond. In `/proc/usb`, `underruns` counts
+packets of silence and `ring_empty` counts the times xHCI found nothing queued.
+`scripts/tests/usb_audio/run.sh` runs the driver on the host against a model
+that counts silence and reordering.
+
+USB cameras that follow the USB Video Class appear as `/dev/videoN` with the
+V4L2 capture interface (`usb_video.c`). `uvc.c` parses the descriptors and
+rebuilds pictures from packets; it has no kernel dependencies. YUYV, UYVY,
+NV12, YU12, YV12, GREY, MJPEG, H.264 and HEVC are passed on as the camera sends
+them, without conversion. Buffers are `V4L2_MEMORY_MMAP` only. Brightness,
+contrast and the other processing-unit controls work; exposure, focus and zoom
+do not. A picture with any lost data is dropped rather than shown damaged.
+
+Isochronous cameras work on xHCI at any speed above low speed, and on EHCI at
+high speed. Bulk cameras need a controller with bulk support. UHCI, OHCI and
+full-speed cameras behind EHCI are not supported, and neither is the microphone
+of a USB camera, because USB audio is playback only. The `USB cameras` section
+of `/proc/usb` counts packets, errors and dropped pictures: `no_buffer` means
+the application was too slow, `dropped` that data was lost.
+
+`scripts/tests/usb_video/run.sh` tests the parser with damaged descriptors and
+runs the driver on the xHCI and EHCI code against controller models that lose
+packets and delay interrupts. `scripts/tests/test_usb_camera_boot.py` boots
+QEMU with a fake camera attached over usbredir.
+
+Intel 7 to 9 series chipsets wire their USB 3 connectors to either EHCI or
+xHCI through a port mux, which powers up on EHCI. The xHCI driver moves the
+ports the board allows to itself once its controller runs, does so again after
+S3, and gives them back before reboot and power-off. The `intel mux` line in
+`/proc/usb` shows the routing; `xhci_intel_switch=0` leaves it alone.
+
+Devices can be plugged in and out of EHCI root ports at any time; the
+`ehci-ports` thread handles them. A full- or low-speed device plugged in there
+after boot is handed to the companion controller, which has no hotplug.
+
+The hub driver resets one port at a time. Devices behind one transaction
+translator share a bus, so two of them at address 0 answer the same request
+and neither enumerates. A device that fails enumeration is taken off the bus
+and its port is reset again, up to four times (`attach_failures` in
+`/proc/usb`); the port then reads `failed` until the device is unplugged.
+
 UHCI and OHCI support control transfers and interrupt IN endpoints on root
 ports, which covers keyboards and mice. They have no hotplug, hub, bulk or
 isochronous support. `scripts/tests/usb/run.sh` runs both drivers on the host
@@ -68,5 +114,5 @@ exercises filesystem operations on a separate NVMe test volume; see
 Sources: [USB drivers](../../kernel/src/drivers/usb/),
 [Rust USB modules](../../kernel/rust/src/usb/),
 [audio drivers](../../kernel/src/drivers/audio/),
-[USB QEMU targets](../../GNUmakefile),
+[USB QEMU targets](../../scripts/make/run.mk),
 [boot tests](../../scripts/tests/).

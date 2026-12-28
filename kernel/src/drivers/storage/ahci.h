@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #define SATA_SIG_ATA    0x00000101
 #define SATA_SIG_ATAPI  0xEB140101
@@ -135,6 +136,7 @@ typedef struct {
 int ahci_init(void);
 struct thread;
 void ahci_release_thread_grants(const struct thread *thread);
+bool ahci_describe(int index, char *buf, size_t size);
 void ahci_shutdown(void);
 
 #endif

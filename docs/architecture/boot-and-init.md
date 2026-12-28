@@ -32,6 +32,17 @@ the VMM, and the full AML namespace, SCI, GPEs and power button right after
 PCI enumeration. Sleep (S3/S4), power-off and reset go through uACPI. The boot
 option `acpi=tables` skips the AML stage and keeps table access only.
 
+Hibernation writes memory to one partition: `resume=` on the kernel command
+line (`PARTLABEL=`, `PARTUUID=` or a device name), otherwise the first GPT Linux
+swap partition. It must be on NVMe, because SATA disks are already suspended when
+the image is written, and it needs room for the memory in use. The image goes
+after the pages swapped to the same partition and is erased as soon as the next
+boot finds it, so a failed resume becomes a normal boot. `/sys/power/state` lists
+`disk` only while all of this holds; systemd also requires that partition to be
+active swap (`/proc/swaps`), so without one the desktop does not offer Hibernate.
+`scripts/tests/test_power_actions_boot.py` tests power-off, reboot and a full
+hibernate cycle.
+
 For root discovery, the kernel first checks for a Limine disk module exposed
 as `ram0`. If it contains a partition table, partition 1 is tried first; the
 whole module is then tried as a raw filesystem. Only after those module paths

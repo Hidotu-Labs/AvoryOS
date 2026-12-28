@@ -27,6 +27,10 @@ void cpufreq_resume(void);
 /* Last measured frequency, or 0 when unknown. */
 uint32_t cpufreq_get_khz(uint32_t cpu_id);
 
+/* Highest frequency including turbo, or 0 when unknown. */
+uint32_t cpufreq_get_max_khz(uint32_t cpu_id);
+unsigned long long cpufreq_max_or_tsc_khz(void);
+
 /* Pure temperature decoding helpers exposed for the boot self-test. */
 int coretemp_decode_temp_mc(uint64_t status_msr, int tjmax_c);
 int k10temp_decode_temp_mc(uint32_t reg, bool zen_adjust);

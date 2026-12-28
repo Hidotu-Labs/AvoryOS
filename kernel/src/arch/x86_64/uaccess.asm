@@ -1,31 +1,18 @@
 ; uaccess.asm — Exception-table protected high-performance user memory access routines
 
 global copy_from_user
+global copy_from_user_partial
 global copy_to_user
 global clear_user
-global strncpy_from_user
-global strnlen_user
 global cmpxchg_user_u32
+global load_user_u32_nofault
+global store_user_u32_nofault
+global uaccess_nofault_start
+global uaccess_nofault_end
 
-extern cpu_has_smap_flag
+%include "src/arch/x86_64/uaccess.inc"
 
 section .text
-
-; Open a user-access window for one routine.  The caller's RFLAGS are saved on
-; the stack and restored by USER_ACCESS_END, so an outer coarse window (AC
-; already set by the syscall entry path) is preserved rather than clobbered.
-; stac is #UD on CPUs without SMAP, hence the runtime gate.
-%macro USER_ACCESS_BEGIN 0
-    pushfq
-    cmp byte [rel cpu_has_smap_flag], 0
-    je %%smap_done
-    stac
-%%smap_done:
-%endmacro
-
-%macro USER_ACCESS_END 0
-    popfq
-%endmacro
 
 ; Atomic robust-futex update, including an SMAP window and fault fixup.
 ; rdi=user word, rsi=kernel expected word, edx=desired word.
@@ -49,6 +36,40 @@ cxu_fault:
     mov eax, -14
     USER_ACCESS_END
     ret
+
+; User accesses for code that holds a spinlock. page_fault_handler() sends a
+; fault between uaccess_nofault_start and uaccess_nofault_end straight to its
+; fixup: paging the word in could sleep, and the lock would stay taken.
+; Both return 0, or -14 when the word is not accessible right now.
+uaccess_nofault_start:
+; rdi=kernel destination, rsi=user word
+load_user_u32_nofault:
+    USER_ACCESS_BEGIN
+    mov rax, 0x7ffffffffffc
+    cmp rsi, rax
+    ja nofault_fail
+nofault_load_insn:
+    mov eax, [rsi]
+    mov [rdi], eax
+    xor eax, eax
+    USER_ACCESS_END
+    ret
+; rdi=user word, esi=value
+store_user_u32_nofault:
+    USER_ACCESS_BEGIN
+    mov rax, 0x7ffffffffffc
+    cmp rdi, rax
+    ja nofault_fail
+nofault_store_insn:
+    mov [rdi], esi
+    xor eax, eax
+    USER_ACCESS_END
+    ret
+nofault_fail:
+    mov eax, -14
+    USER_ACCESS_END
+    ret
+uaccess_nofault_end:
 
 ; -----------------------------------------------------------------------------
 ; unsigned long copy_from_user(void *to, const void *from, unsigned long n)
@@ -238,6 +259,27 @@ cfu_fixup_landing:
     cld
     rep stosb
     pop rax
+    USER_ACCESS_END
+    ret
+
+; -----------------------------------------------------------------------------
+; unsigned long copy_from_user_partial(void *to, const void *from, unsigned long n)
+; Like copy_from_user, but a fault leaves the rest of the destination alone
+; instead of zeroing it: for copies straight into live file pages.
+; -----------------------------------------------------------------------------
+copy_from_user_partial:
+    USER_ACCESS_BEGIN
+    mov rax, rsi
+    add rax, rdx
+    jc ctu_error_all
+    mov r8, 0x800000000000
+    cmp rax, r8
+    ja ctu_error_all
+    mov rcx, rdx
+    cld
+cfp_copy_insn:
+    rep movsb
+    xor eax, eax
     USER_ACCESS_END
     ret
 
@@ -578,222 +620,12 @@ cu_fixup_landing:
     ret
 
 ; -----------------------------------------------------------------------------
-; long strncpy_from_user(char *dst, const char *src, long count)
-; Fast Word-at-a-time (8-byte QWORD) string copy with zero-byte detection
-; rdi = dst (kernel), rsi = src (user), rdx = count
-; Returns: number of characters copied (excluding trailing NUL), or -EFAULT (-14)
-; -----------------------------------------------------------------------------
-strncpy_from_user:
-    USER_ACCESS_BEGIN
-    test rdx, rdx
-    jle sn_zero
-
-    ; Bounds check: src + count <= 0x800000000000
-    mov rax, rsi
-    add rax, rdx
-    jc sn_fault
-    mov r8, 0x800000000000
-    cmp rax, r8
-    ja sn_fault
-
-    xor rax, rax            ; rax = return count
-
-    ; 1. Align source pointer to 8-byte boundary
-sn_align_loop:
-    test rdx, rdx
-    jz sn_done
-    test rsi, 7
-    jz sn_aligned_start
-
-sn_align_fetch_insn:
-    mov cl, byte [rsi]
-    mov byte [rdi], cl
-    test cl, cl
-    jz sn_done
-    inc rsi
-    inc rdi
-    inc rax
-    dec rdx
-    jmp sn_align_loop
-
-sn_aligned_start:
-    mov r9,  0x0101010101010101
-    mov r10, 0x8080808080808080
-
-    ; 2. Fast 8-byte QWORD loop
-sn_qword_loop:
-    cmp rdx, 8
-    jb sn_tail_loop
-
-sn_qword_fetch_insn:
-    mov r8, [rsi]           ; Load 8 bytes from user space
-    mov r11, r8
-    sub r11, r9             ; r11 = v - 0x0101010101010101
-    not r8                  ; r8 = ~v
-    and r11, r8             ; r11 = (v - 0x0101010101010101) & ~v
-    not r8                  ; r8 = v
-    and r11, r10            ; r11 = zero byte indicator mask
-    jnz sn_zero_in_qword
-
-    ; No zero byte in this entire 8-byte word: store all 8 bytes to destination
-    mov [rdi], r8
-    add rsi, 8
-    add rdi, 8
-    add rax, 8
-    sub rdx, 8
-    jmp sn_qword_loop
-
-sn_zero_in_qword:
-    bsf r11, r11            ; Bit index of lowest zero byte (7, 15, 23, ...)
-    shr r11, 3              ; r11 = byte index of first NUL byte (0..7)
-    test r11, r11
-    jz sn_store_nul_only
-
-sn_sub_loop:
-sn_sub_fetch_insn:
-    mov cl, byte [rsi]
-    mov byte [rdi], cl
-    inc rsi
-    inc rdi
-    inc rax
-    dec r11
-    jnz sn_sub_loop
-
-sn_store_nul_only:
-    mov byte [rdi], 0
-    USER_ACCESS_END
-    ret
-
-    ; 3. Remaining bytes (< 8 bytes)
-sn_tail_loop:
-    test rdx, rdx
-    jz sn_done
-
-sn_tail_fetch_insn:
-    mov cl, byte [rsi]
-    mov byte [rdi], cl
-    test cl, cl
-    jz sn_done
-    inc rsi
-    inc rdi
-    inc rax
-    dec rdx
-    jmp sn_tail_loop
-
-sn_done:
-    USER_ACCESS_END
-    ret
-
-sn_zero:
-    xor eax, eax
-    USER_ACCESS_END
-    ret
-
-sn_fault:
-sn_fixup_landing:
-    mov rax, -14            ; -EFAULT
-    USER_ACCESS_END
-    ret
-
-; -----------------------------------------------------------------------------
-; long strnlen_user(const char *src, long maxlen)
-; Fast Word-at-a-time (8-byte QWORD) string length scanner
-; rdi = src (user), rsi = maxlen
-; Returns: length INCLUDING the trailing NUL character, or 0 on fault
-; -----------------------------------------------------------------------------
-strnlen_user:
-    USER_ACCESS_BEGIN
-    test rsi, rsi
-    jle sl_zero
-
-    ; Bounds check: src + maxlen <= 0x800000000000
-    mov rax, rdi
-    add rax, rsi
-    jc sl_fault
-    mov r8, 0x800000000000
-    cmp rax, r8
-    ja sl_fault
-
-    xor rax, rax
-
-    ; 1. Align source pointer to 8-byte boundary
-sl_align_loop:
-    test rsi, rsi
-    jz sl_done_count
-    test rdi, 7
-    jz sl_aligned_start
-
-sl_align_fetch_insn:
-    mov cl, byte [rdi]
-    inc rax
-    inc rdi
-    dec rsi
-    test cl, cl
-    jz sl_done
-    jmp sl_align_loop
-
-sl_aligned_start:
-    mov r9,  0x0101010101010101
-    mov r10, 0x8080808080808080
-
-    ; 2. Fast 8-byte QWORD loop
-sl_qword_loop:
-    cmp rsi, 8
-    jb sl_tail_loop
-
-sl_qword_fetch_insn:
-    mov r8, [rdi]
-    mov r11, r8
-    sub r11, r9
-    not r8
-    and r11, r8
-    and r11, r10
-    jnz sl_zero_in_qword
-
-    add rdi, 8
-    add rax, 8
-    sub rsi, 8
-    jmp sl_qword_loop
-
-sl_zero_in_qword:
-    bsf r11, r11
-    shr r11, 3              ; Number of non-zero bytes (0..7)
-    add rax, r11
-    inc rax                 ; +1 for the NUL byte itself
-    USER_ACCESS_END
-    ret
-
-    ; 3. Tail bytes
-sl_tail_loop:
-    test rsi, rsi
-    jz sl_done_count
-
-sl_tail_fetch_insn:
-    mov cl, byte [rdi]
-    inc rax
-    inc rdi
-    dec rsi
-    test cl, cl
-    jz sl_done
-    jmp sl_tail_loop
-
-sl_done_count:
-sl_done:
-    USER_ACCESS_END
-    ret
-
-sl_zero:
-sl_fault:
-sl_fixup_landing:
-    xor eax, eax
-    USER_ACCESS_END
-    ret
-
-; -----------------------------------------------------------------------------
 ; Exception Fixup Table
 ; -----------------------------------------------------------------------------
 section __ex_table progbits alloc noexec nowrite
     dq cxu_atomic_insn, cxu_fault
+    dq nofault_load_insn, nofault_fail
+    dq nofault_store_insn, nofault_fail
     dq cfu_fetch_1, cfu_fixup_1
     dq cfu_fetch_2, cfu_fixup_2
     dq cfu_fetch_4, cfu_fixup_4
@@ -805,6 +637,7 @@ section __ex_table progbits alloc noexec nowrite
     dq cfu_fetch_tail_2, cfu_fixup_rdx
     dq cfu_fetch_tail_1, cfu_fixup_rdx
     dq cfu_copy_insn, cfu_fixup_landing
+    dq cfp_copy_insn, ctu_fixup_landing
     dq ctu_store_1, ctu_fixup_1
     dq ctu_store_2, ctu_fixup_2
     dq ctu_store_4, ctu_fixup_4
@@ -827,10 +660,3 @@ section __ex_table progbits alloc noexec nowrite
     dq cu_store_tail_2, cu_fixup_rsi
     dq cu_store_tail_1, cu_fixup_rsi
     dq cu_clear_insn, cu_fixup_landing
-    dq sn_align_fetch_insn, sn_fixup_landing
-    dq sn_qword_fetch_insn, sn_fixup_landing
-    dq sn_sub_fetch_insn,   sn_fixup_landing
-    dq sn_tail_fetch_insn,  sn_fixup_landing
-    dq sl_align_fetch_insn, sl_fixup_landing
-    dq sl_qword_fetch_insn, sl_fixup_landing
-    dq sl_tail_fetch_insn,  sl_fixup_landing

@@ -2,7 +2,7 @@
 
 Status: **bare-metal validation is PENDING.** No physical hardware
 was available during the VANE v4/v5 phases; every number in
-`docs/development/pulse-vane-benchmark-results.txt` is host (Linux)
+`docs/architecture/vane-tree.md` is host (Linux)
 or QEMU/KVM guest data. Do not cite any bare-metal result until
 this kit has been executed on real hardware.
 

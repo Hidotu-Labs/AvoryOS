@@ -486,6 +486,24 @@ void fb_swap_buffer_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     virtio_gpu_console_commit(x, y, w, h);
 }
 
+/* Damage worth copying as a whole frame, off the writer's back: a scroll, a
+ * clear, or an erase of many lines. Typed text stays far below the limit. */
+bool fb_damage_is_full(void) {
+    return fb_global.is_dirty &&
+           (fb_dirty_full || (fb_dirty_max_row > fb_dirty_min_row &&
+                              fb_dirty_max_row - fb_dirty_min_row > 128));
+}
+
+/* Forget full-screen damage; the caller copies the frame itself, in parts. */
+bool fb_take_full_damage(void) {
+    if (!fb_damage_is_full() || !fb_global.backbuffer || !fb_global.screen_base)
+        return false;
+    fb_global.is_dirty = false;
+    fb_dirty_full = false;
+    fb_dirty_reset();
+    return true;
+}
+
 void fb_swap_buffer(void) {
     if (!fb_global.is_dirty || !fb_global.backbuffer || !fb_global.screen_base)
         return;

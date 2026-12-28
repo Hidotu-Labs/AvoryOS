@@ -210,8 +210,10 @@ static void *vmap_do_alloc(unsigned long size, struct page **given_pages,
       goto fail_area;
     area->owns_pages = true;
 
+    /* kmalloc_fallback() can get here with a spinlock held. */
+    gfp_t gfp = (irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL) | __GFP_ZERO;
     for (unsigned long i = 0; i < nr_pages; i++) {
-      area->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+      area->pages[i] = alloc_page(gfp);
       if (!area->pages[i])
         goto fail_pages;
       if (!vmap_map_page(area->start + i * PAGE_SIZE,
@@ -224,6 +226,10 @@ static void *vmap_do_alloc(unsigned long size, struct page **given_pages,
   return (void *)area->start;
 
 fail_pages:
+  if (nr_pages > 1 && area->pages[1]) {
+    vfree((void *)area->start); /* page 0 is mapped; waits for other CPUs */
+    return NULL;
+  }
   for (unsigned long i = 0; i < nr_pages; i++) {
     if (!area->pages[i])
       break;
@@ -270,7 +276,44 @@ static struct vmap_area *vmap_area_at(uint64_t addr) {
   return vmap_area_find_locked(addr);
 }
 
+/* The pages may be reused only after every CPU has dropped its translation, and
+ * that cannot be waited for with IRQs masked. Such a free is linked through the
+ * buffer itself and finished by vmm_defer_drain() or the next vfree(). */
+static void *vfree_deferred;
+
+static void vfree_defer(void *addr) {
+  void *head = __atomic_load_n(&vfree_deferred, __ATOMIC_RELAXED);
+  do {
+    *(void **)addr = head;
+  } while (!__atomic_compare_exchange_n(&vfree_deferred, &head, addr, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+static void vfree_now(const void *addr);
+
+void vfree_drain_deferred(void) {
+  if (!__atomic_load_n(&vfree_deferred, __ATOMIC_RELAXED) || irqs_disabled())
+    return;
+  void *addr = __atomic_exchange_n(&vfree_deferred, NULL, __ATOMIC_ACQUIRE);
+  while (addr) {
+    void *next = *(void **)addr;
+    vfree_now(addr);
+    addr = next;
+  }
+}
+
 void vfree(const void *addr) {
+  if (!addr || ZERO_OR_NULL_PTR(addr) || !is_vmalloc_addr(addr))
+    return;
+  if (irqs_disabled()) {
+    vfree_defer((void *)addr);
+    return;
+  }
+  vfree_drain_deferred();
+  vfree_now(addr);
+}
+
+static void vfree_now(const void *addr) {
   struct vmap_area *area;
   unsigned long flags;
 
@@ -286,11 +329,10 @@ void vfree(const void *addr) {
   if (!area)
     return;
 
-  for (unsigned long i = 0; i < area->nr_pages; i++) {
-    vmap_unmap_page(area->start + i * PAGE_SIZE);
-    asc_vmm_free_empty_tables(asc_vmm_get_kernel_pml4(),
-                              area->start + i * PAGE_SIZE);
-  }
+  /* Batch unmap per 2 MiB PT chunk so large vmalloc/ioremap frees do not fire
+   * one synchronous cross-CPU TLB shootdown IPI per 4 KiB page. */
+  asc_vmm_unmap_kernel_range(asc_vmm_get_kernel_pml4(), area->start,
+                             area->nr_pages);
 
   /* vmap() pages are owned by the caller; vmalloc() pages are ours. */
   if (area->owns_pages) {
@@ -312,7 +354,11 @@ void vfree(const void *addr) {
   kfree(area);
 }
 
-void vunmap(const void *addr) { vfree(addr); }
+/* Borrowed pages: their contents, unlike a dead buffer's, are not ours. */
+void vunmap(const void *addr) {
+  if (addr)
+    vfree_now(addr);
+}
 
 struct page *vmalloc_to_page(const void *addr) {
   uint64_t va = (uint64_t)addr;
@@ -500,11 +546,10 @@ void iounmap(volatile void __iomem *addr) {
   if (!area)
     return;
 
-  for (unsigned long i = 0; i < area->nr_pages; i++) {
-    vmap_unmap_page(area->start + i * PAGE_SIZE);
-    asc_vmm_free_empty_tables(asc_vmm_get_kernel_pml4(),
-                              area->start + i * PAGE_SIZE);
-  }
+  /* Batch unmap per 2 MiB PT chunk so large vmalloc/ioremap frees do not fire
+   * one synchronous cross-CPU TLB shootdown IPI per 4 KiB page. */
+  asc_vmm_unmap_kernel_range(asc_vmm_get_kernel_pml4(), area->start,
+                             area->nr_pages);
   spin_lock_irqsave(&vmap_lock, flags);
   vmap_area_remove_locked(area);
   spin_unlock_irqrestore(&vmap_lock, flags);
@@ -529,6 +574,14 @@ void *kvmalloc_node(size_t size, gfp_t flags, int node) {
   void *ret;
 
   (void)node;
+  /* As upstream: do not push out caches looking for a contiguous run when
+   * mapped single pages will do. */
+  if (size > PAGE_SIZE && (flags & __GFP_DIRECT_RECLAIM) && !irqs_disabled()) {
+    ret = asc_kmalloc_fallback(size);
+    if (ret && (flags & __GFP_ZERO))
+      __builtin_memset(ret, 0, size);
+    return ret;
+  }
   ret = kmalloc(size, flags);
   if (!ret)
     ret = (flags & __GFP_ZERO) ? vzalloc(size) : vmalloc(size);

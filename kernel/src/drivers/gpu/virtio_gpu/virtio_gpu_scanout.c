@@ -7,7 +7,7 @@
 #include <linux/vmalloc.h>
 
 bool vgpu_scanout_source_valid(const struct vgpu_scanout_source *s) {
-    if (!s || !s->pixels || !s->width || !s->height || !s->view_width || !s->view_height ||
+    if (!s || (!s->pixels && !s->sg_pages) || !s->width || !s->height || !s->view_width || !s->view_height ||
         s->view_width > 8192 || s->view_height > 8192 ||
         s->pitch < (uint64_t)s->width * 4 || (s->pitch & 3) ||
         s->x >= s->width || s->y >= s->height ||
@@ -17,6 +17,26 @@ bool vgpu_scanout_source_valid(const struct vgpu_scanout_source *s) {
     uint64_t start = (uint64_t)s->y * s->pitch + (uint64_t)s->x * 4;
     uint64_t bytes = (uint64_t)(s->view_height - 1) * s->pitch + (uint64_t)s->view_width * 4;
     return start <= s->size - s->offset && bytes <= s->size - s->offset - start;
+}
+
+static void scanout_copy_from_source(uint8_t *dst, const struct vgpu_scanout_source *s,
+                                     uint64_t off, size_t len) {
+    if (s->pixels) {
+        memcpy(dst, (const uint8_t *)s->pixels + off, len);
+        return;
+    }
+    while (len > 0) {
+        uint64_t page_idx = off >> 12;
+        size_t page_off = (size_t)(off & 0xFFF);
+        size_t chunk = 4096 - page_off;
+        if (chunk > len)
+            chunk = len;
+        const uint8_t *src = (const uint8_t *)(s->sg_pages[page_idx] + s->hhdm) + page_off;
+        memcpy(dst, src, chunk);
+        dst += chunk;
+        off += chunk;
+        len -= chunk;
+    }
 }
 
 static void release_image_storage(struct vgpu_scanout_image *image) {
@@ -146,10 +166,21 @@ bool vgpu_scanout_copy(struct vgpu_scanout_image *image,
     if (!image || !image->pixels || !vgpu_scanout_source_valid(s) ||
         image->width != s->view_width || image->height != s->view_height)
         return false;
-    const uint8_t *src = (const uint8_t *)s->pixels + s->offset +
-                         (uint64_t)s->y * s->pitch + (uint64_t)s->x * 4;
     uint8_t *dst = image->pixels;
     size_t row = (size_t)s->view_width * 4;
+    if (!s->pixels) {
+        uint64_t base_off = s->offset + (uint64_t)s->y * s->pitch + (uint64_t)s->x * 4;
+        for (uint32_t y = 0; y < s->view_height; y++)
+            scanout_copy_from_source(dst + (size_t)y * row, s,
+                                     base_off + (uint64_t)y * s->pitch, row);
+        image->copied = true;
+        image->pixels_valid = true;
+        image->damage_tracked = false;
+        image->host_pixels_valid = false;
+        return true;
+    }
+    const uint8_t *src = (const uint8_t *)s->pixels + s->offset +
+                         (uint64_t)s->y * s->pitch + (uint64_t)s->x * 4;
     bool check = gpu_diag_take_sample();
     uint64_t before = check ? gpu_diag_hash_rect(src,row,s->view_height,s->pitch) : 0;
     if (row == s->pitch)
@@ -255,7 +286,8 @@ bool vgpu_scanout_copy_damage(struct vgpu_scanout_head *head,
         return false;
     const struct vgpu_scanout_source *previous = &surface->source;
     bool same = surface->source_valid && source_id && surface->source_id == source_id &&
-        previous->pixels == source->pixels && previous->size == source->size &&
+        previous->pixels == source->pixels && previous->sg_pages == source->sg_pages &&
+        previous->size == source->size &&
         previous->offset == source->offset && previous->pitch == source->pitch &&
         previous->width == source->width && previous->height == source->height &&
         previous->x == source->x && previous->y == source->y;
@@ -281,7 +313,7 @@ bool vgpu_scanout_copy_damage(struct vgpu_scanout_head *head,
      * copying the same region just adds a full extra memory read before the
      * transfer we already need. Keep exact no-change detection for smaller
      * updates and send large dirty regions directly. */
-    bool compare_pixels = image->host_pixels_valid && frame_pixels &&
+    bool compare_pixels = source->pixels && image->host_pixels_valid && frame_pixels &&
                           upload_pixels <= frame_pixels / 4U;
     image->compared_pixels = compare_pixels ? upload_pixels : 0;
     if (compare_pixels)
@@ -292,25 +324,34 @@ bool vgpu_scanout_copy_damage(struct vgpu_scanout_head *head,
         if (!vgpu_scanout_copy(image, source))
             return false;
     } else if (upload.width && upload.height) {
-        const uint8_t *src = (const uint8_t *)source->pixels + source->offset +
-            (uint64_t)(source->y + upload.y) * source->pitch + (uint64_t)(source->x + upload.x) * 4;
         size_t pitch = (size_t)image->width * 4;
         uint8_t *dst = (uint8_t *)image->pixels + (size_t)upload.y * pitch + (size_t)upload.x * 4;
-        bool check = gpu_diag_take_sample();
         size_t row_bytes = (size_t)upload.width * 4;
-        uint64_t before = check ? gpu_diag_hash_rect(src, row_bytes, upload.height, source->pitch) : 0;
-        for (uint32_t row = 0; row < upload.height; row++)
-            memcpy(dst + (size_t)row * pitch, src + (size_t)row * source->pitch,
-                   row_bytes);
-        gpu_diag_record(GPU_DIAG_COPY_LAYOUT, source->pixels, image->resource_id,
-            ((uint64_t)upload.width << 32) | upload.height, source->pitch, source->offset,
-            (long)(((uint64_t)(source->x + upload.x) << 32) | (source->y + upload.y)));
-        if (check) {
-            uint64_t shadow = gpu_diag_hash_rect(dst, row_bytes, upload.height, pitch);
-            uint64_t after = gpu_diag_hash_rect(src, row_bytes, upload.height, source->pitch);
-            long flags = before != after ? 1 : (before != shadow ? 2 : 0);
-            gpu_diag_record(GPU_DIAG_COPY_CHECK, source->pixels, image->resource_id,
-                            before, shadow, after, flags);
+        if (!source->pixels) {
+            uint64_t base_off = source->offset +
+                (uint64_t)(source->y + upload.y) * source->pitch +
+                (uint64_t)(source->x + upload.x) * 4;
+            for (uint32_t row = 0; row < upload.height; row++)
+                scanout_copy_from_source(dst + (size_t)row * pitch, source,
+                                         base_off + (uint64_t)row * source->pitch, row_bytes);
+        } else {
+            const uint8_t *src = (const uint8_t *)source->pixels + source->offset +
+                (uint64_t)(source->y + upload.y) * source->pitch + (uint64_t)(source->x + upload.x) * 4;
+            bool check = gpu_diag_take_sample();
+            uint64_t before = check ? gpu_diag_hash_rect(src, row_bytes, upload.height, source->pitch) : 0;
+            for (uint32_t row = 0; row < upload.height; row++)
+                memcpy(dst + (size_t)row * pitch, src + (size_t)row * source->pitch,
+                       row_bytes);
+            gpu_diag_record(GPU_DIAG_COPY_LAYOUT, source->pixels, image->resource_id,
+                ((uint64_t)upload.width << 32) | upload.height, source->pitch, source->offset,
+                (long)(((uint64_t)(source->x + upload.x) << 32) | (source->y + upload.y)));
+            if (check) {
+                uint64_t shadow = gpu_diag_hash_rect(dst, row_bytes, upload.height, pitch);
+                uint64_t after = gpu_diag_hash_rect(src, row_bytes, upload.height, source->pitch);
+                long flags = before != after ? 1 : (before != shadow ? 2 : 0);
+                gpu_diag_record(GPU_DIAG_COPY_CHECK, source->pixels, image->resource_id,
+                                before, shadow, after, flags);
+            }
         }
     }
     image->copied = true;

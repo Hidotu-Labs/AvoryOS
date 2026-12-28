@@ -25,8 +25,31 @@
 #include <linux/xarray.h>
 
 /* Keep lookup + get_page atomic against removal, and publish a newly
- * allocated page only once. A mutex allows allocation to sleep. */
-static DEFINE_MUTEX(shmem_page_lock);
+ * allocated page only once. Sharded by mapping pointer so independent GEM
+ * objects do not serialize on a single global mutex. */
+#define SHMEM_LOCK_SHARDS 64
+#define SHMEM_LOCK_ROW(base)                                                   \
+  __MUTEX_INITIALIZER(shmem_page_locks[(base) + 0]),                           \
+  __MUTEX_INITIALIZER(shmem_page_locks[(base) + 1]),                           \
+  __MUTEX_INITIALIZER(shmem_page_locks[(base) + 2]),                           \
+  __MUTEX_INITIALIZER(shmem_page_locks[(base) + 3]),                           \
+  __MUTEX_INITIALIZER(shmem_page_locks[(base) + 4]),                           \
+  __MUTEX_INITIALIZER(shmem_page_locks[(base) + 5]),                           \
+  __MUTEX_INITIALIZER(shmem_page_locks[(base) + 6]),                           \
+  __MUTEX_INITIALIZER(shmem_page_locks[(base) + 7])
+
+static struct mutex shmem_page_locks[SHMEM_LOCK_SHARDS] = {
+    SHMEM_LOCK_ROW(0),  SHMEM_LOCK_ROW(8),  SHMEM_LOCK_ROW(16),
+    SHMEM_LOCK_ROW(24), SHMEM_LOCK_ROW(32), SHMEM_LOCK_ROW(40),
+    SHMEM_LOCK_ROW(48), SHMEM_LOCK_ROW(56),
+};
+
+static inline struct mutex *shmem_lock_for(const struct address_space *m) {
+  uintptr_t h = (uintptr_t)m;
+  h ^= h >> 6;
+  h ^= h >> 12;
+  return &shmem_page_locks[h & (SHMEM_LOCK_SHARDS - 1)];
+}
 
 struct file *shmem_file_setup_with_mnt(struct vfsmount *mnt, const char *name,
                                       loff_t size, unsigned long flags) {
@@ -68,7 +91,8 @@ static unsigned long shmem_truncate_pages(struct address_space *mapping,
   if (!mapping || start > end)
     return 0;
 
-  mutex_lock(&shmem_page_lock);
+  struct mutex *lk = shmem_lock_for(mapping);
+  mutex_lock(lk);
   while ((page = xa_find(&mapping->i_pages, &index, end, XA_PRESENT))) {
     if (xa_erase(&mapping->i_pages, index) == page) {
       shmem_free_page(page);
@@ -84,7 +108,7 @@ static unsigned long shmem_truncate_pages(struct address_space *mapping,
     else
       atomic_long_set(&mapping->nrpages, 0);
   }
-  mutex_unlock(&shmem_page_lock);
+  mutex_unlock(lk);
   return freed;
 }
 
@@ -111,18 +135,30 @@ struct folio *shmem_read_folio_gfp(struct address_space *mapping, pgoff_t index,
   if (!mapping)
     return ERR_PTR(-EINVAL);
 
-  mutex_lock(&shmem_page_lock);
+  struct mutex *lk = shmem_lock_for(mapping);
+  mutex_lock(lk);
   page = xa_load(&mapping->i_pages, index);
   if (page) {
     get_page(page);
-    mutex_unlock(&shmem_page_lock);
+    mutex_unlock(lk);
     return page_folio(page);
   }
 
+  mutex_unlock(lk);
+
+  /* Not under the lock: reclaim runs the GPU drivers' shrinkers, and those
+   * truncate other shmem files. */
   page = alloc_pages(gfp | __GFP_ZERO, 0);
-  if (!page) {
-    mutex_unlock(&shmem_page_lock);
+  if (!page)
     return ERR_PTR(-ENOMEM);
+
+  mutex_lock(lk);
+  struct page *raced = xa_load(&mapping->i_pages, index);
+  if (raced) {
+    get_page(raced);
+    mutex_unlock(lk);
+    put_page(page);
+    return page_folio(raced);
   }
   page->mapping = mapping;
   page->index = index;
@@ -130,12 +166,12 @@ struct folio *shmem_read_folio_gfp(struct address_space *mapping, pgoff_t index,
   ret = xa_insert(&mapping->i_pages, index, page, GFP_KERNEL);
   if (ret) {
     shmem_free_page(page);
-    mutex_unlock(&shmem_page_lock);
+    mutex_unlock(lk);
     return ERR_PTR(ret);
   }
   atomic_long_inc(&mapping->nrpages);
   get_page(page);
-  mutex_unlock(&shmem_page_lock);
+  mutex_unlock(lk);
   return page_folio(page);
 }
 

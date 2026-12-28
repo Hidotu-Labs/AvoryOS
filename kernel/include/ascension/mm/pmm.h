@@ -38,6 +38,8 @@ void pmm_zero_pool_stats(uint64_t *hits, uint64_t *misses, uint64_t *refilled,
 
 // New Buddy Allocator API
 void *pmm_alloc_page(void); // Allocate single page
+void *pmm_pcp_steal_page(void); // From any CPU's cache, when all else is empty
+bool pmm_memory_low(void); // Below the mark that wakes kswapd
 void *pmm_alloc_pages(
     size_t count); // Allocate multiple (will allocate ceil(log2(count)))
 void *pmm_alloc_pages_constrained(size_t count, uint64_t max_phys_addr);
@@ -48,6 +50,10 @@ void *pmm_alloc_pages_range(size_t count, uint64_t min_phys_addr,
 // Returns the physical address, or NULL on OOM.
 void *pmm_alloc_huge_page(void);
 void pmm_free_page(void *ptr);                // Free single page
+/* Take / drop one reference on every frame of a contiguous run. Both return
+ * false, having changed nothing, if any frame is not managed RAM. */
+bool pmm_incref_range(uint64_t phys, size_t count);
+bool pmm_free_range(uint64_t phys, size_t count);
 void pmm_free_pages(void *ptr, size_t count); // Free multiple pages
 
 // NUMA-directed allocation API
@@ -59,6 +65,7 @@ void *pmm_alloc_huge_page_node(int node_id);
 // Refcounting (for CoW)
 void pmm_incref(void *ptr);      // Increment reference count
 void pmm_decref(void *ptr);      // Decrement reference count (frees if 0)
+void pmm_pin_forever(void *ptr); // Never free this frame, however often it is released
 uint16_t pmm_get_ref(void *ptr); // Get current reference count
 bool pmm_is_managed(
     uint64_t phys); // Check if page is managed by PMM (RAM vs MMIO)
@@ -104,6 +111,8 @@ void pmm_reclaim_bootloader(uint64_t kernel_phys_base);
  * compressed boot module after its payload has been unpacked). Returns the
  * number of bytes returned to the buddy allocator. */
 uint64_t pmm_reclaim_region(uint64_t phys_start, uint64_t len);
+/* Same for memory in the boot-time kernel/module ranges, which it leaves. */
+uint64_t pmm_release_boot_range(uint64_t phys_start, uint64_t len);
 bool pmm_is_reclaimable(uint64_t phys);
 /* Protect only reclaimable pages within a page-aligned mapped range. */
 void pmm_protect_reclaimable_range(uint64_t phys, size_t page_count);

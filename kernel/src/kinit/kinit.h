@@ -23,6 +23,7 @@ bool kinit_storage_is_done(void);
 void kinit_wait_storage_ready(void);
 bool kinit_mount_root(void);
 void kinit_root_services(bool run_selftests);
+void kinit_network_protocols(void);
 void kinit_network_start(void);
 void kinit_late_devices(bool net_core_initialized, bool async_ok);
 void kinit_wait_late_devices(void);

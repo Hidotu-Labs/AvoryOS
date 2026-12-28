@@ -1,7 +1,8 @@
 CC := cc
-CFLAGS := -O2 -Wall -Wextra -Werror -pthread -I. -Ishims -I../../../kernel/src
+CFLAGS := -O2 -Wall -Wextra -Werror -pthread -DRAVE_TREE_STATS -I. -Ishims -I../../../kernel/src
 
-SRCS_COMMON := host_alloc.c ../../../kernel/src/lib/rave_tree.c
+SRCS_COMMON := host_alloc.c ../../../kernel/src/lib/rave_tree.c ../../../kernel/src/lib/rave_tree_insert.c ../../../kernel/src/lib/rave_tree_erase.c \
+	../../../kernel/src/lib/rave_tree_iter.c ../../../kernel/src/lib/rave_tree_debug.c
 
 .PHONY: all test bench disasm clean
 

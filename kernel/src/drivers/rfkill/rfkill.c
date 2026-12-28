@@ -311,7 +311,7 @@ static vfs_node_t *rfkill_open_instance(vfs_node_t *metadata) {
   }
   vfs_node_init(node);
   strcpy(node->name, "rfkill");
-  node->flags = FS_CHARDEV;
+  node->flags = FS_CHARDEV | FS_POLL_NOTIFIES;
   node->mask = 0666;
   node->device = f;
   node->read = rfkill_vfs_read;

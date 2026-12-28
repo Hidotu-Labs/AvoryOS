@@ -31,6 +31,7 @@
 
 #define TCP_DEFAULT_WINDOW 65535
 #define TCP_MAX_MSS 1460
+#define TCP_LOOPBACK6_MSS 1440 /* the IPv6 header is 20 bytes longer */
 #define TCP_MIN_MSS 536
 
 /* Phase 2: congestion control / RTT / reassembly tuning. */
@@ -197,11 +198,16 @@ int tcp_active_open(struct tcp_tcb *, uint32_t, uint16_t);
 int tcp_active_open6(struct tcp_tcb *, const uint8_t[16], uint16_t);
 int tcp_bind(struct tcp_tcb *, uint32_t, uint16_t);
 int tcp_bind6(struct tcp_tcb *, const uint8_t[16], uint16_t);
-int tcp_send(struct tcp_tcb *, const void *, size_t, bool nonblock);
-int tcp_recv(struct tcp_tcb *, void *, size_t, bool, bool);
+/* deadline: give up with EAGAIN at this lapic tick; 0 waits for ever. */
+int tcp_send(struct tcp_tcb *, const void *, size_t, bool nonblock,
+             uint64_t deadline);
+int tcp_recv(struct tcp_tcb *, void *, size_t, bool nonblock, bool peek,
+             uint64_t deadline);
 int tcp_close(struct tcp_tcb *);
 int tcp_listen(struct tcp_tcb *, int);
-struct tcp_tcb *tcp_accept(struct tcp_tcb *, bool);
+/* NULL with *err set to a negative errno if there is none. */
+struct tcp_tcb *tcp_accept(struct tcp_tcb *, bool nonblock, uint64_t deadline,
+                           int *err);
 bool tcp_readable(const struct tcp_tcb *);
 bool tcp_writable(const struct tcp_tcb *);
 bool tcp_accept_pending(const struct tcp_tcb *);

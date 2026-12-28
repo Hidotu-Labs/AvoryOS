@@ -29,6 +29,9 @@ void tlb_shootdown_page_for(uint64_t addr, uint64_t pml4);
 void tlb_shootdown_page_for_pcid(uint64_t addr, uint64_t pml4, uint16_t pcid);
 /* Invalidate every non-global translation for one address space. */
 void tlb_shootdown_context_for(uint64_t pml4);
+/* Same operation when the caller already knows the address space's PCID,
+ * avoiding a conservative all-PCID flush on foreign-mm reclaim. */
+void tlb_shootdown_context_for_pcid(uint64_t pml4, uint16_t pcid);
 
 void tlb_shootdown_all(void);
 
@@ -81,6 +84,12 @@ void tlb_flush_deferred(uint64_t addr, uint64_t pml4);
 void tlb_flush_deferred_context(uint64_t pml4);
 void tlb_flush_deferred_all(void);
 
+/* For a page of the address space loaded here, after its entry was changed and
+ * with interrupts masked: flush it and return true when no other CPU can hold
+ * a translation of it. Never waits, so it may be called with locks held.
+ * Returns false, with nothing flushed, when a shootdown is needed. */
+bool tlb_flush_page_if_local(uint64_t addr);
+
 /* Perform the queued invalidations and wait for the remote CPUs to
  * acknowledge.  Must only be called from a context that can take an IPI
  * (interrupts enabled): a masked caller cannot answer another CPU's
@@ -90,6 +99,14 @@ void tlb_flush_deferred_all(void);
  * locally invalidated and the caller must keep any emptied page-table frames
  * parked - a remote CPU may still be walking them. */
 bool tlb_flush_deferred_drain(void);
+
+/* True when no flush queued on this CPU is still outstanding, so frames parked
+ * on it may be freed. Call with interrupts masked. */
+bool tlb_flush_deferred_idle(void);
+
+/* Finish the drain a dead thread was killed in. */
+struct thread;
+void tlb_flush_deferred_abandoned(struct thread *t);
 void tlb_shootdown_reset_stats(void);
 
 /* `tlb_bench=1` on the kernel command line: measure the single-page shootdown

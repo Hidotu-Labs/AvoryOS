@@ -36,6 +36,7 @@
 
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
 #define MOVE_MOUNT_T_EMPTY_PATH 0x00000040
+#define MOVE_MOUNT_BENEATH 0x00000200
 
 /* MOUNT_ATTR_RDONLY/NOSUID/NODEV/NOEXEC share MS_*'s low bits, the same
  * encoding filesystem_mount_flags uses. */
@@ -114,14 +115,14 @@ static int fd_install_node(struct thread *t, vfs_node_t *node, bool cloexec,
   if (fd < 0)
     return -24; // EMFILE
   spinlock_acquire(&t->files->lock);
-  t->fd_offsets[fd] = 0;
-  t->fd_flags[fd] = open_flags | (cloexec ? FD_FLAGS_CLOEXEC_BIT : 0);
+  t->files->fd_offsets[fd] = 0;
+  t->files->fd_flags[fd] = open_flags | (cloexec ? FD_FLAGS_CLOEXEC_BIT : 0);
   if (!fd_path_set(t, fd, path)) {
     spinlock_release(&t->files->lock);
     fd_release_reserved(t, fd);
     return -12;
   }
-  t->fds[fd] = node;
+  t->files->fds[fd] = node;
   spinlock_release(&t->files->lock);
   return fd;
 }
@@ -167,7 +168,10 @@ static uint64_t sys_fsopen(uint64_t fstype_ptr, uint64_t flags, uint64_t a2,
   node->device = ctx;
   node->close = fs_context_close;
   node->read = fs_context_read;
-  node->statfs = fs_context_statfs;
+  static const struct vfs_node_ops fs_context_node_ops = {
+      .statfs = fs_context_statfs,
+  };
+  node->ops = &fs_context_node_ops;
 
   int fd = fd_install_node(t, node, flags & FSOPEN_CLOEXEC, 2 /* O_RDWR */,
                            "anon_inode:[fscontext]");
@@ -453,6 +457,10 @@ static uint64_t sys_move_mount(uint64_t from_dfd, uint64_t from_path_ptr,
   if (!t || (vfs_namespace_active() ? !capability_mount_ns_admin(t)
                                     : !capability_has_init_ns(t, CAP_SYS_ADMIN)))
     return (uint64_t)-1;
+  /* Mounting on top instead would hide the wrong mount from the umount that
+   * follows; EINVAL makes systemd unmount the old one first. */
+  if (flags & MOVE_MOUNT_BENEATH)
+    return (uint64_t)-22;
   char from_path[256], to_path[256];
   if (!from_path_ptr || !to_path_ptr ||
       !is_user_range((void *)from_path_ptr, 1) ||

@@ -24,55 +24,80 @@ struct pollfd {
   short revents;
 };
 
-/* Look up an fd safely across shared CLONE_FILES tables. Single-threaded
- * tables skip files->lock and vfs_node_ref(); shared tables pin the node. */
-static inline vfs_node_t *poll_get_fd_node(struct thread *t, int fd,
-                                           bool *pinned_out) {
-  *pinned_out = false;
-  if (!t || !t->files || fd < 0 || fd >= MAX_FDS)
+/* Larger sets use the heap. Also bounds how long files->lock, which masks
+ * interrupts, is held at a time. */
+#define POLL_STACK_FDS 64
+
+/* Caller holds files->lock, or the table is not shared. */
+static inline vfs_node_t *poll_fd_node(struct fd_table *files, int fd) {
+  if (!files || fd < 0 || (uint64_t)fd >= files->capacity)
     return NULL;
+  vfs_node_t *node = files->fds[fd];
+  return fd_is_valid_node(node) ? node : NULL;
+}
 
-  if (__atomic_load_n(&t->files->ref_count, __ATOMIC_ACQUIRE) > 1) {
-    vfs_node_t *node = NULL;
-    spinlock_acquire(&t->files->lock);
-    if ((uint64_t)fd < t->files->capacity) {
-      vfs_node_t *cand = t->files->fds[fd];
-      if (fd_is_valid_node(cand)) {
-        vfs_node_ref(cand);
-        node = cand;
-        *pinned_out = true;
-      }
+/* Resolve the set once for all passes of a poll. Another thread can close a
+ * descriptor of a shared table at any time, so those nodes are referenced. */
+static void poll_get_nodes(struct fd_table *files, bool shared,
+                           const struct pollfd *fds, vfs_node_t **nodes,
+                           uint64_t nfds) {
+  for (uint64_t i = 0; i < nfds;) {
+    uint64_t end = nfds - i > POLL_STACK_FDS ? i + POLL_STACK_FDS : nfds;
+    if (shared)
+      spinlock_acquire(&files->lock);
+    for (; i < end; i++) {
+      nodes[i] = poll_fd_node(files, fds[i].fd);
+      if (shared && nodes[i])
+        vfs_node_ref(nodes[i]);
     }
-    spinlock_release(&t->files->lock);
-    return node;
+    if (shared)
+      spinlock_release(&files->lock);
   }
+}
 
-  if ((uint64_t)fd < t->files->capacity) {
-    vfs_node_t *cand = t->files->fds[fd];
-    if (fd_is_valid_node(cand))
-      return cand;
+static void poll_put_nodes(bool shared, vfs_node_t **nodes, uint64_t nfds) {
+  if (!shared)
+    return;
+  for (uint64_t i = 0; i < nfds; i++)
+    if (nodes[i])
+      vfs_close(nodes[i]);
+}
+
+/* Follow descriptors closed or replaced during a sleep. Keeping the old
+ * reference would delay the last close until the poll returns. */
+static void poll_refresh_nodes(struct fd_table *files, bool shared,
+                               const struct pollfd *fds, vfs_node_t **nodes,
+                               uint64_t nfds) {
+  if (!shared)
+    return;
+  bool changed = false;
+  for (uint64_t i = 0; i < nfds && !changed;) {
+    uint64_t end = nfds - i > POLL_STACK_FDS ? i + POLL_STACK_FDS : nfds;
+    spinlock_acquire(&files->lock);
+    for (; i < end && !changed; i++)
+      changed = poll_fd_node(files, fds[i].fd) != nodes[i];
+    spinlock_release(&files->lock);
   }
-  return NULL;
+  if (changed) {
+    poll_put_nodes(shared, nodes, nfds);
+    poll_get_nodes(files, shared, fds, nodes, nfds);
+  }
 }
 
 /* Check all fds for readiness, return count of ready fds. */
-static int poll_check_fds(struct pollfd *fds, uint64_t nfds, struct thread *t) {
+static int poll_check_fds(struct pollfd *fds, vfs_node_t **nodes,
+                          uint64_t nfds) {
   int ready = 0;
   for (uint64_t i = 0; i < nfds; i++) {
-    int fd = fds[i].fd;
     fds[i].revents = 0;
-    if (fd < 0)
+    if (fds[i].fd < 0)
       continue;
-    bool pinned = false;
-    vfs_node_t *node = poll_get_fd_node(t, fd, &pinned);
-    if (!node) {
+    if (!nodes[i]) {
       fds[i].revents = POLLNVAL;
       ready++;
       continue;
     }
-    int ret = vfs_poll(node, fds[i].events);
-    if (pinned)
-      vfs_close(node);
+    int ret = vfs_poll(nodes[i], fds[i].events);
     /* poll handlers may describe every currently ready direction. Only
      * ERR/HUP/NVAL bypass the caller's interest mask. */
     if (ret > 0)
@@ -86,6 +111,33 @@ static int poll_check_fds(struct pollfd *fds, uint64_t nfds, struct thread *t) {
     }
   }
   return ready;
+}
+
+/* Copy a path into a /proc snapshot slot, truncated to fit. Runs for up to
+ * eight names on every poll, so it goes a word at a time. */
+static inline void poll_copy_path(char dst[48], const char *src) {
+  const uint64_t ones = 0x0101010101010101ULL;
+  for (uint64_t j = 0; j < 48; j += 8) {
+    const char *p = src + j;
+    uint64_t w = 0;
+    /* The word may reach past the string's allocation, but must not reach
+     * into the next page, which may be unmapped. */
+    if (((uint64_t)p & 4095) <= 4096 - 8)
+      __builtin_memcpy(&w, p, 8);
+    else
+      for (uint64_t k = 0; k < 8 && p[k]; k++)
+        w |= (uint64_t)(uint8_t)p[k] << (k * 8);
+    if (j == 40)
+      w &= ~0ULL >> 8; /* always terminated */
+    /* The lowest set bit marks the first NUL. Bytes after it are not ours
+     * to expose. */
+    uint64_t nul = (w - ones) & ~w & (ones << 7);
+    if (nul)
+      w &= nul ^ (nul - 1);
+    __builtin_memcpy(dst + j, &w, 8);
+    if (nul)
+      break;
+  }
 }
 
 static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
@@ -137,17 +189,12 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
         t->last_poll_events[i] = fds[i].events;
         const char *p = "?";
         if (FD_IN_RANGE(t, fd)) {
-          if (t->fd_paths && t->fd_paths[fd] && t->fd_paths[fd]->value[0])
-            p = t->fd_paths[fd]->value;
-          else if (t->fds && fd_is_valid_node(t->fds[fd]))
-            p = t->fds[fd]->name;
+          if (t->files->fd_paths && t->files->fd_paths[fd] && t->files->fd_paths[fd]->value[0])
+            p = t->files->fd_paths[fd]->value;
+          else if (t->files->fds && fd_is_valid_node(t->files->fds[fd]))
+            p = t->files->fds[fd]->name;
         }
-        uint64_t j = 0;
-        while (j < 47 && p[j]) {
-          t->last_poll_paths[i][j] = p[j];
-          j++;
-        }
-        t->last_poll_paths[i][j] = '\0';
+        poll_copy_path(t->last_poll_paths[i], p);
       } else {
         t->last_poll_fds[i] = -1;
         t->last_poll_events[i] = 0;
@@ -156,45 +203,31 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
     }
   }
 
+  wait_queue_entry_t stack_entries[POLL_STACK_FDS];
+  vfs_node_t *stack_nodes[POLL_STACK_FDS];
+  wait_queue_entry_t *wq_entries = stack_entries;
+  vfs_node_t **nodes = stack_nodes;
+  if (nfds > POLL_STACK_FDS) {
+    wq_entries = kmalloc_fallback(nfds * (sizeof(*wq_entries) + sizeof(*nodes)));
+    if (!wq_entries)
+      return (uint64_t)-12; // -ENOMEM
+    nodes = (vfs_node_t **)(wq_entries + nfds);
+  }
+
+  struct fd_table *files = t->files;
+  bool shared =
+      files && __atomic_load_n(&files->ref_count, __ATOMIC_ACQUIRE) > 1;
+  poll_get_nodes(files, shared, fds, nodes, nfds);
+
   /* Fast path: check immediately. */
-  int ready = poll_check_fds(fds, nfds, t);
+  int ready = poll_check_fds(fds, nodes, nfds);
   if (ready > 0 || timeout_ms == 0)
-    return (uint64_t)ready;
+    goto out;
 
   /* Slow path: block on wait queues while honoring the timeout. */
   uint64_t deadline = (timeout_ms != (uint64_t)-1)
                           ? lapic_timer_get_ticks() + timeout_ms
                           : (uint64_t)-1;
-
-  wait_queue_entry_t wq_stack[64];
-  wait_queue_t *wq_ptrs_stack[64];
-  vfs_node_t *wq_nodes_stack[64];
-  bool wq_pinned_stack[64];
-  wait_queue_entry_t *wq_entries = wq_stack;
-  wait_queue_t **wq_ptrs = wq_ptrs_stack;
-  vfs_node_t **wq_nodes = wq_nodes_stack;
-  bool *wq_pinned = wq_pinned_stack;
-  size_t max_wq = 64;
-
-  if (nfds > 64) {
-    size_t alloc_count = (nfds > MAX_FDS) ? MAX_FDS : (size_t)nfds;
-    wait_queue_entry_t *dyn_entries = kmalloc(alloc_count * sizeof(wait_queue_entry_t));
-    wait_queue_t **dyn_ptrs = kmalloc(alloc_count * sizeof(wait_queue_t *));
-    vfs_node_t **dyn_nodes = kmalloc(alloc_count * sizeof(vfs_node_t *));
-    bool *dyn_pinned = kmalloc(alloc_count * sizeof(bool));
-    if (dyn_entries && dyn_ptrs && dyn_nodes && dyn_pinned) {
-      wq_entries = dyn_entries;
-      wq_ptrs = dyn_ptrs;
-      wq_nodes = dyn_nodes;
-      wq_pinned = dyn_pinned;
-      max_wq = alloc_count;
-    } else {
-      if (dyn_entries) kfree(dyn_entries);
-      if (dyn_ptrs) kfree(dyn_ptrs);
-      if (dyn_nodes) kfree(dyn_nodes);
-      if (dyn_pinned) kfree(dyn_pinned);
-    }
-  }
 
   while (ready == 0) {
     if (thread_has_pending_signal(t)) {
@@ -205,51 +238,27 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
     if (deadline != (uint64_t)-1 && lapic_timer_get_ticks() >= deadline)
       break;
 
-    size_t wq_count = 0;
-    for (uint64_t i = 0; i < nfds && wq_count < max_wq; i++) {
-      int fd = fds[i].fd;
-      if (fd < 0)
-        continue;
-      bool pinned = false;
-      vfs_node_t *node = poll_get_fd_node(t, fd, &pinned);
-      if (!node)
-        continue;
-      if (node->wait_queue) {
-        wq_nodes[wq_count] = node;
-        wq_pinned[wq_count] = pinned;
-        wq_ptrs[wq_count] = (wait_queue_t *)node->wait_queue;
-        wq_entries[wq_count].thread = t;
-        wq_entries[wq_count].next = NULL;
-        wq_entries[wq_count].wq = NULL;
-        wq_entries[wq_count].thread_next = NULL;
-        wq_entries[wq_count].thread_prev = NULL;
-        wq_count++;
-      } else if (pinned) {
-        vfs_close(node);
-      }
-    }
-
     /* Keep IRQs masked across THREAD_BLOCKED, wait-queue registration, and
      * the post-registration readiness check so a timer tick cannot preempt
      * the thread while THREAD_BLOCKED is already set. */
     hal_irq_state_t irq_flags = hal_irq_save();
     if (sched_thread_killed(t)) {
       hal_irq_restore(irq_flags);
-      for (size_t i = 0; i < wq_count; i++) {
-        if (wq_pinned[i])
-          vfs_close(wq_nodes[i]);
-      }
       ready = -4; // -EINTR
       break;
     }
     uint64_t safety_at = lapic_timer_get_ticks() + POLL_SAFETY_NET_MS;
     t->wakeup_ticks = deadline < safety_at ? deadline : safety_at;
     t->state = THREAD_BLOCKED;
-    for (size_t i = 0; i < wq_count; i++) {
-      wait_queue_add(wq_ptrs[i], &wq_entries[i]);
+    size_t wq_count = 0;
+    for (uint64_t i = 0; i < nfds; i++) {
+      if (!nodes[i] || !nodes[i]->wait_queue)
+        continue;
+      wq_entries[wq_count++].wq = (wait_queue_t *)nodes[i]->wait_queue;
     }
+    wait_queue_add_batch(t, wq_entries, wq_count);
 
-    ready = poll_check_fds(fds, nfds, t);
+    ready = poll_check_fds(fds, nodes, nfds);
     bool sig_pending = (ready == 0) &&
                        (thread_has_pending_signal(t) || sched_thread_killed(t));
     if (ready > 0 || sig_pending) {
@@ -257,11 +266,7 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
         t->state = THREAD_RUNNING;
       t->wakeup_ticks = 0;
       hal_irq_restore(irq_flags);
-      for (size_t i = 0; i < wq_count; i++) {
-        wait_queue_remove(wq_ptrs[i], &wq_entries[i]);
-        if (wq_pinned[i])
-          vfs_close(wq_nodes[i]);
-      }
+      wait_queue_remove_batch(t, wq_entries, wq_count);
       if (sig_pending && ready == 0)
         ready = -4; // -EINTR
       break;
@@ -275,26 +280,21 @@ static uint64_t do_poll_wait(struct pollfd *fds, uint64_t nfds,
       t->state = THREAD_RUNNING;
     t->wakeup_ticks = 0;
 
-    for (size_t i = 0; i < wq_count; i++) {
-      wait_queue_remove(wq_ptrs[i], &wq_entries[i]);
-      if (wq_pinned[i])
-        vfs_close(wq_nodes[i]);
-    }
+    wait_queue_remove_batch(t, wq_entries, wq_count);
 
     if (thread_has_pending_signal(t) || sched_thread_killed(t)) {
       ready = -4; // -EINTR
       break;
     }
 
-    ready = poll_check_fds(fds, nfds, t);
+    poll_refresh_nodes(files, shared, fds, nodes, nfds);
+    ready = poll_check_fds(fds, nodes, nfds);
   }
 
-  if (wq_entries != wq_stack) {
+out:
+  poll_put_nodes(shared, nodes, nfds);
+  if (wq_entries != stack_entries)
     kfree(wq_entries);
-    kfree(wq_ptrs);
-    kfree(wq_nodes);
-    kfree(wq_pinned);
-  }
 
   return (uint64_t)ready;
 }
@@ -315,7 +315,7 @@ static uint64_t sys_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms,
   if (!is_user_range((void *)fds_ptr, bytes))
     return (uint64_t)-14;
   struct pollfd stack_fds[16];
-  struct pollfd *fds = nfds <= 16 ? stack_fds : kmalloc(bytes);
+  struct pollfd *fds = nfds <= 16 ? stack_fds : kmalloc_fallback(bytes);
   if (!fds)
     return (uint64_t)-12;
   if (copy_from_user(fds, (void *)fds_ptr, bytes)) {
@@ -412,7 +412,7 @@ static uint64_t do_pselect6(uint64_t nfds, uint64_t readfds, uint64_t writefds,
   if (nfds > MAX_FDS)
     nfds = MAX_FDS;
   struct pollfd stack_pfds[16];
-  struct pollfd *pfds = nfds <= 16 ? stack_pfds : kmalloc(nfds * sizeof(*pfds));
+  struct pollfd *pfds = nfds <= 16 ? stack_pfds : kmalloc_fallback(nfds * sizeof(*pfds));
   if (!pfds)
     return (uint64_t)-12; // ENOMEM
   uint64_t p_count = 0;
@@ -455,6 +455,13 @@ static uint64_t do_pselect6(uint64_t nfds, uint64_t readfds, uint64_t writefds,
     return ready;
   }
 
+  for (uint64_t i = 0; i < p_count; i++) {
+    if (pfds[i].revents & POLLNVAL) {
+      if (pfds != stack_pfds) kfree(pfds);
+      return (uint64_t)-9; // EBADF: a selected descriptor is not open
+    }
+  }
+
   if (readfds)
     memset((void *)readfds, 0, set_size);
   if (writefds)
@@ -467,14 +474,16 @@ static uint64_t do_pselect6(uint64_t nfds, uint64_t readfds, uint64_t writefds,
     if (pfds[i].revents == 0)
       continue;
     int fd = pfds[i].fd;
-    if (pfds[i].revents & (0x0001 | 0x0010 | 0x0008)) {
-      if (readfds)
-        ((uint64_t *)readfds)[fd / 64] |= (1ULL << (fd % 64));
+    /* Report only what the caller asked for: a count without a bit makes
+     * programs loop. Errors and hang-ups wake both directions. */
+    if ((pfds[i].events & POLLIN) && readfds &&
+        (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+      ((uint64_t *)readfds)[fd / 64] |= (1ULL << (fd % 64));
       res_count++;
     }
-    if (pfds[i].revents & 0x0004) {
-      if (writefds)
-        ((uint64_t *)writefds)[fd / 64] |= (1ULL << (fd % 64));
+    if ((pfds[i].events & POLLOUT) && writefds &&
+        (pfds[i].revents & (POLLOUT | POLLHUP | POLLERR))) {
+      ((uint64_t *)writefds)[fd / 64] |= (1ULL << (fd % 64));
       res_count++;
     }
   }

@@ -59,6 +59,12 @@ uint32_t procfs_cmdline_read(vfs_node_t *node, uint32_t offset, uint32_t size, u
 uint32_t procfs_diskstats_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_drmstalls_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_drmstats_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+uint32_t procfs_sys_thp_enabled_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+uint32_t procfs_sys_thp_enabled_write(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+uint32_t procfs_kworkers_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+uint32_t procfs_gpu_frames_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+uint32_t procfs_sysrq_write(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+uint32_t procfs_gpu_frames_write(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_gpu_debug_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_gpu_debug_write(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_heapinfo_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
@@ -97,9 +103,11 @@ uint32_t procfs_pid_id_map_read(vfs_node_t *node, uint32_t offset, uint32_t size
 uint32_t procfs_pid_id_map_write(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_pid_io_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_pid_maps_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+uint32_t procfs_pid_smaps_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_pid_mountinfo_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_pid_mountstats_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_pid_numa_maps_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
+uint32_t procfs_pid_oom_score_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_pid_oom_score_adj_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_pid_oom_score_adj_write(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);
 uint32_t procfs_pid_setgroups_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer);

@@ -43,8 +43,9 @@ int linuxkpi_poll_register(struct kpi_poll_link **file_links, wait_queue_head_t 
   fresh->file_next = *file_links;
   *file_links = fresh;
   fresh->queue_next = q->kpi_poll_links;
-  q->kpi_poll_links = fresh;
+  WRITE_ONCE(q->kpi_poll_links, fresh);
   spin_unlock_irqrestore(&kpi_poll_lock, flags);
+  smp_mb(); /* see kpi_poll_notify() */
   return 0;
 }
 
@@ -87,8 +88,14 @@ void linuxkpi_poll_free(wait_queue_head_t *q) {
   spin_unlock_irqrestore(&kpi_poll_lock, flags);
 }
 
+/* Most queues are never polled, and the lock is shared by all of them. */
 static void kpi_poll_notify(wait_queue_head_t *q) {
   unsigned long flags;
+  /* Pairs with the barrier in linuxkpi_poll_register(): either this sees the
+   * link, or the poll callback sees what the waker changed. */
+  smp_mb();
+  if (!READ_ONCE(q->kpi_poll_links))
+    return;
   spin_lock_irqsave(&kpi_poll_lock, flags);
   for (struct kpi_poll_link *link = q->kpi_poll_links; link;
        link = link->queue_next)

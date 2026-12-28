@@ -1,0 +1,524 @@
+#include "evdev_internal.h"
+
+// VFS write callback.
+//
+// Linux evdev nodes accept EV_LED / EV_REP / EV_SYN records from userspace;
+// Xorg's evdev driver batches five EV_LED events plus SYN_REPORT to sync the
+// keyboard LEDs and treats a short write as a failure ("Failed to set
+// keyboard controls").  Consume the whole buffer and remember the LED state
+// so the error storm stops and EVIOCGLED has something to report.
+static uint32_t evdev_vfs_write(struct vfs_node *node, uint32_t offset,
+                                uint32_t size, uint8_t *buffer) {
+  (void)offset;
+  evdev_device_t *dev = node ? (evdev_device_t *)node->device : NULL;
+  if (!dev || !buffer)
+    return (uint32_t)-14; // -EFAULT
+
+  if (size == 0)
+    return 0;
+  if (size % sizeof(struct input_event))
+    return (uint32_t)-22; // -EINVAL: partial records are not writable
+
+  uint32_t count = size / sizeof(struct input_event);
+  for (uint32_t i = 0; i < count; i++) {
+    const struct input_event *ev =
+        (const struct input_event *)(buffer + i * sizeof(struct input_event));
+
+    switch (ev->type) {
+    case EV_LED:
+      if (ev->code < 8) {
+        spinlock_acquire(&dev->lock);
+        if (ev->value)
+          dev->led_state |= (uint8_t)(1u << ev->code);
+        else
+          dev->led_state &= (uint8_t)~(1u << ev->code);
+        spinlock_release(&dev->lock);
+      }
+      break;
+    case EV_REP:
+    case EV_SYN:
+      break;
+    default:
+      return (uint32_t)-22; // -EINVAL
+    }
+  }
+
+  return size;
+}
+
+// Helper: set a bit in a bitmask array
+static void set_bit(uint8_t *mask, int bit) {
+  mask[bit / 8] |= (1 << (bit % 8));
+}
+
+// VFS ioctl callback
+static int evdev_vfs_ioctl(struct vfs_node *node, uint32_t request,
+                           uint64_t arg) {
+  evdev_device_t *dev = (evdev_device_t *)node->device;
+  if (!dev)
+    return -1;
+
+  // Decode the ioctl command
+  // EVIOCGVERSION = 0x80044501
+  if (request == 0x80044501) {
+    uint32_t *version = (uint32_t *)arg;
+    if (!version)
+      return -14;
+    *version = 0x010001; // Linux input driver version 1.0.1
+    return 0;
+  }
+
+  // EVIOCGID = 0x80084502
+  if (request == 0x80084502) {
+    struct input_id *id = (struct input_id *)arg;
+    if (!id)
+      return -14;
+    *id = dev->id;
+    return 0;
+  }
+
+  // EVIOCGRAB = 0x40044590, EVIOCREVOKE = 0x40044591, EVIOCSCLOCKID = 0x400445A0
+  if (request == 0x40044590 || request == 0x40044591 || request == 0x400445A0) {
+    // Accept grab/ungrab/revoke/clockid but do nothing (single-user OS)
+    return 0;
+  }
+
+  // EVIOCGNAME(len) — command byte 0x06 in the 0x45xx range
+  // Format: 0x8000_4506 | (len << 16)
+  if ((request & 0xC000FFFF) == 0x80004506) {
+    char *buf = (char *)arg;
+    if (!buf)
+      return -14;
+    uint32_t len = (request >> 16) & 0x3FFF;
+    if (len == 0)
+      return 0;
+    uint32_t name_len = strlen(dev->name);
+    if (name_len >= len)
+      name_len = len - 1;
+    memcpy(buf, dev->name, name_len);
+    buf[name_len] = '\0';
+    return (int)name_len;
+  }
+
+  // EVIOCGPHYS(len)
+  if ((request & 0xC000FFFF) == 0x80004507) {
+    char *buf = (char *)arg;
+    if (!buf)
+      return -14;
+    uint32_t len = (request >> 16) & 0x3FFF;
+    if (len == 0)
+      return 0;
+    uint32_t phys_len = strlen(dev->phys);
+    if (phys_len >= len)
+      phys_len = len - 1;
+    memcpy(buf, dev->phys, phys_len);
+    buf[phys_len] = '\0';
+    return (int)phys_len;
+  }
+
+  // EVIOCGUNIQ(len)
+  if ((request & 0xC000FFFF) == 0x80004508) {
+    char *buf = (char *)arg;
+    if (!buf)
+      return -14;
+    uint32_t len = (request >> 16) & 0x3FFF;
+    if (len > 0)
+      buf[0] = '\0';
+    return 0;
+  }
+
+  // EVIOCGPROP(len)
+  if ((request & 0xC000FFFF) == 0x80004509) {
+    uint8_t *buf = (uint8_t *)arg;
+    if (!buf)
+      return -14;
+    uint32_t len = (request >> 16) & 0x3FFF;
+    memset(buf, 0, len);
+    if (dev->type == EVDEV_MOUSE && mouse_has_absolute_axes() && len)
+      set_bit(buf, 0); /* INPUT_PROP_POINTER: absolute desktop pointer */
+    return (int)len;
+  }
+
+  // EVIOCGKEY(len) = 0x80xx4518
+  // EVIOCGLED(len) = 0x80xx4519
+  // EVIOCGSW(len)  = 0x80xx451b
+  if ((request & 0xC000FFFF) == 0x80004518 ||
+      (request & 0xC000FFFF) == 0x80004519 ||
+      (request & 0xC000FFFF) == 0x8000451b) {
+    uint8_t *buf = (uint8_t *)arg;
+    if (!buf)
+      return -14;
+    uint32_t len = (request >> 16) & 0x3FFF;
+    memset(buf, 0, len);
+    if ((request & 0xC000FFFF) == 0x80004518) {
+      uint32_t state_len = sizeof(dev->key_state);
+      if (state_len > len)
+        state_len = len;
+      spinlock_acquire(&dev->lock);
+      memcpy(buf, dev->key_state, state_len);
+      spinlock_release(&dev->lock);
+    } else if ((request & 0xC000FFFF) == 0x80004519) {
+      if (len > 0) {
+        spinlock_acquire(&dev->lock);
+        buf[0] = dev->led_state;
+        spinlock_release(&dev->lock);
+      }
+    } else if (len > 0) {
+      spinlock_acquire(&dev->lock);
+      buf[0] = dev->sw_state;
+      spinlock_release(&dev->lock);
+    }
+    return (int)len;
+  }
+  
+  // EVIOCGABS(abs) = 0x80184540 + abs
+  if ((request & 0xC000FFC0) == 0x80004540) {
+    struct input_absinfo *abs = (struct input_absinfo *)arg;
+    if (!abs) return -14;
+    memset(abs, 0, sizeof(struct input_absinfo));
+    uint8_t axis = request & 0x3F;
+    if (dev->type == EVDEV_MOUSE && mouse_has_absolute_axes() &&
+        (axis == ABS_X || axis == ABS_Y)) {
+        abs->minimum = 0;
+        abs->maximum = 32767;
+        spinlock_acquire(&dev->lock);
+        abs->value = dev->abs_value[axis];
+        spinlock_release(&dev->lock);
+        return 0;
+    }
+    return -22;
+  }
+
+  // EVIOCGREP = 0x80084503, EVIOCSREP = 0x40084503
+  if (request == 0x80084503 || request == 0x40084503) {
+      if (request == 0x80084503) {
+          uint32_t *rep = (uint32_t *)arg;
+          if (rep) {
+              rep[0] = 250; // delay
+              rep[1] = 33;  // period
+          }
+      }
+      return 0;
+  }
+
+  // EVIOCGBIT(ev, len) — 0x80004520 | (ev << 8) | (len << 16)
+  // Returns which event codes are supported for a given event type.
+  if ((request & 0xC00000FF) == 0x80000020 && ((request >> 8) & 0xFF) >= 0x45) {
+    // Reparse: the low 16 bits are 0x45EE where EE = event type field
+    // Actually the encoding for EVIOCGBIT is complex. Let's match directly.
+  }
+
+  // Simpler approach: match the fixed bottom byte pattern
+  // EVIOCGBIT(0, len)  = 0x80xx4520  — supported event types
+  // EVIOCGBIT(1, len)  = 0x80xx4521  — supported KEY codes
+  // EVIOCGBIT(2, len)  = 0x80xx4522  — supported REL codes
+  // EVIOCGBIT(3, len)  = 0x80xx4523  — supported ABS codes
+  uint32_t cmd_base = request & 0xC000FFFF;
+  if (cmd_base >= 0x80004520 && cmd_base <= 0x80004540) {
+    uint8_t *buf = (uint8_t *)arg;
+    if (!buf)
+      return -14;
+    uint32_t len = (request >> 16) & 0x3FFF;
+    uint32_t ev_type = (request & 0xFF) - 0x20; // 0x20 offsets from 0x4520
+
+    // Zero-fill the output
+    memset(buf, 0, len);
+
+    if (ev_type == 0) {
+      // EV_SYN bitmask (which event types this device supports)
+      if (EV_SYN / 8 < (int)len)
+        set_bit(buf, EV_SYN);
+      if (dev->type != EVDEV_LID && EV_KEY / 8 < (int)len)
+        set_bit(buf, EV_KEY);
+      if (dev->type == EVDEV_LID && EV_SW / 8 < (int)len)
+        set_bit(buf, EV_SW);
+      if (dev->type == EVDEV_MOUSE && EV_REL / 8 < (int)len)
+        set_bit(buf, EV_REL);
+      if (dev->type == EVDEV_MOUSE && mouse_has_absolute_axes() &&
+          EV_ABS / 8 < (int)len)
+        set_bit(buf, EV_ABS);
+      if (dev->type == EVDEV_KEYBOARD && EV_LED / 8 < (int)len)
+        set_bit(buf, EV_LED);
+      return 0;
+    }
+
+    if (ev_type == EV_KEY) {
+      // Supported key/button codes
+      if (dev->type == EVDEV_KEYBOARD) {
+        // Report all standard keys
+        for (int i = 0; i < 256; i++) {
+          if (i / 8 < (int)len)
+            set_bit(buf, i);
+        }
+        for (int i = KEY_TOUCHPAD_ON; i <= KEY_TOUCHPAD_OFF; i++)
+          if (i / 8 < (int)len)
+            set_bit(buf, i);
+      } else if (dev->type == EVDEV_MOUSE) {
+        // BTN_LEFT (0x110) / BTN_MOUSE = 272, plus side/extra buttons
+        for (int b = BTN_LEFT; b <= BTN_EXTRA; b++) {
+          if (b / 8 < (int)len)
+            set_bit(buf, b);
+        }
+      }
+      return 0;
+    }
+
+    if (ev_type == EV_REL) {
+      if (dev->type == EVDEV_MOUSE) {
+        if (!mouse_has_absolute_axes() && REL_X / 8 < (int)len)
+          set_bit(buf, REL_X);
+        if (!mouse_has_absolute_axes() && REL_Y / 8 < (int)len)
+          set_bit(buf, REL_Y);
+        if (REL_WHEEL / 8 < (int)len)
+          set_bit(buf, REL_WHEEL);
+        if (REL_HWHEEL / 8 < (int)len)
+          set_bit(buf, REL_HWHEEL);
+      }
+      return 0;
+    }
+
+    if (ev_type == EV_ABS) {
+      if (dev->type == EVDEV_MOUSE && mouse_has_absolute_axes()) {
+        if (ABS_X / 8 < (int)len) set_bit(buf, ABS_X);
+        if (ABS_Y / 8 < (int)len) set_bit(buf, ABS_Y);
+      }
+      return 0;
+    }
+
+    if (ev_type == EV_LED) {
+      if (dev->type == EVDEV_KEYBOARD) {
+        if (LED_NUML / 8 < (int)len)
+          set_bit(buf, LED_NUML);
+        if (LED_CAPSL / 8 < (int)len)
+          set_bit(buf, LED_CAPSL);
+        if (LED_SCROLLL / 8 < (int)len)
+          set_bit(buf, LED_SCROLLL);
+      }
+      return 0;
+    }
+
+    if (ev_type == EV_SW) {
+      if (dev->type == EVDEV_LID && SW_LID / 8 < (int)len)
+        set_bit(buf, SW_LID);
+      return 0;
+    }
+
+    // Other event types: return zero-filled
+    return 0;
+  }
+
+  // FIONREAD (0x541B) — how many bytes are readable without blocking.
+  // Return the number of complete input_event structs in the queue.
+  if (request == 0x541B) {
+    int *count = (int *)arg;
+    if (!count)
+      return -14;
+    evdev_client_t *client = evdev_client(node);
+    spinlock_acquire(&dev->lock);
+    uint32_t tail = client ? client->tail : dev->tail;
+    uint32_t avail = (dev->head - tail + EVDEV_RING_SIZE) % EVDEV_RING_SIZE;
+    *count = (int)(avail * sizeof(struct input_event));
+    spinlock_release(&dev->lock);
+    return 0;
+  }
+
+  // Silently reject TTY/serial/VT ioctls that programs probe on every fd.
+  // These are always invalid on an evdev node; returning ENOTTY (-25) is
+  // correct and the caller is expected to handle it gracefully.
+  // Ranges:
+  //   0x5400–0x54FF  TIOC* / termios ioctls  (e.g. TIOCGETD=0x540B, TCGETS=0x5401)
+  //   0x5600–0x56FF  TIOCLINUX family
+  //   0x4B00–0x4BFF  KIOCSOUND / keyboard console ioctls (KDGKBTYPE etc.)
+  //   0x5900–0x59FF  HDIO (hard disk — opened on wrong fd)
+  //   0x0000–0x00FF  old tty ioctl range
+  uint8_t ioctl_type = (request >> 8) & 0xFF;
+  if (ioctl_type == 0x54 || ioctl_type == 0x56 || ioctl_type == 0x4B ||
+      ioctl_type == 0x59 || (request & 0xFFFFFF00) == 0) {
+    // Known-harmless: don't log, just return ENOTTY so the caller can handle it
+    return -25; // ENOTTY
+  }
+
+  // Only log ioctls that are in the EVIOC range (0x45xx) but unhandled —
+  // those represent missing evdev feature coverage worth knowing about.
+  if (((request & 0xFF) >= 0x00 && (request & 0xFF00) == 0x4500) ||
+      ((request >> 8 & 0xFF) == 0x45)) {
+    kprintf("%s", ("[EVDEV] unknown ioctl "));
+    kprintf("0x%08X", (unsigned)(request));
+    kprintf("%s", ("\n"));
+  }
+  return -25; // ENOTTY
+}
+
+// PS/2 scancode → Linux evdev keycode translation
+// For the base range (scancode 0x00–0x58), the PS/2 set-1 scancode equals
+// the Linux evdev keycode. Extended scancodes (0xE0 prefix) need a lookup.
+static const uint8_t extended_scancode_to_keycode[] = {
+    // Index = PS/2 scancode (after E0 prefix), value = Linux keycode
+    // We only populate the ones we care about; rest are 0.
+    [0x1C] = KEY_KPENTER_EV, [0x1D] = KEY_RIGHTCTRL, [0x35] = KEY_KPSLASH_EV,
+    [0x38] = KEY_RIGHTALT,   [0x47] = KEY_HOME_EV,   [0x48] = KEY_UP_EV,
+    [0x49] = KEY_PAGEUP_EV,  [0x4B] = KEY_LEFT_EV,   [0x4D] = KEY_RIGHT_EV,
+    [0x4F] = KEY_END_EV,     [0x50] = KEY_DOWN_EV,   [0x51] = KEY_PAGEDOWN_EV,
+    [0x52] = KEY_INSERT_EV,  [0x53] = KEY_DELETE_EV,
+    // Media, system and Super keys, as Linux's atkbd maps them
+    [0x10] = KEY_PREVIOUSSONG, [0x19] = KEY_NEXTSONG,  [0x20] = KEY_MUTE,
+    [0x21] = KEY_CALC,         [0x22] = KEY_PLAYPAUSE, [0x24] = KEY_STOPCD,
+    [0x2E] = KEY_VOLUMEDOWN,   [0x30] = KEY_VOLUMEUP,  [0x32] = KEY_HOMEPAGE,
+    [0x37] = KEY_SYSRQ,        [0x46] = KEY_PAUSE,     [0x5B] = KEY_LEFTMETA,
+    [0x5C] = KEY_RIGHTMETA,    [0x5D] = KEY_COMPOSE,   [0x5E] = KEY_POWER,
+    [0x5F] = KEY_SLEEP,        [0x63] = KEY_WAKEUP,    [0x65] = KEY_SEARCH,
+    [0x66] = KEY_BOOKMARKS,    [0x67] = KEY_REFRESH,   [0x68] = KEY_STOP,
+    [0x69] = KEY_FORWARD,      [0x6A] = KEY_BACK,      [0x6B] = KEY_COMPUTER,
+    [0x6C] = KEY_MAIL,         [0x6D] = KEY_MEDIA,
+};
+
+// Convert a PS/2 scancode to a Linux evdev keycode.
+// Returns 0 if unmapped.
+uint16_t evdev_ps2_to_keycode(uint8_t scancode, bool is_extended) {
+  if (is_extended) {
+    if (scancode < sizeof(extended_scancode_to_keycode))
+      return extended_scancode_to_keycode[scancode];
+    return 0;
+  }
+  // Base scancodes 1-88 map directly to Linux keycodes 1-88
+  if (scancode >= 1 && scancode <= 88)
+    return scancode;
+  return 0;
+}
+
+// Create a VFS node for an evdev device
+static void evdev_create_node(evdev_device_t *dev, const char *node_name, vfs_node_t *input_dir) {
+  vfs_node_t *node = kmalloc(sizeof(vfs_node_t));
+  if (!node)
+    return;
+
+  vfs_node_init(node);
+  strcpy(node->name, node_name);
+  node->flags = FS_CHARDEV | FS_PERSISTENT | FS_NONBLOCK;
+  node->mask = 0666;
+  node->device = dev;
+
+  // Set device number (major 13, minor 64+) for libinput/seatd discovery
+  if (strcmp(node_name, "event0") == 0) {
+    node->inode = (13 << 8) | 64;
+  } else if (strcmp(node_name, "event1") == 0) {
+    node->inode = (13 << 8) | 65;
+  } else if (strcmp(node_name, "event2") == 0) {
+    node->inode = (13 << 8) | 66;
+  }
+  node->read = evdev_vfs_read;
+  node->write = evdev_vfs_write;
+  node->poll = evdev_vfs_poll;
+  node->ioctl = evdev_vfs_ioctl;
+  node->open_instance = evdev_open_instance;
+  node->wait_queue = &dev->wait;
+
+  dev->vfs_node = node;
+
+  // 1. Register in the framebuffer device registry for syscall bypass
+  char reg_name[64];
+  strcpy(reg_name, "input/");
+  strcat(reg_name, node_name);
+  fb_register_device_node(reg_name, node);
+  fb_register_device_node(node_name, node);
+
+  // 2. Mount in the real VFS tree
+  if (input_dir) {
+    ramfs_mount_node(input_dir, node);
+  }
+
+  // If this is the mouse (event1), add standard aliases for X11
+  if (strcmp(node_name, "event1") == 0) {
+    fb_register_device_node("input/mice", node);
+    fb_register_device_node("psaux", node);
+    fb_register_device_node("mouse", node);
+    
+    if (input_dir) {
+       vfs_node_t *mice = kmalloc(sizeof(vfs_node_t));
+       if (mice) {
+         vfs_node_init(mice);
+         // Do not memcpy - it would break the list heads initialized above.
+         // Manually copy the necessary fields for this alias.
+         strcpy(mice->name, "mice");
+         mice->flags = node->flags;
+         mice->mask = node->mask;
+         mice->device = node->device;
+         mice->read = node->read;
+         mice->write = node->write;
+         mice->poll = node->poll;
+         mice->ioctl = node->ioctl;
+         mice->open_instance = node->open_instance;
+         mice->wait_queue = node->wait_queue;
+         mice->inode = node->inode;
+         ramfs_mount_node(input_dir, mice);
+       }
+    }
+  }
+}
+
+// Initialization
+void evdev_init(void) {
+  // Ensure /dev/input exist
+  vfs_node_t *input_dir = NULL;
+  vfs_node_t *dev_dir = vfs_resolve_path("/dev");
+  if (dev_dir) {
+    if (VFS_OP(dev_dir, mkdir)) {
+        dev_dir->ops->mkdir(dev_dir, "input", 0755);
+    }
+    input_dir = vfs_resolve_path("/dev/input");
+  }
+
+  // Keyboard device (event0)
+  memset(&kbd_evdev, 0, sizeof(kbd_evdev));
+  kbd_evdev.type = EVDEV_KEYBOARD;
+  strcpy(kbd_evdev.name, "AT Translated Set 2 keyboard");
+  strcpy(kbd_evdev.phys, "isa0060/serio0/input0");
+  kbd_evdev.id.bustype = BUS_I8042;
+  kbd_evdev.id.vendor = 0x0001;
+  kbd_evdev.id.product = 0x0001;
+  kbd_evdev.id.version = 0xAB41;
+  wait_queue_init(&kbd_evdev.wait);
+  spinlock_init(&kbd_evdev.lock);
+
+  evdev_create_node(&kbd_evdev, "event0", input_dir);
+
+  // Mouse device (event1)
+  memset(&mouse_evdev, 0, sizeof(mouse_evdev));
+  mouse_evdev.type = EVDEV_MOUSE;
+  strcpy(mouse_evdev.name, "ImExPS/2 Generic Explorer Mouse");
+  strcpy(mouse_evdev.phys, "isa0060/serio1/input0");
+  mouse_evdev.id.bustype = BUS_I8042;
+  mouse_evdev.id.vendor = 0x0002;
+  mouse_evdev.id.product = 0x0005;
+  mouse_evdev.id.version = 0x0000;
+  wait_queue_init(&mouse_evdev.wait);
+  spinlock_init(&mouse_evdev.lock);
+
+  evdev_create_node(&mouse_evdev, "event1", input_dir);
+
+  evdev_ready = true;
+
+  kprintf("%s", (
+      "[OK] evdev input subsystem initialized (event0=kbd, event1=mouse)\n"));
+}
+
+void evdev_register_lid(bool closed) {
+  if (!evdev_ready || lid_ready)
+    return;
+  // lid_evdev is zero-initialized and unused until here.
+  lid_evdev.type = EVDEV_LID;
+  strcpy(lid_evdev.name, "Lid Switch");
+  strcpy(lid_evdev.phys, "PNP0C0D/button/input0");
+  lid_evdev.id.bustype = BUS_HOST;
+  lid_evdev.id.product = 0x0005; // as Linux's ACPI button driver
+  lid_evdev.sw_state = closed ? 1u << SW_LID : 0;
+  wait_queue_init(&lid_evdev.wait);
+  spinlock_init(&lid_evdev.lock);
+
+  vfs_node_t *input_dir = vfs_resolve_path("/dev/input");
+  evdev_create_node(&lid_evdev, "event2", input_dir);
+  __atomic_store_n(&lid_ready, true, __ATOMIC_RELEASE);
+  // Last: this announces the device to udev, which then opens the node.
+  sysfs_lid_switch_register();
+  kprintf("[OK] evdev: event2=lid switch\n");
+}

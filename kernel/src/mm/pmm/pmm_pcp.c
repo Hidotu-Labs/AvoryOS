@@ -163,6 +163,7 @@ __attribute__((optimize("O3"))) void *pmm_pcp_alloc_page(void) {
       pmm_pcp_free_batch_to_zones(overflow, overflow_count);
   }
 
+  pmm_check_low_watermark();
   return page;
 }
 
@@ -404,7 +405,38 @@ bool pmm_zero_pool_needs_refill(void) {
   if (!cpu || cpu->cpu_id >= MAX_CPUS)
     return false;
   return __atomic_load_n(&zero_count[cpu->cpu_id], __ATOMIC_RELAXED) <
-         ZERO_POOL_CAP;
+             ZERO_POOL_CAP &&
+         !pmm_memory_low(); /* others need the pages more */
+}
+
+/* The last resort when the buddy lists are empty: a frame from the caches of
+ * any CPU. pmm_get_free_pages() counts those as free, so code that checks it
+ * and leaves a reserve must be able to get them. */
+void *pmm_pcp_steal_page(void) {
+  if (!pcp_initialized)
+    return NULL;
+  uint32_t ncpus = cpu_get_count();
+  if (ncpus == 0 || ncpus > MAX_CPUS)
+    ncpus = MAX_CPUS;
+  for (uint32_t i = 0; i < ncpus; i++) {
+    struct pcp_cache *pcp = &pcp_caches[i];
+    if (!__atomic_load_n(&pcp->count, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&zero_count[i], __ATOMIC_RELAXED))
+      continue;
+    void *page = NULL;
+    spinlock_acquire(&pcp->lock);
+    if (pcp->count > 0)
+      page = pcp->pages[--pcp->count];
+    else if (zero_count[i] > 0)
+      page = zero_pool[i][--zero_count[i]];
+    if (page)
+      __atomic_store_n(&pmm_refcounts[(uint64_t)page / PAGE_SIZE -
+                                      pmm_lowest_page], 1, __ATOMIC_RELEASE);
+    spinlock_release(&pcp->lock);
+    if (page)
+      return page;
+  }
+  return NULL;
 }
 
 size_t pmm_zero_pool_total_cached(void) {

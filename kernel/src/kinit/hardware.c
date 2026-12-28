@@ -16,6 +16,7 @@
 #include "drivers/usb/uhci.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/usb_audio.h"
+#include "drivers/usb/usb_video.h"
 #include "drivers/usb/usb_mouse.h"
 #include "drivers/usb/xhci.h"
 #include "lib/string.h"
@@ -91,7 +92,9 @@ static void usb_init_run(void) {
 #ifdef USB_MOUSE_SELFTEST
   usb_mouse_selftest();
 #endif
+  ehci_start_port_worker();
   usb_audio_start_worker();
+  usb_video_start_worker();
   __atomic_store_n(&usb_init_done, true, __ATOMIC_RELEASE);
 }
 

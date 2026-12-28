@@ -2,10 +2,16 @@
  *
  * Callbacks are drained by a dedicated kthread, so irq_work_queue() is safe
  * from atomic context.  Ordering matches upstream's "eventually, not
- * re-entered" contract; callbacks are serialized. */
+ * re-entered" contract; callbacks are serialized.
+ *
+ * Callbacks run with interrupts disabled, as in Linux, and must not sleep.
+ * Drivers depend on it: i915's signal_irq_work() takes gt->irq_lock with a
+ * plain spin_lock(), and the GT interrupt handler takes the same lock.  With
+ * interrupts enabled that handler could land on the CPU holding the lock and
+ * spin forever ("cpu N stopped taking timer ticks", current = irq_work). */
 
 #include <linux/irq_work.h>
-#include <linux/delay.h>
+#include <linux/irqflags.h>
 #include <linux/kthread.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -23,6 +29,7 @@ static struct irq_work *irq_work_tail;
  * defers via kfree_rcu, but the same rule keeps both safe). */
 static struct irq_work *irq_work_current;
 static struct wait_queue_head irq_work_wait;
+static struct wait_queue_head irq_work_done; /* irq_work_sync() callers */
 static struct kpi_service irq_work_svc;
 
 void init_irq_work(struct irq_work *work, void (*func)(struct irq_work *)) {
@@ -58,6 +65,10 @@ bool irq_work_queue(struct irq_work *work) {
 
 static int irq_work_kthread(void *arg) {
   (void)arg;
+
+  /* Linux runs these from an interrupt. GPU fences between two drivers are
+   * signalled here, so a busy CPU must not hold them up. */
+  set_user_nice(current, -20);
 
   for (;;) {
     unsigned long flags;
@@ -99,36 +110,47 @@ static int irq_work_kthread(void *arg) {
     func = work ? work->func : NULL;
     spin_unlock_irqrestore(&irq_work_lock, flags);
 
-    if (func)
+    if (func) {
+      local_irq_save(flags);
       func(work);
+      local_irq_restore(flags);
+    }
     if (work) {
       spin_lock_irqsave(&irq_work_lock, flags);
       /* Clears only the side record, never the (possibly freed) object. */
       __atomic_store_n(&irq_work_current, NULL, __ATOMIC_RELEASE);
       spin_unlock_irqrestore(&irq_work_lock, flags);
+      /* A waiter joins the list before it checks under irq_work_lock, so one
+       * that saw this work running is visible here. */
+      if (!list_empty(&irq_work_done.head))
+        wake_up_all(&irq_work_done);
     }
   }
 }
 
-void irq_work_sync(struct irq_work *work) {
+/* Queue -> running and callback requeue -> completion must be observed
+ * as one snapshot. Separate loads can miss a requeue made by a callback
+ * between the queued load and the current load. */
+static bool irq_work_busy(struct irq_work *work) {
   unsigned long flags;
   bool busy;
+
+  spin_lock_irqsave(&irq_work_lock, flags);
+  busy = work->queued || irq_work_current == work;
+  spin_unlock_irqrestore(&irq_work_lock, flags);
+  return busy;
+}
+
+/* The caller must keep the object alive and exclude new external producers
+ * before teardown. */
+void irq_work_sync(struct irq_work *work) {
   if (!work)
     return;
-  /* Queue -> running and callback requeue -> completion must be observed
-   * as one snapshot. Separate loads can miss a requeue made by a callback
-   * between the queued load and the current load. The caller must keep the
-   * object alive and exclude new external producers before teardown. */
-  do {
-    spin_lock_irqsave(&irq_work_lock, flags);
-    busy = work->queued || irq_work_current == work;
-    spin_unlock_irqrestore(&irq_work_lock, flags);
-    if (busy)
-      msleep(1);
-  } while (busy);
+  wait_event(irq_work_done, !irq_work_busy(work));
 }
 
 void linuxkpi_irq_work_init(void) {
   init_waitqueue_head(&irq_work_wait);
+  init_waitqueue_head(&irq_work_done);
   kpi_service_init(&irq_work_svc, "irq_work", irq_work_kthread, NULL);
 }

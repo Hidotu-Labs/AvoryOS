@@ -8,6 +8,7 @@
 #include <ascension/cpu/features.h>
 #define PAGE_SIZE 4096
 extern void syscall_dispatcher(struct syscall_regs *regs);
+extern int clock_read(uint64_t clk_id, uint64_t ts[2]);
 #include "../../hal/hal.h"
 #include "../../lib/string.h"
 #include "../../console/klog.h"
@@ -146,6 +147,7 @@ static int compat_syscall_number(uint32_t number) {
   case 150: return SYS_MLOCK;
   case 151: return SYS_MUNLOCK;
   case 158: return SYS_SCHED_YIELD;
+  case 163: return SYS_MREMAP; /* all five arguments are plain longs */
   case 168: return SYS_POLL;
   case 174: return SYS_RT_SIGACTION;
   case 175: return SYS_RT_SIGPROCMASK;
@@ -347,6 +349,7 @@ static int compat_prepare(struct registers *r, struct syscall_regs *s) {
     s->rdx = (uint32_t)r->rcx;
     s->r10 = nr == 196 ? 0x100 : 0;
   }
+  if (nr == 403 || nr == 406) s->rdi=(int32_t)r->rbx; /* CPU-time clocks */
   if (nr == 97) { s->rsi=(int32_t)r->rcx; s->rdx=(int32_t)r->rdx; }
   if (nr == 172 && s->rdi == 0x41555856) return -95; /* AUXV needs narrow entries. */
   if (nr == 268 || nr == 269) {
@@ -396,7 +399,7 @@ void syscall_compat_dispatch(struct registers *regs) {
     hal_irq_state_t irq = hal_irq_save();
     __asm__ volatile("mov %%fs, %0" : "=rm"(task->compat_fs));
     __asm__ volatile("mov %%gs, %0" : "=rm"(task->compat_gs));
-    task->fs_base = rdmsr(0xC0000100);
+    task->fs_base = cpu_has_fsgsbase_fast() ? rdfsbase() : rdmsr(0xC0000100);
     task->gs_base = rdmsr(0xC0000102);
     hal_irq_restore(irq);
   }
@@ -429,17 +432,17 @@ void syscall_compat_dispatch(struct registers *regs) {
   }
   if (number == 265 || number == 266) {
     /* Legacy i386 clock_gettime/getres use two 32-bit longs. */
-    uint32_t clock_id = (uint32_t)regs->rbx;
+    int32_t clock_id = (int32_t)regs->rbx; /* negative: a CPU-time clock */
     uint32_t ptr = (uint32_t)regs->rcx;
     struct { int32_t sec, nsec; } ts = {0, 1};
-    if (clock_id > 11) regs->rax = (uint32_t)-22;
+    uint64_t now[2];
+    int err = clock_id > 11 ? -22
+              : number == 265 ? clock_read((uint64_t)(int64_t)clock_id, now) : 0;
+    if (err) regs->rax = (uint32_t)err;
     else if (number == 265) {
-      uint64_t ns = lapic_timer_get_ns();
-      ts.sec = (int32_t)(ns / 1000000000ULL);
-      ts.nsec = (int32_t)(ns % 1000000000ULL);
-      if (clock_id == 0 || clock_id == 4)
-        ts.sec += (int32_t)rtc_get_boot_timestamp();
-      if (ptr && copy_to_user((void *)(uintptr_t)ptr, &ts, sizeof(ts)))
+      ts.sec = (int32_t)now[0];
+      ts.nsec = (int32_t)now[1];
+      if (copy_to_user((void *)(uintptr_t)ptr, &ts, sizeof(ts)))
         regs->rax = (uint32_t)-14;
       else regs->rax = 0;
     } else if (ptr && copy_to_user((void *)(uintptr_t)ptr, &ts, sizeof(ts)))

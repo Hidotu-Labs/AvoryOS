@@ -1,10 +1,6 @@
-#include "ext2_internal.h"
-#include <ascension/fs/ext4/ext4.h>
-#include <ascension/fs/ext4/ext4_extent.h>
-#include <ascension/mm/vmm.h>
-#include <ascension/syscalls/syscall.h>
-#include "arch/uaccess.h"
-#include <ascension/sched/sched.h>
+#include "ext2_file_internal.h"
+
+static int ext2_symlink_locked(vfs_node_t *node, char *name, char *target);
 
 /* A failed disk read must never publish the previous scratch block as data. */
 uint32_t ext2_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size,
@@ -80,21 +76,23 @@ int ext2_truncate_impl(vfs_node_t *node, uint32_t new_len) {
   ext2_mount_t *mnt = (ext2_mount_t *)node->device;
   if (mnt->read_only)
     return -30;
-  ext2_inode_t inode;
-  if (ext2_read_inode(mnt, node->inode, &inode) != 0)
+  if (ext3_journal_start(mnt) != 0)
     return -1;
-
-  inode.i_size = new_len;
-  node->length = new_len;
-
-  return ext2_write_inode(mnt, node->inode, &inode);
+  ext2_inode_t inode;
+  int result = -1;
+  if (ext2_read_inode(mnt, node->inode, &inode) == 0)
+    result = ext2_block_truncate(mnt, node->inode, &inode, new_len);
+  if (ext3_journal_stop(mnt) != 0)
+    result = -1;
+  if (result == 0)
+    node->length = new_len;
+  return result;
 }
 
 /* Bound lock hold time and journal descriptor usage for large writes. A write
  * of four 1 KiB blocks shares one transaction instead of four allocator
  * commits plus one inode commit. Data blocks retain their existing home-write
  * policy; this does not turn the journal into a data journal. */
-#define EXT2_WRITE_BATCH_BLOCKS 32
 
 uint32_t ext2_write_staged(vfs_node_t *node, uint32_t offset, uint32_t size,
                          uint8_t *buffer,
@@ -109,27 +107,39 @@ uint32_t ext2_write_staged(vfs_node_t *node, uint32_t offset, uint32_t size,
     return 0;
   if (size > UINT32_MAX - offset)
     return (uint32_t)-27;
-  if (!is_user_ptr((uint64_t)buffer))
-    return write_kernel(node, offset, size, buffer);
+  if (!is_user_ptr((uint64_t)buffer)) {
+    uint32_t written = write_kernel(node, offset, size, buffer);
+    bool ok = written < (uint32_t)-4095;
+    ext2_node_written(node, offset, ok ? written : size, ok ? buffer : NULL);
+    return written;
+  }
 
   /* Faults can need reclaim or file I/O. Never hold the mount-wide journal
    * while copying user memory: other writers must be able to progress.
    * Reuse bounded scratch space rather than copying/pinning the whole write. */
-  uint32_t capacity = mnt->block_size * EXT2_WRITE_BATCH_BLOCKS;
-  if (!mnt->block_size || capacity / EXT2_WRITE_BATCH_BLOCKS != mnt->block_size)
+  uint32_t capacity = mnt->block_size * ext2_write_batch_blocks(mnt);
+  if (!mnt->block_size || capacity / ext2_write_batch_blocks(mnt) != mnt->block_size)
     return (uint32_t)-5;
   if (capacity > size)
     capacity = size;
+  /* The buffer may go straight to the disk, so it stays contiguous; on a
+   * fragmented machine use a smaller one instead of failing the write. */
   uint8_t *staged = kmalloc(capacity);
+  while (!staged && capacity > mnt->block_size) {
+    capacity /= 2;
+    staged = kmalloc(capacity);
+  }
   if (!staged)
     return (uint32_t)-12;
   uint32_t total = 0;
   uint32_t result = 0;
   while (total < size) {
-    uint32_t count = mnt->block_size * EXT2_WRITE_BATCH_BLOCKS -
+    uint32_t count = mnt->block_size * ext2_write_batch_blocks(mnt) -
                      (offset + total) % mnt->block_size;
     if (count > size - total)
       count = size - total;
+    if (count > capacity)
+      count = capacity;
     unsigned long uncopied = copy_from_user(staged, buffer + total, count);
     if (uncopied > count)
       uncopied = count;
@@ -139,6 +149,9 @@ uint32_t ext2_write_staged(vfs_node_t *node, uint32_t offset, uint32_t size,
       break;
     }
     uint32_t written = write_kernel(node, offset + total, copied, staged);
+    bool ok = written < (uint32_t)-4095;
+    ext2_node_written(node, offset + total, ok ? written : copied,
+                      ok ? staged : NULL);
     if (written >= (uint32_t)-4095) {
       /* A commit/I/O failure must not masquerade as a successful prefix. */
       result = written == (uint32_t)-5 || !total ? written : total;
@@ -166,13 +179,18 @@ uint32_t ext2_append_impl(vfs_node_t *node, uint32_t size, uint8_t *buffer,
     return (uint32_t)-30;
   if (!size)
     return 0;
-  uint64_t capacity = (uint64_t)mnt->block_size * (EXT2_WRITE_BATCH_BLOCKS - 1);
+  uint64_t capacity = (uint64_t)mnt->block_size *
+                      (ext2_write_batch_blocks(mnt) - 1);
   if (!capacity || capacity > UINT32_MAX)
     return (uint32_t)-5;
   if (size > capacity)
     size = (uint32_t)capacity;
   bool user = is_user_ptr((uint64_t)buffer);
   uint8_t *staged = user ? kmalloc(size) : buffer;
+  while (!staged && size > mnt->block_size) {
+    size /= 2; /* a short write is allowed here */
+    staged = kmalloc(size);
+  }
   if (!staged)
     return (uint32_t)-12;
   if (user) {
@@ -241,7 +259,7 @@ static uint32_t ext2_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t si
       error = 22;
     } else {
       for (unsigned touched = 0;
-           touched < EXT2_WRITE_BATCH_BLOCKS && bytes_written < size;
+           touched < EXT2_MAPPED_WRITE_BATCH && bytes_written < size;
            touched++) {
         uint32_t current_offset = offset + bytes_written;
         uint32_t logical_block = current_offset / mnt->block_size;
@@ -358,8 +376,6 @@ int ext2_readlink_impl(vfs_node_t *node, char *buf, uint32_t size) {
   return (int)bytes_read;
 }
 
-static int ext2_symlink_locked(vfs_node_t *node, char *name, char *target);
-
 /* The whole symlink (inode allocation, inode, data blocks, directory entry)
  * is one journal transaction, like create/mkdir.  It used to run outside any
  * handle, so its metadata went straight home and was lost to a deferred group
@@ -423,8 +439,9 @@ static int ext2_symlink_locked(vfs_node_t *node, char *name, char *target) {
     for (uint32_t logical = 0; logical < blocks_needed; logical++) {
       uint64_t data_block = 0;
       if (extents) {
+        uint32_t count;
         if (ext4_alloc_extent(mnt, &new_inode, new_ino, logical, 1,
-                              &data_block) != 0)
+                              &data_block, &count) != 0)
           goto symlink_alloc_failed;
       } else {
         data_block = ext2_alloc_block(mnt);
@@ -661,7 +678,8 @@ int ext2_rename_cross(vfs_node_t *old_parent, char *old_name,
     result = -95;
     goto out;
   }
-  dest = ext2_finddir_impl(new_parent, new_name);
+  /* Registered, so that dropping it frees the replaced file. */
+  dest = ext2_finddir_vfs(new_parent, new_name);
   if (dest && (dest->flags & FS_TYPE_MASK) == FS_DIRECTORY) {
     result = -21;
     goto out;
@@ -715,307 +733,8 @@ int ext2_rename_cross(vfs_node_t *old_parent, char *old_name,
       result = -5;
   }
 out:
-  kfree(dest);
+  ext2_node_drop(dest);
   kfree(source);
   int stop_result = ext3_journal_stop(mnt);
   return result ? result : (stop_result ? -5 : 0);
-}
-
-int ext2_chmod_impl(vfs_node_t *node, uint16_t permission) {
-  ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-  if (!mnt)
-    return -1;
-  if (mnt->read_only)
-    return -30;
-  if (ext3_journal_start(mnt) != 0)
-    return -1;
-
-  ext2_inode_t inode;
-  if (ext2_read_inode(mnt, node->inode, &inode)) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  inode.i_mode  = (inode.i_mode & 0xF000) | (permission & 0x0FFF);
-  inode.i_ctime = ext2_current_time();
-
-  if (ext2_write_inode(mnt, node->inode, &inode)) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  node->mask = permission & 0x0FFF;
-  return ext3_journal_stop(mnt);
-}
-
-int ext2_chown_impl(vfs_node_t *node, uint32_t uid, uint32_t gid) {
-  ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-  if (!mnt)
-    return -1;
-  if (mnt->read_only)
-    return -30;
-  if (ext3_journal_start(mnt) != 0)
-    return -1;
-
-  ext2_inode_t inode;
-  if (ext2_read_inode(mnt, node->inode, &inode)) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  uint32_t now = ext2_current_time();
-  if (inode.i_uid == uid && inode.i_gid == gid && inode.i_ctime == now) {
-    node->uid = uid;
-    node->gid = gid;
-    return ext3_journal_stop(mnt);
-  }
-
-  inode.i_uid   = uid;
-  inode.i_gid   = gid;
-  inode.i_ctime = now;
-
-  if (ext2_write_inode(mnt, node->inode, &inode)) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  node->uid = uid;
-  node->gid = gid;
-  return ext3_journal_stop(mnt);
-}
-
-int ext2_utime_impl(vfs_node_t *node, uint32_t atime, uint32_t mtime) {
-  ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-  if (!mnt)
-    return -1;
-  if (mnt->read_only)
-    return -30;
-
-  ext2_inode_t inode;
-  if (ext2_read_inode(mnt, node->inode, &inode))
-    return -1;
-
-  inode.i_atime = atime;
-  inode.i_mtime = mtime;
-  inode.i_ctime = ext2_current_time();
-
-  /* Writing without ownership (EINTR while queued) would bypass the journal
-   * and race another owner's checkpoint of the same inode block. */
-  int jrc = ext3_journal_start(mnt);
-  if (jrc)
-    return jrc;
-  if (ext2_write_inode(mnt, node->inode, &inode)) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-  ext3_journal_stop(mnt);
-
-  node->atime = atime;
-  node->mtime = mtime;
-  node->ctime = inode.i_ctime;
-  return 0;
-}
-
-int ext2_unlink_impl(vfs_node_t *node, char *name) {
-  ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-  if (!mnt)
-    return -1;
-  if (mnt->read_only)
-    return -30;
-
-  ext3_journal_start(mnt);
-
-  vfs_node_t *target = ext2_finddir_impl(node, name);
-  if (!target) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  uint32_t target_ino = target->inode;
-  kfree(target);
-
-  ext2_inode_t inode;
-  if (ext2_read_inode(mnt, target_ino, &inode)) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  if ((inode.i_mode & 0xF000) == EXT2_S_IFDIR) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  if (ext2_remove_dir_entry(mnt, node->inode, name)) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  inode.i_links_count--;
-
-  if (inode.i_links_count == 0) {
-    inode.i_dtime = ext2_current_time();
-    ext2_write_inode(mnt, target_ino, &inode);
-  } else {
-    ext2_write_inode(mnt, target_ino, &inode);
-  }
-
-  ext3_journal_stop(mnt);
-  return 0;
-}
-
-/* Real hard link: one more directory entry and i_links_count for an existing
- * regular inode.  The VFS used to emulate link() by creating a new file and
- * copying the data, so every hardlinked package file (git ships ~140 names
- * for one binary) cost a full copy and a failed copy left the name missing. */
-int ext2_link_impl(vfs_node_t *dir, char *name, vfs_node_t *target) {
-  ext2_mount_t *mnt = (ext2_mount_t *)dir->device;
-  if (!mnt || !target || target->device != dir->device)
-    return -18; /* EXDEV */
-  if (mnt->read_only)
-    return -30;
-  if (!name || !name[0] || strlen(name) > 255)
-    return -36;
-  if (ext3_journal_start(mnt) != 0)
-    return -5;
-
-  int rc = 0;
-  ext2_inode_t inode;
-  if (ext2_read_inode(mnt, target->inode, &inode)) {
-    rc = -5;
-  } else if ((inode.i_mode & 0xF000) != EXT2_S_IFREG) {
-    rc = -1; /* EPERM: directories and special nodes are not linked here */
-  } else if (inode.i_links_count == 0) {
-    rc = -2; /* being deleted */
-  } else if (inode.i_links_count >= 65000) {
-    rc = -31; /* EMLINK */
-  } else {
-    vfs_node_t *existing = ext2_finddir_impl(dir, name);
-    if (existing) {
-      kfree(existing);
-      rc = -17;
-    } else if (ext2_add_dir_entry(mnt, dir->inode, target->inode, name,
-                                  EXT2_FT_REG_FILE)) {
-      rc = -28;
-    } else {
-      inode.i_links_count++;
-      inode.i_ctime = ext2_current_time();
-      if (ext2_write_inode(mnt, target->inode, &inode))
-        rc = -5;
-    }
-  }
-  if (ext3_journal_stop(mnt) != 0 && rc == 0)
-    rc = -5;
-  return rc;
-}
-
-int ext2_rmdir_impl(vfs_node_t *node, char *name) {
-  ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-  if (!mnt)
-    return -1;
-  if (mnt->read_only)
-    return -30;
-
-  if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
-    return -1;
-
-  vfs_node_t *target = ext2_finddir_impl(node, name);
-  if (!target)
-    return -1;
-
-  uint32_t target_ino = target->inode;
-  kfree(target);
-
-  ext2_inode_t inode;
-  if (ext2_read_inode(mnt, target_ino, &inode))
-    return -1;
-
-  if ((inode.i_mode & 0xF000) != EXT2_S_IFDIR)
-    return -1;
-
-  if (!ext2_dir_is_empty(mnt, target_ino))
-    return -1;
-
-  /* This path used to update the bitmaps/inode and the group descriptor
-   * outside any transaction.  Run it as one transaction so the removal is
-   * journaled as a unit and the lazy allocator counters are flushed once by
-   * ext3_journal_stop(). */
-  if (ext3_journal_start(mnt) != 0)
-    return -1;
-
-  if (ext2_remove_dir_entry(mnt, node->inode, name)) {
-    ext3_journal_stop(mnt);
-    return -1;
-  }
-
-  ext2_free_all_blocks(mnt, &inode);
-  inode.i_links_count = 0;
-  inode.i_dtime       = ext2_current_time();
-  ext2_write_inode(mnt, target_ino, &inode);
-  ext2_free_inode(mnt, target_ino);
-
-  ext2_inode_t parent_inode;
-  if (ext2_read_inode(mnt, node->inode, &parent_inode) == 0) {
-    if (parent_inode.i_links_count > 0)
-      parent_inode.i_links_count--;
-    ext2_write_inode(mnt, node->inode, &parent_inode);
-  }
-
-  uint32_t group = (target_ino - 1) / mnt->inodes_per_group;
-  uint32_t used_dirs = ext2_bgd_used_dirs(&mnt->bgdt[group]);
-  if (used_dirs > 0)
-    ext2_bgd_set_used_dirs(&mnt->bgdt[group], used_dirs - 1);
-  ext2_mark_group_dirty(mnt, group);
-
-  ext3_journal_stop(mnt);
-  return 0;
-}
-
-int ext2_mknod_impl(vfs_node_t *node, char *name, uint16_t permission,
-                    uint32_t flags, void *device) {
-  if (!node || !node->device)
-    return -1;
-  if (((ext2_mount_t *)node->device)->read_only)
-    return -30;
-  if (flags != FS_SOCKET && flags != FS_PIPE)
-    return -1;
-  bool is_fifo = flags == FS_PIPE;
-
-  if (ext2_create_impl(node, name, permission) < 0)
-    return -1;
-
-  vfs_node_t *new_node = ext2_finddir_impl(node, name);
-  if (!new_node)
-    return -1;
-
-  ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-  ext2_inode_t inode;
-  if (ext2_read_inode(mnt, new_node->inode, &inode) != 0) {
-    kfree(new_node);
-    return -1;
-  }
-
-  /* A socket owns no data: e2fsck rejects one that still carries the empty
-   * extent root (EXTENTS_FL plus a header in i_block) that create gave it,
-   * and its directory entry must say SOCK, not REG_FILE. */
-  int jrc = ext3_journal_start(mnt);
-  if (jrc) {
-    kfree(new_node);
-    return jrc;
-  }
-  inode.i_mode = (inode.i_mode & 0x0FFF) | (is_fifo ? EXT2_S_IFIFO : EXT2_S_IFSOCK);
-  inode.i_flags &= ~EXT4_EXTENTS_FL;
-  memset(inode.i_block, 0, sizeof(inode.i_block));
-  ext2_write_inode(mnt, new_node->inode, &inode);
-  ext2_replace_dir_entry(mnt, node->inode, name, new_node->inode,
-                         is_fifo ? EXT2_FT_FIFO : EXT2_FT_SOCK);
-  ext3_journal_stop(mnt);
-  if (is_fifo) {
-    kfree(new_node);
-    return 0;
-  }
-
-  new_node->flags  = FS_SOCKET;
-  new_node->device = device;
-  kfree(new_node);
-  return 0;
 }

@@ -41,6 +41,7 @@ void syscall_register_io(void) {
     console_termios.c_cc[3] = 0x15; // VKILL
     console_termios.c_cc[10] = 0x1a; // VSUSP
     console_termios.c_cc[4] = 0x04; // VEOF
+    console_termios.c_cc[VMIN] = 1; // block for input once ICANON is cleared
 
     kprintf("%s", ("[OK] I/O syscalls registered.\n"));
 }

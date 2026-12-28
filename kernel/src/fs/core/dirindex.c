@@ -442,7 +442,8 @@ static void dirindex_bench_name(char *buf, char prefix, uint32_t i) {
 void vfs_dirindex_bench(void) {
   vfs_node_t *parent = vfs_resolve_path("/tmp");
   if (!parent || (parent->flags & FS_TYPE_MASK) != FS_DIRECTORY ||
-      !parent->create || !parent->unlink || !parent->mkdir ||
+      !VFS_OP(parent, create) || !VFS_OP(parent, unlink) ||
+      !VFS_OP(parent, mkdir) ||
       parent->finddir != vfs_dirindex_finddir) {
     kprintf("%s", ("[VFS-BENCH] dirindex skipped: /tmp is not a dirindex-backed "
               "directory\n"));

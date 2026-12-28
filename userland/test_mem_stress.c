@@ -2751,7 +2751,15 @@ static void test_procfs_stress(void) {
     "/proc/self/stat",
     "/proc/self/maps",
   };
+  static const char *const task_files[] = {
+    "stat",
+    "statm",
+    "status",
+    "comm",
+  };
   char buf[4096];
+  char path[128];
+  long tid = syscall(SYS_gettid);
   for (int i = 0; i < NUM_ITERATIONS; i++) {
     for (size_t p = 0; p < sizeof(paths) / sizeof(paths[0]); p++) {
       int fd = open(paths[p], O_RDONLY);
@@ -2760,7 +2768,43 @@ static void test_procfs_stress(void) {
         close(fd);
       }
     }
+    for (size_t f = 0; f < sizeof(task_files) / sizeof(task_files[0]); f++) {
+      snprintf(path, sizeof(path), "/proc/self/task/%ld/%s", tid, task_files[f]);
+      int fd = open(path, O_RDONLY);
+      if (fd >= 0) {
+        (void)read(fd, buf, sizeof(buf));
+        close(fd);
+      }
+    }
     (void)readlink("/proc/self/exe", buf, sizeof(buf));
+  }
+  for (int i = 0; i < 20; i++) {
+    int ready[2];
+    if (pipe(ready) != 0)
+      break;
+    pid_t pid = fork();
+    if (pid == 0) {
+      close(ready[1]);
+      char c;
+      (void)read(ready[0], &c, 1);
+      close(ready[0]);
+      _exit(0);
+    }
+    close(ready[0]);
+    if (pid > 0) {
+      snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+      int fd = open(path, O_RDONLY);
+      if (fd >= 0) { (void)read(fd, buf, sizeof(buf)); close(fd); }
+      snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pid, pid);
+      fd = open(path, O_RDONLY);
+      if (fd >= 0) { (void)read(fd, buf, sizeof(buf)); close(fd); }
+      (void)write(ready[1], "x", 1);
+      close(ready[1]);
+      int st = 0;
+      waitpid(pid, &st, 0);
+    } else {
+      close(ready[1]);
+    }
   }
 }
 

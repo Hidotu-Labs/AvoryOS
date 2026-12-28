@@ -8,6 +8,7 @@
 #include <ascension/mm/vmm.h>
 #include "../../smp/smp.h"
 #include <limine.h>
+#include "linuxkpi/drm_console.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -298,9 +299,27 @@ static void draw_register_pair(uint32_t row, const char *a_name, uint64_t a,
   emit_line(row, &line, 0xCDD6F4);
 }
 
+/* Once a DRM driver shows its own buffers, the firmware framebuffer is not on
+ * the screen any more and the panic would look like a silent freeze. */
+static bool panic_use_drm_screen(void) {
+  unsigned int width = 0, height = 0, pitch = 0;
+  void *base = NULL;
+  if (!linuxkpi_drm_panic_begin(&width, &height, &pitch, &base) || !base ||
+      width < 640 || height < 448 || pitch < width * 4)
+    return false;
+  panic_fb = (struct panic_framebuffer){
+      .base = base, .size = (uint64_t)pitch * height,
+      .width = width, .height = height, .pitch = pitch,
+      .bpp = 32, .bytes_per_pixel = 4,
+      .red_shift = 16, .red_size = 8,
+      .green_shift = 8, .green_size = 8,
+      .blue_shift = 0, .blue_size = 8};
+  return true;
+}
+
 bool panic_screen_render(const char *reason, struct registers *regs,
                          bool has_cr2, uint64_t cr2) {
-  if (!panic_fb.base || !regs ||
+  if (!regs ||
       __atomic_exchange_n(&panic_render_started, 1, __ATOMIC_ACQ_REL))
     return false;
 
@@ -313,6 +332,10 @@ bool panic_screen_render(const char *reason, struct registers *regs,
       (uint64_t)(uintptr_t)vmm_get_kernel_pml4() & PAGE_MASK;
   if (kernel_cr3 && (fault_cr3 & PAGE_MASK) != kernel_cr3)
     __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_cr3) : "memory");
+
+  bool drm = panic_use_drm_screen();
+  if (!panic_fb.base)
+    return false;
 
   uint64_t cr0, cr4;
   __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
@@ -450,7 +473,8 @@ bool panic_screen_render(const char *reason, struct registers *regs,
   line_text(&line, " online peers");
   emit_line(row++, &line, 0x94E2D5);
   line_init(&line);
-  line_text(&line, "Direct scanout captured; DRM and backbuffer paths bypassed.");
+  line_text(&line, drm ? "Shown through the DRM driver's console buffer."
+                       : "Shown on the firmware framebuffer.");
   emit_line(row++, &line, 0x94E2D5);
   line_init(&line);
   line_text(&line, regs->int_no == 8
@@ -460,5 +484,7 @@ bool panic_screen_render(const char *reason, struct registers *regs,
   /* The firmware scanout is write-combining; push the completed crash screen
    * out before the owner enters its permanent halt loop. */
   __asm__ volatile("sfence" ::: "memory");
+  if (drm)
+    linuxkpi_drm_panic_show();
   return true;
 }

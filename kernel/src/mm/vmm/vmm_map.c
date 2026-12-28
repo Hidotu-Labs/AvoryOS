@@ -1,18 +1,4 @@
-#include <ascension/mm/devframe.h>
-#include <ascension/mm/zram.h>
-#include <ascension/mm/vmm.h>
-#include "vmm_internal.h"
-#include "../apic/lapic.h"
-#include "../console/klog.h"
-#include "../drivers/serial.h"
-#include "../lib/tsc.h"
-#include "../lock/lockdiag.h"
-#include "../lock/spinlock.h"
-#include <ascension/mm/pmm.h>
-#include <ascension/mm/tlb_shootdown.h>
-#include "../smp/smp.h"
-#include <stddef.h>
-#include <stdint.h>
+#include "vmm_map_internal.h"
 
 #define VMM_LOCK_SHARDS 64
 
@@ -56,29 +42,6 @@ bool vmm_cpu_holds_lock(uint32_t cpu_id) {
          NULL;
 }
 
-/* True when the virtual range [base, base + size) contains the LAPIC MMIO
- * page as seen through the HHDM.  Used to flag any page-table operation that
- * can affect the mapping the interrupt path depends on. */
-static bool vmm_dbg_range_has_lapic(uint64_t base, uint64_t size) {
-  uint64_t lapic_va = lapic_get_va();
-  return lapic_va != 0 && lapic_va >= base && lapic_va - base < size;
-}
-
-/* --------------------------------------------------------------------------
- * vmm_lock acquisition wrappers
- *
- * User-space page tables (virtual_addr <= USER_SPACE_LIMIT on a process PML4)
- * are completely disjoint between distinct PML4 roots, so they are protected
- * by 64 cacheline-aligned per-PML4 spinlock shards. Shared kernel-space page
- * tables (virtual_addr > USER_SPACE_LIMIT or kernel_pml4) use the global
- * vmm_lock.
- *
- * Masking interrupts while a shard is held makes the holder non-preemptible;
- * a waiter that had interrupts enabled still opens them while spinning, so it
- * can answer a TLB shootdown IPI.
- * -------------------------------------------------------------------------- */
-static int vmm_pending_slot(void);
-
 void vmm_lock_acquire_at_for(uint64_t *pml4, uint64_t virtual_addr,
                              uint64_t caller_ip) {
   spinlock_t *lk = vmm_select_lock(pml4, virtual_addr);
@@ -104,50 +67,13 @@ void vmm_lock_acquire_at(uint64_t caller_ip) {
   vmm_lock_acquire_at_for(NULL, KERNEL_SPACE_BASE, caller_ip);
 }
 
-/* --------------------------------------------------------------------------
- * Deferred work that a vmm_lock critical section cannot do itself
- *
- * Two things must happen after a page-table change but cannot happen inside the
- * lock: waiting for remote TLB acknowledgements (a target core reaches its page
- * fault handler through vmm_lock, so waiting here while holding it is a
- * deadlock), and handing emptied page-table frames back to the allocator (they
- * must not be reused until the invalidations have landed).  Both are parked here
- * and performed from vmm_lock_release(), off the lock.
- * -------------------------------------------------------------------------- */
-#define VMM_PENDING_TABLES 256
-
-static void *vmm_pending_tables[MAX_CPUS][VMM_PENDING_TABLES];
-static uint32_t vmm_pending_table_count[MAX_CPUS];
+void *vmm_pending_tables[MAX_CPUS][VMM_PENDING_TABLES];
+uint32_t vmm_pending_table_count[MAX_CPUS];
 static struct {
   void *phys;
   uint16_t pages;
 } vmm_pending_frames[MAX_CPUS][VMM_PENDING_TABLES];
 static uint32_t vmm_pending_frame_count[MAX_CPUS];
-
-static int vmm_pending_slot(void) {
-  struct cpu_info *c = cpu_get_current();
-  if (!c || c->cpu_id >= MAX_CPUS)
-    return -1;
-  return (int)c->cpu_id;
-}
-
-static void vmm_defer_table_free(void *phys) {
-  int slot = vmm_pending_slot();
-  if (slot < 0) {
-    pmm_free_page(phys); /* early boot: nothing else can be walking tables */
-    return;
-  }
-  hal_irq_state_t flags = hal_irq_save();
-  uint32_t n = vmm_pending_table_count[slot];
-  if (n < VMM_PENDING_TABLES) {
-    vmm_pending_tables[slot][n] = phys;
-    vmm_pending_table_count[slot] = n + 1;
-    hal_irq_restore(flags);
-    return;
-  }
-  hal_irq_restore(flags);
-  pmm_free_page(phys); /* list full: fall back to freeing where it has always */
-}                      /* been freed, rather than losing the request        */
 
 void vmm_defer_frame_free(void *phys, uint16_t pages) {
   if (!phys || !pages)
@@ -156,6 +82,7 @@ void vmm_defer_frame_free(void *phys, uint16_t pages) {
   if (slot < 0)
     return; /* Without a CPU slot we cannot prove remote TLBs are clear. */
   hal_irq_state_t flags = hal_irq_save();
+  slot = vmm_pending_slot();
   uint32_t n = vmm_pending_frame_count[slot];
   if (n < VMM_PENDING_TABLES) {
     vmm_pending_frames[slot][n].phys = phys;
@@ -180,32 +107,27 @@ static void vmm_drain_pending(void) {
   if (!tlb_flush_deferred_drain())
     return;
 
-  int slot = vmm_pending_slot();
-  if (slot < 0)
-    return;
+  /* The flush for a parked frame was queued on the same CPU, so the frame may
+   * go once nothing from this CPU's list is outstanding. Check for each one:
+   * the thread can move, and others park frames here meanwhile. A drain that is
+   * still in flight frees what is left when it gets here. */
   for (;;) {
     hal_irq_state_t flags = hal_irq_save();
-    uint32_t n = vmm_pending_table_count[slot];
-    if (n == 0) {
-      hal_irq_restore(flags);
-      break;
+    int slot = vmm_pending_slot();
+    void *phys = NULL;
+    uint16_t pages = 1;
+    if (slot >= 0 && tlb_flush_deferred_idle()) {
+      if (vmm_pending_table_count[slot]) {
+        phys = vmm_pending_tables[slot][--vmm_pending_table_count[slot]];
+      } else if (vmm_pending_frame_count[slot]) {
+        uint32_t n = --vmm_pending_frame_count[slot];
+        phys = vmm_pending_frames[slot][n].phys;
+        pages = vmm_pending_frames[slot][n].pages;
+      }
     }
-    void *phys = vmm_pending_tables[slot][n - 1];
-    vmm_pending_table_count[slot] = n - 1;
     hal_irq_restore(flags);
-    pmm_free_page(phys);
-  }
-  for (;;) {
-    hal_irq_state_t flags = hal_irq_save();
-    uint32_t n = vmm_pending_frame_count[slot];
-    if (n == 0) {
-      hal_irq_restore(flags);
-      break;
-    }
-    void *phys = vmm_pending_frames[slot][n - 1].phys;
-    uint16_t pages = vmm_pending_frames[slot][n - 1].pages;
-    vmm_pending_frame_count[slot] = n - 1;
-    hal_irq_restore(flags);
+    if (!phys)
+      return;
     if (pages == 1)
       pmm_free_page(phys);
     else
@@ -241,7 +163,7 @@ void vmm_lock_release(void) {
 // Internal helpers (no locking — caller must hold vmm_lock)
 // ---------------------------------------------------------------------------
 
-static uint64_t *get_next_level(uint64_t *current_level, size_t index,
+uint64_t *get_next_level(uint64_t *current_level, size_t index,
                                 bool allocate, unsigned level) {
   if (current_level[index] & PAGE_FLAG_PRESENT) {
     if (current_level[index] & PAGE_FLAG_PS) {
@@ -310,6 +232,20 @@ static uint64_t *get_next_level(uint64_t *current_level, size_t index,
   current_level[index] = ((uint64_t)new_table_phys) | PAGE_FLAG_PRESENT |
                          PAGE_FLAG_RW | PAGE_FLAG_USER;
   return new_table_virt;
+}
+
+bool vmm_ensure_table_locked(uint64_t *pml4, uint64_t virtual_addr) {
+  uint64_t *table = PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
+  for (unsigned level = 4; level > 1; level--) {
+    uint64_t *entry = &table[(virtual_addr >> (3 + 9 * level)) & 0x1FF];
+    if ((*entry & PAGE_FLAG_PRESENT) && (*entry & PAGE_FLAG_PS))
+      return false;
+    table = get_next_level(entry, 0, true, level);
+    if (!table)
+      return false;
+    *entry |= PAGE_FLAG_USER | PAGE_FLAG_RW;
+  }
+  return true;
 }
 
 // Map a single page without acquiring the lock.
@@ -538,7 +474,7 @@ bool vmm_map_fresh_pages_locked(uint64_t *pml4, uint64_t virtual_addr,
     for (size_t j = 0; j < span; j++, i++) {
       /* Only an all-zero slot is fresh: non-present swap entries, shared
        * zero pages and resident CoW pages must all survive this operation. */
-      if (!pt[l1 + j]) {
+      if (!pt[l1 + j] && frames[i]) {
         pt[l1 + j] = ((uint64_t)frames[i] & PAGE_MASK) |
                        flags | PAGE_FLAG_PRESENT;
         frames[i] = NULL;
@@ -673,415 +609,16 @@ bool vmm_map_range(uint64_t *pml4, uint64_t virtual_addr,
   vmm_lock_release();
   return true;
 }
+_Static_assert(sizeof(struct vmm_gather) <= PAGE_SIZE,
+               "the gather must fit in one page");
 
-void vmm_free_empty_tables(uint64_t *pml4, uint64_t virtual_addr) {
-  size_t pml4_index = (virtual_addr >> 39) & 0x1FF;
-  size_t pdpt_index = (virtual_addr >> 30) & 0x1FF;
-  size_t pd_index   = (virtual_addr >> 21) & 0x1FF;
-
-  /* Kernel-half tables are shared between the kernel PML4 and every process
-   * PML4 (both clone paths shallow-copy entries 256..511).  Freeing one
-   * through a process PML4 hands a live table page to the PMM while the
-   * kernel (and every other process) still points at it.  Flag it loudly. */
-  if (pml4_index >= 256 &&
-      (uint64_t)(uintptr_t)pml4 !=
-          (uint64_t)(uintptr_t)vmm_get_kernel_pml4()) {
-    vmm_dbg_out("[VMMDBG] WARNING: vmm_free_empty_tables on kernel-half "
-                "address from a non-kernel PML4 va=");
-    vmm_dbg_hex(virtual_addr);
-    vmm_dbg_out(" cr3=");
-    vmm_dbg_hex((uint64_t)(uintptr_t)pml4);
-    vmm_dbg_out(" kernel=");
-    vmm_dbg_hex((uint64_t)(uintptr_t)vmm_get_kernel_pml4());
-    vmm_dbg_out("\n");
-    /* The kernel half is shared by every process. Do not walk into or free
-     * its page tables through a process PML4; doing so can invalidate the
-     * LAPIC HHDM mapping used to acknowledge interrupts. */
-    return;
-  }
-
-  uint64_t *pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
-  if (!(pml4_virt[pml4_index] & PAGE_FLAG_PRESENT))
-    return;
-
-  uint64_t  pdpt_phys = pml4_virt[pml4_index] & PAGE_MASK;
-  uint64_t *pdpt_virt = (uint64_t *)PHYS_TO_VIRT(pdpt_phys);
-  if (!(pdpt_virt[pdpt_index] & PAGE_FLAG_PRESENT) ||
-      (pdpt_virt[pdpt_index] & PAGE_FLAG_PS))
-    return;
-
-  uint64_t  pd_phys = pdpt_virt[pdpt_index] & PAGE_MASK;
-  uint64_t *pd_virt = (uint64_t *)PHYS_TO_VIRT(pd_phys);
-  if (!(pd_virt[pd_index] & PAGE_FLAG_PRESENT) ||
-      (pd_virt[pd_index] & PAGE_FLAG_PS))
-    return;
-
-  uint64_t  pt_phys = pd_virt[pd_index] & PAGE_MASK;
-  uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(pt_phys);
-
-  bool pt_empty = true;
-  for (int i = 0; i < 512; i++) {
-    if ((pt_virt[i] & PAGE_FLAG_PRESENT) || zram_pte_slot(pt_virt[i])) {
-      pt_empty = false;
-      break;
-    }
-  }
-
-  if (pt_empty) {
-    pd_virt[pd_index] = 0;
-    if (vmm_dbg_range_has_lapic(virtual_addr, 2ULL << 20)) {
-      vmm_dbg_out("[VMMDBG] free PT: cleared PDE covering LAPIC va=");
-      vmm_dbg_hex(virtual_addr);
-      vmm_dbg_out(" pt_phys=");
-      vmm_dbg_hex(pt_phys);
-      vmm_dbg_out(" cr3=");
-      vmm_dbg_hex((uint64_t)pml4);
-      vmm_dbg_out("\n");
-    }
-    tlb_flush_deferred(virtual_addr, (uint64_t)pml4);
-    vmm_defer_table_free((void *)pt_phys);
-
-    bool pd_empty = true;
-    for (int i = 0; i < 512; i++) {
-      if (pd_virt[i] & PAGE_FLAG_PRESENT) {
-        pd_empty = false;
-        break;
-      }
-    }
-
-    if (pd_empty) {
-      pdpt_virt[pdpt_index] = 0;
-      if (vmm_dbg_range_has_lapic(virtual_addr, 1ULL << 30)) {
-        vmm_dbg_out("[VMMDBG] free PD: cleared PDPTE covering LAPIC va=");
-        vmm_dbg_hex(virtual_addr);
-        vmm_dbg_out(" pd_phys=");
-        vmm_dbg_hex(pd_phys);
-        vmm_dbg_out(" cr3=");
-        vmm_dbg_hex((uint64_t)pml4);
-        vmm_dbg_out("\n");
-      }
-      tlb_flush_deferred(virtual_addr, (uint64_t)pml4);
-      vmm_defer_table_free((void *)pd_phys);
-
-      bool pdpt_empty = true;
-      for (int i = 0; i < 512; i++) {
-        if (pdpt_virt[i] & PAGE_FLAG_PRESENT) {
-          pdpt_empty = false;
-          break;
-        }
-      }
-
-      /* Process roots shallow-copy kernel PML4 entries. The shared PDPT
-       * must retain its identity even when empty: clearing the kernel's
-       * entry neither clears those copies nor updates them on the next
-       * mapping. Recycling it leaves live roots pointing at unrelated RAM.
-       * In particular, VMAP's pre-populated entries must survive vunmap. */
-      if (pdpt_empty && pml4_index < 256) {
-        pml4_virt[pml4_index] = 0;
-        if (vmm_dbg_range_has_lapic(virtual_addr, 512ULL << 30)) {
-          vmm_dbg_out("[VMMDBG] free PDPT: cleared PML4E covering LAPIC va=");
-          vmm_dbg_hex(virtual_addr);
-          vmm_dbg_out(" pdpt_phys=");
-          vmm_dbg_hex(pdpt_phys);
-          vmm_dbg_out(" cr3=");
-          vmm_dbg_hex((uint64_t)pml4);
-          vmm_dbg_out("\n");
-        }
-        tlb_flush_deferred(virtual_addr, (uint64_t)pml4);
-        vmm_defer_table_free((void *)pdpt_phys);
-      }
-    }
-  }
-}
-
-void vmm_unmap_page(uint64_t *pml4, uint64_t virtual_addr) {
-  vmm_lock_acquire_for(pml4, virtual_addr);
-
-  size_t pml4_index = (virtual_addr >> 39) & 0x1FF;
-
-  /* Kernel-half mappings are shared. A process PML4 contains copies of the
-   * kernel root entries, so unmapping through it can clear a shared leaf or
-   * release a shared page-table page and make later IRQ handling fault. */
-  if (pml4_index >= 256 &&
-      (uint64_t)(uintptr_t)pml4 !=
-          (uint64_t)(uintptr_t)vmm_get_kernel_pml4()) {
-    vmm_dbg_out("[VMMDBG] BLOCKED kernel-half unmap through process PML4 va=");
-    vmm_dbg_hex(virtual_addr);
-    vmm_dbg_out(" cr3=");
-    vmm_dbg_hex((uint64_t)(uintptr_t)pml4);
-    vmm_dbg_out(" kernel=");
-    vmm_dbg_hex((uint64_t)(uintptr_t)vmm_get_kernel_pml4());
-    vmm_dbg_out("\n");
-    goto unlock;
-  }
-
-  size_t pdpt_index = (virtual_addr >> 30) & 0x1FF;
-  size_t pd_index   = (virtual_addr >> 21) & 0x1FF;
-  size_t pt_index   = (virtual_addr >> 12) & 0x1FF;
-
-  uint64_t *pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
-
-  if (!(pml4_virt[pml4_index] & PAGE_FLAG_PRESENT))
-    goto unlock;
-  uint64_t *pdpt_virt =
-      (uint64_t *)PHYS_TO_VIRT(pml4_virt[pml4_index] & PAGE_MASK);
-
-  uint64_t pdpt_entry = pdpt_virt[pdpt_index];
-  if (!(pdpt_entry & PAGE_FLAG_PRESENT))
-    goto unlock;
-  if (pdpt_entry & PAGE_FLAG_PS)
-    goto unlock; // 1 GB page — not supported at 4 KB granularity
-
-  uint64_t *pd_virt = (uint64_t *)PHYS_TO_VIRT(pdpt_entry & PAGE_MASK);
-  uint64_t  pd_entry = pd_virt[pd_index];
-  if (!(pd_entry & PAGE_FLAG_PRESENT))
-    goto unlock;
-
-  if (pd_entry & PAGE_FLAG_PS) {
-    // 2 MB huge page — clear the PDE and free all 512 constituent frames.
-    // We must release vmm_lock before calling into the PMM to avoid a
-    // lock-order inversion (pmm_free_pages acquires b_zone.lock).
-    uint64_t huge_phys = pd_entry & 0xFFFFFFFE00000ULL;
-    pd_virt[pd_index] = 0;
-    tlb_flush_deferred(virtual_addr & ~0x1FFFFFULL, (uint64_t)pml4);
-    vmm_lock_release();
-    /* The vmm lock release may have been reached with interrupts masked, in
-     * which case it performed the local invalidation but left remote TLB
-     * acknowledgements queued.  Do not recycle any of the 512 frames until
-     * those CPUs have stopped using the huge translation. */
-    if (tlb_flush_deferred_drain())
-      pmm_free_pages((void *)huge_phys, 512);
-    else
-      vmm_defer_frame_free((void *)huge_phys, 512);
-    return;
-  }
-
-  uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(pd_entry & PAGE_MASK);
-  /* Unmapping a hole cannot leave a stale translation behind.  Besides being
-   * redundant work, queuing a remote shootdown for every absent page in a
-   * sparse munmap range can interrupt every CPU sharing this address space. */
-  uint32_t swap_slot = zram_pte_slot(pt_virt[pt_index]);
-  if (!(pt_virt[pt_index] & PAGE_FLAG_PRESENT) && !swap_slot)
-    goto unlock;
-  uint64_t cleared_pte = pt_virt[pt_index];
-  pt_virt[pt_index] = 0;
-  if (swap_slot) zram_slot_put(swap_slot);
-  else if (cleared_pte & PAGE_FLAG_PRESENT)
-    devframe_pte_remove(virtual_addr, cleared_pte & PAGE_MASK);
-  tlb_flush_deferred(virtual_addr, (uint64_t)pml4);
-
-  if (pml4_index < 256 ||
-      (pml4_index >= 256 && virtual_addr < KERNEL_HEAP_BASE)) {
-    vmm_free_empty_tables(pml4, virtual_addr);
-  }
-
-unlock:
-  vmm_lock_release();
-}
-
-/* Batch unmap primitive for teardown_range(). The caller must hold both
- * mm->lock (so no fault can install concurrently) and vmm_lock.
- *
- * Clears one 4 KB PTE and queues its invalidation, reporting the released
- * frame in *frame_out (PAGE_MASKed). 2 MB PDEs are only *reported*
- * (VMM_UNMAP_HUGE) without being cleared: wholesale release is only valid
- * when the whole block is going away *and* owned, which the caller decides
- * from VMA state. Empty-table reclamation, the deferred drain and the PMM
- * free all happen once per batch in the caller — this removes one
- * vmm_lock round-trip, one 512-entry PT scan and one drain attempt per
- * page versus vmm_unmap_page(). */
-static inline uint64_t vmm_span_next(uint64_t va, unsigned shift,
-                                      uint64_t end) {
-  uint64_t next = ((va >> shift) + 1) << shift;
-  return (next <= va || next > end) ? end : next;
-}
-
-uint64_t vmm_next_populated_locked(uint64_t *pml4, uint64_t va, uint64_t end) {
-  bool user_only =
-      (uint64_t)(uintptr_t)pml4 != (uint64_t)(uintptr_t)vmm_get_kernel_pml4();
-  uint64_t *pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
-  while (va < end) {
-    size_t pml4_index = (va >> 39) & 0x1FF;
-    if (pml4_index >= 256 && user_only)
-      return end; /* vmm_unmap_page_locked() treats all of it as a hole */
-    uint64_t e4 = pml4_virt[pml4_index];
-    if (!(e4 & PAGE_FLAG_PRESENT)) {
-      va = vmm_span_next(va, 39, end);
-      continue;
-    }
-    uint64_t *pdpt_virt = (uint64_t *)PHYS_TO_VIRT(e4 & PAGE_MASK);
-    uint64_t e3 = pdpt_virt[(va >> 30) & 0x1FF];
-    if (!(e3 & PAGE_FLAG_PRESENT) || (e3 & PAGE_FLAG_PS)) {
-      va = vmm_span_next(va, 30, end);
-      continue;
-    }
-    uint64_t *pd_virt = (uint64_t *)PHYS_TO_VIRT(e3 & PAGE_MASK);
-    uint64_t e2 = pd_virt[(va >> 21) & 0x1FF];
-    if (!(e2 & PAGE_FLAG_PRESENT)) {
-      va = vmm_span_next(va, 21, end);
-      continue;
-    }
-    if (e2 & PAGE_FLAG_PS)
-      return va;
-    uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(e2 & PAGE_MASK);
-    uint64_t table_end = vmm_span_next(va, 21, end);
-    for (; va < table_end; va += PAGE_SIZE) {
-      uint64_t pte = pt_virt[(va >> 12) & 0x1FF];
-      if ((pte & PAGE_FLAG_PRESENT) || zram_pte_slot(pte))
-        return va;
-    }
-  }
-  return end;
-}
-
-vmm_unmap_kind_t vmm_unmap_page_locked(uint64_t *pml4, uint64_t virtual_addr,
-                                       uint64_t *frame_out) {
-  size_t pml4_index = (virtual_addr >> 39) & 0x1FF;
-  size_t pdpt_index = (virtual_addr >> 30) & 0x1FF;
-  size_t pd_index   = (virtual_addr >> 21) & 0x1FF;
-  size_t pt_index   = (virtual_addr >> 12) & 0x1FF;
-
-  if (pml4_index >= 256 &&
-      (uint64_t)(uintptr_t)pml4 !=
-          (uint64_t)(uintptr_t)vmm_get_kernel_pml4()) {
-    return VMM_UNMAP_HOLE;
-  }
-
-  uint64_t *pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
-  if (!(pml4_virt[pml4_index] & PAGE_FLAG_PRESENT))
-    return VMM_UNMAP_HOLE;
-  uint64_t *pdpt_virt =
-      (uint64_t *)PHYS_TO_VIRT(pml4_virt[pml4_index] & PAGE_MASK);
-
-  uint64_t pdpt_entry = pdpt_virt[pdpt_index];
-  if (!(pdpt_entry & PAGE_FLAG_PRESENT) || (pdpt_entry & PAGE_FLAG_PS))
-    return VMM_UNMAP_HOLE; // hole or 1 GB leaf: not 4 KB granular
-
-  uint64_t *pd_virt = (uint64_t *)PHYS_TO_VIRT(pdpt_entry & PAGE_MASK);
-  uint64_t pd_entry = pd_virt[pd_index];
-  if (!(pd_entry & PAGE_FLAG_PRESENT))
-    return VMM_UNMAP_HOLE;
-
-  if (pd_entry & PAGE_FLAG_PS) {
-    if (frame_out)
-      *frame_out = pd_entry & 0xFFFFFFFE00000ULL;
-    return VMM_UNMAP_HUGE;
-  }
-
-  uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(pd_entry & PAGE_MASK);
-  uint64_t pte = pt_virt[pt_index];
-  uint32_t swap_slot = zram_pte_slot(pte);
-  if (swap_slot) {
-    pt_virt[pt_index] = 0;
-    zram_slot_put(swap_slot);
-    /* Clearing a software swap PTE changes the address-space translation
-     * state too. Queue it with present-page unmaps so the batch drain below
-     * can invalidate any cached walk before the PTE storage is reused. */
-    tlb_flush_deferred(virtual_addr, (uint64_t)pml4);
-    if (frame_out) *frame_out = 0;
-    return VMM_UNMAP_4K; /* sweep table, but no physical frame to free */
-  }
-  if (!(pte & PAGE_FLAG_PRESENT))
-    return VMM_UNMAP_HOLE;
-  pt_virt[pt_index] = 0;
-  devframe_pte_remove(virtual_addr, pte & PAGE_MASK);
-  tlb_flush_deferred(virtual_addr, (uint64_t)pml4);
-  if (frame_out)
-    *frame_out = pte & PAGE_MASK;
-  return VMM_UNMAP_4K;
-}
-
-/* Clear a whole 2 MB PDE while holding vmm_lock (batch counterpart of the
- * huge branch in vmm_unmap_page()). Reports the block base in *base_out for
- * the caller to release after the deferred drain, mirroring the
- * drain-then-free ordering of safe_unmap_and_free(). */
-void vmm_unmap_huge_locked(uint64_t *pml4, uint64_t virtual_addr,
-                           uint64_t *base_out) {
-  size_t pd_index   = (virtual_addr >> 21) & 0x1FF;
-  size_t pdpt_index = (virtual_addr >> 30) & 0x1FF;
-  size_t pml4_index = (virtual_addr >> 39) & 0x1FF;
-
-  uint64_t *pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
-  uint64_t *pdpt_virt =
-      (uint64_t *)PHYS_TO_VIRT(pml4_virt[pml4_index] & PAGE_MASK);
-  uint64_t *pd_virt =
-      (uint64_t *)PHYS_TO_VIRT(pdpt_virt[pdpt_index] & PAGE_MASK);
-  uint64_t pd_entry = pd_virt[pd_index];
-  if (base_out)
-    *base_out = pd_entry & 0xFFFFFFFE00000ULL;
-  pd_virt[pd_index] = 0;
-  tlb_flush_deferred_context((uint64_t)pml4);
-}
-
-
-/*
- * vmm_split_huge_page - replace a 2 MB leaf mapping with 512 equivalent 4 KB
- * page-table entries.
- *
- * Tearing down part of a huge mapping must not release the frames the caller
- * still owns, but clearing the PDE drops all 512 of them at once.  Splitting
- * first lets the caller unmap exactly the range it asked for.
- *
- * Returns true when the address is described by a 4 KB page table on return
- * (including when it already was), and false only when the table for the split
- * could not be allocated.
- */
-bool vmm_split_huge_page(uint64_t *pml4, uint64_t virtual_addr) {
-  bool actually_split = false;
-  bool ok = true;
-
-  vmm_lock_acquire_for(pml4, virtual_addr);
-
-  size_t pml4_index = (virtual_addr >> 39) & 0x1FF;
-  size_t pdpt_index = (virtual_addr >> 30) & 0x1FF;
-  size_t pd_index   = (virtual_addr >> 21) & 0x1FF;
-
-  uint64_t *pml4_virt = (uint64_t *)PHYS_TO_VIRT((uint64_t)pml4 & PAGE_MASK);
-  if (!(pml4_virt[pml4_index] & PAGE_FLAG_PRESENT))
-    goto out;
-  uint64_t *pdpt_virt =
-      (uint64_t *)PHYS_TO_VIRT(pml4_virt[pml4_index] & PAGE_MASK);
-  uint64_t pdpt_entry = pdpt_virt[pdpt_index];
-  if (!(pdpt_entry & PAGE_FLAG_PRESENT))
-    goto out;
-  if (pdpt_entry & PAGE_FLAG_PS) {
-    /* A 1 GB leaf.  vmm_unmap_page() refuses to unmap anything below one and
-     * this function cannot split one, so reporting success would have the
-     * caller release a frame that is still mapped. */
-    ok = false;
-    goto out;
-  }
-
-  uint64_t *pd_virt = (uint64_t *)PHYS_TO_VIRT(pdpt_entry & PAGE_MASK);
-  if (!(pd_virt[pd_index] & PAGE_FLAG_PRESENT))
-    goto out;
-  if (!(pd_virt[pd_index] & PAGE_FLAG_PS))
-    goto out; // already 4 KB granularity
-
-  // get_next_level() performs the in-place leaf-to-table conversion, including
-  // the PAT bit relocation between the huge-page and PTE encodings.
-  if (!get_next_level(pd_virt, pd_index, true, 2)) {
-    ok = false;
-    goto out;
-  }
-  actually_split = true;
-
-out:
-  vmm_lock_release();
-
-  if (actually_split) {
-    /* Replacing a leaf PDE with a table pointer does not invalidate the
-     * large-page translation other CPUs have already cached, and one invlpg
-     * for a single 4 KB page inside it is not enough to clear all 512.  This is
-     * a rare path (only hit when a huge mapping is partially torn down). A
-     * user mapping needs a context flush; only shared kernel mappings need a
-     * machine-wide flush. */
-    if (virtual_addr <= USER_SPACE_LIMIT)
-      tlb_shootdown_context_for((uint64_t)pml4);
-    else
-      tlb_shootdown_all();
-  }
-
-  return ok;
-
+struct vmm_gather *vmm_gather_begin(uint64_t *pml4) {
+  void *phys = pmm_alloc();
+  if (!phys)
+    return NULL;
+  struct vmm_gather *g = PHYS_TO_VIRT((uint64_t)phys);
+  g->pml4 = pml4;
+  g->flush = 0;
+  g->count = 0;
+  return g;
 }

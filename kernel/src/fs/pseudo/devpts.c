@@ -47,6 +47,14 @@ static int slave_chmod(vfs_node_t *n, uint16_t mode) {
   spinlock_release(&p->lock);
   return 0;
 }
+static int pts_statfs(vfs_node_t *n, struct statfs_buf *b) {
+  (void)n;
+  memset(b, 0, sizeof(*b));
+  b->f_type = 0x1cd1;
+  b->f_bsize = 4096;
+  b->f_namelen = 255;
+  return 0;
+}
 static vfs_node_t *master_instance(vfs_node_t *n) {
   struct devpts_instance *i = n->device;
   int index = pty_alloc_pair();
@@ -66,7 +74,7 @@ static vfs_node_t *master_instance(vfs_node_t *n) {
   p->devpts_instance = i;
   instance_get(i);
   strcpy(m->name, "ptmx");
-  m->flags = FS_CHARDEV;
+  m->flags = FS_CHARDEV | FS_POLL_NOTIFIES;
   m->inode = (128u << 8) | index;
   m->mask = 0666;
   m->device = p;
@@ -77,6 +85,10 @@ static vfs_node_t *master_instance(vfs_node_t *n) {
   m->close = master_close;
   m->mmap = ptmx_mmap;
   m->wait_queue = p->master_waitq;
+  static const struct vfs_node_ops master_node_ops = {
+      .statfs = pts_statfs,
+  };
+  m->ops = &master_node_ops;
   p->master_node = m;
   m->refcount = 0;
   return m;
@@ -100,6 +112,10 @@ static vfs_node_t *pts_lookup(vfs_node_t *n, char *name) {
     r->mask = 0666;
     r->inode = (5u << 8) | 2;
     r->open_instance = master_instance;
+    static const struct vfs_node_ops ptmx_node_ops = {
+        .statfs = pts_statfs,
+    };
+    r->ops = &ptmx_node_ops;
     r->close = root_close;
     return r;
   }
@@ -127,8 +143,12 @@ static vfs_node_t *pts_lookup(vfs_node_t *n, char *name) {
   r->ioctl = pty_slave_ioctl;
   r->poll = pty_slave_poll;
   r->open = pty_slave_open;
-  r->chown = slave_chown;
-  r->chmod = slave_chmod;
+  static const struct vfs_node_ops slave_node_ops = {
+      .chown = slave_chown,
+      .chmod = slave_chmod,
+      .statfs = pts_statfs,
+  };
+  r->ops = &slave_node_ops;
   r->close = slave_close;
   r->mmap = pty_slave_mmap;
   r->wait_queue = p->slave_waitq;
@@ -181,14 +201,6 @@ static struct dirent *pts_readdir(vfs_node_t *n, uint64_t index) {
   }
   return NULL;
 }
-static int pts_statfs(vfs_node_t *n, struct statfs_buf *b) {
-  (void)n;
-  memset(b, 0, sizeof(*b));
-  b->f_type = 0x1cd1;
-  b->f_bsize = 4096;
-  b->f_namelen = 255;
-  return 0;
-}
 vfs_node_t *devpts_create_root(void) {
   struct devpts_instance *i = kmalloc(sizeof(*i));
   if (!i)
@@ -208,7 +220,10 @@ vfs_node_t *devpts_create_root(void) {
   n->mask = 0755;
   n->finddir = pts_lookup;
   n->readdir = pts_readdir;
-  n->statfs = pts_statfs;
+  static const struct vfs_node_ops pts_root_ops = {
+      .statfs = pts_statfs,
+  };
+  n->ops = &pts_root_ops;
   n->close = root_close;
   return n;
 }

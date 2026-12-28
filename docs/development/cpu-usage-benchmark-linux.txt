@@ -1,0 +1,49 @@
+bench_cpuusage results: Linux host, bare metal, 2026-12-24
+One full run on a quiet desktop (0.17 % busy).
+AvoryOS against Linux in identical VMs: cpu-usage-benchmark-avory-vs-linux.txt
+
+Linux 7.3.5-1-cachyos | AMD Ryzen 5 7600 6-Core Processor | cpus=12 target=11 sec=1 tsc=3793MHz
+
+IDLE  nothing running, 12 CPUs
+  /proc/stat busy            0.17 %  (user 0.08, system 0.08)
+  taken from busy CPUs      0.676 %  (worst CPU 1.708 %)
+  interruptions              2098 /s per CPU, longest 2576.5 us
+
+FIXED RATE  same work per second on CPU 11, lower is better
+  background load 0.22 %, already subtracted from us/op
+  test             ops/s   real %   stat %     us/op  late p50  late p99
+  timer_100           99     0.30     0.00     7.645   60.9 us  229.2 us
+  timer_1000         999     0.57     0.00     3.527   52.1 us   53.5 us
+  sleepers_64       6336     2.46     1.00     3.600   52.1 us   53.1 us
+  syscall         198000     5.21     1.05     0.252
+  read_4k          49500     2.49     0.00     0.458
+  pipe_rt           4950     2.06     0.00     3.720
+  unix_rt           4950     3.32     3.06     6.262
+  pagefault        50688     4.81     9.00     0.906
+  fork_wait          198     1.29     0.00    54.112
+
+MAX SPEED  one CPU flat out, higher ops/s is better
+  test                ops/s      ns/op   user % system %
+  syscall           4010000        249     73.7     26.3   getppid
+  read_4k           2429700        412     52.0     48.0   4 KiB cached pread
+  pipe_rt            294110       3400     45.0     55.0   pipe round trip, 2 processes
+  unix_rt            219820       4549     24.0     76.0   unix socket round trip
+  pagefault         1118144        894     24.0     76.0   mmap, touch, munmap (per page)
+  fork_wait           22178      45090     10.9     89.1   fork, exit, wait
+
+COMPUTE  user-mode work, % is of all 12 CPUs
+  test          tasks                rate   user % system % slow/fast
+  int_one           1       461.6 Mops/s       8.3      0.2      1.00
+  int_all          12      5007.3 Mops/s      99.7      0.3      0.97
+  fp_one            1       246.2 Mops/s       8.4      0.3      1.00
+  fp_all           12      2957.3 Mops/s      99.5      0.5      0.98
+  mem_one           1     14192.7 MiB/s        8.4      0.5      1.00
+  mem_all          12      8746.1 MiB/s       98.1      1.9      0.88
+  int_2x           24      5026.3 Mops/s      99.5      0.5      0.20
+
+ACCOUNTING  does the kernel report the CPU a task really used?
+  test           burned %   rusage %     stat %
+  25pct_100hz        25.2       25.1       23.7
+  75pct_100hz        75.2       75.1       74.2
+  25pct_935hz        25.0       25.1       24.2
+  30pct_2700hz       30.0       30.2       29.7

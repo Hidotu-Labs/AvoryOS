@@ -2,6 +2,7 @@
  * currently unsupported Linux features. */
 
 #include <linux/delay.h>
+#include <linux/math64.h>
 #include <linux/kthread.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -21,6 +22,9 @@ enum { WORK_IDLE, WORK_QUEUED, WORK_DELAYED };
  * then queue lock. */
 static DEFINE_SPINLOCK(work_submit_lock);
 static LIST_HEAD(work_executions);
+/* flush_work() and cancel_work_sync() callers. Shared by all queues, because
+ * an item can move to another queue while someone waits for it. */
+static DECLARE_WAIT_QUEUE_HEAD(work_done);
 static unsigned long workqueue_live_count;
 unsigned long linuxkpi_workqueue_live_count(void) {
   return __atomic_load_n(&workqueue_live_count, __ATOMIC_ACQUIRE);
@@ -35,6 +39,7 @@ struct workqueue_struct {
   unsigned int active; /* queued + running */
   unsigned int gen;    /* bumped on every enqueue */
   int max_workers;
+  int nice; /* of every worker */
   bool keep_worker;
   unsigned int nr_workers; /* live workers */
   struct task_struct *workers[KPI_WQ_MAX_WORKERS];
@@ -76,6 +81,89 @@ static bool kpi_work_running(struct workqueue_struct *wq,
   return false;
 }
 
+/* Call after an item stopped being queued or running. A waiter joins the list
+ * before it checks under work_submit_lock, and the caller changed the state
+ * under that lock, so a waiter that saw the old state is visible here. */
+static void wake_work_waiters(void) {
+  if (!list_empty(&work_done.head))
+    wake_up_all(&work_done);
+}
+
+/* Exclusive, so that one queued item wakes one idle worker, not all of them.
+ * The worker checks the list again however its wait ended, so a wake-up that
+ * meets an expiring timeout is not lost. */
+static void wait_for_work(struct workqueue_struct *wq) {
+  long timeout = msecs_to_jiffies(KPI_SERVICE_IDLE_MS);
+
+  (void)___wait_event(wq->more_work,
+                      ___wait_cond_timeout(kthread_should_stop() ||
+                                           !list_empty(&wq->pending)),
+                      TASK_UNINTERRUPTIBLE, 1, timeout,
+                      __ret = schedule_timeout(__ret));
+}
+
+/* /proc/kworkers: CPU time per work function. A kworker in a process list only
+ * shows its queue, and all drivers share the system queues. */
+#define KPI_WORK_STATS 96
+static struct work_stat {
+  work_func_t func;
+  char name[16]; /* the queue it first ran on */
+  u64 runs, cpu_ns;
+} work_stats[KPI_WORK_STATS];
+
+extern uint64_t sched_current_runtime_ns(void);
+
+/* Called with work_submit_lock held. */
+static void account_work(struct workqueue_struct *wq, work_func_t func,
+                         u64 cpu_ns) {
+  unsigned int slot = ((unsigned long)func >> 4) % KPI_WORK_STATS;
+  for (unsigned int i = 0; i < KPI_WORK_STATS; i++) {
+    struct work_stat *s = &work_stats[(slot + i) % KPI_WORK_STATS];
+    if (!s->func) {
+      s->func = func;
+      strscpy(s->name, wq->name, sizeof(s->name));
+    }
+    if (s->func == func) {
+      s->runs++;
+      s->cpu_ns += cpu_ns;
+      return;
+    }
+  }
+}
+
+/* One line per read position, so that no buffer has to hold the whole text. */
+unsigned int linuxkpi_kworkers_read(unsigned int offset, unsigned int size,
+                                    unsigned char *buffer) {
+  unsigned int done = 0, at = 0;
+  for (int i = -1; i < KPI_WORK_STATS && done < size; i++) {
+    char line[80];
+    struct work_stat s;
+    unsigned long flags;
+    int len;
+    if (i < 0) {
+      len = scnprintf(line, sizeof(line), "%-15s %-18s %12s %12s\n", "queue",
+                      "function", "runs", "cpu_us");
+    } else {
+      spin_lock_irqsave(&work_submit_lock, flags);
+      s = work_stats[i];
+      spin_unlock_irqrestore(&work_submit_lock, flags);
+      if (!s.func)
+        continue;
+      len = scnprintf(line, sizeof(line), "%-15s 0x%016lx %12llu %12llu\n",
+                      s.name, (unsigned long)s.func, s.runs,
+                      div_u64(s.cpu_ns, 1000));
+    }
+    if (at + len > offset) {
+      unsigned int skip = offset > at ? offset - at : 0;
+      unsigned int n = min_t(unsigned int, len - skip, size - done);
+      memcpy(buffer + done, line + skip, n);
+      done += n;
+    }
+    at += len;
+  }
+  return done;
+}
+
 static int worker_fn(void *arg) {
   unsigned long flags, submit_flags;
   struct wq_worker *wa = arg;
@@ -87,10 +175,7 @@ static int worker_fn(void *arg) {
   for (;;) {
     unsigned int gen = __atomic_load_n(&wq->gen, __ATOMIC_ACQUIRE);
 
-    (void)wait_event_timeout(wq->more_work,
-                             kthread_should_stop() ||
-                                 !list_empty(&wq->pending),
-                             msecs_to_jiffies(KPI_SERVICE_IDLE_MS));
+    wait_for_work(wq);
 
     if (kthread_should_stop())
       break;
@@ -147,19 +232,26 @@ static int worker_fn(void *arg) {
       continue;
     }
 
+    u64 cpu_ns = sched_current_runtime_ns();
     execution.func(work);
+    cpu_ns = sched_current_runtime_ns() - cpu_ns;
 
     spin_lock_irqsave(&work_submit_lock, submit_flags);
+    account_work(wq, execution.func, cpu_ns);
     spin_lock_irqsave(&wq->lock, flags);
     /* work may already be freed. Only clear the worker's side record. */
     list_del(&execution.link);
     wq->current_work[idx] = NULL;
     wq->active--;
+    bool more = !list_empty(&wq->pending);
     spin_unlock_irqrestore(&wq->lock, flags);
     spin_unlock_irqrestore(&work_submit_lock, submit_flags);
 
+    wake_work_waiters();
     __kpi_wake_up(&wq->flush_wait, 0, 0);
-    __kpi_wake_up(&wq->more_work, 1, 0);
+    /* This worker takes the next item itself; get help only if there is one. */
+    if (more)
+      __kpi_wake_up(&wq->more_work, 1, 0);
   }
 
   spin_lock_irqsave(&wq->lock, flags);
@@ -216,6 +308,8 @@ static void wq_ensure_worker(struct workqueue_struct *wq) {
     kfree(wa);
   } else {
     wq->workers[idx] = t;
+    if (wq->nice)
+      set_user_nice(t, wq->nice);
     kthread_detach(t);
     wq->nr_workers++;
     wake_up_process(t);
@@ -288,19 +382,21 @@ bool schedule_work_on(int cpu, struct work_struct *work) {
   return __queue_work(system_wq, work);
 }
 
-bool flush_work(struct work_struct *work) {
+static bool work_busy_now(struct work_struct *work) {
   unsigned long flags;
-  bool busy, waited = false;
-  do {
-    spin_lock_irqsave(&work_submit_lock, flags);
-    busy = work->pending == WORK_QUEUED || executing_queue(work);
-    spin_unlock_irqrestore(&work_submit_lock, flags);
-    if (busy) {
-      waited = true;
-      msleep(1);
-    }
-  } while (busy);
-  return waited;
+  bool busy;
+
+  spin_lock_irqsave(&work_submit_lock, flags);
+  busy = work->pending == WORK_QUEUED || executing_queue(work);
+  spin_unlock_irqrestore(&work_submit_lock, flags);
+  return busy;
+}
+
+bool flush_work(struct work_struct *work) {
+  if (!work_busy_now(work))
+    return false;
+  wait_event(work_done, !work_busy_now(work));
+  return true;
 }
 
 void flush_workqueue(struct workqueue_struct *wq) {
@@ -325,24 +421,29 @@ static bool dequeue_work(struct work_struct *work) {
   WRITE_ONCE(work->pending, WORK_IDLE);
   wq->active--;
   spin_unlock(&wq->lock);
+  wake_work_waiters();
   __kpi_wake_up(&wq->flush_wait, 0, 0);
   return true;
 }
 
-bool cancel_work_sync(struct work_struct *work) {
+/* The owner excludes external producers. Recheck under the queue lock
+ * after each running instance: the callback may have queued another run
+ * while cancellation was waiting. Never leave that pending node behind. */
+static bool cancel_work_done(struct work_struct *work, bool *cancelled) {
   unsigned long flags;
-  bool cancelled = false, running;
-  /* The owner excludes external producers. Recheck under the queue lock
-   * after each running instance: the callback may have queued another run
-   * while cancellation was waiting. Never leave that pending node behind. */
-  do {
-    spin_lock_irqsave(&work_submit_lock, flags);
-    cancelled |= dequeue_work(work);
-    running = executing_queue(work) != NULL;
-    spin_unlock_irqrestore(&work_submit_lock, flags);
-    if (running)
-      msleep(1);
-  } while (running);
+  bool running;
+
+  spin_lock_irqsave(&work_submit_lock, flags);
+  *cancelled |= dequeue_work(work);
+  running = executing_queue(work) != NULL;
+  spin_unlock_irqrestore(&work_submit_lock, flags);
+  return !running;
+}
+
+bool cancel_work_sync(struct work_struct *work) {
+  bool cancelled = false;
+
+  wait_event(work_done, cancel_work_done(work, &cancelled));
   return cancelled;
 }
 
@@ -537,8 +638,6 @@ struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags,
   char tmp[WQ_NAME_LEN];
   va_list args;
 
-  (void)flags;
-
   va_start(args, max_active);
   vsnprintf(tmp, sizeof(tmp), fmt, args);
   va_end(args);
@@ -569,6 +668,12 @@ struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags,
   if (max_active > KPI_WQ_MAX_WORKERS)
     max_active = KPI_WQ_MAX_WORKERS;
   wq->max_workers = max_active;
+  /* An ordered WQ_MEM_RECLAIM queue is how the DRM scheduler submits each GPU
+   * job: a few microseconds of work that the GPU sits idle for. */
+  if (flags & WQ_HIGHPRI)
+    wq->nice = -20;
+  else if ((flags & WQ_MEM_RECLAIM) && max_active == 1)
+    wq->nice = -10;
   /* Workers are created on demand by wq_ensure_worker() and retire after an
    * idle timeout, so an unused queue costs no thread. */
 
@@ -612,7 +717,7 @@ void linuxkpi_workqueue_init(void) {
 
   /* Drivers can leave device interrupts masked until their tasklet runs.
    * Reserve a worker so unrelated work cannot stall that processing. */
-  tasklet_wq = alloc_workqueue("tasklets", 0, 1);
+  tasklet_wq = alloc_workqueue("tasklets", WQ_HIGHPRI, 1);
   if (tasklet_wq) {
     tasklet_wq->keep_worker = true;
     wq_ensure_worker(tasklet_wq);

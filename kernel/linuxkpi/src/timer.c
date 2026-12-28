@@ -6,7 +6,6 @@
  * block on the exclusivity of the timer lock; they run outside it. */
 
 #include <linux/hrtimer.h>
-#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
@@ -26,8 +25,38 @@ static DEFINE_SPINLOCK(timer_lock);
  * executing timer by address without accessing it after the callback. */
 static struct timer_list *running_timer;
 static struct wait_queue_head timer_wait;
+/* Woken after every callback, once its running mark is cleared. */
 static struct wait_queue_head timer_done_wq;
 static struct kpi_service timer_svc;
+
+/* When the timer thread will next look at the wheels by itself, in both clocks.
+ * Written in the locked section in which it last samples the wheels before
+ * sleeping, so a timer queued later only needs a kick if it is due earlier.
+ * A plan in the past is harmless: the thread is up and will sample again. */
+static bool timer_plan_valid;
+static unsigned long timer_plan_jiffies;
+static ktime_t timer_plan_ns;
+
+/* Bounds a sleep so that the plan cannot overflow ktime_t (34 years). */
+#define TIMER_MAX_SLEEP_MS (1UL << 40)
+
+static bool timer_needs_kick_locked(unsigned long expires) {
+  return !timer_plan_valid || time_before(expires, timer_plan_jiffies);
+}
+
+static bool hrtimer_needs_kick_locked(ktime_t expires) {
+  return !timer_plan_valid || expires < timer_plan_ns;
+}
+
+/* The thread is exiting: the next timer must respawn it. */
+static void timer_service_exit(void) {
+  unsigned long flags;
+
+  spin_lock_irqsave(&timer_lock, flags);
+  timer_plan_valid = false;
+  spin_unlock_irqrestore(&timer_lock, flags);
+  kpi_service_forget(&timer_svc);
+}
 
 static void timer_signal_change(void) {
   kpi_service_kick(&timer_svc, true);
@@ -53,6 +82,7 @@ static void __timer_enqueue_locked(struct timer_list *timer) {
 
 void add_timer(struct timer_list *timer) {
   unsigned long flags;
+  bool kick;
 
   spin_lock_irqsave(&timer_lock, flags);
   if (!timer->function || timer_pending(timer)) {
@@ -60,9 +90,11 @@ void add_timer(struct timer_list *timer) {
     return;
   }
   __timer_enqueue_locked(timer);
+  kick = timer_needs_kick_locked(timer->expires);
   spin_unlock_irqrestore(&timer_lock, flags);
 
-  timer_signal_change();
+  if (kick)
+    timer_signal_change();
 }
 
 void add_timer_on(struct timer_list *timer, int cpu) {
@@ -74,6 +106,7 @@ static int timer_modify(struct timer_list *timer, unsigned long expires,
                         bool pending_only) {
   unsigned long flags;
   int pending;
+  bool kick;
 
   spin_lock_irqsave(&timer_lock, flags);
   pending = timer_pending(timer);
@@ -85,9 +118,11 @@ static int timer_modify(struct timer_list *timer, unsigned long expires,
     list_del_init(&timer->entry);
   timer->expires = expires;
   __timer_enqueue_locked(timer);
+  kick = timer_needs_kick_locked(expires);
   spin_unlock_irqrestore(&timer_lock, flags);
 
-  timer_signal_change();
+  if (kick)
+    timer_signal_change();
   return pending;
 }
 
@@ -112,23 +147,29 @@ int del_timer(struct timer_list *timer) {
   return pending;
 }
 
-static int timer_delete_sync_common(struct timer_list *timer, bool shutdown) {
+/* One pass of a synchronous delete; true once the callback is not running.
+ * Every pass deletes again, because the callback may have rearmed itself. */
+static bool timer_delete_done(struct timer_list *timer, bool shutdown,
+                              int *ret) {
   unsigned long flags;
-  int ret = 0;
   bool running;
-  do {
-    spin_lock_irqsave(&timer_lock, flags);
-    if (timer_pending(timer)) {
-      list_del_init(&timer->entry);
-      ret = 1;
-    }
-    if (shutdown)
-      timer->function = NULL;
-    running = running_timer == timer;
-    spin_unlock_irqrestore(&timer_lock, flags);
-    if (running)
-      msleep(1);
-  } while (running);
+
+  spin_lock_irqsave(&timer_lock, flags);
+  if (timer_pending(timer)) {
+    list_del_init(&timer->entry);
+    *ret = 1;
+  }
+  if (shutdown)
+    timer->function = NULL;
+  running = running_timer == timer;
+  spin_unlock_irqrestore(&timer_lock, flags);
+  return !running;
+}
+
+static int timer_delete_sync_common(struct timer_list *timer, bool shutdown) {
+  int ret = 0;
+
+  wait_event(timer_done_wq, timer_delete_done(timer, shutdown, &ret));
   return ret;
 }
 
@@ -140,16 +181,18 @@ int timer_shutdown_sync(struct timer_list *timer) {
   return timer_delete_sync_common(timer, true);
 }
 
-void linuxkpi_timer_wait_running(struct timer_list *timer) {
+static bool timer_is_running(struct timer_list *timer) {
   unsigned long flags;
   bool running;
-  do {
-    spin_lock_irqsave(&timer_lock, flags);
-    running = running_timer == timer;
-    spin_unlock_irqrestore(&timer_lock, flags);
-    if (running)
-      msleep(1);
-  } while (running);
+
+  spin_lock_irqsave(&timer_lock, flags);
+  running = running_timer == timer;
+  spin_unlock_irqrestore(&timer_lock, flags);
+  return running;
+}
+
+void linuxkpi_timer_wait_running(struct timer_list *timer) {
+  wait_event(timer_done_wq, !timer_is_running(timer));
 }
 
 unsigned long round_jiffies(unsigned long j) { return j; }
@@ -186,6 +229,7 @@ int hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim, u64 delta_ns,
                            const enum hrtimer_mode mode) {
   unsigned long flags;
   ktime_t when = (mode & HRTIMER_MODE_REL) ? ktime_get() + tim : tim;
+  bool kick;
 
   (void)delta_ns;
 
@@ -198,9 +242,11 @@ int hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim, u64 delta_ns,
   timer->node.expires = when;
   __hrtimer_enqueue_locked(timer);
   timer->queued = 1;
+  kick = hrtimer_needs_kick_locked(when);
   spin_unlock_irqrestore(&timer_lock, flags);
 
-  timer_signal_change();
+  if (kick)
+    timer_signal_change();
   return 0;
 }
 
@@ -226,8 +272,26 @@ int hrtimer_try_to_cancel(struct hrtimer *timer) {
   return ret;
 }
 
+/* One pass of a synchronous cancel, repeated for the same reason as
+ * timer_delete_done(). */
+static bool hrtimer_cancel_done(struct hrtimer *timer, int *ret) {
+  unsigned long flags;
+  bool running;
+
+  spin_lock_irqsave(&timer_lock, flags);
+  timer->cancel_pending = 1;
+  if (timer->queued) {
+    list_del_init(&timer->node.node);
+    timer->queued = 0;
+    *ret = 1;
+  }
+  running = timer->running;
+  spin_unlock_irqrestore(&timer_lock, flags);
+  return !running;
+}
+
 int hrtimer_cancel(struct hrtimer *timer) {
-  int ret;
+  int ret = 0;
 
   /* Callbacks run in the ktimers thread (not hardirq).  A caller in atomic
    * context - IRQs off or preemption disabled, e.g. vkms_disable_vblank()
@@ -248,22 +312,7 @@ int hrtimer_cancel(struct hrtimer *timer) {
     return hrtimer_try_to_cancel(timer);
   }
 
-  unsigned long flags;
-  bool running;
-  ret = 0;
-  do {
-    spin_lock_irqsave(&timer_lock, flags);
-    timer->cancel_pending = 1;
-    if (timer->queued) {
-      list_del_init(&timer->node.node);
-      timer->queued = 0;
-      ret = 1;
-    }
-    running = timer->running;
-    spin_unlock_irqrestore(&timer_lock, flags);
-    if (running)
-      msleep(1);
-  } while (running);
+  wait_event(timer_done_wq, hrtimer_cancel_done(timer, &ret));
   return ret;
 }
 
@@ -310,9 +359,11 @@ u64 hrtimer_forward(struct hrtimer *timer, ktime_t now, ktime_t interval) {
 static int timer_kthread(void *arg) {
   (void)arg;
 
+  set_user_nice(current, -20); /* a softirq in Linux */
+
   for (;;) {
     if (kthread_should_stop()) {
-      kpi_service_forget(&timer_svc);
+      timer_service_exit();
       return 0;
     }
 
@@ -428,6 +479,12 @@ static int timer_kthread(void *arg) {
           wait_ms = ms;
       }
     }
+    if (wait_ms > TIMER_MAX_SLEEP_MS)
+      wait_ms = TIMER_MAX_SLEEP_MS;
+    unsigned long plan_ms = wait_ms ? wait_ms : KPI_SERVICE_IDLE_MS;
+    timer_plan_jiffies = now + plan_ms;
+    timer_plan_ns = now_ns + (ktime_t)plan_ms * 1000000;
+    timer_plan_valid = true;
     spin_unlock_irqrestore(&timer_lock, flags);
     if (ready)
       continue;
@@ -439,7 +496,7 @@ static int timer_kthread(void *arg) {
                                    kthread_should_stop(),
                                msecs_to_jiffies(KPI_SERVICE_IDLE_MS));
       if (kthread_should_stop()) {
-        kpi_service_forget(&timer_svc);
+        timer_service_exit();
         return 0;
       }
       if (kpi_service_retire(&timer_svc, gen))

@@ -15,6 +15,9 @@ bool keyboard_has_char(void);
 
 void keyboard_push_bytes(const char *bytes, uint32_t len);
 
+// Waits up to timeout_ms for a character; returns whether one is buffered.
+bool keyboard_wait_char(uint64_t timeout_ms);
+
 // Halts execution until a character is typed, then returns it.
 char keyboard_get_char(void);
 

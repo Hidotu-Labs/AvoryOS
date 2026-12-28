@@ -22,6 +22,12 @@ pub const EXT4_LOOKUP_ERR: i32 = 0;
 pub const EXT4_LOOKUP_HIT: i32 = 1;
 pub const EXT4_LOOKUP_HOLE: i32 = 2;
 pub const EXT4_LOOKUP_DESCEND: i32 = 3;
+/// Blocks reserved by fallocate and never written: they read as zeros.
+pub const EXT4_LOOKUP_UNWRITTEN: i32 = 4;
+
+/// Longest written extent. A larger on-disk length marks an unwritten extent
+/// of `raw - EXT4_EXT_INIT_MAX_LEN` blocks.
+const EXT4_EXT_INIT_MAX_LEN: u16 = 0x8000;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -127,7 +133,12 @@ pub fn lookup_extent_node(
             let off = EXT4_EXT_HDR_LEN + i * EXT4_EXT_ENTRY_LEN;
             let ee_block = le32(node, off);
             let ee_len_raw = le16(node, off + 4);
-            let len = (ee_len_raw & 0x7FFF) as u32;
+            let unwritten = ee_len_raw > EXT4_EXT_INIT_MAX_LEN;
+            let len = if unwritten {
+                ee_len_raw - EXT4_EXT_INIT_MAX_LEN
+            } else {
+                ee_len_raw
+            } as u32;
 
             if logical_block < ee_block {
                 out.run_len = ee_block - logical_block;
@@ -138,9 +149,6 @@ pub fn lookup_extent_node(
                 if logical_block >= ee_block && logical_block < end_block {
                     let offset_in_extent = logical_block - ee_block;
                     out.run_len = len - offset_in_extent;
-                    if ee_len_raw > 0x8000 {
-                        return (EXT4_LOOKUP_ERR, out);
-                    }
                     let start_hi = le16(node, off + 6) as u64;
                     let start_lo = le32(node, off + 8) as u64;
                     let pblock = (start_hi << 32) | start_lo;
@@ -152,7 +160,12 @@ pub fn lookup_extent_node(
                         return (EXT4_LOOKUP_ERR, out);
                     }
                     out.pblock = pblock + (offset_in_extent as u64);
-                    return (EXT4_LOOKUP_HIT, out);
+                    let status = if unwritten {
+                        EXT4_LOOKUP_UNWRITTEN
+                    } else {
+                        EXT4_LOOKUP_HIT
+                    };
+                    return (status, out);
                 }
             }
         }
@@ -316,5 +329,24 @@ mod tests {
         assert_eq!(st_hit, EXT4_LOOKUP_HIT);
         assert_eq!(res_hit.pblock, 501);
         assert_eq!(res_hit.run_len, 3);
+    }
+
+    #[test]
+    fn tells_unwritten_extents_from_the_longest_written_one() {
+        let mut inode_blk = [0u8; 60];
+        inode_blk[0..2].copy_from_slice(&EXT4_EXT_MAGIC.to_le_bytes());
+        inode_blk[2..4].copy_from_slice(&1u16.to_le_bytes());
+        inode_blk[4..6].copy_from_slice(&4u16.to_le_bytes());
+        inode_blk[20..24].copy_from_slice(&500u32.to_le_bytes());
+
+        inode_blk[16..18].copy_from_slice(&0x8004u16.to_le_bytes());
+        let (status, res) = lookup_extent_node(&inode_blk, 1, 100_000, 5, 100);
+        assert_eq!(status, EXT4_LOOKUP_UNWRITTEN);
+        assert_eq!((res.pblock, res.run_len), (501, 3));
+
+        inode_blk[16..18].copy_from_slice(&0x8000u16.to_le_bytes());
+        let (status, res) = lookup_extent_node(&inode_blk, 1, 100_000, 5, 100);
+        assert_eq!(status, EXT4_LOOKUP_HIT);
+        assert_eq!((res.pblock, res.run_len), (501, 0x7FFF));
     }
 }

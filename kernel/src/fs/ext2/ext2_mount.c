@@ -217,6 +217,7 @@ ext2_mount_t *ext2_init_mount(struct block_device *dev, bool read_only) {
     return NULL;
   memset(mnt, 0, sizeof(ext2_mount_t));
   spinlock_init(&mnt->cache_lock);
+  spinlock_init(&mnt->dindex_lock);
 
   mnt->dev             = dev;
   memcpy(&mnt->sb, sb, sizeof(ext2_superblock_t));
@@ -369,16 +370,20 @@ int ext2_mount(struct block_device *dev, vfs_node_t *mountpoint, bool read_only)
   mountpoint->readdir = ext2_readdir_impl;
   mountpoint->readdir_batch = ext2_readdir_batch_impl;
   mountpoint->finddir = ext2_finddir_vfs;
-  mountpoint->create  = ext2_create_impl;
-  mountpoint->mkdir   = ext2_mkdir_impl;
-  mountpoint->unlink  = ext2_unlink_impl;
-  mountpoint->rmdir   = ext2_rmdir_impl;
-  mountpoint->symlink = ext2_symlink_impl;
-  mountpoint->link    = ext2_link_impl;
-  mountpoint->rename  = ext2_rename_impl;
-  mountpoint->chmod   = ext2_chmod_impl;
-  mountpoint->chown   = ext2_chown_impl;
-  mountpoint->statfs  = ext2_statfs_impl;
+  mountpoint->fresh_lookups = true;
+  static const struct vfs_node_ops ext2_mount_dir_ops = {
+      .create = ext2_create_impl,
+      .mkdir = ext2_mkdir_impl,
+      .unlink = ext2_unlink_impl,
+      .rmdir = ext2_rmdir_impl,
+      .symlink = ext2_symlink_impl,
+      .link = ext2_link_impl,
+      .rename = ext2_rename_impl,
+      .chmod = ext2_chmod_impl,
+      .chown = ext2_chown_impl,
+      .statfs = ext2_statfs_impl,
+  };
+  mountpoint->ops = &ext2_mount_dir_ops;
 
   ext2_register_mount(mnt);
   return 0;
@@ -421,7 +426,22 @@ int ext2_mount_root(struct block_device *dev) {
 
   strcpy(root_vfs->name, "/");
   mnt->root_node = root_vfs;
-  root_vfs->statfs = ext2_statfs_impl;
+  extern uint32_t ext2_get_nlink_impl(vfs_node_t *);
+  static const struct vfs_node_ops ext2_root_ops = {
+      .create = ext2_create_impl,
+      .mkdir = ext2_mkdir_impl,
+      .unlink = ext2_unlink_impl,
+      .rmdir = ext2_rmdir_impl,
+      .symlink = ext2_symlink_impl,
+      .link = ext2_link_impl,
+      .rename = ext2_rename_impl,
+      .chmod = ext2_chmod_impl,
+      .chown = ext2_chown_impl,
+      .mknod = ext2_mknod_impl,
+      .statfs = ext2_statfs_impl,
+      .get_nlink = ext2_get_nlink_impl,
+  };
+  root_vfs->ops = &ext2_root_ops;
 
   fs_root = root_vfs;
 

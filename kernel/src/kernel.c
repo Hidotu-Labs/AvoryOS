@@ -1,3 +1,4 @@
+#include <ascension/cpu/features.h>
 #include <ascension/acpi/acpi.h>
 #include "apic/lapic_timer.h"
 #include "console/console.h"
@@ -112,6 +113,8 @@ uint64_t kernel_boot_image_size;
  * then installs a garbage kernel that Limine rejects as an unknown
  * executable format. */
 uint64_t kernel_boot_image_phys;
+/* Size of a copy that nothing needs; kinit_post_smp_memory() frees it. */
+uint64_t kernel_boot_image_unused;
 
 /* Kernel command line, exposed to the LinuxKPI module-parameter parser via
  * linuxkpi_boot_cmdline() (kernel/src/linuxkpi/native.c). */
@@ -357,6 +360,8 @@ __attribute__((no_stack_protector)) void kmain(void) {
            cmdlen);
     kernel_boot_cmdline_buf[cmdlen] = '\0';
     kernel_boot_cmdline = kernel_boot_cmdline_buf;
+    cpu_ibpb_always = cmdline_has("spectre_v2_user=on");
+    cpu_smt_aware = !cmdline_has("sched_smt=off");
   }
   if (executable_file_request.response &&
       executable_file_request.response->executable_file) {
@@ -367,6 +372,14 @@ __attribute__((no_stack_protector)) void kmain(void) {
       uint64_t img = (uint64_t)(uintptr_t)f->address;
       uint64_t off = hhdm_request.response ? hhdm_request.response->offset : 0;
       kernel_boot_image_phys = (off && img >= off) ? img - off : img;
+    }
+    /* Only the installer reads the copy. Live media carry a root image as a
+     * module; an installed system has none and gets the memory back. */
+    bool live = module_request.response && module_request.response->module_count;
+    if (!live && !cmdline_has("avory_installer")) {
+      kernel_boot_image_unused = kernel_boot_image_size;
+      kernel_boot_image = NULL;
+      kernel_boot_image_size = 0;
     }
   }
 
@@ -549,9 +562,9 @@ mount_fail:
     /* Pre-zero pool refill on otherwise-dead CPU time: keeps the 1 ms tick
      * while the local pool is low (same trick as the teardown backlog above)
      * so fault paths find zeroed frames without paying memset. */
-    bool zero_refill = pmm_zero_pool_needs_refill();
-    if (zero_refill)
+    if (pmm_zero_pool_needs_refill())
       pmm_zero_pool_refill(32);
+    bool zero_refill = pmm_zero_pool_needs_refill();
     uint64_t idle_ms =
         (serial_pending_bytes() || defer_pending || zero_refill ||
          console_has_pending_swap())
@@ -567,7 +580,7 @@ mount_fail:
             bsp ? __atomic_load_n(&bsp->deadline_leftmost, __ATOMIC_ACQUIRE) : NULL;
         if (due_node) {
             uint64_t due =
-                rb_entry(due_node, struct thread, deadline_node)->wakeup_ticks;
+                rb_entry(due_node, struct thread, deadline_node)->deadline_ns / 1000000ULL + 1;
             if (due < arm_ms)
                 arm_ms = due;
         }

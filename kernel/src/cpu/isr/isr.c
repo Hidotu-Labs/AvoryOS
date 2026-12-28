@@ -1,10 +1,11 @@
 #include <ascension/cpu/isr.h>
 #include "isr_internal.h"
 #include <ascension/sched/sched.h>
+#include <ascension/sched/cputime.h>
 #include <ascension/syscalls/syscall.h>
 #include "../smp/smp.h"
 
-void isr_handler(struct registers *regs) {
+static void isr_dispatch(struct registers *regs) {
   if (regs->int_no == 0x80) {
     syscall_compat_dispatch(regs);
     return;
@@ -41,5 +42,21 @@ void isr_handler(struct registers *regs) {
       rseq_update_cpu_id(rt);
       rseq_maybe_abort(rt, &regs->rip);
     }
+  }
+}
+
+void isr_handler(struct registers *regs) {
+  /* Faults and int 0x80 from user mode are the thread's own kernel time.
+   * Device interrupts are not: they stay with the mode they interrupted. */
+  struct thread *t = (regs->cs & 3) == 3 &&
+                             (regs->int_no < 32 || regs->int_no == 0x80)
+                         ? sched_get_current()
+                         : NULL;
+  sched_cputime_enter(t);
+  isr_dispatch(regs);
+  if (t) {
+    t->acct_fault_rip = regs->rip;
+    t->acct_fault_rcx = regs->rcx;
+    sched_cputime_exit(t);
   }
 }

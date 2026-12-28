@@ -13,7 +13,7 @@ distribution ISO, and an independent minimal image.
   module, so the ISO can boot without a separate root disk. The packaging
   script extracts the ext4 partition, shrinks it, adds writable slack, and
   repairs the embedded MBR partition length before building the hybrid ISO.
-- `avoryos.3.1.0.release.iso` is built from the independent `build/minimal/` rootfs
+- `avoryos.3.1.5.iso` is built from the independent `build/minimal/` rootfs
   and disk image. Its rootfs, package list, and disk are separate from the
   regular desktop root; the disk is an MBR image with an ext2 root partition.
 
@@ -59,7 +59,7 @@ distribution and minimal ISOs include their root image as a Limine module.
 For the kernel's module-first root discovery and exact filesystem candidates,
 see [boot and init](../architecture/boot-and-init.md).
 
-Sources: [image creation](../../GNUmakefile),
+Sources: [image creation](../../scripts/make/disk-image.mk),
 [distribution ISO script](../../create_dist_usb.sh),
 [installer disk validation](../../userland/installer/disks.c),
 [installer execution](../../userland/installer/install.c).

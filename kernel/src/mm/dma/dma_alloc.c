@@ -59,6 +59,12 @@ static void dma_release_restored_pages(uint64_t phys, size_t pages) {
   }
 }
 
+static uint64_t dma_live_pages;
+
+uint64_t dma_total_pages(void) {
+  return __atomic_load_n(&dma_live_pages, __ATOMIC_RELAXED);
+}
+
 dma_buffer_t *dma_alloc(size_t size, uint32_t flags) {
   if (size == 0 || size > SIZE_MAX - (PAGE_SIZE - 1))
     return NULL;
@@ -157,6 +163,7 @@ dma_buffer_t *dma_alloc(size_t size, uint32_t flags) {
 
   // Zero the buffer
   memset(buf->virt, 0, allocated_pages * PAGE_SIZE);
+  __atomic_add_fetch(&dma_live_pages, allocated_pages, __ATOMIC_RELAXED);
 
   return buf;
 }
@@ -164,6 +171,8 @@ dma_buffer_t *dma_alloc(size_t size, uint32_t flags) {
 void dma_free(dma_buffer_t *buf) {
   if (!buf)
     return;
+
+  __atomic_sub_fetch(&dma_live_pages, buf->pages, __ATOMIC_RELAXED);
 
   // buf->pages records the complete power-of-two buddy allocation.
   if (!(buf->flags & DMA_FLAG_NOCACHE))

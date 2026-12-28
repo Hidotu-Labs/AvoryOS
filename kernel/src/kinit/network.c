@@ -11,12 +11,23 @@
 
 extern const char *kernel_boot_cmdline;
 
+/* Runs before the first program: this clears the socket tables, and local
+ * connections must work without waiting for a network card. */
+void kinit_network_protocols(void) {
+  net_phase4_init();
+  net_phase6_init();
+  ipv4_set_tcp_handler(tcp_input_ipv4);
+  ipv6_init();
+  net_core_start_worker();
+  net_phase8_init();
+}
+
+/* Starts the network cards, usually while programs already run. */
 void kinit_network_start(void) {
   static bool initialized;
   if (initialized)
     return;
   initialized = true;
-  net_core_start_worker();
   if (net_devices_start()) {
     const char *option = strstr(kernel_boot_cmdline, "net_default=");
     if (option && (option == kernel_boot_cmdline || option[-1] == ' ')) {
@@ -37,13 +48,9 @@ void kinit_network_start(void) {
       kprintf("[NET] default interface: %s\n", default_netdev->name);
       net_device_put(default_netdev);
     }
-    net_phase4_init();
-    net_phase6_init();
-    ipv4_set_tcp_handler(tcp_input_ipv4);
-    net_phase8_init();
     net_phase11_init();
     sysfs_populate_network();
   } else {
-    kprintf("%s", ("[NET] no usable network device; protocol startup skipped\n"));
+    kprintf("%s", ("[NET] no usable network device; local connections only\n"));
   }
 }

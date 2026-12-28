@@ -193,6 +193,19 @@ uint32_t cpufreq_get_khz(uint32_t cpu_id) {
   return __atomic_load_n(&cpus_freq[cpu_id].cur_khz, __ATOMIC_RELAXED);
 }
 
+uint32_t cpufreq_get_max_khz(uint32_t cpu_id) {
+  if (!__atomic_load_n(&cpufreq_ready, __ATOMIC_ACQUIRE) ||
+      cpu_id >= MAX_CPUS || !cpus_freq[cpu_id].ready)
+    return 0;
+  return cpus_freq[cpu_id].hw_max * cpus_freq[cpu_id].khz_per_level;
+}
+
+/* Stands in for tsc_get_freq_khz() in i915's intel_llc.c, see GNUmakefile. */
+unsigned long long cpufreq_max_or_tsc_khz(void) {
+  uint32_t khz = cpufreq_get_max_khz(0);
+  return khz ? khz : tsc_get_freq_khz();
+}
+
 /* ---- probing ------------------------------------------------------------ */
 
 static bool pstate_model_known(uint32_t family, uint32_t model) {

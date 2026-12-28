@@ -93,6 +93,10 @@ void isr_panic(struct registers *regs, const char *msg) {
   static volatile int panicking;
   if (__atomic_exchange_n(&panicking, 1, __ATOMIC_ACQ_REL)) {
     kpf_dump_panic_recursion(msg, regs);
+    /* The report faulted before the screen was drawn: show this fault rather
+     * than nothing. Does nothing when drawing had already started. */
+    if (panic_screen_is_active())
+      panic_screen_render("Fault while reporting a panic", regs, false, 0);
     fatal_report_halt();
   }
 
@@ -128,6 +132,8 @@ void isr_panic(struct registers *regs, const char *msg) {
   fatal_report_halt();
 }
 
+extern const char uaccess_nofault_start[], uaccess_nofault_end[];
+
 static void page_fault_handler(struct registers *regs) {
   uint64_t cr2;
   __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
@@ -137,7 +143,24 @@ static void page_fault_handler(struct registers *regs) {
     return;
   }
 
-  if (vmm_handle_page_fault(cr2, regs->err_code, regs) != 0) {
+  /* The interrupted code holds a spinlock. The paging engine may open
+   * interrupts or sleep, so it must not run: report the fault instead. */
+  if ((regs->cs & 0x3) == 0 &&
+      regs->rip >= (uint64_t)uaccess_nofault_start &&
+      regs->rip < (uint64_t)uaccess_nofault_end && extable_fixup(regs))
+    return;
+
+  bool held = (regs->cs & 0x3) == 0x3 && sched_file_hold_enter();
+  int rc = vmm_handle_page_fault(cr2, regs->err_code, regs);
+  if (held) {
+    sched_file_hold_exit();
+    /* A dying thread's file read is cut short. That is no crash: fault again,
+     * the thread ends or waits before the next attempt. */
+    struct thread *t = sched_get_current();
+    if (rc != 0 && (t->killed || t->hold_stop))
+      return;
+  }
+  if (rc != 0) {
     if ((regs->cs & 0x3) == 0x3) {
       isr_report_user_fault(regs, SIGSEGV, cr2);
     } else {

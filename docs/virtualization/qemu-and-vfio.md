@@ -96,6 +96,6 @@ VGA, and the pinned 570.144 firmware staged by the default build. It checks
 the built ISO and firmware before launching. Both GPU workflows are
 hardware-development paths, not equivalent to the standard VirtIO desktop.
 
-Sources: [run targets and variables](../../GNUmakefile),
+Sources: [run targets and variables](../../scripts/make/run.mk),
 [VFIO launcher checks](../../scripts/vfio_resume_check.py),
 [GPU framebuffer helper](../../scripts/vfio-gpu-fb.py).

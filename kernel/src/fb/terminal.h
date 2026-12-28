@@ -71,6 +71,11 @@ struct termios2 {
 #define OPOST 0000001
 #define ONLCR 0000004
 
+/* c_cc indices and unit for non-canonical reads. VTIME counts 100 ms steps. */
+#define VTIME 5
+#define VMIN 6
+#define VTIME_UNIT_MS 100
+
 #define TCGETS 0x5401
 #define TCSETS 0x5402
 #define TCSETSW 0x5403

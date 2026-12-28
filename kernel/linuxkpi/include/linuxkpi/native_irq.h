@@ -1,13 +1,36 @@
 #ifndef LINUXKPI_NATIVE_IRQ_H
 #define LINUXKPI_NATIVE_IRQ_H
 
-/* Native IRQ-state bridge (kernel/src/hal/hal.h via asm aliases). */
+/* IRQ state, inline because every irqsave spinlock uses it. Same behaviour as
+ * the native functions in kernel/src/hal/hal.h. */
+#define LINUXKPI_RFLAGS_IF 0x200UL
 
-extern unsigned long asc_irq_save(void) __asm__("hal_irq_save");
-extern void asc_irq_restore(unsigned long flags) __asm__("hal_irq_restore");
-extern void asc_irq_disable(void) __asm__("hal_irq_disable");
-extern void asc_irq_enable(void) __asm__("hal_irq_enable");
-extern _Bool asc_irq_enabled(void) __asm__("hal_irq_enabled");
+static inline __attribute__((always_inline)) void asc_irq_disable(void) {
+  __asm__ volatile("cli" ::: "memory");
+}
+static inline __attribute__((always_inline)) void asc_irq_enable(void) {
+  __asm__ volatile("sti" ::: "memory");
+}
+static inline __attribute__((always_inline)) unsigned long asc_irq_flags(void) {
+  unsigned long flags;
+  __asm__ volatile("pushfq; popq %0" : "=rm"(flags) : : "memory");
+  return flags;
+}
+static inline __attribute__((always_inline)) unsigned long asc_irq_save(void) {
+  unsigned long flags = asc_irq_flags();
+  asc_irq_disable();
+  return flags;
+}
+static inline __attribute__((always_inline)) void
+asc_irq_restore(unsigned long flags) {
+  if (flags & LINUXKPI_RFLAGS_IF)
+    asc_irq_enable();
+  else
+    asc_irq_disable();
+}
+static inline __attribute__((always_inline)) _Bool asc_irq_enabled(void) {
+  return (asc_irq_flags() & LINUXKPI_RFLAGS_IF) != 0;
+}
 
 /* Current RFLAGS (without modifying the IF state). */
 unsigned long linuxkpi_irq_flags(void);

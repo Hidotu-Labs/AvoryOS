@@ -6,9 +6,11 @@
  *
  * This file is native: it must never include Linux headers. */
 
+#include <ascension/cpu/features.h>
 #include <ascension/sched/sched.h>
 #include <ascension/sched/wait.h>
 #include <ascension/fs/devfs.h>
+#include <ascension/fs/mount_namespace.h>
 #include <ascension/socket/epoll.h>
 #include <ascension/fs/vfs.h>
 #include "lib/string.h"
@@ -54,9 +56,14 @@ static void kpi_node_close(vfs_node_t *node) {
   linuxkpi_file_close(node);
 }
 
+/* A program in a private mount namespace (systemd-logind) opens /dev/dri/card*
+ * through a view node, and passes that descriptor to the compositor. The file
+ * is still a Linux one: its read callback copies to user memory itself, so
+ * handing it a kernel bounce buffer fails with -EFAULT on every call. For
+ * drm_read() that left the page-flip event queued forever and froze KWin. */
 _Bool asc_vfs_node_is_linux_file(void *node) {
 #ifdef LINUXKPI_LINUX_IMPORTED
-  vfs_node_t *n = node;
+  vfs_node_t *n = vfs_backing_node(node);
   return n && n->close == kpi_node_close && n->mmap == kpi_node_mmap;
 #else
   (void)node;
@@ -90,7 +97,9 @@ void *asc_vfs_anon_node(void) {
   if (!node)
     return NULL;
   vfs_node_init(node);
-  node->flags = FS_FILE;
+  /* linuxkpi_file_poll() subscribes the node to every wait queue the driver
+   * passes to poll_wait(), so each wake-up there reaches epoll. */
+  node->flags = FS_FILE | FS_POLL_NOTIFIES;
   node->mask = 0666;
   node->read = kpi_node_read;
   node->write = kpi_node_write;
@@ -119,7 +128,7 @@ void asc_vfs_node_set_device(void *node, void *file) {
 }
 
 void *asc_vfs_node_device(void *node) {
-  vfs_node_t *n = node;
+  vfs_node_t *n = vfs_backing_node(node);
 
   return n ? n->device : NULL;
 }
@@ -390,7 +399,11 @@ int asc_vfs_kernel_ioctl(void *node, unsigned int request,
 
   if (!n || !n->ioctl)
     return -25; /* ENOTTY */
-  return n->ioctl(n, request, (uint64_t)arg);
+  /* As in sys_ioctl(): some handlers touch the argument directly. */
+  user_access_begin();
+  int ret = n->ioctl(n, request, (uint64_t)arg);
+  user_access_end();
+  return ret;
 }
 
 int asc_vfs_kernel_poll(void *node, int events) {
@@ -456,11 +469,11 @@ void asc_vfs_fd_install(int fd, void *node, unsigned int flags) {
     return;
 
   spinlock_acquire(&t->files->lock);
-  t->fds[fd] = (vfs_node_t *)node;
-  t->fd_offsets[fd] = 0;
-  t->fd_flags[fd] = 0;
+  t->files->fds[fd] = (vfs_node_t *)node;
+  t->files->fd_offsets[fd] = 0;
+  t->files->fd_flags[fd] = 0;
   if (flags & KPI_O_CLOEXEC)
-    t->fd_flags[fd] = KPI_FD_FLAGS_CLOEXEC_BIT;
+    t->files->fd_flags[fd] = KPI_FD_FLAGS_CLOEXEC_BIT;
   spinlock_release(&t->files->lock);
 }
 
@@ -484,8 +497,13 @@ int asc_vfs_file_fd_alloc(unsigned int flags) {
     return -24;
   }
   spinlock_acquire(&t->files->lock);
-  t->files->reserved_nodes[fd] = node;
-  t->fd_flags[fd] = flags & KPI_O_CLOEXEC ? KPI_FD_FLAGS_CLOEXEC_BIT : 0;
+  if (!fd_reserved_set_locked(t->files, fd, node)) {
+    spinlock_release(&t->files->lock);
+    asc_vfs_fd_release_reserved(fd);
+    vfs_close(node);
+    return -12;
+  }
+  t->files->fd_flags[fd] = flags & KPI_O_CLOEXEC ? KPI_FD_FLAGS_CLOEXEC_BIT : 0;
   spinlock_release(&t->files->lock);
   return fd;
 }
@@ -496,8 +514,8 @@ void asc_vfs_file_fd_install(int fd, void *owner) {
   if (!t || !t->files || fd < 0 || !FD_IN_RANGE(t, (uint32_t)fd) || !source)
     return;
   spinlock_acquire(&t->files->lock);
-  vfs_node_t *node = t->files->reserved_nodes[fd];
-  if (t->fds[fd] != KPI_FD_RESERVED || !node) {
+  vfs_node_t *node = fd_reserved_get_locked(t->files, fd);
+  if (t->files->fds[fd] != KPI_FD_RESERVED || !node) {
     spinlock_release(&t->files->lock);
     return;
   }
@@ -511,10 +529,10 @@ void asc_vfs_file_fd_install(int fd, void *owner) {
   node->mmap_private_pmm_refs = source->mmap_private_pmm_refs;
   node->mmap_shared_pmm_refs = source->mmap_shared_pmm_refs;
   memcpy(node->name, source->name, sizeof(node->name));
-  t->files->reserved_nodes[fd] = NULL;
-  t->fd_offsets[fd] = 0;
+  fd_reserved_take_locked(t->files, fd);
+  t->files->fd_offsets[fd] = 0;
   /* CLOEXEC belongs to the reservation, not struct file::f_flags. */
-  t->fds[fd] = node;
+  t->files->fds[fd] = node;
   spinlock_release(&t->files->lock);
 }
 
@@ -525,7 +543,7 @@ void *asc_vfs_fd_lookup(int fd) {
   if (!t || !t->files || fd < 0 || !FD_IN_RANGE(t, (uint32_t)fd))
     return NULL;
 
-  node = t->fds[fd];
+  node = t->files->fds[fd];
   if (!node || node == KPI_FD_RESERVED)
     return NULL;
   return node;
@@ -537,7 +555,7 @@ void *asc_vfs_fd_get_node(int fd) {
   if (!t || !t->files || fd < 0 || !FD_IN_RANGE(t, (uint32_t)fd))
     return NULL;
   spinlock_acquire(&t->files->lock);
-  node = t->fds[fd];
+  node = t->files->fds[fd];
   if (node && node != KPI_FD_RESERVED)
     vfs_node_ref(node);
   else
@@ -552,14 +570,14 @@ int asc_vfs_fd_close(int fd) {
   if (!t || !t->files || fd < 0 || !FD_IN_RANGE(t, (uint32_t)fd))
     return -9;
   spinlock_acquire(&t->files->lock);
-  node = t->fds[fd];
+  node = t->files->fds[fd];
   if (!node || node == KPI_FD_RESERVED) {
     spinlock_release(&t->files->lock);
     return -9;
   }
-  t->fds[fd] = NULL;
-  t->fd_offsets[fd] = 0;
-  t->fd_flags[fd] = 0;
+  t->files->fds[fd] = NULL;
+  t->files->fd_offsets[fd] = 0;
+  t->files->fd_flags[fd] = 0;
   if ((uint32_t)fd < t->files->next_fd)
     t->files->next_fd = fd;
   spinlock_release(&t->files->lock);

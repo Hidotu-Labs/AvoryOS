@@ -5,6 +5,7 @@
 
 #include <linux/gfp.h>
 #include <linux/irqflags.h>
+#include <linux/ktime.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
@@ -333,6 +334,81 @@ static bool test_shmem_page_lifetime(void) {
   return ok;
 }
 
+/* A device limited to 32-bit addresses on a machine whose memory below 4 GB is
+ * used up while plenty is free above: Wi-Fi buffers on a 4 GB laptop. Finding
+ * out that there is no such page, or getting the one that is, must not depend
+ * on how many pages are free above. */
+#define P2_4G 0x100000000ULL
+static bool test_page_dma32_cost(void) {
+  enum { HIGH = 40000, ROUNDS = 200 };
+  uint64_t end = asc_pmm_get_managed_memory_end();
+  uint64_t *high = NULL;
+  uint64_t low = 0, taken = 0, t0, miss_ns, hit_ns;
+  unsigned int n = 0, got = 0;
+  bool ok = true;
+
+  if (end < P2_4G + (HIGH + 20000ULL) * PAGE_SIZE) {
+    kprintf("%s", ("[LINUXKPI] DMA32 cost: no memory above 4 GB, skipped\n"));
+    return true;
+  }
+  high = vmalloc(HIGH * sizeof(*high));
+  if (!high)
+    return false;
+  /* Single free pages above 4 GB, none next to another. */
+  while (n < HIGH &&
+         (high[n] = (uint64_t)asc_pmm_alloc_pages_range(1, P2_4G, end)))
+    n++;
+  for (unsigned int i = 0; i < n; i++)
+    if (high[i] >> PAGE_SHIFT & 1) {
+      asc_pmm_free_pages((void *)high[i], 1);
+      high[i] = 0;
+    }
+  /* Everything below 4 GB, chained through the pages themselves. */
+  uint64_t hhdm = asc_pmm_get_hhdm_offset();
+  asc_pmm_drain_cached_frames();
+  for (unsigned int count = 512; count; count >>= 1)
+    for (uint64_t p; (p = (uint64_t)asc_pmm_alloc_pages_range(count, 0, P2_4G));) {
+      uint64_t *link = (uint64_t *)(p + hhdm);
+      link[0] = low;
+      link[1] = count;
+      low = p;
+      taken += count;
+    }
+
+  t0 = ktime_get_ns();
+  for (unsigned int i = 0; i < ROUNDS; i++) {
+    void *p = asc_pmm_alloc_pages_range(1, 0, P2_4G);
+    if (p) {
+      got++;
+      asc_pmm_free_pages(p, 1);
+    }
+  }
+  miss_ns = (ktime_get_ns() - t0) / ROUNDS;
+
+  while (low) {
+    uint64_t *link = (uint64_t *)(low + hhdm);
+    uint64_t next = link[0], count = link[1];
+    asc_pmm_free_pages((void *)low, count);
+    low = next;
+  }
+  t0 = ktime_get_ns();
+  for (unsigned int i = 0; i < ROUNDS; i++) {
+    uint64_t p = (uint64_t)asc_pmm_alloc_pages_range(1, 0, P2_4G);
+    ok = ok && p && p < P2_4G;
+    if (p)
+      asc_pmm_free_pages((void *)p, 1);
+  }
+  hit_ns = (ktime_get_ns() - t0) / ROUNDS;
+  for (unsigned int i = 0; i < n; i++)
+    if (high[i])
+      asc_pmm_free_pages((void *)high[i], 1);
+  vfree(high);
+  kprintf("[LINUXKPI] DMA32 cost: %u pages above 4 GB, %llu below taken; "
+          "no page left %llu ns (%u found), page available %llu ns\n",
+          n, taken, miss_ns, got, hit_ns);
+  return ok && miss_ns < 10000 && hit_ns < 10000;
+}
+
 void linuxkpi_test_phase2_page(void) {
   static const struct {
     const char *name;
@@ -344,6 +420,7 @@ void linuxkpi_test_phase2_page(void) {
       {"shmem reader/truncate lifetime", test_shmem_page_lifetime},
       {"alloc_pages_exact/DMA32", test_page_exact},
       {"split_page", test_page_split},
+      {"DMA32 page search cost", test_page_dma32_cost},
       {"page WC/UC/WB aliases", test_page_cache_types},
       {"page free-count invariant", test_page_leak_invariant},
   };

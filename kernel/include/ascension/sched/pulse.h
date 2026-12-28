@@ -49,7 +49,7 @@
  * VANE backend (experimental, v2): exact ordered front buffer + RB backing.
  *
  * Architecture (selected after the Phase-2 candidate evaluation; see
- * docs/development/pulse-vane-tree.md):
+ * docs/architecture/vane-tree.md):
  *   - The front buffer is a circular array of entity pointers holding a
  *     prefix of the queue order: the smallest queued entities, sorted by
  *     (service, fifo_seq).  It may be partially populated or empty; there

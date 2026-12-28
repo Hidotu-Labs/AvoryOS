@@ -1,10 +1,12 @@
 #include "net/ipv6.h"
 #include "console/klog.h"
 #include "hal/hal.h"
+#include "lib/csprng.h"
 #include "lib/string.h"
 #include "lock/spinlock.h"
 #include "net/core.h"
 #include "apic/lapic_timer.h"
+#include <ascension/mm/heap.h>
 #include <ascension/sched/sched.h>
 #include <ascension/sched/wait.h>
 
@@ -12,6 +14,13 @@
 #define IPV6_NEXT_ICMP 58
 #define IPV6_NEXT_TCP 6
 #define IPV6_NEXT_UDP 17
+#define IPV6_NEXT_FRAGMENT 44
+#define IPV6_MTU_PAYLOAD (NET_MTU_ETHERNET - sizeof(struct ipv6_header))
+/* Every fragment but the last holds a multiple of 8 bytes. */
+#define IPV6_FRAGMENT_DATA                                                     \
+  ((IPV6_MTU_PAYLOAD - sizeof(struct ipv6_fragment)) & ~(size_t)7)
+#define IPV6_PAYLOAD_LIMIT 65535
+#define IPV6_TX_RETRY_MS 50
 #define ICMP6_RS 133
 #define ICMP6_RA 134
 #define ICMP6_NS 135
@@ -30,6 +39,13 @@ struct ipv6_header {
   uint8_t destination[16];
 } __attribute__((packed));
 
+struct ipv6_fragment {
+  uint8_t next_header;
+  uint8_t reserved;
+  uint16_t offset_flags; /* offset in 8-byte units << 3, bit 0: more follow */
+  uint32_t id;
+} __attribute__((packed));
+
 struct neighbor {
   uint8_t address[16];
   uint8_t mac[6];
@@ -41,6 +57,7 @@ static struct neighbor neighbors[NEIGHBOR_COUNT];
 static spinlock_t neighbor_lock = SPINLOCK_INIT;
 static wait_queue_t neighbor_wait[NEIGHBOR_WAIT_BUCKETS];
 static uint32_t next_neighbor;
+static uint32_t next_fragment_id;
 static void (*udp_handler)(const uint8_t[16], const uint8_t[16],
                            const uint8_t *, size_t);
 static void (*tcp_handler)(const uint8_t[16], const uint8_t[16],
@@ -154,29 +171,60 @@ static bool neighbor_lookup(const uint8_t address[16], uint8_t mac[6]) {
   return found;
 }
 
+/* The checksum covers the whole message, so it is set before fragmentation. */
+static void icmp6_set_checksum(const uint8_t source[16],
+                               const uint8_t destination[16], uint8_t *message,
+                               size_t length) {
+  message[2] = message[3] = 0;
+  uint16_t csum = icmp6_checksum(source, destination, message, length);
+  message[2] = (uint8_t)(csum >> 8);
+  message[3] = (uint8_t)csum;
+}
+
 static int ipv6_send_to(const uint8_t expected_mac[6],
                         const uint8_t source[16], const uint8_t destination[16],
                         const uint8_t mac[6], uint8_t next_header,
-                        uint8_t *payload, size_t length) {
-  if (length + sizeof(struct ipv6_header) > NET_MTU_ETHERNET)
-    return -1;
+                        const void *data, size_t length) {
+  const uint8_t *payload = data;
+  if (length > IPV6_PAYLOAD_LIMIT)
+    return -90;
+  bool fragmented = length > IPV6_MTU_PAYLOAD;
   uint8_t packet[NET_MTU_ETHERNET];
   struct ipv6_header *h = (struct ipv6_header *)packet;
   memset(h, 0, sizeof(*h));
   packet[0] = 0x60;
-  h->payload_length = be16((uint16_t)length);
-  h->next_header = next_header;
+  h->next_header = fragmented ? IPV6_NEXT_FRAGMENT : next_header;
   h->hop_limit = next_header == IPV6_NEXT_ICMP ? 255 : 64;
   memcpy(h->source, source, 16);
   memcpy(h->destination, destination, 16);
-  if (next_header == IPV6_NEXT_ICMP && length >= 4) {
-    payload[2] = payload[3] = 0;
-    uint16_t csum = icmp6_checksum(source, destination, payload, length);
-    payload[2] = (uint8_t)(csum >> 8);
-    payload[3] = (uint8_t)csum;
+  if (!fragmented) {
+    h->payload_length = be16((uint16_t)length);
+    memcpy(packet + sizeof(*h), payload, length);
+    return ethernet_send(expected_mac, mac, packet, sizeof(*h) + length);
   }
-  memcpy(packet + sizeof(*h), payload, length);
-  return ethernet_send(expected_mac, mac, packet, sizeof(*h) + length);
+
+  struct ipv6_fragment *f = (struct ipv6_fragment *)(packet + sizeof(*h));
+  memset(f, 0, sizeof(*f));
+  f->next_header = next_header;
+  f->id = __atomic_fetch_add(&next_fragment_id, 1, __ATOMIC_RELAXED);
+  uint64_t give_up = lapic_timer_get_ticks() + IPV6_TX_RETRY_MS;
+  int ret = 0;
+  for (size_t offset = 0; ret >= 0 && offset < length;) {
+    size_t chunk = length - offset;
+    if (chunk > IPV6_FRAGMENT_DATA)
+      chunk = IPV6_FRAGMENT_DATA;
+    f->offset_flags = be16((uint16_t)(offset | (offset + chunk < length)));
+    h->payload_length = be16((uint16_t)(sizeof(*f) + chunk));
+    memcpy(packet + sizeof(*h) + sizeof(*f), payload + offset, chunk);
+    /* One lost fragment loses the datagram, and 46 of them can fill a small
+     * transmit ring. Give the card a moment to empty it. */
+    while ((ret = ethernet_send(expected_mac, mac, packet,
+                                sizeof(*h) + sizeof(*f) + chunk)) < 0 &&
+           lapic_timer_get_ticks() < give_up)
+      sched_yield();
+    offset += chunk;
+  }
+  return ret;
 }
 
 static bool local_address(const uint8_t address[16]) {
@@ -199,6 +247,7 @@ static void send_na(const uint8_t destination[16], const uint8_t mac[6],
   memcpy(na + 8, target, 16);
   na[24] = 2; na[25] = 1;
   memcpy(na + 26, device_mac, 6);
+  icmp6_set_checksum(target, destination, na, sizeof(na));
   ipv6_send_to(device_mac, target, destination, mac, IPV6_NEXT_ICMP, na,
                sizeof(na));
 }
@@ -268,6 +317,7 @@ static bool resolve_neighbor(const uint8_t target[16], uint8_t mac[6],
   memcpy(ns + 8, target, 16);
   ns[24] = 1; ns[25] = 1;
   memcpy(ns + 26, device_mac, 6);
+  icmp6_set_checksum(config.link_local, solicited, ns, sizeof(ns));
   struct thread *current = sched_get_current();
   bool can_wait = current && !in_net_worker_thread();
   int attempts = can_wait ? 3 : 1;
@@ -284,6 +334,35 @@ static bool resolve_neighbor(const uint8_t target[16], uint8_t mac[6],
   return false;
 }
 
+/* TCP answers a segment with segments. Calling its input directly would nest
+ * one inside the other on the kernel stack, so go through the receive queue. */
+static int send_loopback(const uint8_t address[16], uint8_t next_header,
+                         const void *payload, size_t length) {
+  uint8_t packet[NET_MTU_ETHERNET];
+  struct ipv6_header *header = (struct ipv6_header *)packet;
+  if (length > sizeof(packet) - sizeof(*header))
+    return -90;
+  memset(header, 0, sizeof(*header));
+  packet[0] = 0x60;
+  header->payload_length = be16((uint16_t)length);
+  header->next_header = next_header;
+  header->hop_limit = 64;
+  memcpy(header->source, address, 16);
+  memcpy(header->destination, address, 16);
+  memcpy(packet + sizeof(*header), payload, length);
+  return net_rx_submit_loopback(packet, sizeof(*header) + length) ? 0 : -105;
+}
+
+void ipv6_receive_loopback(const uint8_t *packet, size_t length) {
+  const struct ipv6_header *header = (const struct ipv6_header *)packet;
+  if (length < sizeof(*header) || header->next_header != IPV6_NEXT_TCP ||
+      be16(header->payload_length) != length - sizeof(*header))
+    return;
+  if (tcp_handler)
+    tcp_handler(header->source, header->destination, packet + sizeof(*header),
+                length - sizeof(*header));
+}
+
 int ipv6_send_raw(const uint8_t destination[16], uint8_t next_header,
                   const void *payload, size_t length) {
   if (!destination || !payload)
@@ -293,10 +372,8 @@ int ipv6_send_raw(const uint8_t destination[16], uint8_t next_header,
       udp_handler(destination, destination, payload, length);
       return 0;
     }
-    if (next_header == 6 && tcp_handler) {
-      tcp_handler(destination, destination, payload, length);
-      return 0;
-    }
+    if (next_header == IPV6_NEXT_TCP)
+      return send_loopback(destination, next_header, payload, length);
     return -101;
   }
   struct net_device *dev = net_device_default_acquire();
@@ -323,12 +400,11 @@ int ipv6_send_raw(const uint8_t destination[16], uint8_t next_header,
   uint8_t mac[6];
   if (!resolve_neighbor(next_hop, mac, device_mac))
     return -113;
-  uint8_t copy[NET_MTU_ETHERNET - sizeof(struct ipv6_header)];
-  if (length > sizeof(copy))
+  /* TCP chooses its own segment size and is never fragmented. */
+  if (length > IPV6_MTU_PAYLOAD && next_header != IPV6_NEXT_UDP)
     return -90;
-  memcpy(copy, payload, length);
   return ipv6_send_to(device_mac, source, destination, mac, next_header,
-                      copy, length);
+                      payload, length);
 }
 
 
@@ -355,13 +431,139 @@ struct rust_ipv6_ingress {
 extern int rust_ipv6_parse_packet(const uint8_t *packet, size_t len,
                                   struct rust_ipv6_ingress *out);
 
+/* ---- Fragment reassembly ------------------------------------------------ */
+
+#define REASM_SLOTS 4
+#define REASM_TIMEOUT_MS 60000
+#define REASM_UNITS ((IPV6_PAYLOAD_LIMIT + 7) / 8)
+
+struct ipv6_reasm {
+  uint8_t *packet;   /* IPv6 header and payload; NULL: slot is free */
+  uint32_t id;
+  uint32_t received; /* 8-byte units */
+  size_t total;      /* 0 until the last fragment arrives */
+  size_t end;        /* highest byte seen */
+  uint64_t started;
+  uint8_t bitmap[(REASM_UNITS + 7) / 8]; /* one bit per 8-byte unit */
+};
+
+static struct ipv6_reasm reasm[REASM_SLOTS];
+static spinlock_t reasm_lock = SPINLOCK_INIT;
+
+static void ipv6_deliver(const uint8_t source_mac[6], const uint8_t *packet,
+                         size_t length, bool reassembled);
+
+/* The datagram this fragment belongs to. A new one takes a free slot, or the
+ * oldest, so that incomplete datagrams cannot block the others. */
+static struct ipv6_reasm *reasm_get_locked(const struct ipv6_header *h,
+                                           uint32_t id) {
+  uint64_t now = lapic_timer_get_ticks();
+  struct ipv6_reasm *slot = NULL;
+  for (uint32_t i = 0; i < REASM_SLOTS; i++) {
+    struct ipv6_reasm *r = &reasm[i];
+    if (r->packet && now - r->started > REASM_TIMEOUT_MS) {
+      kfree(r->packet);
+      r->packet = NULL;
+    }
+    if (r->packet && r->id == id &&
+        !memcmp(r->packet + offsetof(struct ipv6_header, source), h->source,
+                32))
+      return r;
+    if (!slot || (slot->packet && (!r->packet || r->started < slot->started)))
+      slot = r;
+  }
+  kfree(slot->packet);
+  memset(slot, 0, sizeof(*slot));
+  slot->packet = kmalloc(sizeof(*h) + IPV6_PAYLOAD_LIMIT);
+  if (!slot->packet)
+    return NULL;
+  memcpy(slot->packet, h, sizeof(*h));
+  slot->id = id;
+  slot->started = now;
+  return slot;
+}
+
+static void receive_fragment(const uint8_t source_mac[6],
+                             const uint8_t *packet, size_t length) {
+  const struct ipv6_header *h = (const struct ipv6_header *)packet;
+  const struct ipv6_fragment *f =
+      (const struct ipv6_fragment *)(packet + sizeof(*h));
+  size_t size = be16(h->payload_length);
+  if (size <= sizeof(*f) || size > length - sizeof(*h))
+    return;
+  size -= sizeof(*f);
+  size_t offset = be16(f->offset_flags) & ~7u;
+  bool more = be16(f->offset_flags) & 1;
+  if ((more && (size & 7)) || offset + size > IPV6_PAYLOAD_LIMIT)
+    return;
+
+  spinlock_acquire(&reasm_lock);
+  struct ipv6_reasm *r = reasm_get_locked(h, f->id);
+  if (!r) {
+    spinlock_release(&reasm_lock);
+    return;
+  }
+  uint32_t first = offset / 8, units = (size + 7) / 8, seen = 0;
+  for (uint32_t i = first; i < first + units; i++)
+    seen += (r->bitmap[i / 8] >> (i % 8)) & 1;
+  uint8_t *done = NULL;
+  size_t total = 0;
+  if (seen == units) {
+    /* A repeated fragment. */
+  } else if (seen || (r->total && (!more || offset + size > r->total)) ||
+             (!more && offset + size < r->end)) {
+    /* Overlapping fragments are only sent to get past filters. Drop the whole
+     * datagram (RFC 8200, section 4.5). */
+    kfree(r->packet);
+    r->packet = NULL;
+  } else {
+    memcpy(r->packet + sizeof(*h) + offset, f + 1, size);
+    for (uint32_t i = first; i < first + units; i++)
+      r->bitmap[i / 8] |= (uint8_t)(1u << (i % 8));
+    r->received += units;
+    if (offset + size > r->end)
+      r->end = offset + size;
+    if (!more)
+      r->total = offset + size;
+    if (!offset)
+      ((struct ipv6_header *)r->packet)->next_header = f->next_header;
+    if (r->total && r->received == (r->total + 7) / 8) {
+      done = r->packet;
+      total = r->total;
+      r->packet = NULL;
+    }
+  }
+  spinlock_release(&reasm_lock);
+  if (!done)
+    return;
+  ((struct ipv6_header *)done)->payload_length = be16((uint16_t)total);
+  ipv6_deliver(source_mac, done, sizeof(*h) + total, true);
+  kfree(done);
+}
+
 void ipv6_receive(const uint8_t source_mac[6], const uint8_t *packet,
                   size_t length) {
+  const struct ipv6_header *h = (const struct ipv6_header *)packet;
+  if (length >= sizeof(*h) + sizeof(struct ipv6_fragment) &&
+      packet[0] >> 4 == 6 && h->next_header == IPV6_NEXT_FRAGMENT) {
+    if (local_address(h->destination) || addr_multicast(h->destination))
+      receive_fragment(source_mac, packet, length);
+    return;
+  }
+  ipv6_deliver(source_mac, packet, length, false);
+}
+
+static void ipv6_deliver(const uint8_t source_mac[6], const uint8_t *packet,
+                         size_t length, bool reassembled) {
   struct rust_ipv6_ingress ing;
   int kind = rust_ipv6_parse_packet(packet, length, &ing);
   if (kind == RUST_IPV6_INGRESS_IGNORE)
     return;
   if (!local_address(ing.dst_ip) && !addr_multicast(ing.dst_ip))
+    return;
+  /* Neighbor discovery must not arrive in fragments (RFC 6980). */
+  if (reassembled && kind != RUST_IPV6_INGRESS_UDP &&
+      kind != RUST_IPV6_INGRESS_TCP && kind != RUST_IPV6_INGRESS_ICMP_ECHO)
     return;
   const uint8_t *payload = packet + ing.payload_offset;
   neighbor_learn(ing.src_ip, source_mac);
@@ -373,15 +575,14 @@ void ipv6_receive(const uint8_t source_mac[6], const uint8_t *packet,
     if (tcp_handler)
       tcp_handler(ing.src_ip, ing.dst_ip, payload, ing.payload_len);
   } else if (kind == RUST_IPV6_INGRESS_ICMP_ECHO && local_address(ing.dst_ip)) {
-    uint8_t reply[NET_MTU_ETHERNET - sizeof(struct ipv6_header)];
-    /* Do not trust the parsed length at the FFI boundary: frames up to
-     * NET_FRAME_MAX carry up to 4 bytes more payload than reply[] holds,
-     * and ipv6_send_to() would refuse oversized replies anyway. */
-    if (ing.payload_len <= sizeof(reply)) {
+    uint8_t *reply = kmalloc_fallback(ing.payload_len);
+    if (reply) {
       memcpy(reply, payload, ing.payload_len);
       reply[0] = ICMP6_ECHO_REPLY;
+      icmp6_set_checksum(ing.dst_ip, ing.src_ip, reply, ing.payload_len);
       ipv6_send_to(NULL, ing.dst_ip, ing.src_ip, source_mac, IPV6_NEXT_ICMP,
                    reply, ing.payload_len);
+      kfree(reply);
     }
   } else if (kind == RUST_IPV6_INGRESS_ICMP_NS && local_address(ing.nd_target)) {
     send_na(ing.src_ip, source_mac, ing.nd_target);
@@ -413,10 +614,22 @@ static void send_router_solicitation(void) {
   rs[0] = ICMP6_RS;
   rs[8] = 1; rs[9] = 1;
   memcpy(rs + 10, device_mac, 6);
+  icmp6_set_checksum(config.link_local, all_routers, rs, sizeof(rs));
   ipv6_send_to(device_mac, config.link_local, all_routers, mac,
                IPV6_NEXT_ICMP, rs, sizeof(rs));
 }
 
+void ipv6_init(void) {
+  memset(&config, 0, sizeof(config));
+  spinlock_init(&neighbor_lock);
+  memset(neighbors, 0, sizeof(neighbors));
+  next_neighbor = 0;
+  csprng_get_bytes(&next_fragment_id, sizeof(next_fragment_id));
+  for (uint32_t i = 0; i < NEIGHBOR_WAIT_BUCKETS; i++)
+    wait_queue_init(&neighbor_wait[i]);
+}
+
+/* Needs the network card's address. Programs already run. */
 bool net_phase11_init(void) {
   struct net_device *dev = net_device_default_acquire();
   if (!dev)
@@ -424,12 +637,6 @@ bool net_phase11_init(void) {
   uint8_t device_mac[6];
   memcpy(device_mac, dev->mac, sizeof(device_mac));
   net_device_put(dev);
-  memset(&config, 0, sizeof(config));
-  spinlock_init(&neighbor_lock);
-  memset(neighbors, 0, sizeof(neighbors));
-  next_neighbor = 0;
-  for (uint32_t i = 0; i < NEIGHBOR_WAIT_BUCKETS; i++)
-    wait_queue_init(&neighbor_wait[i]);
   config.link_local[0] = 0xfe;
   config.link_local[1] = 0x80;
   config.link_local[8] = device_mac[0] ^ 0x02;

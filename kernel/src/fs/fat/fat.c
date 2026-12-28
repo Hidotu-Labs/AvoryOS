@@ -225,25 +225,33 @@ vfs_node_t *fat_make_vfs_node(fat_mount_t *mnt,
   bool readonly = mnt->read_only;
 
   // Set flags and operations based on attributes
+  static const struct vfs_node_ops fat_ro_ops = {
+      .statfs = fat_statfs_impl,
+  };
+  static const struct vfs_node_ops fat_dir_rw_ops = {
+      .create = fat_create_impl,
+      .mkdir = fat_mkdir_impl,
+      .unlink = fat_unlink_impl,
+      .rmdir = fat_rmdir_impl,
+      .rename = fat_rename_impl,
+      .statfs = fat_statfs_impl,
+  };
+  static const struct vfs_node_ops fat_file_rw_ops = {
+      .unlink = fat_unlink_impl,
+      .truncate = fat_truncate_impl,
+      .statfs = fat_statfs_impl,
+  };
   if (entry->attr & FAT_ATTR_DIRECTORY) {
     node->flags = FS_DIRECTORY | (readonly ? FS_READONLY : 0);
     node->readdir = fat_readdir_impl;
     node->finddir = fat_finddir_impl;
-    if (!readonly) {
-      node->create = fat_create_impl;
-      node->mkdir = fat_mkdir_impl;
-      node->unlink = fat_unlink_impl;
-      node->rmdir = fat_rmdir_impl;
-      node->rename = fat_rename_impl;
-    }
+    node->ops = readonly ? &fat_ro_ops : &fat_dir_rw_ops;
   } else {
     node->flags = FS_FILE | FS_PAGE_CACHE | (readonly ? FS_READONLY : 0);
     node->read = fat_read_impl;
-    if (!readonly) {
+    if (!readonly)
       node->write = fat_write_impl;
-      node->unlink = fat_unlink_impl;
-      node->truncate = fat_truncate_impl;
-    }
+    node->ops = readonly ? &fat_ro_ops : &fat_file_rw_ops;
   }
 
   // Set permissions (FAT doesn't have Unix permissions, use defaults)
@@ -251,7 +259,6 @@ vfs_node_t *fat_make_vfs_node(fat_mount_t *mnt,
   if (!readonly && !(entry->attr & FAT_ATTR_READ_ONLY)) {
     node->mask |= 0222; // Add write permission
   }
-  node->statfs = fat_statfs_impl;
 
   /* FS_AUTODESTROY makes vfs_close() run ->destroy on the last close, so
    * the count is returned even when the node is not retired. */
@@ -523,16 +530,20 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
   root_vfs->device = mnt;
   root_vfs->readdir = fat_readdir_impl;
   root_vfs->finddir = fat_finddir_impl;
-  if (!readonly) {
-    root_vfs->create = fat_create_impl;
-    root_vfs->mkdir = fat_mkdir_impl;
-    root_vfs->unlink = fat_unlink_impl;
-    root_vfs->rmdir = fat_rmdir_impl;
-    root_vfs->rename = fat_rename_impl;
-  }
+  static const struct vfs_node_ops fat_root_ro_ops = {
+      .statfs = fat_statfs_impl,
+  };
+  static const struct vfs_node_ops fat_root_rw_ops = {
+      .create = fat_create_impl,
+      .mkdir = fat_mkdir_impl,
+      .unlink = fat_unlink_impl,
+      .rmdir = fat_rmdir_impl,
+      .rename = fat_rename_impl,
+      .statfs = fat_statfs_impl,
+  };
+  root_vfs->ops = readonly ? &fat_root_ro_ops : &fat_root_rw_ops;
   root_vfs->mask = 0755;
   root_vfs->inode = mnt->root_cluster ? mnt->root_cluster : 1;
-  root_vfs->statfs = fat_statfs_impl;
 
   mnt->root_node = root_vfs;
   mnt->refs = 1;
@@ -568,24 +579,10 @@ int fat_mount_ex(struct block_device *dev, vfs_node_t *mountpoint,
   mountpoint->device = mnt;
   mountpoint->read = NULL;
   mountpoint->write = NULL;
-  mountpoint->append = NULL;
-  mountpoint->mknod = NULL;
-  mountpoint->readlink = NULL;
-  mountpoint->symlink = NULL;
-  mountpoint->rename = readonly ? NULL : fat_rename_impl;
-  mountpoint->chmod = NULL;
-  mountpoint->chown = NULL;
-  mountpoint->truncate = NULL;
   mountpoint->mmap = NULL;
-  mountpoint->fallocate = NULL;
-  mountpoint->get_nlink = NULL;
   mountpoint->readdir = fat_readdir_impl;
   mountpoint->finddir = fat_finddir_impl;
-  mountpoint->create = readonly ? NULL : fat_create_impl;
-  mountpoint->mkdir = readonly ? NULL : fat_mkdir_impl;
-  mountpoint->unlink = readonly ? NULL : fat_unlink_impl;
-  mountpoint->rmdir = readonly ? NULL : fat_rmdir_impl;
-  mountpoint->statfs = fat_statfs_impl;
+  mountpoint->ops = root_vfs->ops;
 
   kprintf("%s", ("[OK] FAT filesystem mounted.\n"));
   return 0;
@@ -622,7 +619,7 @@ void fat_sync_all(void) {
 }
 
 int fat_sync_node(vfs_node_t *node) {
-  if (!node || node->statfs != fat_statfs_impl || !node->device)
+  if (!node || VFS_OP(node, statfs) != fat_statfs_impl || !node->device)
     return 0;
   fat_mount_t *mnt = node->device;
   return !mnt->read_only && block_flush(mnt->dev) != 0 ? -5 : 0; // -EIO

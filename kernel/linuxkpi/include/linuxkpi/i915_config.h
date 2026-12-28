@@ -15,4 +15,7 @@
 #define CONFIG_DRM_I915_TIMESLICE_DURATION 1
 #define CONFIG_DRM_I915_USERFAULT_AUTOSUSPEND 250
 
+/* Compiles in intel_backlight registration (linuxkpi/src/backlight.c). */
+#define CONFIG_BACKLIGHT_CLASS_DEVICE 1
+
 #endif

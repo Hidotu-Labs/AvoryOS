@@ -39,6 +39,10 @@ static long completion_wait_common(struct completion *x, long timeout,
   init_wait_entry(&wait, WQ_FLAG_EXCLUSIVE);
   spin_lock_irqsave(&x->wait.lock, flags);
   while (!x->done) {
+    /* Publish the sleep before checking for a signal: signals do not take
+     * the queue lock, so one arriving between the two would not wake us. */
+    set_current_state(state);
+    waited = true;
     if (___wait_is_interruptible(state) && signal_pending(current)) {
       timeout = -ERESTARTSYS;
       break;
@@ -47,8 +51,6 @@ static long completion_wait_common(struct completion *x, long timeout,
       break;
     if (list_empty(&wait.entry))
       list_add_tail(&wait.entry, &x->wait.head);
-    set_current_state(state);
-    waited = true;
     spin_unlock_irqrestore(&x->wait.lock, flags);
     timeout = schedule_timeout(timeout);
     spin_lock_irqsave(&x->wait.lock, flags);

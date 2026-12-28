@@ -1,6 +1,7 @@
 // fifo.c — POSIX Named Pipe (FIFO) Implementation for AvoryOS
 
 #include <ascension/fs/fifo.h>
+#include <ascension/fs/mount_namespace.h>
 #include <ascension/fs/vfs.h>
 #include <ascension/mm/heap.h>
 #include <ascension/mm/vmm.h>
@@ -88,9 +89,9 @@ static inline bool fifo_is_nonblock(struct thread *t, vfs_node_t *node) {
         return (t->current_io_flags & O_NONBLOCK) != 0;
     }
     /* Fallback for internal kernel callers */
-    for (uint32_t i = 0; i < t->fd_capacity; i++) {
-        if (t->fds[i] == node) {
-            return (t->fd_flags[i] & O_NONBLOCK) != 0;
+    for (uint32_t i = 0; i < thread_fd_capacity(t); i++) {
+        if (t->files->fds[i] == node) {
+            return (t->files->fd_flags[i] & O_NONBLOCK) != 0;
         }
     }
     return false;
@@ -123,7 +124,9 @@ static uint32_t fifo_read(vfs_node_t *node, uint32_t offset, uint32_t size, uint
         wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
         t->state = THREAD_BLOCKED;
         wait_queue_add(&fifo->data_wq, &entry);
-        if (fifo->count > 0 || fifo->writers == 0) {
+        /* A signal sent before BLOCKED was set woke nobody: look again. */
+        if (fifo->count > 0 || fifo->writers == 0 ||
+            thread_has_pending_signal(t)) {
             t->state = THREAD_RUNNING;
             spinlock_release(&fifo->lock);
             wait_queue_remove(&fifo->data_wq, &entry);
@@ -209,7 +212,8 @@ static uint32_t fifo_write(vfs_node_t *node, uint32_t offset, uint32_t size, uin
         wait_queue_entry_t entry = {.thread = t, .next = NULL, .wq = NULL, .thread_next = NULL, .thread_prev = NULL};
         t->state = THREAD_BLOCKED;
         wait_queue_add(&fifo->data_wq, &entry);
-        if (fifo->count < FIFO_MAX_BUFFER || fifo->readers == 0) {
+        if (fifo->count < FIFO_MAX_BUFFER || fifo->readers == 0 ||
+            thread_has_pending_signal(t)) {
             t->state = THREAD_RUNNING;
             spinlock_release(&fifo->lock);
             wait_queue_remove(&fifo->data_wq, &entry);
@@ -225,7 +229,7 @@ static uint32_t fifo_write(vfs_node_t *node, uint32_t offset, uint32_t size, uin
     }
 
     if (!fifo->buffer) {
-        fifo->buffer = kmalloc(FIFO_MAX_BUFFER);
+        fifo->buffer = kmalloc_fallback(FIFO_MAX_BUFFER);
         if (!fifo->buffer) {
             spinlock_release(&fifo->lock);
             return (uint32_t)-12; // ENOMEM
@@ -310,12 +314,12 @@ static int fifo_ioctl(vfs_node_t *node, uint32_t request, uint64_t arg) {
         }
         struct thread *t = sched_get_current();
         if (t) {
-            for (uint32_t i = 0; i < t->fd_capacity; i++) {
-                if (t->fds[i] == node) {
+            for (uint32_t i = 0; i < thread_fd_capacity(t); i++) {
+                if (t->files->fds[i] == node) {
                     if (*val)
-                        t->fd_flags[i] |= O_NONBLOCK;
+                        t->files->fd_flags[i] |= O_NONBLOCK;
                     else
-                        t->fd_flags[i] &= ~O_NONBLOCK;
+                        t->files->fd_flags[i] &= ~O_NONBLOCK;
                 }
             }
         }
@@ -408,6 +412,12 @@ void fifo_destroy(vfs_node_t *node) {
 int fifo_open(vfs_node_t *node, uint64_t flags, vfs_node_t **out_node) {
     if (!node || !out_node) return -14;
     *out_node = NULL;
+
+    /* A private mount namespace hands out a fresh view of the inode on every
+     * lookup. The pipe belongs to the inode, or a reader and a writer that
+     * opened the same path would each get their own (systemd-logind's inhibitor
+     * FIFOs failed with ENXIO that way). */
+    node = vfs_backing_node(node);
 
     spinlock_acquire(&fifo_init_lock);
     fifo_ctx_t *fifo;
@@ -561,7 +571,13 @@ int fifo_open(vfs_node_t *node, uint64_t flags, vfs_node_t **out_node) {
     inst->ioctl = fifo_ioctl;
     inst->close = fifo_close;
     inst->wait_queue = &fifo->data_wq;
-    if (is_reader && !fifo->read_node) fifo->read_node = inst;
+    if (is_reader && !fifo->read_node) {
+        fifo->read_node = inst;
+        /* Writes and the last writer's close are announced to this node only,
+         * and room for output to nobody but write_node. */
+        if (!is_writer)
+            inst->flags |= FS_POLL_NOTIFIES;
+    }
     if (is_writer && !fifo->write_node) fifo->write_node = inst;
 
     spinlock_release(&fifo->lock);

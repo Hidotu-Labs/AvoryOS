@@ -49,12 +49,25 @@ file names, fixed FAT12/16 root directories, subdirectories, allocation and
 truncation. It can be mounted as `vfat`, `fat12`, `fat16`, `fat32`, or
 `msdos`; the on-disk variant is selected from the BPB geometry.
 
+## Mount namespaces and cached pages
+
+A path opened in a private mount namespace returns a view node that points at
+the real file node. Cached pages always belong to the real node
+(`vfs_backing_node()`), and lookups below the root filesystem share its cached
+nodes through `vfs_finddir_raw()`. Code that passes a node to a `vfs_cache_*`
+function must pass the backing node: a view has a cache of its own, so using it
+copies the pages and hides shared writes from writeback.
+
+## Tests
+
 Use the QEMU regression scripts after building the ISO and OVMF:
 
 ```sh
 python3 scripts/tests/test_exfat_read_boot.py
 python3 scripts/tests/test_fat_boot.py
 python3 scripts/tests/test_overlay_boot.py
+python3 scripts/tests/test_tmpfs_umount_boot.py
+python3 scripts/tests/test_namespace_cache_boot.py
 # Live-root style check against the full Arch rootfs image (disk.img)
 python3 scripts/tests/test_overlay_arch_boot.py
 ```

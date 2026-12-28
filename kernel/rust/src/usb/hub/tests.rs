@@ -14,8 +14,8 @@ use std::rc::Rc;
 use std::vec::Vec;
 
 use super::port::{
-    Phase, Speed, CH_BH_RESET, CH_CONFIG_ERROR, CH_CONNECTION, CH_LINK_STATE, CH_OVER_CURRENT,
-    CH_RESET,
+    Phase, Speed, ATTACH_ATTEMPTS, CH_BH_RESET, CH_CONFIG_ERROR, CH_CONNECTION, CH_LINK_STATE,
+    CH_OVER_CURRENT, CH_RESET,
 };
 use super::*;
 use crate::usb::kernel::{ControlSetup, UsbError, UsbResult};
@@ -317,6 +317,9 @@ impl UsbTransport for SimUsb {
                 let bit = change_bit_for_selector(s.value);
                 if let Some(port) = sim.port(s.index as u8) {
                     port.change &= !bit;
+                    if s.value == 1 {
+                        port.enabled = false;
+                    }
                 }
                 Ok(0)
             }
@@ -672,15 +675,65 @@ fn usb2_hub_never_clears_superspeed_selectors() {
 }
 
 #[test]
-fn refused_child_is_counted_and_not_retried_each_pass() {
+fn refused_child_is_disabled_and_retried_then_parked() {
     let sim = new_sim(2, false, false);
     sim.borrow_mut().refuse_attach = true;
     sim.borrow_mut().ports[0].present = true;
     let mut hub = start(&sim);
     hub.coldplug();
-    run(&mut hub, &sim, 500);
-    assert_eq!(hub.stats.attach_refused, 1);
+    run(&mut hub, &sim, 10_000);
+    let tries = usize::from(ATTACH_ATTEMPTS);
+    assert_eq!(hub.stats.attach_refused as usize, tries);
+    assert_eq!(count_req(&sim, 0x23, 3, 4, 1), tries); // PORT_RESET
+    assert_eq!(count_req(&sim, 0x23, 1, 1, 1), tries); // PORT_ENABLE off
+    assert_eq!(hub.ports()[0].phase(), Phase::Failed);
     assert!(attached(&sim).is_empty());
+
+    // Unplugging and plugging back in starts over.
+    sim.borrow_mut().refuse_attach = false;
+    let t = now(&sim);
+    schedule(&sim, t + 50, 0, Ev::Plug(false));
+    schedule(&sim, t + 300, 0, Ev::Plug(true));
+    run(&mut hub, &sim, 1000);
+    assert_eq!(attached(&sim), std::vec![(1, Speed::High)]);
+    assert!(removed(&sim).is_empty());
+}
+
+#[test]
+fn only_one_port_is_at_the_default_address() {
+    let sim = new_sim(4, false, false);
+    for p in 0..4 {
+        sim.borrow_mut().ports[p].present = true;
+    }
+    let mut hub = start(&sim);
+    hub.coldplug();
+    run(&mut hub, &sim, 2000);
+    assert_eq!(attached(&sim).len(), 4);
+    let sim = sim.borrow();
+    let resets: Vec<(u64, u8)> = sim
+        .log
+        .iter()
+        .filter(|r| r.request_type == 0x23 && r.request == 3 && r.value == 4)
+        .map(|r| (r.at, r.index as u8))
+        .collect();
+    assert_eq!(resets.len(), 4);
+    // Each reset is issued only after the previous child was handed over.
+    for pair in resets.windows(2) {
+        let done = sim.attached.iter().find(|a| a.0 == pair[0].1).unwrap().2;
+        assert!(pair[1].0 >= done, "reset {:?} before {:?}", pair, done);
+    }
+}
+
+#[test]
+fn hung_port_does_not_block_the_others() {
+    let sim = new_sim(2, false, false);
+    sim.borrow_mut().ports[0].present = true;
+    sim.borrow_mut().ports[0].hang = u8::MAX;
+    sim.borrow_mut().ports[1].present = true;
+    let mut hub = start(&sim);
+    hub.coldplug();
+    run(&mut hub, &sim, 4000);
+    assert_eq!(attached(&sim), std::vec![(2, Speed::High)]);
 }
 
 #[test]

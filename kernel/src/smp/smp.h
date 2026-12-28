@@ -49,17 +49,21 @@ struct cpu_info {
   struct thread *switching_from;
   uint64_t sigreturn_frame;
   uint64_t stack_canary;
+  /* LinuxKPI preemption count, see linuxkpi/preempt_count.h. Only this CPU uses
+   * it, on every driver spinlock, so it has a cache line of its own. */
+  uint32_t kpi_preempt_count __attribute__((aligned(64)));
 #define MAX_TIMER_HEAP_SIZE 1024
 
   // Timed sleepers ordered by wakeup_ticks; the cached leftmost node is the
   // earliest deadline. Protected by queue_lock.
-  struct rb_root deadline_tree;
+  struct rb_root deadline_tree __attribute__((aligned(64)));
   struct rb_node *deadline_leftmost;
   struct thread *runqueue_tails[32]; // Tails; placed after assembly ABI fields
   uint64_t next_aging_scan_ms;      // Next per-thread aging pass
   struct thread *timer_heap[MAX_TIMER_HEAP_SIZE];
   uint32_t timer_heap_count;
   struct thread *fpu_owner; // Currently loaded FPU/SSE state owner on this CPU
+  struct thread *fpu_loaded; // Thread whose saved state the registers still hold; compared, never dereferenced
 #if defined(SCHED_POLICY_BACKEND_PULSE)
   sched_rq_t sched_rq;    // PULSE Runqueue structure
 #else
@@ -77,12 +81,13 @@ struct cpu_info {
   // every CR3 load through cpu_set_active_cr3().
   uint64_t active_cr3;
 
-  /* CPU-local busy/idle wall time used by /proc/stat. Written by this CPU's
-   * scheduler while queue_lock is held; readers use atomic snapshots. */
-  uint64_t stats_user_ms;
-  uint64_t stats_system_ms;
-  uint64_t stats_idle_ms;
-  uint64_t stats_last_ms;
+  /* Busy and idle time in TSC cycles, used by /proc/stat. Written by this CPU
+   * with interrupts masked, see sched/core/sched_cputime.c. Idle time is
+   * charged under queue_lock. */
+  uint64_t stats_user_cycles;
+  uint64_t stats_system_cycles;
+  uint64_t stats_idle_cycles;
+  uint64_t stats_last_tsc;
 
   /* Per-CPU work-stealing telemetry and backoff state (written by this CPU,
    * read atomically by /proc/sched_debug; placed after fixed-offset ABI fields). */
@@ -105,9 +110,42 @@ struct cpu_info {
   /* Exact form of timer_deadline_ms (which holds its ceiling); written with
    * it by every LAPIC arm and cleared by the timer ISR. */
   uint64_t timer_deadline_ns;
+  /* User context whose branches this CPU's predictors last saw; see
+   * sched_branch_barrier(). Written only by this CPU while switching. */
+  uint64_t branch_root;
+  uint64_t branch_ids;
+  bool branch_strict;
+  /* Idle polling, see sched_idle_poll(). idle_ended_ns is how long the last
+   * idle period lasted before a wakeup, written under queue_lock. */
+  bool idle_polling;
+  bool idle_poll_expired;
+  uint32_t idle_poll_ns;
+  uint64_t idle_since_ns;
+  uint64_t idle_ended_ns;
+  /* Balancing between busy CPUs, see sched_balance_due(). Only this CPU
+   * touches these, from its own tick. */
+  uint64_t balance_next_ms;
+  bool balance_pending;
+  /* CPUs (by cpu_id) that are other hardware threads of this CPU's core, 0
+   * when it has none or with sched_smt=off. Fixed after cpu_init(). */
+  uint64_t smt_siblings;
+  /* Moving a running thread off a shared core, see sched_smt_move_due().
+   * smt_move_thread is only ever compared, never dereferenced; it is written
+   * under queue_lock. The others are touched by this CPU's own tick only. */
+  struct thread *smt_move_thread;
+  uint64_t smt_next_ms;
+  bool smt_pending;
+  /* One-shot timer bookkeeping, see lapic_timer_arm_sched_ns(). */
+  bool timer_postponed;
+  uint64_t timer_requested_ns;
+  /* Bit 0 is set by KVM when the interrupt in service needs no EOI write, see
+   * lapic_send_eoi(). The host writes here by physical address. */
+  uint32_t pv_eoi;
 } __attribute__((aligned(64)));
 
 
+
+extern bool cpu_smt_aware;
 
 _Static_assert(offsetof(struct cpu_info, self) == 0,
                "cpu_info self offset");

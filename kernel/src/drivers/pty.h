@@ -48,6 +48,13 @@
 // Forward declaration
 struct vfs_node;
 
+/* An open slave node, so input and hang-up can be announced to its epoll
+ * watchers. Every open of /dev/pts/N has a node of its own. */
+struct pty_slave_watch {
+  struct vfs_node *node;
+  struct pty_slave_watch *next;
+};
+
 typedef struct pty_pair {
   void *devpts_instance; /* NULL for the initial /dev/pts instance. */
   uint32_t devpts_uid, devpts_gid;
@@ -58,6 +65,7 @@ typedef struct pty_pair {
   bool master_open;     // Is the master side open?
   bool packet_mode;     // Prefix master reads with a TIOCPKT control byte
   struct vfs_node *master_node; // Dynamic node watched by poll/epoll
+  struct pty_slave_watch *slaves; // Open slave nodes, protected by lock
   int slave_open_count; // Number of open slave handles
   // Set on the first slave open. Reads/poll on the master report EOF/HUP
   // only after a slave existed and went away; before the child opens the

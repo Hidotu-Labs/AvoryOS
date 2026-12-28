@@ -8,20 +8,72 @@
 #include "lock/spinlock.h"
 #include <ascension/mm/heap.h>
 
-/* Keep fd_table/thread/VFS layouts unchanged: identity storage belongs to the
- * allocation containing the table, and is freed by its existing last put. */
-struct fd_table_storage {
-  struct fd_table table;
-  uint64_t description_ids[MAX_FDS];
-};
+/* Keep fd_table/thread/VFS layouts unchanged: identity storage is allocated
+ * lazily per 64-fd chunk under files->lock and freed on table destroy. */
 static uint64_t next_description_id;
+
+struct vfs_node *fd_reserved_get_locked(const struct fd_table *files, int fd) {
+  if (!files || fd < 0 || fd >= MAX_FDS)
+    return NULL;
+  struct vfs_node **chunk = files->reserved_chunks[(uint32_t)fd >> FD_META_CHUNK_SHIFT];
+  return chunk ? chunk[(uint32_t)fd & FD_META_CHUNK_MASK] : NULL;
+}
+
+bool fd_reserved_set_locked(struct fd_table *files, int fd, struct vfs_node *node) {
+  if (!files || fd < 0 || fd >= MAX_FDS)
+    return false;
+  uint32_t ci = (uint32_t)fd >> FD_META_CHUNK_SHIFT;
+  uint32_t idx = (uint32_t)fd & FD_META_CHUNK_MASK;
+  struct vfs_node **chunk = files->reserved_chunks[ci];
+  if (!chunk) {
+    if (!node)
+      return true;
+    chunk = kcalloc(FD_META_CHUNK_SIZE, sizeof(*chunk));
+    if (!chunk)
+      return false;
+    files->reserved_chunks[ci] = chunk;
+  }
+  chunk[idx] = node;
+  return true;
+}
+
+struct vfs_node *fd_reserved_take_locked(struct fd_table *files, int fd) {
+  if (!files || fd < 0 || fd >= MAX_FDS)
+    return NULL;
+  struct vfs_node **chunk = files->reserved_chunks[(uint32_t)fd >> FD_META_CHUNK_SHIFT];
+  if (!chunk)
+    return NULL;
+  uint32_t idx = (uint32_t)fd & FD_META_CHUNK_MASK;
+  struct vfs_node *node = chunk[idx];
+  chunk[idx] = NULL;
+  return node;
+}
+
+static uint64_t *fd_desc_id_slot_locked(struct fd_table *files, int fd, bool alloc) {
+  if (!files || fd < 0 || fd >= MAX_FDS)
+    return NULL;
+  uint32_t ci = (uint32_t)fd >> FD_META_CHUNK_SHIFT;
+  uint32_t idx = (uint32_t)fd & FD_META_CHUNK_MASK;
+  uint64_t *chunk = files->desc_id_chunks[ci];
+  if (!chunk) {
+    if (!alloc)
+      return NULL;
+    chunk = kcalloc(FD_META_CHUNK_SIZE, sizeof(*chunk));
+    if (!chunk)
+      return NULL;
+    files->desc_id_chunks[ci] = chunk;
+  }
+  return &chunk[idx];
+}
 
 /* Caller holds files->lock. Zero means a new, as-yet-unobserved description.
  * IDs survive dup/fork/SCM_RIGHTS without pointers or extra lifetime references. */
 static uint64_t fd_table_description_id_locked(struct fd_table *files, int fd) {
   if (!files || fd < 0 || (uint32_t)fd >= files->capacity)
     return 0;
-  uint64_t *id = &files->description_ids[fd];
+  uint64_t *id = fd_desc_id_slot_locked(files, fd, true);
+  if (!id)
+    return 0;
   if (!*id) {
     do {
       *id = __atomic_add_fetch(&next_description_id, 1, __ATOMIC_RELAXED);
@@ -37,12 +89,15 @@ uint64_t fd_description_id_locked(struct thread *t, int fd) {
 }
 
 void fd_description_set_locked(struct thread *t, int fd, uint64_t id) {
-  if (t && t->files && fd >= 0 && (uint32_t)fd < t->files->capacity)
-    t->files->description_ids[fd] = id;
+  if (t && t->files && fd >= 0 && (uint32_t)fd < t->files->capacity) {
+    uint64_t *slot = fd_desc_id_slot_locked(t->files, fd, id != 0);
+    if (slot)
+      *slot = id;
+  }
 }
 
 static struct fd_table *fd_table_create(void) {
-  size_t initial_bytes = sizeof(struct fd_table) + (size_t)FD_INITIAL_CAPACITY * 48;
+  size_t initial_bytes = sizeof(struct fd_table) + (size_t)FD_INITIAL_CAPACITY * 32;
   struct fd_table *files = kmalloc(initial_bytes);
   if (!files)
     return NULL;
@@ -50,16 +105,34 @@ static struct fd_table *fd_table_create(void) {
 
   uint8_t *buf = (uint8_t *)(files + 1);
   files->array_buf = NULL; // inline
-  files->reserved_nodes = (struct vfs_node **)buf;
-  files->fds = (vfs_node_t **)(files->reserved_nodes + FD_INITIAL_CAPACITY);
+  files->fds = (vfs_node_t **)buf;
   files->fd_offsets = (uint64_t *)(files->fds + FD_INITIAL_CAPACITY);
   files->fd_flags = (uint64_t *)(files->fd_offsets + FD_INITIAL_CAPACITY);
   files->fd_paths = (struct fd_path **)(files->fd_flags + FD_INITIAL_CAPACITY);
-  files->description_ids = (uint64_t *)(files->fd_paths + FD_INITIAL_CAPACITY);
   files->capacity = FD_INITIAL_CAPACITY;
   files->ref_count = 1;
   spinlock_init(&files->lock);
   return files;
+}
+
+struct fd_retired_buf {
+  void *buf;
+  struct fd_retired_buf *next;
+};
+
+static void fd_retire_buf_locked(struct fd_table *files, void *old_buf) {
+  if (!old_buf)
+    return;
+  if (files->ref_count <= 1) {
+    kfree(old_buf);
+    return;
+  }
+  struct fd_retired_buf *node = kmalloc(sizeof(*node));
+  if (!node)
+    return; /* safe fallback: leak rather than UAF sibling threads */
+  node->buf = old_buf;
+  node->next = (struct fd_retired_buf *)files->retired_bufs;
+  files->retired_bufs = node;
 }
 
 bool fd_table_expand_locked(struct fd_table *files, uint32_t needed_fd) {
@@ -74,62 +147,40 @@ bool fd_table_expand_locked(struct fd_table *files, uint32_t needed_fd) {
   if (needed_fd >= new_cap || new_cap <= files->capacity)
     return false;
 
-  size_t total_bytes = (size_t)new_cap * 48;
-  void *new_buf = kmalloc(total_bytes);
+  size_t total_bytes = (size_t)new_cap * 32;
+  /* 128 KiB at MAX_FDS (reserved_nodes and description_ids are lazy chunks).
+   * Needing it physically contiguous made clone() return ENOMEM on a
+   * fragmented machine that still had plenty of free memory. */
+  void *new_buf = kmalloc_fallback(total_bytes);
   if (!new_buf)
     return false;
   memset(new_buf, 0, total_bytes);
 
-  struct vfs_node **new_reserved = (struct vfs_node **)new_buf;
-  vfs_node_t **new_fds = (vfs_node_t **)(new_reserved + new_cap);
+  vfs_node_t **new_fds = (vfs_node_t **)new_buf;
   uint64_t *new_offsets = (uint64_t *)(new_fds + new_cap);
   uint64_t *new_flags = (uint64_t *)(new_offsets + new_cap);
   struct fd_path **new_paths = (struct fd_path **)(new_flags + new_cap);
-  uint64_t *new_desc_ids = (uint64_t *)(new_paths + new_cap);
 
   uint32_t old_cap = files->capacity;
   if (old_cap > 0) {
-    memcpy(new_reserved, files->reserved_nodes, old_cap * sizeof(struct vfs_node *));
     memcpy(new_fds, files->fds, old_cap * sizeof(vfs_node_t *));
     memcpy(new_offsets, files->fd_offsets, old_cap * sizeof(uint64_t));
     memcpy(new_flags, files->fd_flags, old_cap * sizeof(uint64_t));
     memcpy(new_paths, files->fd_paths, old_cap * sizeof(struct fd_path *));
-    memcpy(new_desc_ids, files->description_ids, old_cap * sizeof(uint64_t));
   }
 
   void *old_buf = files->array_buf;
 
-  files->reserved_nodes = new_reserved;
   files->fds = new_fds;
   files->fd_offsets = new_offsets;
   files->fd_flags = new_flags;
   files->fd_paths = new_paths;
-  files->description_ids = new_desc_ids;
   files->array_buf = new_buf;
-  files->capacity = new_cap;
+  __atomic_store_n(&files->capacity, new_cap, __ATOMIC_RELEASE);
 
-  struct thread *curr = sched_get_current();
-  if (curr && curr->files == files) {
-    curr->fds = new_fds;
-    curr->fd_offsets = new_offsets;
-    curr->fd_flags = new_flags;
-    curr->fd_paths = new_paths;
-    curr->fd_capacity = new_cap;
-  }
-
-  if (old_buf)
-    kfree(old_buf);
+  fd_retire_buf_locked(files, old_buf);
 
   return true;
-}
-
-static void thread_set_files(struct thread *t, struct fd_table *files) {
-  t->files = files;
-  t->fds = files ? files->fds : NULL;
-  t->fd_offsets = files ? files->fd_offsets : NULL;
-  t->fd_flags = files ? files->fd_flags : NULL;
-  t->fd_paths = files ? files->fd_paths : NULL;
-  t->fd_capacity = files ? files->capacity : 0;
 }
 
 static void fd_path_put(struct fd_path *path) {
@@ -172,9 +223,6 @@ void fd_path_dup(struct thread *t, int dst, int src) {
     if (!fd_table_expand_locked(t->files, (uint32_t)dst))
       return;
   }
-  /* Authoritative table pointers: a concurrent CLONE_FILES sibling may have
-   * swapped the arrays via fd_table_expand_locked; the per-thread cache
-   * (t->fd_paths) then aliases the freed, recycled old buffer. */
   struct fd_path *path = t->files->fd_paths[src];
   if (path)
     __atomic_add_fetch(&path->ref_count, 1, __ATOMIC_RELAXED);
@@ -201,15 +249,13 @@ const char *fd_path_value(struct thread *t, int fd) {
 bool sched_ensure_files(struct thread *t) {
   if (!t)
     return false;
-  if (t->files) {
-    thread_set_files(t, t->files);
+  if (t->files)
     return true;
-  }
 
   struct fd_table *files = fd_table_create();
   if (!files)
     return false;
-  thread_set_files(t, files);
+  t->files = files;
   return true;
 }
 
@@ -232,10 +278,6 @@ static uint32_t fd_table_required_cap(uint32_t max_fd) {
 static void fd_table_destroy(struct fd_table *files, bool debug_forked) {
   uint32_t limit = fd_table_limit_locked(files);
   for (uint32_t i = 0; i < limit; i++) {
-    if (files->reserved_nodes[i]) {
-      vfs_close(files->reserved_nodes[i]);
-      files->reserved_nodes[i] = NULL;
-    }
     if (files->fds[i] && files->fds[i] != (vfs_node_t *)-1) {
       vfs_node_t *node = files->fds[i];
       if (debug_forked) {
@@ -254,6 +296,27 @@ static void fd_table_destroy(struct fd_table *files, bool debug_forked) {
       if (debug_forked)
         klog_debug_puts("[FDDBG] close returned\n");
     }
+  }
+  for (uint32_t ci = 0; ci < FD_META_CHUNK_COUNT; ci++) {
+    struct vfs_node **rchunk = files->reserved_chunks[ci];
+    if (rchunk) {
+      for (uint32_t j = 0; j < FD_META_CHUNK_SIZE; j++) {
+        if (rchunk[j]) {
+          vfs_close(rchunk[j]);
+          rchunk[j] = NULL;
+        }
+      }
+      kfree(rchunk);
+    }
+    if (files->desc_id_chunks[ci])
+      kfree(files->desc_id_chunks[ci]);
+  }
+  struct fd_retired_buf *rb = (struct fd_retired_buf *)files->retired_bufs;
+  while (rb) {
+    struct fd_retired_buf *next = rb->next;
+    kfree(rb->buf);
+    kfree(rb);
+    rb = next;
   }
   if (files->array_buf)
     kfree(files->array_buf);
@@ -289,7 +352,7 @@ void sched_release_files(struct thread *t) {
     last = true;
   spinlock_release(&files->lock);
   bool debug_forked = t->is_forked_child;
-  thread_set_files(t, NULL);
+  t->files = NULL;
   spinlock_release(&tid_lock);
 
   if (!last)
@@ -304,19 +367,20 @@ bool sched_share_files(struct thread *child, struct thread *parent) {
 
   struct fd_table *files = parent->files;
   spinlock_acquire(&files->lock);
-  /* Threads cache the array pointers. Ensure the table can never need to
-   * move once multiple threads have attached to it. */
-  if (files->capacity < MAX_FDS &&
-      !fd_table_expand_locked(files, MAX_FDS - 1)) {
+  /* Keep the initial shared table modest (256 fds = 8 KiB) instead of
+   * eagerly allocating MAX_FDS (4096 = 128 KiB). Further expansions keep old
+   * buffers in retired_bufs until fd_table_destroy(), so a sibling reading
+   * without the lock never hits a use-after-free. */
+  if (files->capacity < 256 &&
+      !fd_table_expand_locked(files, 255)) {
     spinlock_release(&files->lock);
     return false;
   }
   files->ref_count++;
-  thread_set_files(parent, files);
   spinlock_release(&files->lock);
 
   sched_release_files(child);
-  thread_set_files(child, files);
+  child->files = files;
   return true;
 }
 
@@ -337,7 +401,9 @@ static void fd_table_copy_locked(struct fd_table *dst, struct fd_table *src) {
         ? __atomic_load_n(&desc->offset, __ATOMIC_RELAXED)
         : src->fd_offsets[fd];
     dst->fd_flags[fd] = src->fd_flags[fd];
-    dst->description_ids[fd] = fd_table_description_id_locked(src, (int)fd);
+    uint64_t *dst_id = fd_desc_id_slot_locked(dst, (int)fd, true);
+    if (dst_id)
+      *dst_id = fd_table_description_id_locked(src, (int)fd);
     if (desc)
       __atomic_add_fetch(&desc->ref_count, 1, __ATOMIC_RELAXED);
     dst->fd_paths[fd] = desc;
@@ -377,8 +443,6 @@ bool sched_copy_files(struct thread *child, struct thread *parent) {
 
     spinlock_acquire(&dst->lock);
     bool expanded = fd_table_expand_locked(dst, required - 1);
-    if (expanded)
-      thread_set_files(child, dst);
     spinlock_release(&dst->lock);
     if (!expanded)
       return false;
@@ -435,7 +499,7 @@ bool sched_unshare_files(struct thread *t) {
   fd_table_finish_copy(new_files);
 
   spinlock_acquire(&tid_lock);
-  thread_set_files(t, new_files);
+  t->files = new_files;
   spinlock_release(&tid_lock);
 
   bool last = false;
@@ -475,7 +539,7 @@ bool sched_get_nth_open_fd(uint32_t tid, uint32_t index, uint32_t *fd) {
   spinlock_acquire(&t->files->lock);
   bool found = false;
   for (uint32_t i = 0; i < t->files->capacity; i++) {
-    if (!t->fds[i] || t->fds[i] == (vfs_node_t *)-1)
+    if (!t->files->fds[i] || t->files->fds[i] == (vfs_node_t *)-1)
       continue;
     if (index-- == 0) {
       *fd = i;
@@ -515,12 +579,12 @@ bool sched_get_fd_path_snapshot(uint32_t tid, uint32_t fd, char *path,
     spinlock_release(&tid_lock);
     return false;
   }
-  vfs_node_t *node = t->fds[fd];
+  vfs_node_t *node = t->files->fds[fd];
   bool found = node && node != (vfs_node_t *)-1;
   if (found) {
     const char *value =
-        t->fd_paths[fd] && t->fd_paths[fd]->value[0]
-            ? t->fd_paths[fd]->value
+        t->files->fd_paths[fd] && t->files->fd_paths[fd]->value[0]
+            ? t->files->fd_paths[fd]->value
             : node->name;
     strncpy(path, value, path_size - 1);
     path[path_size - 1] = 0;
@@ -558,13 +622,13 @@ bool sched_get_fd_info_snapshot(uint32_t tid, uint32_t fd, uint64_t *out_pos,
     spinlock_release(&tid_lock);
     return false;
   }
-  vfs_node_t *node = t->fds[fd];
+  vfs_node_t *node = t->files->fds[fd];
   bool found = node && node != (vfs_node_t *)-1;
   if (found) {
     if (out_pos)
       *out_pos = fd_offset_get_locked(t, fd);
     if (out_flags)
-      *out_flags = t->fd_flags[fd];
+      *out_flags = t->files->fd_flags[fd];
     if (out_ino)
       *out_ino = node->inode ? node->inode : fd;
     bool is_pidfd = (strcmp(node->name, "pidfd") == 0 && node->device != NULL);
@@ -598,7 +662,7 @@ vfs_node_t *sched_get_fd_node_snapshot(uint32_t tid, uint32_t fd,
     spinlock_release(&tid_lock);
     return NULL;
   }
-  vfs_node_t *node = t->fds[fd];
+  vfs_node_t *node = t->files->fds[fd];
   if (node == (vfs_node_t *)-1) node = NULL;
   if (socket_metadata_only && node && (node->flags & FS_TYPE_MASK) != FS_SOCKET)
     node = NULL;

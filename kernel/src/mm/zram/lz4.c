@@ -2,9 +2,10 @@
 #include "lib/string.h"
 #include <stdint.h>
 
-static uint32_t word(const uint8_t *p) {
-  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
-         (uint32_t)p[3] << 24;
+static inline uint32_t word(const uint8_t *p) {
+  uint32_t v;
+  memcpy(&v, p, 4);
+  return v;
 }
 static int extension(uint8_t *out, size_t cap, size_t *at, size_t n) {
   while (n >= 255) {
@@ -23,18 +24,27 @@ size_t zram_lz4_compress(const void *src, size_t n, void *dst, size_t cap) {
     return 0;
   const uint8_t *in = src;
   uint8_t *out = dst;
-  uint16_t table[512] = {0};
-  size_t pos = 0, anchor = 0, at = 0;
+  uint16_t table[2048] = {0};
+  size_t pos = 0, anchor = 0, at = 0, search = 1u << 6;
   while (pos + 12 <= n) {
-    unsigned h = (word(in + pos) * 2654435761u) >> 23;
+    unsigned h = (word(in + pos) * 2654435761u) >> 21;
     uint16_t old = table[h];
     table[h] = (uint16_t)(pos + 1);
     size_t ref = old ? (size_t)old - 1 : pos;
     if (!old || ref >= pos || word(in + ref) != word(in + pos)) {
-      pos++;
+      pos += search++ >> 6;
       continue;
     }
+    search = 1u << 6;
     size_t match = 4;
+    while (pos + match + 8 <= n - 5) {
+      uint64_t a, b;
+      memcpy(&a, in + ref + match, 8);
+      memcpy(&b, in + pos + match, 8);
+      if (a != b)
+        break;
+      match += 8;
+    }
     while (pos + match < n - 5 && in[ref + match] == in[pos + match])
       match++;
     size_t literal = pos - anchor, extra = match - 4;

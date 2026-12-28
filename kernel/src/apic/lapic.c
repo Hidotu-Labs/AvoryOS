@@ -5,6 +5,8 @@
 #include <ascension/mm/vmm.h>
 #include <ascension/mm/pmm.h>
 #include "../hal/hal.h"
+#include "../smp/smp.h"
+#include <ascension/cpu/msr.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -92,10 +94,67 @@ void lapic_write(uint32_t reg, uint32_t value) {
 
 // EOI
 
-void lapic_send_eoi(void) {
-  if (lapic_base) {
-    lapic_write(LAPIC_EOI, 0);
+/* Under KVM an EOI write leaves the guest, which costs about as much as the
+ * rest of a timer interrupt. KVM offers a flag instead: it sets bit 0 when it
+ * injects an interrupt that nothing waits behind, and clearing the bit is then
+ * the whole EOI. If the bit is clear, the write is still needed. */
+#define MSR_KVM_PV_EOI_EN 0x4b564d04u
+#define KVM_CPUID_SIGNATURE 0x40000000u
+#define KVM_FEATURE_PV_EOI (1u << 6)
+#define KVM_MSR_ENABLED 1ULL
+
+static inline void lapic_cpuid(uint32_t leaf, uint32_t *a, uint32_t *b,
+                               uint32_t *c, uint32_t *d) {
+  __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
+                   : "a"(leaf), "c"(0));
+}
+
+static bool kvm_has_pv_eoi(void) {
+  uint32_t a, b, c, d;
+  lapic_cpuid(1, &a, &b, &c, &d);
+  if (!(c & (1u << 31)))
+    return false;
+  /* KVM moves its leaves up when it also imitates another hypervisor. */
+  for (uint32_t base = KVM_CPUID_SIGNATURE; base < 0x40010000u; base += 0x100) {
+    lapic_cpuid(base, &a, &b, &c, &d);
+    if (b == 0x4b4d564bu && c == 0x564b4d56u && d == 0x4du) { /* KVMKVMKVM */
+      if (a && a < base + 1)
+        return false;
+      lapic_cpuid(base + 1, &a, &b, &c, &d);
+      return a & KVM_FEATURE_PV_EOI;
+    }
   }
+  return false;
+}
+
+static void lapic_pv_eoi_start(void) {
+  struct cpu_info *cpu = cpu_get_current();
+  if (!cpu || !kvm_has_pv_eoi())
+    return;
+  uint64_t phys = vmm_virt_to_phys(vmm_get_kernel_pml4(), (uint64_t)&cpu->pv_eoi);
+  if (!phys)
+    return;
+  __atomic_store_n(&cpu->pv_eoi, 0, __ATOMIC_SEQ_CST);
+  (void)wrmsr_safe(MSR_KVM_PV_EOI_EN, phys | KVM_MSR_ENABLED);
+}
+
+void lapic_pv_eoi_stop(void) {
+  if (kvm_has_pv_eoi())
+    (void)wrmsr_safe(MSR_KVM_PV_EOI_EN, 0);
+}
+
+void lapic_send_eoi(void) {
+  if (!lapic_base)
+    return;
+  struct cpu_info *cpu = cpu_get_current();
+  if (cpu) {
+    /* One instruction, so that KVM cannot take the bit back halfway. */
+    bool done;
+    __asm__ volatile("btrl $0, %0" : "+m"(cpu->pv_eoi), "=@ccc"(done) : : "memory");
+    if (done)
+      return;
+  }
+  lapic_write(LAPIC_EOI, 0);
 }
 
 bool lapic_is_ready(void) {
@@ -202,6 +261,8 @@ void lapic_init(uint64_t base_phys) {
 
   // Step 7: Clear the EOI register
   lapic_write(LAPIC_EOI, 0);
+
+  lapic_pv_eoi_start();
 
   // Report
   if (first_init) {

@@ -15,7 +15,6 @@
 extern void ksm_init(void);
 extern void zram_init(void);
 
-static bool late_net_core_initialized = false;
 static bool late_devices_started = false;
 static bool late_devices_done = false;
 
@@ -32,8 +31,6 @@ static void late_devices_run(void) {
   audio_dsp_register_vfs();
   alsa_emu_register_vfs();
 
-  if (!late_net_core_initialized)
-    net_core_init();
   rtl8139_phase1_init();
   e1000_init();
   zram_init();
@@ -55,7 +52,9 @@ void kinit_wait_late_devices(void) {
 }
 
 void kinit_late_devices(bool net_core_initialized, bool async_ok) {
-  late_net_core_initialized = net_core_initialized;
+  if (!net_core_initialized)
+    net_core_init();
+  kinit_network_protocols();
   late_devices_started = true;
   if (async_ok) {
     struct thread *t =

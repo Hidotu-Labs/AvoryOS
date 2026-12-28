@@ -34,8 +34,21 @@ struct slot {
   };
 };
 _Static_assert(sizeof(struct slot) == 16, "zram slot footprint");
-static struct slot *slots;
+#define ZRAM_SLOT_CHUNK_SHIFT 8u
+#define ZRAM_SLOT_CHUNK_SIZE (1u << ZRAM_SLOT_CHUNK_SHIFT) /* 256 slots = 4 KiB */
+#define ZRAM_SLOT_CHUNK_MASK (ZRAM_SLOT_CHUNK_SIZE - 1u)
+#define ZRAM_SLOT_MAX_CHUNKS ((524288u >> ZRAM_SLOT_CHUNK_SHIFT) + 1u)
+static struct slot *slot_chunks[ZRAM_SLOT_MAX_CHUNKS];
+static uint32_t allocated_chunks;
 static uint32_t count, free_head;
+
+static inline struct slot *slot_ptr(uint32_t id) {
+  if (!id || id > count)
+    return NULL;
+  struct slot *chunk =
+      __atomic_load_n(&slot_chunks[id >> ZRAM_SLOT_CHUNK_SHIFT], __ATOMIC_ACQUIRE);
+  return chunk ? &chunk[id & ZRAM_SLOT_CHUNK_MASK] : NULL;
+}
 static spinlock_t lock = SPINLOCK_INIT;
 static struct zram_stats stats;
 static uint64_t rejected;
@@ -209,7 +222,7 @@ int zram_store_swapon(const char *path, uint64_t flags) {
   int prio = (int)(flags & SWAP_FLAG_PRIO_MASK);
   if (strcmp(dev->name, "zram0") == 0) {
     spinlock_acquire(&lock);
-    if (!slots)
+    if (!count)
       ret = -22; /* EINVAL */
     else if (zram_state != AREA_OFF)
       ret = -16; /* EBUSY */
@@ -302,6 +315,16 @@ bool zram_store_accepting(void) {
          __atomic_load_n(&disk_state, __ATOMIC_ACQUIRE) == AREA_ON;
 }
 
+uint32_t zram_disk_swap_end(const struct block_device *dev) {
+  if (__atomic_load_n(&disk_state, __ATOMIC_ACQUIRE) == AREA_OFF ||
+      disk_dev != dev)
+    return 0;
+  for (uint32_t w = (disk_pages + 64) / 64; w-- > 0;)
+    if (disk_bitmap[w])
+      return w * 64 + 64 - (uint32_t)__builtin_clzll(disk_bitmap[w]);
+  return 1;
+}
+
 /* Every active area together, for /proc/meminfo and sysinfo(). */
 void zram_swap_totals(uint64_t *total_pages, uint64_t *free_pages) {
   uint64_t total = 0, used = 0;
@@ -343,27 +366,64 @@ bool zram_get_disk_swap(char *name_out, size_t name_sz, uint64_t *total_kb,
 }
 
 bool zram_store_init(uint32_t capacity, uint64_t limit) {
-  if (slots || !capacity || capacity > 524288 || limit < 4096)
+  if (count || !capacity || capacity > 524288 || limit < 4096)
     return false;
-  size_t table_bytes =
-      ((((size_t)capacity + 1) * sizeof(struct slot) + 64 + 4095) / 4096) *
-      4096;
-  if (table_bytes > limit)
-    return false;
-  struct slot *table = kmalloc(((size_t)capacity + 1) * sizeof(*table));
-  if (!table)
-    return false;
-  memset(table, 0, ((size_t)capacity + 1) * sizeof(*table));
-  for (uint32_t i = 1; i <= capacity; i++)
-    table[i].next = i == capacity ? 0 : i + 1;
-  slots = table;
   count = capacity;
-  free_head = 1;
+  allocated_chunks = 0;
+  free_head = 0;
   stats.capacity_pages = capacity;
   stats.memory_limit = limit;
-  stats.memory_bytes = table_bytes;
-  stats.peak_bytes = stats.memory_bytes;
+  stats.memory_bytes = 0;
+  stats.peak_bytes = 0;
   __atomic_store_n(&zram_state, AREA_ON, __ATOMIC_RELEASE);
+  return true;
+}
+
+static bool slot_grow_locked(void) {
+  uint32_t max_chunks = (count + ZRAM_SLOT_CHUNK_SIZE) >> ZRAM_SLOT_CHUNK_SHIFT;
+  if (allocated_chunks >= max_chunks || allocated_chunks >= ZRAM_SLOT_MAX_CHUNKS)
+    return false;
+  if (stats.memory_bytes > stats.memory_limit ||
+      4096 > stats.memory_limit - stats.memory_bytes)
+    return false;
+  uint32_t c = allocated_chunks;
+  stats.memory_bytes += 4096;
+  spinlock_release(&lock);
+  void *phys = pmm_alloc();
+  if (!phys) {
+    spinlock_acquire(&lock);
+    stats.memory_bytes -= 4096;
+    return false;
+  }
+  struct slot *chunk = (struct slot *)((uint64_t)phys + pmm_get_hhdm_offset());
+  memset(chunk, 0, 4096);
+  spinlock_acquire(&lock);
+  if (allocated_chunks != c || slot_chunks[c]) {
+    stats.memory_bytes -= 4096;
+    spinlock_release(&lock);
+    pmm_free_page(phys);
+    spinlock_acquire(&lock);
+    return free_head != 0;
+  }
+  uint32_t base = c << ZRAM_SLOT_CHUNK_SHIFT;
+  uint32_t first = c == 0 ? 1u : 0u;
+  uint32_t last = ZRAM_SLOT_CHUNK_SIZE - 1u;
+  if (base + last > count)
+    last = count - base;
+  if (first > last) {
+    stats.memory_bytes -= 4096;
+    spinlock_release(&lock);
+    pmm_free_page(phys);
+    spinlock_acquire(&lock);
+    return false;
+  }
+  for (uint32_t i = first; i <= last; i++)
+    chunk[i].next = (i == last) ? free_head : (base + i + 1u);
+  free_head = base + first;
+  __atomic_store_n(&slot_chunks[c], chunk, __ATOMIC_RELEASE);
+  allocated_chunks = c + 1u;
+  if (stats.memory_bytes > stats.peak_bytes)
+    stats.peak_bytes = stats.memory_bytes;
   return true;
 }
 static void link_partial(struct packed_page *p) {
@@ -444,15 +504,6 @@ static uint32_t compress_page(const void *page, bool *incompressible) {
       break;
     }
   }
-  /* Early exit for incompressible data: a 1 KiB probe that cannot reach 60%
-   * rejects the page without compressing all 4 KiB. */
-  if (!same) {
-    uint8_t probe[640];
-    if (!zram_lz4_compress(page, 1024, probe, sizeof(probe))) {
-      *incompressible = true;
-      return 0;
-    }
-  }
   uint8_t compressed[2048];
   size_t n =
       same ? 0 : zram_lz4_compress(page, 4096, compressed, sizeof(compressed));
@@ -466,12 +517,16 @@ static uint32_t compress_page(const void *page, bool *incompressible) {
     return 0;
   }
   uint32_t id = free_head;
-  if (!id) {
-    stats.allocation_failures++;
-    spinlock_release(&lock);
-    return 0;
+  while (!id) {
+    if (!slot_grow_locked() || zram_state != AREA_ON) {
+      stats.allocation_failures++;
+      spinlock_release(&lock);
+      return 0;
+    }
+    id = free_head;
   }
-  free_head = slots[id].next;
+  struct slot *s = slot_ptr(id);
+  free_head = s->next;
   zram_busy++;
   spinlock_release(&lock);
   struct packed_page *pool = NULL;
@@ -479,7 +534,7 @@ static uint32_t compress_page(const void *page, bool *incompressible) {
   if (n && !data) {
     spinlock_acquire(&lock);
     stats.allocation_failures++;
-    slots[id].next = free_head;
+    s->next = free_head;
     free_head = id;
     zram_busy--;
     spinlock_release(&lock);
@@ -489,16 +544,16 @@ static uint32_t compress_page(const void *page, bool *incompressible) {
     memcpy(data, compressed, n);
   spinlock_acquire(&lock);
   if (same)
-    slots[id].same = pattern;
+    s->same = pattern;
   else {
-    slots[id].pool = pool;
-    slots[id].offset =
+    s->pool = pool;
+    s->offset =
         (uintptr_t)data - ((uintptr_t)pool->phys + pmm_get_hhdm_offset());
   }
-  slots[id].length = n;
+  s->length = n;
   /* Publish only initialized data: the release pairs with the acquire in
    * zram_slot_get() and zram_slot_read(). */
-  __atomic_store_n(&slots[id].refs, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&s->refs, 1, __ATOMIC_RELEASE);
   stats.stored_pages++;
   __atomic_add_fetch(&zram_stored_pages_hint, 1, __ATOMIC_RELAXED);
   stats.compressed_bytes += n;
@@ -544,13 +599,14 @@ bool zram_slot_get(uint32_t id) {
                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     return true;
   }
-  if (!slots || !id || id > count)
+  struct slot *s = slot_ptr(id);
+  if (!s)
     return false;
-  uint32_t r = __atomic_load_n(&slots[id].refs, __ATOMIC_ACQUIRE);
+  uint32_t r = __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE);
   do {
     if (!r || r == UINT32_MAX)
       return false;
-  } while (!__atomic_compare_exchange_n(&slots[id].refs, &r, r + 1, false,
+  } while (!__atomic_compare_exchange_n(&s->refs, &r, r + 1, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
   return true;
 }
@@ -575,19 +631,19 @@ void zram_slot_put(uint32_t id) {
     spinlock_release(&disk_lock);
     return;
   }
-  if (!slots || !id || id > count)
+  struct slot *s = slot_ptr(id);
+  if (!s)
     return;
-  uint32_t r = __atomic_load_n(&slots[id].refs, __ATOMIC_ACQUIRE);
+  uint32_t r = __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE);
   do {
     if (!r || r == UINT32_MAX)
       return;
-  } while (!__atomic_compare_exchange_n(&slots[id].refs, &r, r - 1, false,
+  } while (!__atomic_compare_exchange_n(&s->refs, &r, r - 1, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
   if (r - 1)
     return;
   struct packed_page *release = NULL;
   spinlock_acquire(&lock);
-  struct slot *s = &slots[id];
   struct packed_page *p = s->length ? s->pool : NULL;
   if (p) {
     unsigned i = s->offset / p->size;
@@ -629,10 +685,9 @@ int zram_slot_read(uint32_t id, void *page) {
       return -1;
     return disk_dev->read_sectors(disk_dev, (uint64_t)idx * disk_spp, disk_spp, page);
   }
-  if (!slots || !id || id > count)
+  struct slot *s = slot_ptr(id);
+  if (!s)
     return -1;
-  /* The caller holds a pin, so these fields are stable for the copy. */
-  struct slot *s = &slots[id];
   if (!__atomic_load_n(&s->refs, __ATOMIC_ACQUIRE))
     return -1;
   uint32_t length = s->length;

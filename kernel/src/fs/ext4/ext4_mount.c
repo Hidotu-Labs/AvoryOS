@@ -1,16 +1,9 @@
-#include <ascension/fs/ext4/ext4.h>
-#include <ascension/fs/ext4/ext4_extent.h>
-#include "fs/ext2/ext2_internal.h"
-#include "console/klog.h"
-#include <ascension/mm/heap.h>
-#include "lib/string.h"
-#include "arch/uaccess.h"
+#include "ext4_mount_internal.h"
 
-extern int rust_ext4_check_feature_flags(uint32_t log_block_size,
-                                         uint16_t desc_size, uint32_t compat,
-                                         uint32_t incompat, uint32_t ro_compat,
-                                         bool require_extents,
-                                         bool *out_read_only);
+static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
+                                         uint32_t size, uint8_t *buffer,
+                                         uint8_t *block_buf,
+                                         struct ext4_rmw_prefetch pre[2]);
 
 int ext4_check_feature_flags(const ext2_superblock_t *sb,
                              bool require_extents, bool *read_only) {
@@ -34,6 +27,55 @@ int ext4_check_feature_flags(const ext2_superblock_t *sb,
 /* Largest read whose partial last block is folded into the run transfer
  * through a bounce buffer. */
 #define EXT4_TAIL_FOLD_MAX (512u * 1024u)
+
+/* These two hold the 4 KB block buffer only while they use it. In
+ * ext4_read_impl it would also sit under the inode read, the extent lookup and
+ * the readahead below them, which made page faults the deepest stack users. */
+#define EXT4_READ_STACK_BUF 4096
+
+/* Copies part of one block. Returns 0 or a positive error; *copied is set. */
+static __attribute__((noinline)) int
+ext4_read_partial(ext2_mount_t *mnt, uint64_t disk_block, bool metadata,
+                  uint32_t off_in, uint32_t to_copy, uint8_t *dest,
+                  bool is_user, uint32_t *copied) {
+    uint8_t stack_buf[EXT4_READ_STACK_BUF] __attribute__((aligned(8)));
+    uint8_t *block_buf = mnt->block_size > sizeof(stack_buf)
+                             ? kmalloc(mnt->block_size) : stack_buf;
+    int error = 0;
+    *copied = 0;
+    if (!block_buf) {
+        static uint32_t alloc_errs;
+        if (__atomic_add_fetch(&alloc_errs, 1, __ATOMIC_RELAXED) <= 8)
+            kprintf("[EXT4] block buffer allocation failed\n");
+        return 12;
+    }
+    if (metadata ? ext2_read_block(mnt, disk_block, block_buf)
+                 : ext2_read_block_data(mnt, disk_block, block_buf)) {
+        error = 5;
+    } else if (is_user) {
+        unsigned long uncopied = copy_to_user(dest, block_buf + off_in, to_copy);
+        *copied = to_copy - (uint32_t)uncopied;
+        if (uncopied)
+            error = 14;
+    } else {
+        memcpy(dest, block_buf + off_in, to_copy);
+        *copied = to_copy;
+    }
+    if (block_buf != stack_buf)
+        kfree(block_buf);
+    return error;
+}
+
+/* The blocks up to the end of the file, in one transfer. */
+static __attribute__((noinline)) bool
+ext4_read_short_tail(ext2_mount_t *mnt, uint64_t disk_block, uint32_t blocks,
+                     uint8_t *dest, uint32_t bytes) {
+    uint8_t buf[EXT4_READ_STACK_BUF] __attribute__((aligned(8)));
+    if (!ext2_try_read_tail(mnt, disk_block, blocks, buf))
+        return false;
+    memcpy(dest, buf, bytes);
+    return true;
+}
 
 uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
     ext2_mount_t *mnt = (ext2_mount_t *)node->device;
@@ -82,16 +124,6 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
     if (size > file_size - offset) size = file_size - offset;
 
     uint32_t bytes_read = 0;
-    uint8_t stack_buf[4096];
-    bool heap_used = (mnt->block_size > sizeof(stack_buf));
-    uint8_t *block_buf = heap_used ? kmalloc(mnt->block_size) : stack_buf;
-    if (!block_buf) {
-        static uint32_t alloc_errs;
-        if (__atomic_add_fetch(&alloc_errs, 1, __ATOMIC_RELAXED) <= 8)
-            kprintf("[EXT4] block buffer allocation failed\n");
-        return (uint32_t)-12;
-    }
-
     bool is_user = is_user_ptr((uint64_t)buffer);
 
     int error = 0;
@@ -125,24 +157,14 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
 
             /* Long symlink targets are filesystem metadata. Keep them in
              * the coherent block cache across repeated path walks. */
-            int rc = (inode.i_mode & 0xF000) == EXT2_S_IFLNK
-                         ? ext2_read_block(mnt, disk_block, block_buf)
-                         : ext2_read_block_data(mnt, disk_block, block_buf);
-            if (rc) {
-                error = 5;
+            uint32_t copied;
+            error = ext4_read_partial(mnt, disk_block,
+                                      (inode.i_mode & 0xF000) == EXT2_S_IFLNK,
+                                      off_in, to_copy, buffer + bytes_read,
+                                      is_user, &copied);
+            bytes_read += copied;
+            if (error)
                 break;
-            }
-            if (is_user) {
-                unsigned long uncopied = copy_to_user(buffer + bytes_read, block_buf + off_in, to_copy);
-                if (uncopied > 0) {
-                    error = 14;
-                    bytes_read += (to_copy - (uint32_t)uncopied);
-                    break;
-                }
-            } else {
-                memcpy(buffer + bytes_read, block_buf + off_in, to_copy);
-            }
-            bytes_read += to_copy;
             continue;
         }
 
@@ -150,12 +172,12 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
          * blocks. Use the existing scratch space for one transfer without
          * copying padding past EOF or crossing an extent boundary. */
         uint32_t left = size - bytes_read;
-        if (!is_user && left <= sizeof(stack_buf) &&
+        if (!is_user && left <= EXT4_READ_STACK_BUF &&
             left % mnt->block_size && (inode.i_mode & 0xF000) == EXT2_S_IFREG) {
             uint32_t blocks = left / mnt->block_size + 1;
-            if (blocks <= run_blocks && blocks * mnt->block_size <= sizeof(stack_buf) &&
-                ext2_try_read_tail(mnt, disk_block, blocks, stack_buf)) {
-                memcpy(buffer + bytes_read, stack_buf, left);
+            if (blocks <= run_blocks && blocks * mnt->block_size <= EXT4_READ_STACK_BUF &&
+                ext4_read_short_tail(mnt, disk_block, blocks,
+                                     buffer + bytes_read, left)) {
                 bytes_read += left;
                 break;
             }
@@ -212,7 +234,7 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
             bool with_tail = fold_tail && lpos == limit;
             if (nseg > 1 && disk_block + packed <= mnt->blocks_count) {
                 uint8_t *dst = buffer + bytes_read;
-                uint8_t *img = with_tail ? kmalloc((size_t)lpos * bs) : dst;
+                uint8_t *img = with_tail ? kmalloc_try((size_t)lpos * bs) : dst;
                 bool ok = false;
                 if (img && with_tail)
                     ok = ext2_try_read_tail(mnt, disk_block, packed, img);
@@ -264,17 +286,13 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
         } else {
             uint32_t done_in_run = 0;
             while (done_in_run < to_read_blocks) {
-                if (ext2_read_block_data(mnt, disk_block + done_in_run, block_buf)) {
-                    error = 5;
+                uint32_t copied;
+                error = ext4_read_partial(mnt, disk_block + done_in_run, false,
+                                          0, mnt->block_size, buffer + bytes_read,
+                                          true, &copied);
+                bytes_read += copied;
+                if (error)
                     break;
-                }
-                unsigned long uncopied = copy_to_user(buffer + bytes_read, block_buf, mnt->block_size);
-                if (uncopied > 0) {
-                    error = 14;
-                    bytes_read += (mnt->block_size - (uint32_t)uncopied);
-                    break;
-                }
-                bytes_read += mnt->block_size;
                 done_in_run++;
             }
             if (done_in_run < to_read_blocks)
@@ -282,23 +300,8 @@ uint32_t ext4_read_impl(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_
         }
     }
 
-    if (heap_used)
-        kfree(block_buf);
     return bytes_read ? bytes_read : (error ? (uint32_t)-error : 0);
 }
-
-/* Read-modify-write source for a partial head or tail block, read before the
- * journal is taken. The journal is a single owner: a disk read inside it made
- * every other writer (and the commit) wait out the seek, which on a hard disk
- * under boot-time readahead reached seconds ("JBD2 wait >5s" in phase
- * write-data-read). The image is used only if, under the journal, the block
- * maps to the same disk block and its write sequence has not moved. */
-struct ext4_rmw_prefetch {
-    uint32_t logical;
-    uint64_t disk_block;
-    uint64_t seq;
-    uint8_t *data;
-};
 
 static void ext4_prefetch_one(ext2_mount_t *mnt, ext2_inode_t *inode,
                               uint32_t logical, struct ext4_rmw_prefetch *p) {
@@ -360,11 +363,6 @@ static bool ext4_use_prefetch(ext2_mount_t *mnt, struct ext4_rmw_prefetch pre[2]
     }
     return false;
 }
-
-static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
-                                         uint32_t size, uint8_t *buffer,
-                                         uint8_t *block_buf,
-                                         struct ext4_rmw_prefetch pre[2]);
 
 /* Owns block_buf from here: the locked half frees it on every path. */
 static uint32_t ext4_write_kernel(vfs_node_t *node, uint32_t offset, uint32_t size, uint8_t *buffer) {
@@ -431,8 +429,9 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
      * previous owner left there, so a partial write into one starts from
      * zeros instead of reading that stale block back. */
     uint32_t fresh_first = 0, fresh_end = 0;
+    const uint32_t batch = ext2_write_batch_blocks(mnt);
     while (bytes_written < size) {
-        if (blocks_in_batch >= 32) {
+        if (blocks_in_batch >= batch) {
             if (offset + bytes_written > inode.i_size)
                 inode.i_size = offset + bytes_written;
             uint32_t now = ext2_current_time();
@@ -467,18 +466,28 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
         if (count > size - bytes_written) count = size - bytes_written;
 
         mnt->journal.phase = "write-mapping";
-        uint64_t disk_block = ext4_get_block_num(mnt, &inode, logical);
+        /* Reserved blocks hold old data: a partial write starts from zeros,
+         * and they are marked written only once the new data is on disk. */
+        bool reserved = false;
+        uint64_t disk_block = ext4_get_extent_state(mnt, &inode, logical,
+                                                    NULL, &reserved);
         bool read_existing = false;
-        if (!disk_block) {
+        if (reserved) {
+            memset(block_buf, 0, mnt->block_size);
+        } else if (!disk_block) {
             uint64_t allocated = 0;
             uint32_t remaining = size - bytes_written;
             uint32_t blocks_needed = (remaining + in_block + mnt->block_size - 1) / mnt->block_size;
-            if (blocks_needed > 32) blocks_needed = 32;
+            /* Never publish a block this transaction will not also write:
+             * a crash would leave its old disk contents in the file. */
+            if (blocks_needed > batch - blocks_in_batch)
+                blocks_needed = batch - blocks_in_batch;
             if (blocks_needed < 1) blocks_needed = 1;
 
             int allocation_error = ext4_alloc_extent(mnt, &inode, node->inode,
                                                       logical, blocks_needed,
-                                                      &allocated);
+                                                      &allocated,
+                                                      &fresh_end);
             if (allocation_error) {
                 error = allocation_error == -28 ? 28 : 5;
                 kprintf("%s", ("[EXT4] extent allocation failed inode="));
@@ -492,15 +501,8 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
             }
             disk_block = allocated;
             /* The extent covers this block and possibly the following ones. */
-            uint32_t run = 0;
-            if (ext4_get_extent_run(mnt, &inode, logical, &run) == allocated &&
-                run) {
-                fresh_first = logical;
-                fresh_end = logical + (run < blocks_needed ? run : blocks_needed);
-            } else {
-                fresh_first = logical;
-                fresh_end = logical + 1;
-            }
+            fresh_first = logical;
+            fresh_end += logical;
             memset(block_buf, 0, mnt->block_size);
         } else if ((in_block || count < mnt->block_size) &&
                    logical >= fresh_first && logical < fresh_end) {
@@ -521,9 +523,11 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
          * within one verified extent and the current transaction budget. */
         if (!in_block && count == mnt->block_size) {
             uint32_t run = 0;
-            uint64_t mapped = ext4_get_extent_run(mnt, &inode, logical, &run);
+            bool unwritten;
+            uint64_t mapped = ext4_get_extent_state(mnt, &inode, logical, &run,
+                                                    &unwritten);
             uint32_t wanted = (size - bytes_written) / mnt->block_size;
-            uint32_t budget = 32 - blocks_in_batch;
+            uint32_t budget = batch - blocks_in_batch;
             if (run > wanted) run = wanted;
             if (run > budget) run = budget;
             if (mapped != disk_block || !run) {
@@ -532,7 +536,10 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
             }
             mnt->journal.phase = "write-data-run";
             if (ext2_write_blocks(mnt, disk_block, run,
-                                   buffer + bytes_written) != 0) {
+                                   buffer + bytes_written) != 0 ||
+                (reserved &&
+                 ext4_extent_mark_written(mnt, &inode, node->inode, logical,
+                                          run) != 0)) {
                 error = 5;
                 break;
             }
@@ -563,6 +570,11 @@ static uint32_t ext4_write_kernel_locked(vfs_node_t *node, uint32_t offset,
             kprintf("%s", (" physical="));
             kprintf("%llu", (unsigned long long)(disk_block));
             kprintf("%s", ("\n"));
+            break;
+        }
+        if (reserved && ext4_extent_mark_written(mnt, &inode, node->inode,
+                                                 logical, 1) != 0) {
+            error = 5;
             break;
         }
         bytes_written += count;
@@ -612,302 +624,4 @@ void ext4_log_flags(ext4_mount_t *mnt) {
     kprintf("%s", (" ro_compat=0x"));
     kprintf("%llu", (unsigned long long)(mnt->base.sb.s_feature_ro_compat));
     kprintf("%s", (mnt->base.read_only ? " (read-only)\n" : "\n"));
-}
-
-static ext4_mount_t *ext4_init_mount(struct block_device *dev, bool read_only) {
-    uint32_t dev_ss = dev->sector_size ? dev->sector_size : 512;
-    if (dev_ss != 512) {
-        kprintf("%s", ("[EXT4] Unsupported device sector size.\n"));
-        return NULL;
-    }
-    uint8_t sb_buf[1024];
-    if (dev->read_sectors(dev, 2, 2, sb_buf)) {
-        kprintf("%s", ("[EXT4] Failed to read superblock sectors.\n"));
-        return NULL;
-    }
-
-    ext2_superblock_t *sb = (ext2_superblock_t *)sb_buf;
-    if (sb->s_magic != EXT2_MAGIC) {
-        kprintf("%s", ("[EXT4] Invalid magic number.\n"));
-        return NULL;
-    }
-
-    bool features_ro = false;
-    if (ext4_check_feature_flags(sb, true, &features_ro) != 0) {
-        return NULL;
-    }
-
-    ext4_mount_t *mnt = kmalloc(sizeof(ext4_mount_t));
-    if (!mnt)
-        return NULL;
-    memset(mnt, 0, sizeof(ext4_mount_t));
-
-    ext2_mount_t *base = &mnt->base;
-    spinlock_init(&base->cache_lock);
-
-    base->dev = dev;
-    memcpy(&base->sb, sb, sizeof(ext2_superblock_t));
-    base->read_only = read_only || features_ro;
-    base->no_replay = read_only;
-    base->block_size      = 1024 << base->sb.s_log_block_size;
-    base->inodes_per_group = base->sb.s_inodes_per_group;
-    base->inode_size      = (base->sb.s_rev_level >= 1)
-                                ? base->sb.s_inode_size
-                                : EXT2_GOOD_OLD_INODE_SIZE;
-    base->blocks_count = ext2_sb_blocks_count(&base->sb);
-    base->free_blocks_count = ext2_sb_free_blocks_count(&base->sb);
-    base->reserved_blocks_count = ext2_sb_reserved_blocks_count(&base->sb);
-    /* Validate the on-disk inode size (see ext2_mount): power of two,
-     * at least sizeof(ext2_inode_t), no larger than the block size.
-     * ext2_read_inode() memcpys a full inode at
-     * (index*inode_size) % block_size within a block buffer. */
-    if (base->inode_size < sizeof(ext2_inode_t) ||
-        (base->inode_size & (base->inode_size - 1)) ||
-        base->inode_size > base->block_size) {
-        kprintf("%s", ("[EXT4] Invalid inode size in superblock.\n"));
-        kfree(mnt);
-        return NULL;
-    }
-    uint32_t sectors_per_block = base->block_size / 512;
-    if (!base->sb.s_blocks_per_group ||
-        base->blocks_count <= base->sb.s_first_data_block ||
-        !sectors_per_block || base->block_size % 512 ||
-        (dev->total_sectors &&
-         base->blocks_count > dev->total_sectors / sectors_per_block)) {
-        kfree(mnt);
-        return NULL;
-    }
-    uint32_t bitmap_capacity = base->block_size * 8u;
-    bool has_64bit =
-        (base->sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0;
-    if (base->sb.s_blocks_per_group > bitmap_capacity ||
-        !base->inodes_per_group || base->inodes_per_group > bitmap_capacity ||
-        (!has_64bit && (base->sb.s_blocks_per_group > UINT16_MAX ||
-                        base->inodes_per_group > UINT16_MAX))) {
-        kprintf("%s", ("[EXT4] Invalid group geometry for descriptor format.\n"));
-        kfree(mnt);
-        return NULL;
-    }
-    uint64_t data_blocks =
-        base->blocks_count - base->sb.s_first_data_block;
-    uint64_t groups_count = 1 +
-        (data_blocks - 1) / base->sb.s_blocks_per_group;
-    if (!groups_count || groups_count > UINT32_MAX) {
-        kfree(mnt);
-        return NULL;
-    }
-    base->groups_count = (uint32_t)groups_count;
-
-    kprintf("%s", ("[EXT4] Mounting... INCOMPAT: "));
-    if (base->sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) kprintf("%s", ("extents "));
-    kprintf("%s", ("\n"));
-    ext4_log_flags(mnt);
-
-    kprintf("%s", ("[EXT4] Superblock validated:\n"));
-    kprintf("%s", ("       Block size:   ")); kprintf("%llu", (unsigned long long)(base->block_size));  kprintf("%s", (" bytes\n"));
-    kprintf("%s", ("       Total blocks: ")); kprintf("%llu", (unsigned long long)(base->blocks_count)); kprintf("%s", ("\n"));
-    kprintf("%s", ("       Total inodes: ")); kprintf("%llu", (unsigned long long)(base->sb.s_inodes_count)); kprintf("%s", ("\n"));
-    kprintf("%s", ("       Block groups: ")); kprintf("%llu", (unsigned long long)(base->groups_count)); kprintf("%s", ("\n"));
-    kprintf("%s", ("       Inode size:   ")); kprintf("%llu", (unsigned long long)(base->inode_size));  kprintf("%s", (" bytes\n"));
-
-    if (ext2_load_bgdt(base) != 0) {
-        kprintf("%s", ("[EXT4] Failed to read BGDT.\n"));
-        kfree(mnt);
-        return NULL;
-    }
-
-    if (ext3_init_journal(base) != 0) {
-        kprintf("%s", ("[EXT4] Journal setup/recovery failed; refusing mount.\n"));
-        ext2_free_bgdt(base);
-        kfree(mnt);
-        return NULL;
-    }
-    kprintf("%s", ("[EXT4] Block Group Descriptor Table loaded.\n"));
-    return mnt;
-}
-
-int ext4_mount(struct block_device *dev, vfs_node_t *mountpoint, bool read_only) {
-    if (!dev || !mountpoint)
-        return -1;
-
-    kprintf("%s", ("[EXT4] Probing block device '"));
-    kprintf("%s", (dev->name));
-    kprintf("%s", ("' for ext4 filesystem...\n"));
-
-    ext4_mount_t *mnt = ext4_init_mount(dev, read_only);
-    if (!mnt)
-        return -1;
-
-    ext2_mount_t *base = &mnt->base;
-
-    ext2_inode_t root_inode;
-    if (ext2_read_inode(base, EXT2_ROOT_INODE, &root_inode)) {
-        kprintf("%s", ("[EXT4] Failed to read root inode.\n"));
-        ext2_free_bgdt(base);
-        kfree(mnt);
-        return -1;
-    }
-
-    if ((root_inode.i_mode & 0xF000) != EXT2_S_IFDIR) {
-        kprintf("%s", ("[EXT4] Root inode is not a directory!\n"));
-        ext2_free_bgdt(base);
-        kfree(mnt);
-        return -1;
-    }
-
-    vfs_node_t *root_vfs = ext2_make_vfs_node(base, EXT2_ROOT_INODE, &root_inode);
-    if (!root_vfs) {
-        ext2_free_bgdt(base);
-        kfree(mnt);
-        return -1;
-    }
-
-    strcpy(root_vfs->name, "mnt");
-    base->root_node = root_vfs;
-
-    mountpoint->flags   = FS_DIRECTORY |
-                          (base->read_only ? FS_READONLY : 0);
-    mountpoint->inode   = EXT2_ROOT_INODE;
-    mountpoint->length  = root_inode.i_size;
-    mountpoint->device  = base;
-    mountpoint->read    = ext4_read_impl;
-    mountpoint->write   = ext4_write_impl;
-    mountpoint->readdir = ext2_readdir_impl;
-    mountpoint->readdir_batch = ext2_readdir_batch_impl;
-    mountpoint->finddir = ext2_finddir_vfs;
-    mountpoint->create  = ext4_create_impl;
-    mountpoint->mkdir   = ext4_mkdir_impl;
-    mountpoint->unlink  = ext2_unlink_impl;
-    mountpoint->rmdir   = ext2_rmdir_impl;
-    mountpoint->symlink = ext2_symlink_impl;
-    mountpoint->link    = ext2_link_impl;
-    mountpoint->rename  = ext2_rename_impl;
-    mountpoint->chmod   = ext2_chmod_impl;
-    mountpoint->chown   = ext2_chown_impl;
-    mountpoint->statfs  = ext4_statfs_impl;
-
-    ext2_register_mount(base);
-    return 0;
-}
-
-int ext4_mount_root(struct block_device *dev) {
-    if (!dev)
-        return -1;
-
-    kprintf("%s", ("[EXT4] Probing block device '"));
-    kprintf("%s", (dev->name));
-    kprintf("%s", ("' for ext4 filesystem (as root)...\n"));
-
-    ext4_mount_t *mnt = ext4_init_mount(dev, false);
-    if (!mnt)
-        return -1;
-
-    ext2_mount_t *base = &mnt->base;
-
-    ext2_inode_t root_inode;
-    if (ext2_read_inode(base, EXT2_ROOT_INODE, &root_inode)) {
-        kprintf("%s", ("[EXT4] Failed to read root inode.\n"));
-        ext2_free_bgdt(base);
-        kfree(mnt);
-        return -1;
-    }
-
-    if ((root_inode.i_mode & 0xF000) != EXT2_S_IFDIR) {
-        kprintf("%s", ("[EXT4] Root inode is not a directory!\n"));
-        ext2_free_bgdt(base);
-        kfree(mnt);
-        return -1;
-    }
-
-    vfs_node_t *root_vfs = ext2_make_vfs_node(base, EXT2_ROOT_INODE, &root_inode);
-    if (!root_vfs) {
-        ext2_free_bgdt(base);
-        kfree(mnt);
-        return -1;
-    }
-
-    strcpy(root_vfs->name, "/");
-    base->root_node = root_vfs;
-    root_vfs->statfs = ext4_statfs_impl;
-
-    fs_root = root_vfs;
-
-    if (vfs_mount_ex(NULL, root_vfs, dev->name, "ext4", "/") != 0)
-        kprintf("%s", ("[WARN] Failed to register ext4 root mount metadata.\n"));
-
-    ext2_register_mount(base);
-
-    kprintf("%s", ("[OK] Ext4 filesystem mounted as root (/)\n"));
-    return 0;
-}
-int ext4_mkdir_impl(vfs_node_t *node, char *name, uint16_t permission) {
-    ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-    if (!mnt)
-        return -1;
-    if (mnt->read_only)
-        return -30;
-    if (ext3_journal_start(mnt) != 0)
-        return -1;
-    int result = ext2_mkdir_impl(node, name, permission);
-    ext3_journal_stop(mnt);
-    return result;
-}
-
-int ext4_truncate_impl(vfs_node_t *node, uint32_t new_len) {
-    if (!node || (node->flags & FS_TYPE_MASK) != FS_FILE || !node->device)
-        return -1;
-
-    ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-    if (mnt->read_only)
-        return -30;
-    ext2_inode_t inode;
-    if (ext2_read_inode(mnt, node->inode, &inode) != 0)
-        return -1;
-    if (!ext4_inode_has_extents(&inode))
-        return ext2_truncate_impl(node, new_len);
-    if (ext3_journal_start(mnt) != 0)
-        return -1;
-
-    int result = ext4_extent_truncate(mnt, &inode, new_len);
-    if (result == 0) {
-        uint32_t now = ext2_current_time();
-        inode.i_mtime = now;
-        inode.i_ctime = now;
-        result = ext2_write_inode(mnt, node->inode, &inode);
-    }
-    ext3_journal_stop(mnt);
-    if (result == 0)
-        node->length = new_len;
-    return result;
-}
-
-int ext4_statfs_impl(vfs_node_t *node, struct statfs_buf *buf) {
-    if (!node || !node->device || !buf)
-        return -1;
-
-    ext2_mount_t *mnt = (ext2_mount_t *)node->device;
-    /* Free counts are maintained in memory between flushes; re-reading the
-     * on-disk superblock here would resurrect stale values. */
-    uint64_t block_size = 1024ULL << mnt->sb.s_log_block_size;
-    buf->f_type = 0xEF53;
-    buf->f_bsize = block_size;
-    buf->f_blocks = mnt->blocks_count;
-    buf->f_bfree = mnt->free_blocks_count;
-    buf->f_bavail =
-        mnt->free_blocks_count > mnt->reserved_blocks_count
-            ? mnt->free_blocks_count - mnt->reserved_blocks_count
-            : 0;
-    buf->f_files = mnt->sb.s_inodes_count;
-    buf->f_ffree = mnt->sb.s_free_inodes_count;
-    buf->f_fsid[0] = 0;
-    buf->f_fsid[1] = 0;
-    buf->f_namelen = 255;
-    buf->f_frsize = block_size;
-    buf->f_flags = mnt->read_only ? 1 : 0; /* ST_RDONLY */
-    return 0;
-}
-
-int ext4_unmount(vfs_node_t *root) {
-  ext2_mount_t *base = root ? (ext2_mount_t *)root->device : NULL;
-  return base ? ext3_commit_mount(base) : 0;
 }

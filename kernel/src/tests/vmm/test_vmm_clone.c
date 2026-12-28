@@ -48,12 +48,15 @@ void test_vmm_clone(void) {
     VMM_ASSERT(ok);
   }
 
-  // A multithreaded fork must leave the parent's writable frame in place.
+  // A multithreaded fork must leave a writable frame that something else also
+  // holds, such as a driver, with the parent and give the child a copy.
   uint64_t entries[4];
   uint64_t original = vmm_debug_walk((uint64_t)parent_pml4, base_vaddr, entries);
   VMM_ASSERT(original != 0);
   *(uint64_t *)PHYS_TO_VIRT(original) = 42;
+  pmm_incref((void *)original);
   uint64_t eager = vmm_clone_for_fork(parent_pml4, &vmas, true);
+  pmm_free((void *)original);
   VMM_ASSERT(eager != 0);
   uint64_t copy = vmm_debug_walk(eager, base_vaddr, entries);
   VMM_ASSERT(copy && copy != original && (entries[3] & PAGE_FLAG_RW));

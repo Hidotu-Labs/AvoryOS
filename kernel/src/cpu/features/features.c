@@ -247,12 +247,15 @@ bool cpu_has_xsave_flag = false;
 bool cpu_has_xsaveopt_flag = false;
 /* x87 + SSE are the architectural baseline once OSXSAVE is enabled. */
 uint64_t cpu_xsave_mask = 3ULL;
+uint32_t cpu_fpu_area_size = CPU_FPU_AREA_MAX;
+static bool fpu_area_sized;
 bool cpu_has_smap_flag = false;
 bool cpu_has_fsgsbase_flag = false;
 bool cpu_has_fred_flag = false;
 bool cpu_has_pku_flag = false;
 bool cpu_has_ibrs_flag = false;
 bool cpu_has_ibpb_flag = false;
+bool cpu_ibpb_always = false;
 bool cpu_has_stibp_flag = false;
 uint8_t cpu_md_clear_active = 0;
 uint16_t cpu_verw_ds = 0x10;
@@ -363,6 +366,15 @@ void cpu_features_init(void) {
      * the mask must be a subset of XCR0 or the CPU raises #GP. */
     xsetbv(0, xcr0);
     __atomic_store_n(&cpu_xsave_mask, xcr0, __ATOMIC_RELEASE);
+    if (!fpu_area_sized) {
+      /* Leaf 0xD EBX: XSAVE area size for the features enabled just now. */
+      uint32_t area = 0;
+      cpuid(0xD, 0, NULL, &area, NULL, NULL);
+      area = (area + 63) & ~63U;
+      if (area >= 576 && area <= CPU_FPU_AREA_MAX)
+        cpu_fpu_area_size = area;
+      fpu_area_sized = true;
+    }
   }
 
   __asm__ volatile("fninit");

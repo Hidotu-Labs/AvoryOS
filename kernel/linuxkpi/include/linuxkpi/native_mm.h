@@ -11,6 +11,11 @@
  */
 
 extern void *asc_kmalloc(__SIZE_TYPE__ size) __asm__("kmalloc");
+/* Contiguous if one try finds it, else single pages mapped side by side. */
+/* One attempt without reclaim. */
+extern void *asc_kmalloc_try(__SIZE_TYPE__ size) __asm__("kmalloc_try");
+extern void *asc_kmalloc_fallback(__SIZE_TYPE__ size)
+    __asm__("kmalloc_fallback");
 extern void asc_kfree(void *ptr) __asm__("kfree");
 extern void *asc_kcalloc(__SIZE_TYPE__ num, __SIZE_TYPE__ size)
     __asm__("kcalloc");
@@ -75,6 +80,10 @@ extern _Bool asc_vmm_map_range(__UINT64_TYPE__ *pml4,
 extern void asc_vmm_unmap_page(__UINT64_TYPE__ *pml4,
                                __UINT64_TYPE__ virtual_addr)
     __asm__("vmm_unmap_page");
+extern void asc_vmm_unmap_kernel_range(__UINT64_TYPE__ *pml4,
+                                       __UINT64_TYPE__ start_va,
+                                       __SIZE_TYPE__ pages)
+    __asm__("vmm_unmap_kernel_range");
 extern _Bool asc_vmm_prepopulate_pml4(__UINT64_TYPE__ *pml4,
                                       __UINT64_TYPE__ start_va,
                                       __SIZE_TYPE__ count,
@@ -127,5 +136,14 @@ extern void asc_pmm_drain_cached_frames(void) __asm__("pmm_pcp_drain_all");
  * (weak: mm/LinuxKPI layers must not hard-depend on fs being linked). */
 extern __SIZE_TYPE__ asc_mm_file_cache_reclaim(__SIZE_TYPE__ target)
     __asm__("mm_file_cache_reclaim") __attribute__((weak));
+/* Scans even if the last scan found little. */
+extern __SIZE_TYPE__ asc_mm_file_cache_reclaim_now(__SIZE_TYPE__ target)
+    __asm__("mm_file_cache_reclaim_now") __attribute__((weak));
+
+/* kernel/src/mm/zram/zram.c: move up to `target` cold anonymous pages to swap.
+ * Returns 0 with IRQs masked or while another CPU reclaims. */
+extern __SIZE_TYPE__ asc_zram_reclaim(__SIZE_TYPE__ target)
+    __asm__("zram_reclaim");
+extern _Bool asc_zram_is_enabled(void) __asm__("zram_is_enabled");
 
 #endif /* LINUXKPI_NATIVE_MM_H */

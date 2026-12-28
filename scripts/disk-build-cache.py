@@ -157,7 +157,7 @@ def main():
     parser.add_argument('--disk', type=Path, default=Path('disk.img'))
     parser.add_argument('--partition-cache', type=Path, default=Path('build/arch/disk-partition.img'))
     parser.add_argument('--manifest', type=Path, default=Path('build/arch/disk-apps.json'))
-    parser.add_argument('--makefile', type=Path, default=Path('GNUmakefile'))
+    parser.add_argument('--makefile', type=Path, default=Path('scripts/make/disk-image.mk'))
     parser.add_argument('--settings', nargs='*', default=[])
     parser.add_argument('--trees', nargs='*', type=Path, default=[])
     parser.add_argument('--inputs', nargs='*', type=Path, default=[])

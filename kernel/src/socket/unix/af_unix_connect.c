@@ -163,6 +163,7 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
    * the accepting thread; otherwise a client calling SO_PEERCRED before
    * accept() runs sees its own connector PID instead of the server's. */
   server_usk->owner_pid = dusk->owner_pid;
+  server_usk->owner_since_ms = dusk->owner_since_ms;
   server_usk->owner_uid = dusk->owner_uid;
   server_usk->owner_gid = dusk->owner_gid;
   server_usk->owner_group_count = dusk->owner_group_count;
@@ -178,6 +179,7 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
   uint64_t deadline = usk->sndtimeo_ms > 0
       ? lapic_timer_get_ticks() + (uint64_t)usk->sndtimeo_ms : 0;
   uint64_t wait_start = lapic_timer_get_ticks();
+  uint64_t last_poke = wait_start;
   bool logged_stall = false;
   spinlock_acquire(&listener_sock->lock);
   for (;;) {
@@ -198,9 +200,12 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
      * the session bus this way). If the daemon is alive but idle in
      * epoll_wait, the "readable" notification for its queued connections was
      * lost, so poke it again once a second while we wait; name the listener
-     * once so a genuinely wedged one can be identified. */
+     * once so a genuinely wedged one can be identified. The poke also wakes
+     * the other blocked connectors, so it must be limited by its own clock:
+     * poking on every pass made two of them wake each other without end. */
     uint64_t now = lapic_timer_get_ticks();
-    if (now - wait_start >= 1000) {
+    if (now - last_poke >= 1000) {
+      last_poke = now;
       if (listener_sock->node)
         epoll_notify_event(listener_sock->node, POLLIN);
       else if (listener_sock->fd >= 0)
@@ -363,6 +368,9 @@ int unix_connect_impl(socket_t *sock, struct sockaddr *addr, int addrlen) {
 
   spinlock_release(&listener_sock->lock);
   socket_put(listener_sock);
+  /* The client became writable; an epoll that already watches it must hear. */
+  if (sock->node)
+    epoll_notify_event(sock->node, EPOLLOUT | EPOLLWRNORM);
   return 0;
 
 connect_failed:
@@ -380,15 +388,26 @@ int unix_accept_impl(socket_t *sock, socket_t **newsock) {
   if (!usk || !usk->is_listener)
     return -22; // EINVAL
 
+  uint64_t deadline = 0; /* SO_RCVTIMEO also limits accept(), see socket(7) */
+  if (usk->rcvtimeo_ms > 0)
+    deadline = lapic_timer_get_ticks() + (uint64_t)usk->rcvtimeo_ms;
+
   spinlock_acquire(&sock->lock);
 
   while (usk->accept_next == NULL) {
-    if (sock->flags & SOCK_NONBLOCK) {
+    struct thread *current = sched_get_current();
+    if ((sock->flags & SOCK_NONBLOCK) ||
+        (deadline && lapic_timer_get_ticks() >= deadline)) {
       spinlock_release(&sock->lock);
       return -11; // EAGAIN
     }
+    /* Without this not even SIGKILL ends the wait: systemd-userwork sits here
+     * and held up every shutdown for minutes. */
+    if (thread_has_pending_signal(current)) {
+      spinlock_release(&sock->lock);
+      return deadline ? -4 : -512; // EINTR : ERESTARTSYS
+    }
 
-    struct thread *current = sched_get_current();
     wait_queue_entry_t entry;
     entry.thread = current;
     entry.next   = NULL;
@@ -396,12 +415,14 @@ int unix_accept_impl(socket_t *sock, socket_t **newsock) {
     entry.thread_next = NULL;
     entry.thread_prev = NULL;
 
+    current->wakeup_ticks = deadline;
     current->state = THREAD_BLOCKED;
     wait_queue_add(usk->wait, &entry);
-    /* Recheck under sock->lock: connect+wake between the first empty
+    /* Recheck under sock->lock: connect+wake or a signal between the first
      * check and the add would otherwise be lost. */
-    if (usk->accept_next != NULL) {
+    if (usk->accept_next != NULL || thread_has_pending_signal(current)) {
       current->state = THREAD_RUNNING;
+      current->wakeup_ticks = 0;
       spinlock_release(&sock->lock);
       wait_queue_remove(usk->wait, &entry);
       current->state = THREAD_RUNNING;
@@ -411,6 +432,7 @@ int unix_accept_impl(socket_t *sock, socket_t **newsock) {
       sched_yield();
       wait_queue_remove(usk->wait, &entry);
       current->state = THREAD_RUNNING;
+      current->wakeup_ticks = 0;
 
       spinlock_acquire(&sock->lock);
     }
@@ -430,6 +452,7 @@ int unix_accept_impl(socket_t *sock, socket_t **newsock) {
   struct thread *current_thread = sched_get_current();
   if (current_thread) {
     new_usk->owner_pid = current_thread->tgid;
+    new_usk->owner_since_ms = lapic_timer_get_ms();
     new_usk->owner_uid = current_thread->euid;
     new_usk->owner_gid = current_thread->egid;
     new_usk->owner_group_count = current_thread->supplementary_group_count;

@@ -42,6 +42,7 @@
 #include <linuxkpi/log.h>
 #include <linuxkpi/gpu_diag.h>
 #include <linuxkpi/native_mm.h>
+#include <linuxkpi/native_sched.h>
 
 extern unsigned long linuxkpi_shrink_reclaim(gfp_t gfp, unsigned long needed);
 
@@ -326,6 +327,28 @@ struct page *alloc_pages(gfp_t gfp_mask, unsigned int order) {
       phys = (uint64_t)asc_pmm_alloc_pages_range(count, 0, 0x100000000ULL);
     else
       phys = (uint64_t)asc_pmm_alloc_pages(count);
+  }
+  /* Programs' own memory can fill RAM while swap is nearly empty. Without this
+   * a GPU buffer failed with ENOMEM there, and Cinnamon crashes when it cannot
+   * create a texture. Swapping frees scattered pages, so only order 0 gains. */
+  if (!phys && order == 0 && !(gfp_mask & (__GFP_DMA32 | __GFP_NORETRY)) &&
+      (gfp_mask & __GFP_DIRECT_RECLAIM) && (gfp_mask & __GFP_IO) &&
+      !irqs_disabled()) {
+    for (int round = 0; !phys && round < 16 && asc_zram_is_enabled(); round++) {
+      if (!asc_zram_reclaim(64))
+        linuxkpi_yield(); /* another CPU may be reclaiming */
+      asc_pmm_drain_cached_frames();
+      phys = (uint64_t)asc_pmm_alloc_pages(1);
+    }
+  }
+  /* The scan above may have been skipped after an earlier one found little. */
+  if (!phys && (gfp_mask & __GFP_DIRECT_RECLAIM) &&
+      !(gfp_mask & __GFP_NORETRY) && asc_mm_file_cache_reclaim_now &&
+      asc_mm_file_cache_reclaim_now(count < 64 ? 64 : count > 512 ? 512 : count)) {
+    asc_pmm_drain_cached_frames();
+    phys = gfp_mask & __GFP_DMA32
+               ? (uint64_t)asc_pmm_alloc_pages_range(count, 0, 0x100000000ULL)
+               : (uint64_t)asc_pmm_alloc_pages(count);
   }
   if (!phys) {
     static unsigned long fails;

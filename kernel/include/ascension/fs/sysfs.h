@@ -22,6 +22,24 @@ bool sysfs_sound_card_register(uint32_t card, const char *id,
                                bool playback_pcm);
 void sysfs_sound_card_unregister(uint32_t card);
 
+// Devices without a bus parent: /sys/devices/virtual/<class>/<name>, visible to
+// userspace only while /sys/class/<class>/<name> links to it. The directory is
+// permanent, so unplugging a device only removes the link.
+void *sysfs_virtual_device_dir(const char *class_name, const char *name);
+void sysfs_virtual_device_link(void *class_dir, const char *class_name,
+                               const char *name, bool linked);
+// A uevent file with generated properties, and broadcasting an action for it.
+int sysfs_uevent_file(void *dir, void *ctx,
+                      int (*show)(void *ctx, char *buf, unsigned int size));
+void sysfs_uevent_emit(void *dir, const char *action);
+
+// Camera N: /sys/class/video4linux/videoN (drivers/usb/usb_video.c).
+void sysfs_video_register(uint32_t index, const char *card);
+void sysfs_video_unregister(uint32_t index);
+
+// The ACPI lid switch, input2/event2 (drivers/input/evdev.c).
+void sysfs_lid_switch_register(void);
+
 // GPU device path for netlink uevents (e.g. "/devices/pci0000:00/0000:00:02.0/drm/card0")
 extern char sysfs_gpu_devpath[128];
 extern char sysfs_gpu_connector_devpath[128];

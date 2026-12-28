@@ -16,7 +16,6 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/fwnode.h>
-#include <linux/backlight.h>
 #include <linux/hwmon.h>
 #include <linux/ioport.h>
 #include <linux/jump_label.h>
@@ -224,67 +223,10 @@ __attribute__((weak)) bool llist_add_batch(struct llist_node *new_first,
  * upstream "preserve every register except the result" convention that a C
  * function cannot provide. */
 
-/* ── backlight / hwmon (P6 C2) ────────────────────────────────────────────
+/* ── hwmon ────────────────────────────────────────────────────────────────
  *
- * amdgpu_dm requires a registered backlight_device handle so it restores
- * panel brightness after eDP modesets (otherwise amdgpu_dm_atomic_commit_tail
- * skips amdgpu_dm_backlight_set_level and leaves laptop eDP panels dark).
- * Provide a lightweight in-memory backlight_device without sysfs UI.
- * hwmon registration still returns -ENODEV (amdgpu_pm tolerates a missing
- * hwmon device). */
-
-static struct backlight_device *kpi_deferred_intel_backlight;
-
-struct backlight_device *
-backlight_device_register(const char *name, struct device *dev, void *devdata,
-                          const struct backlight_ops *ops,
-                          const struct backlight_properties *props) {
-  struct backlight_device *bd;
-
-  bd = kzalloc(sizeof(*bd), GFP_KERNEL);
-  if (!bd)
-    return ERR_PTR(-ENOMEM);
-
-  if (props)
-    bd->props = *props;
-  mutex_init(&bd->update_lock);
-  mutex_init(&bd->ops_lock);
-  INIT_LIST_HEAD(&bd->entry);
-  bd->ops = ops;
-  bd->dev.parent = dev;
-  bd->dev.init_name = name;
-  dev_set_drvdata(&bd->dev, devdata);
-  /* Defer any zero-brightness raise until after driver probe returns so we
-   * never re-enter i915's modeset/backlight locks from connector register. */
-  if (name && !strcmp(name, "intel_backlight") &&
-      bd->props.brightness == 0 && bd->props.max_brightness > 0 &&
-      ops && ops->update_status)
-    kpi_deferred_intel_backlight = bd;
-  return bd;
-}
-
-void linuxkpi_backlight_ensure_on(void) {
-  struct backlight_device *bd = kpi_deferred_intel_backlight;
-  if (!bd)
-    return;
-  kpi_deferred_intel_backlight = NULL;
-  if (bd->props.brightness == 0 && bd->props.max_brightness > 0 &&
-      bd->ops && bd->ops->update_status) {
-    kprintf("[I915] raising zero initial intel_backlight brightness to %d\n",
-            bd->props.max_brightness);
-    bd->props.brightness = bd->props.max_brightness;
-    bd->props.power = BACKLIGHT_POWER_ON;
-    bd->ops->update_status(bd);
-    kprintf("[I915] intel_backlight brightness updated\n");
-  }
-}
-
-void backlight_device_unregister(struct backlight_device *bd) {
-  if (bd == kpi_deferred_intel_backlight)
-    kpi_deferred_intel_backlight = NULL;
-  if (bd && !IS_ERR(bd))
-    kfree(bd);
-}
+ * Registration returns -ENODEV; amdgpu_pm tolerates a missing hwmon device.
+ * Backlight devices are real, see backlight.c. */
 
 struct device *hwmon_device_register_with_groups(
     struct device *dev, const char *name, void *drvdata,

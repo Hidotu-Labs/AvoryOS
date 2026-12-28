@@ -4,13 +4,16 @@ from boot_probe import run_probe
 
 
 INIT = r"""
+#define _GNU_SOURCE
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/epoll.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int main(void) {
@@ -68,6 +71,29 @@ int main(void) {
         epoll_wait(ep, &event, 1, 0) != 1 || !(event.events & EPOLLERR) ||
         poll(&ep_watch, 1, 200) != 0) {
         puts("MOUNTINFO_POLL: expected a single epoll mount notification");
+        goto poweroff;
+    }
+    /* An unmount in a private namespace belongs to that namespace's watchers
+     * only; systemd rate-limits its own monitor at five events a second. */
+    pid_t child = fork();
+    if (child == 0) {
+        if (unshare(CLONE_NEWNS) != 0 ||
+            mount("tmpfs", "/tmp", "tmpfs", 0, NULL) != 0)
+            _exit(2);
+        struct pollfd own = { .fd = open(path, O_RDONLY), .events = POLLPRI };
+        if (own.fd < 0 || poll(&own, 1, 0) != 0)
+            _exit(3);
+        if (umount2("/tmp", MNT_DETACH) != 0)
+            _exit(4);
+        _exit(poll(&own, 1, 0) == 1 && (own.revents & POLLPRI) ? 0 : 5);
+    }
+    int status = -1;
+    if (child < 0 || waitpid(child, &status, 0) != child || status != 0) {
+        printf("MOUNTINFO_POLL: private namespace child failed status=%x\n", status);
+        goto poweroff;
+    }
+    if (poll(&watch, 1, 0) != 0 || poll(&ep_watch, 1, 200) != 0) {
+        puts("MOUNTINFO_POLL: private namespace change leaked to the initial one");
         goto poweroff;
     }
     puts("MOUNTINFO_POLL: PASS");

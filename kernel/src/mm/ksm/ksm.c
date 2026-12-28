@@ -5,64 +5,94 @@
 #include "mm/vmm/vmm_internal.h"
 #include <ascension/mm/tlb_shootdown.h>
 #include <ascension/mm/heap.h>
+#include <ascension/mm/zram.h>
 #include "../console/klog.h"
 #include "../lib/string.h"
 #include "../lock/spinlock.h"
 #include <ascension/sched/sched.h>
 #include "../apic/lapic_timer.h"
+#include "../smp/smp.h"
 
+/* Same-page merging.
+ *
+ * A cycle walks every program twice. The first walk reads the pages nobody
+ * used since the previous cycle and notes which contents occur more than once,
+ * in two bitmaps indexed by a hash. The second walk write-protects, compares
+ * and merges only pages marked there, and pages full of zeros. Pages in use
+ * are never protected, so merging costs a program nothing until it writes to
+ * a page it had left alone for at least a cycle.
+ *
+ * Coldness comes from the accessed bit: the second walk clears it and flushes
+ * the TLB, so a clear bit in the next cycle means an unused page. The first
+ * walk must not clear it, or the second would take pages in use for cold. */
 #define KSM_BUCKETS 16384
-#define KSM_MAX_NODES 4096
-#define KSM_MAX_TARGETS 256
-/* Bound work, including absent PTEs, in each IRQ-masked mm section. */
-#define KSM_MM_WORK_BUDGET 64
+#define KSM_FILTER_BITS 22 /* two bitmaps of 512 KiB, held during a cycle */
+#define KSM_MAX_NODES 16384 /* distinct contents, 512 KiB, same */
 #define KSM_MAX_CHAIN_PROBES 16
+#define KSM_BATCH 64
+#define KSM_TABLES_PER_LOCK 8
+/* Stay well below the 16-bit frame reference count. */
+#define KSM_MAX_SHARERS 16000
+/* Pause between slices, so that a cycle never holds a CPU for long. Every page
+ * is read in full: a slice must stay small next to the last-level cache, or
+ * it evicts what the running programs use (3 MB on small laptops). */
+#define KSM_SLICE_PAGES 128
+#define KSM_SLICE_PAUSE 10u /* ticks, ~1 ms each */
 
-/* Merge eagerly under memory pressure, slowly in the background otherwise.
- * Above the watermark deduplication is not urgent, but it should still
- * happen - duplicates keep accruing and merging them is the point - so the
- * daemon runs a sparse-pass cadence instead of skipping entirely.  Both
- * cadences back off when a pass merges nothing. */
-#define KSM_FREE_EAGER_PAGES (32u * 1024u) /* 128 MiB */
+/* Merging waits while less than half of the CPU time is idle, because with SMT
+ * that already means that every core is in use. Real memory pressure overrides
+ * this: swapping would cost the programs more. */
+#define KSM_BUSY_WINDOW_MS 500u
+#define KSM_BUSY_RETRY 10000u
 
-/* Aggressive mode, in timer ticks (~1 ms each). */
-#define KSM_EAGER_INTERVAL 1500u
-#define KSM_MAX_EAGER_INTERVAL (KSM_EAGER_INTERVAL * 40u) /* ~60 s */
-
-/* Background mode is deliberately sparse: avoid competing with interactive
- * launches when memory is plentiful, while still finding long-lived dupes. */
-#define KSM_IDLE_INTERVAL 60000u /* ~60 s */
-#define KSM_MAX_IDLE_INTERVAL 120000u /* ~2 min */
+#define KSM_EAGER_INTERVAL 10000u
+#define KSM_MAX_EAGER_INTERVAL 60000u
+#define KSM_IDLE_INTERVAL 60000u
+#define KSM_MAX_IDLE_INTERVAL 480000u
+/* A cycle that merges fewer pages than this makes the next one wait longer. */
+#define KSM_WORTHWHILE 64
 
 struct ksm_node {
-  uint64_t phys_page;
-  uint64_t va;
-  /* Scanned content source when this page merged: 0 = unmerged. */
-  uint64_t replacement;
-  uint32_t hash;
-  uint32_t next; // 0 = end of list
+  uint64_t phys_page; /* holds a reference until the cycle ends */
+  uint64_t hash;
+  uint32_t next; /* 0 = end of list */
+  bool shared;
 };
 
-static struct ksm_node *ksm_node_pool = NULL;
+struct ksm_item {
+  uint64_t va, phys; /* phys is pinned; 0 = dropped */
+  uint64_t hash;
+  uint64_t replacement;
+};
+
+/* All below is used by the one running cycle only. */
+static struct ksm_node *ksm_nodes;
+static uint32_t ksm_node_count;
+static uint64_t *ksm_seen, *ksm_twice;
 static uint32_t ksm_buckets[KSM_BUCKETS];
-static uint32_t ksm_node_count = 1;
-/* Rotate bounded passes so the same first address spaces do not monopolize
- * the scan/pin budget. This is an index, never an unreferenced mm pointer. */
-static uint32_t ksm_target_cursor;
+static struct ksm_item ksm_items[KSM_BATCH];
 
 static volatile uint32_t ksm_scan_active = 0;
 static struct ksm_stats ksm_global_stats = {0};
 static volatile bool ksm_enabled = true;
 static struct thread *ksm_thread = NULL;
+static bool ksm_available;
+static bool ksm_give_way; /* the daemon's cycle stops early */
 
-static inline uint32_t ksm_hash_page(const uint64_t *data) {
-  uint32_t hash = 5381;
-  for (int i = 0; i < 512; i++) {
-    uint64_t v = data[i];
-    hash = ((hash << 5) + hash) ^ (uint32_t)v;
-    hash = ((hash << 5) + hash) ^ (uint32_t)(v >> 32);
+static uint64_t ksm_hash_page(const uint64_t *data) {
+  uint64_t h[4] = {0x9E3779B97F4A7C15ULL, 0xC2B2AE3D27D4EB4FULL,
+                   0x165667B19E3779F9ULL, 0x27D4EB2F165667C5ULL};
+  for (int i = 0; i < 512; i += 4)
+    for (int k = 0; k < 4; k++) {
+      h[k] = (h[k] ^ data[i + k]) * 0x9FB21C651E98DF25ULL;
+      h[k] ^= h[k] >> 32;
+    }
+  uint64_t r = h[0];
+  for (int k = 1; k < 4; k++) {
+    r = (r ^ h[k]) * 0x9FB21C651E98DF25ULL;
+    r ^= r >> 29;
   }
-  return hash;
+  return r;
 }
 
 static inline bool ksm_is_page_zero(const uint64_t *data) {
@@ -73,6 +103,10 @@ static inline bool ksm_is_page_zero(const uint64_t *data) {
   return true;
 }
 
+static inline uint64_t ksm_filter_bit(uint64_t hash) {
+  return hash >> (64 - KSM_FILTER_BITS);
+}
+
 static bool ksm_vma_eligible(struct vma *v) {
   if (!v)
     return false;
@@ -80,298 +114,362 @@ static bool ksm_vma_eligible(struct vma *v) {
    * File-cache, shared-memory and device aliases may remain writable. */
   if (!(v->flags & MAP_PRIVATE) || !(v->flags & MAP_ANONYMOUS) ||
       !(v->prot & PROT_WRITE) ||
-      (v->flags & (MAP_SHARED | MAP_SYSV_SHM)) || v->linux_vma || v->file_node)
+      (v->flags & (MAP_SHARED | MAP_SYSV_SHM | MAP_LOCKED)) || v->linux_vma || v->file_node)
     return false;
   return true;
 }
 
-struct ksm_target {
-  struct mm_struct *mm;
-  uint64_t cr3;
-};
+/* Pin up to KSM_BATCH unused pages of mm from *va on. Returns their number and
+ * advances *va; *done is set at the end of the address space. With `age`, used
+ * pages lose their accessed bit; *aged then asks for a flush. */
+static unsigned ksm_collect(struct mm_struct *mm, uint64_t cr3, uint64_t *va,
+                            bool age, bool *aged, bool *done) {
+  uint64_t zero = pmm_get_zero_page_phys();
+  unsigned n = 0;
+  spinlock_acquire(&mm->lock);
+  for (unsigned tables = 0; n < KSM_BATCH && tables < KSM_TABLES_PER_LOCK;
+       tables++) {
+    struct vma *v = mm->mlockall_future ? NULL
+                                        : vmm_vma_after(mm->vmas.root, *va);
+    if (!v) {
+      *done = true;
+      break;
+    }
+    if (*va < v->start)
+      *va = v->start;
+    if (!ksm_vma_eligible(v)) {
+      *va = v->end;
+      continue;
+    }
+    uint64_t at = *va, end = (at | 0x1FFFFFULL) + 1;
+    if (end > v->end)
+      end = v->end;
+    vmm_lock_acquire_for((uint64_t *)cr3, at);
+    uint64_t *pte = vmm_get_pte_ptr((uint64_t *)cr3, at);
+    if (!pte)
+      at = end;
+    for (; at < end && n < KSM_BATCH; at += PAGE_SIZE, pte++) {
+      uint64_t entry = __atomic_load_n(pte, __ATOMIC_RELAXED);
+      uint64_t phys = entry & PAGE_MASK;
+      if (!(entry & PAGE_FLAG_PRESENT) || !(entry & PAGE_FLAG_USER) ||
+          (entry & PAGE_FLAG_MLOCKED) ||
+          !(entry & (PAGE_FLAG_RW | PAGE_FLAG_COW)) || phys == zero ||
+          vmm_is_vdso_frame(phys) || !pmm_is_managed(phys))
+        continue;
+      if (entry & PAGE_FLAG_A) {
+        if (age) {
+          __atomic_fetch_and(pte, ~PAGE_FLAG_A, __ATOMIC_RELAXED);
+          *aged = true;
+        }
+        continue;
+      }
+      /* More references mean a merged page, a fork's page or a driver. */
+      if (pmm_get_ref((void *)phys) != 1)
+        continue;
+      pmm_incref((void *)phys);
+      ksm_items[n++] = (struct ksm_item){.va = at, .phys = phys};
+    }
+    vmm_lock_release();
+    *va = at;
+  }
+  spinlock_release(&mm->lock);
+  return n;
+}
+
+/* First walk: note the contents. A program may change a page while it is read;
+ * then the note is wrong, which the second walk finds out. */
+static void ksm_count_batch(unsigned n) {
+  for (unsigned i = 0; i < n; i++) {
+    uint64_t bit =
+        ksm_filter_bit(ksm_hash_page(PHYS_TO_VIRT(ksm_items[i].phys)));
+    uint64_t mask = 1ULL << (bit & 63);
+    if (ksm_seen[bit >> 6] & mask)
+      ksm_twice[bit >> 6] |= mask;
+    ksm_seen[bit >> 6] |= mask;
+    pmm_free_page((void *)ksm_items[i].phys);
+  }
+}
+
+/* The page's frozen contents: find an equal one, or offer it to later pages. */
+static void ksm_find_replacement(struct ksm_item *it) {
+  const uint64_t *words = PHYS_TO_VIRT(it->phys);
+  uint64_t zero = pmm_get_zero_page_phys();
+  if (zero && ksm_is_page_zero(words)) {
+    it->replacement = zero;
+    return;
+  }
+  it->hash = ksm_hash_page(words);
+  uint32_t *bucket = &ksm_buckets[it->hash % KSM_BUCKETS];
+  unsigned probes = 0;
+  for (uint32_t i = *bucket; i && probes++ < KSM_MAX_CHAIN_PROBES;
+       i = ksm_nodes[i].next) {
+    struct ksm_node *node = &ksm_nodes[i];
+    if (node->hash != it->hash || node->phys_page == it->phys ||
+        pmm_get_ref((void *)node->phys_page) > KSM_MAX_SHARERS ||
+        memcmp(PHYS_TO_VIRT(node->phys_page), words, PAGE_SIZE))
+      continue;
+    if (!node->shared) {
+      node->shared = true;
+      ksm_global_stats.pages_shared++;
+    }
+    it->replacement = node->phys_page;
+    pmm_incref((void *)it->replacement); /* the new mapping's */
+    return;
+  }
+  if (ksm_node_count < KSM_MAX_NODES) {
+    pmm_incref((void *)it->phys);
+    ksm_nodes[ksm_node_count] = (struct ksm_node){
+        .phys_page = it->phys, .hash = it->hash, .next = *bucket};
+    *bucket = ksm_node_count++;
+  }
+}
+
+/* Second walk. Returns the pages merged; drops every pin. */
+static unsigned ksm_merge_batch(struct mm_struct *mm, uint64_t cr3,
+                                unsigned n) {
+  unsigned wanted = 0, merged = 0;
+  for (unsigned i = 0; i < n; i++) {
+    const uint64_t *words = PHYS_TO_VIRT(ksm_items[i].phys);
+    uint64_t bit = ksm_filter_bit(ksm_hash_page(words));
+    if ((ksm_twice[bit >> 6] >> (bit & 63) & 1) || ksm_is_page_zero(words))
+      ksm_items[wanted++] = ksm_items[i];
+    else
+      pmm_free_page((void *)ksm_items[i].phys);
+  }
+  if (!wanted)
+    return 0;
+
+  /* Write-protect them. The pin makes a write fault copy the page instead of
+   * reusing it, so the contents stay put from the flush below on. */
+  bool flush = false;
+  spinlock_acquire(&mm->lock);
+  for (unsigned i = 0; i < wanted; i++) {
+    struct ksm_item *it = &ksm_items[i];
+    struct vma *v = vma_find(&mm->vmas, it->va);
+    bool ok = false;
+    vmm_lock_acquire_for((uint64_t *)cr3, it->va);
+    uint64_t *pte = vmm_get_pte_ptr((uint64_t *)cr3, it->va);
+    uint64_t entry = pte ? *pte : 0;
+    if (ksm_vma_eligible(v) && (entry & PAGE_FLAG_PRESENT) &&
+        (entry & PAGE_FLAG_USER) && !(entry & PAGE_FLAG_MLOCKED) &&
+        !(entry & PAGE_FLAG_A) && (entry & (PAGE_FLAG_RW | PAGE_FLAG_COW)) &&
+        (entry & PAGE_MASK) == it->phys && pmm_get_ref((void *)it->phys) == 2) {
+      ok = true;
+      if (entry & PAGE_FLAG_RW) {
+        *pte = (entry & ~PAGE_FLAG_RW) | PAGE_FLAG_COW;
+        flush = true;
+      }
+    }
+    vmm_lock_release();
+    if (!ok) {
+      pmm_free_page((void *)it->phys);
+      it->phys = 0;
+    }
+  }
+  /* Until the flush, other CPUs can still write to these frames: a write
+   * fault that copied one now would lose what they write. */
+  if (flush)
+    __atomic_add_fetch(&mm->cow_flushes, 1, __ATOMIC_ACQ_REL);
+  spinlock_release(&mm->lock);
+  /* Spinlocks mask IRQs, so the synchronous flush must be outside them. */
+  if (flush) {
+    tlb_shootdown_context_for_pcid(cr3, mm->pcid);
+    __atomic_sub_fetch(&mm->cow_flushes, 1, __ATOMIC_RELEASE);
+  }
+
+  for (unsigned i = 0; i < wanted; i++)
+    if (ksm_items[i].phys)
+      ksm_find_replacement(&ksm_items[i]);
+
+  spinlock_acquire(&mm->lock);
+  for (unsigned i = 0; i < wanted; i++) {
+    struct ksm_item *it = &ksm_items[i];
+    if (!it->phys || !it->replacement)
+      continue;
+    vmm_lock_acquire_for((uint64_t *)cr3, it->va);
+    uint64_t *pte = vmm_get_pte_ptr((uint64_t *)cr3, it->va);
+    uint64_t entry = pte ? *pte : 0;
+    /* Any write, unmap or protection change since then cancels the merge, and
+     * so does a third reference: a driver may be using the frame. */
+    bool valid = (entry & PAGE_FLAG_PRESENT) && (entry & PAGE_FLAG_COW) &&
+                 !(entry & (PAGE_FLAG_RW | PAGE_FLAG_MLOCKED)) &&
+                 (entry & PAGE_MASK) == it->phys &&
+                 pmm_get_ref((void *)it->phys) == 2;
+    if (valid)
+      *pte = it->replacement | (entry & ~PAGE_MASK);
+    vmm_lock_release();
+    if (valid) {
+      pmm_free_page((void *)it->phys); /* the former mapping's */
+      merged++;
+      if (it->replacement == pmm_get_zero_page_phys())
+        ksm_global_stats.zero_pages_merged++;
+      else
+        ksm_global_stats.pages_sharing++;
+    } else if (it->replacement != pmm_get_zero_page_phys()) {
+      pmm_free_page((void *)it->replacement);
+    }
+  }
+  spinlock_release(&mm->lock);
+  /* The pins keep the old frames until no CPU can read them any more. */
+  if (merged)
+    tlb_shootdown_context_for_pcid(cr3, mm->pcid);
+  for (unsigned i = 0; i < wanted; i++)
+    if (ksm_items[i].phys)
+      pmm_free_page((void *)ksm_items[i].phys);
+  return merged;
+}
+
+/* Whether programs need the CPUs, judged over at least KSM_BUSY_WINDOW_MS.
+ * Called by the daemon only. */
+static bool ksm_cpus_busy(void) {
+  static uint64_t last_ms, last_idle;
+  static bool busy;
+  uint64_t now = lapic_timer_get_ms();
+  uint64_t elapsed = now - last_ms;
+  if (elapsed < KSM_BUSY_WINDOW_MS)
+    return busy;
+  uint32_t cpus = cpu_get_count();
+  uint64_t idle = 0;
+  for (uint32_t i = 0; i < cpus; i++) {
+    uint64_t ms = 0;
+    sched_get_cpu_times(i, NULL, NULL, &ms);
+    idle += ms;
+  }
+  uint64_t idled = idle > last_idle ? idle - last_idle : 0;
+  busy = idled * 2 < elapsed * cpus;
+  last_ms = now;
+  last_idle = idle;
+  return busy;
+}
+
+static bool ksm_should_give_way(void) {
+  return ksm_cpus_busy();
+}
+
+static void ksm_pause(void) {
+  struct thread *self = sched_get_current();
+  if (!self || self != ksm_thread) { /* a cycle asked for through /proc */
+    sched_yield();
+    return;
+  }
+  sched_prepare_sleep(self, lapic_timer_get_ticks() + KSM_SLICE_PAUSE);
+  sched_yield();
+  self->wakeup_ticks = 0;
+  self->state = THREAD_RUNNING;
+  ksm_give_way = ksm_should_give_way();
+}
+
+static uint64_t ksm_walk(bool merge) {
+  struct mm_struct *mm = NULL;
+  uint64_t cr3 = 0, merged = 0;
+  unsigned slice = 0;
+  while (ksm_enabled && !ksm_give_way && (mm = vmm_pin_next_mm(mm, &cr3))) {
+    uint64_t va = 0;
+    bool done = false, aged = false;
+    while (!done && ksm_enabled && !ksm_give_way) {
+      unsigned n = ksm_collect(mm, cr3, &va, merge, &aged, &done);
+      if (merge) {
+        merged += ksm_merge_batch(mm, cr3, n);
+      } else {
+        ksm_count_batch(n);
+        ksm_global_stats.pages_scanned += n;
+      }
+      slice += n + 8; /* a batch without pages is work too */
+      if (slice >= KSM_SLICE_PAGES) {
+        slice = 0;
+        ksm_pause();
+      }
+    }
+    if (aged)
+      tlb_shootdown_context_for_pcid(cr3, mm->pcid);
+    mm_put(mm, cr3); /* only its address is used from here on */
+  }
+  return merged;
+}
 
 uint64_t ksm_scan_pass(void) {
   /* A masked caller cannot wait for remote TLB acknowledgements. */
-  if (!hal_irq_enabled())
+  if (!ksm_available || !hal_irq_enabled())
     return 0;
-
-  /* Prevent concurrent scans without disabling interrupts on the scanning CPU */
   if (__atomic_exchange_n(&ksm_scan_active, 1, __ATOMIC_ACQUIRE) != 0)
     return 0;
 
-  if (!ksm_node_pool) {
-    __atomic_store_n(&ksm_scan_active, 0, __ATOMIC_RELEASE);
-    return 0;
+  ksm_give_way = false;
+  uint64_t merged = 0, distinct = 0, scanned = ksm_global_stats.pages_scanned;
+  size_t filter = (1ULL << KSM_FILTER_BITS) / 8;
+  ksm_seen = kmalloc_fallback(filter);
+  ksm_twice = kmalloc_fallback(filter);
+  ksm_nodes = kmalloc_fallback(KSM_MAX_NODES * sizeof(struct ksm_node));
+  if (ksm_seen && ksm_twice && ksm_nodes) {
+    memset(ksm_seen, 0, filter);
+    memset(ksm_twice, 0, filter);
+    memset(ksm_buckets, 0, sizeof(ksm_buckets));
+    ksm_node_count = 1;
+    ksm_walk(false);
+    if (!ksm_give_way)
+      merged = ksm_walk(true);
+    for (uint32_t i = 1; i < ksm_node_count; i++)
+      pmm_free_page((void *)ksm_nodes[i].phys_page);
+    distinct = ksm_node_count - 1;
+    if (!ksm_give_way)
+      ksm_global_stats.scan_cycles++;
   }
-
-  memset(ksm_buckets, 0, sizeof(ksm_buckets));
-  ksm_node_count = 1;
-  uint64_t freed_pages = 0;
-
-  /* Step 1: Collect active unique address spaces under tid_lock */
-  extern struct thread *global_thread_list;
-  extern spinlock_t tid_lock;
-
-  struct ksm_target targets[KSM_MAX_TARGETS];
-  int ntargets = 0;
-
-  spinlock_acquire(&tid_lock);
-  for (struct thread *t = global_thread_list; t && ntargets < KSM_MAX_TARGETS;
-       t = t->global_next) {
-    if (t->is_idle || t->state == THREAD_DEAD || t->state == THREAD_ZOMBIE)
-      continue;
-    if (!t->mm || !t->cr3)
-      continue;
-    bool seen = false;
-    for (int i = 0; i < ntargets; i++) {
-      if (targets[i].mm == t->mm) {
-        seen = true;
-        break;
-      }
-    }
-    if (seen)
-      continue;
-
-    /* Reference the mm so it cannot be freed during our scan */
-    __atomic_add_fetch(&t->mm->ref_count, 1, __ATOMIC_ACQ_REL);
-    targets[ntargets].mm = t->mm;
-    targets[ntargets].cr3 = t->cr3;
-    ntargets++;
-  }
-  spinlock_release(&tid_lock);
-
-  uint64_t zero_page_phys = pmm_get_zero_page_phys();
-  uint64_t vdso_phys = vmm_get_vsyscall_page_phys();
-
-  /* Freeze a bounded set of exclusive anonymous pages in each mm.  The
-   * extra reference forces a concurrent CoW fault to copy, even if this was
-   * the only mapping.  Keep these pins through the final shootdown: neither
-   * old translations nor hash-table entries may outlive their frames. */
-  uint32_t target_start = ntargets ? ksm_target_cursor % ntargets : 0;
-  for (int t_idx = 0; t_idx < ntargets && ksm_node_count < KSM_MAX_NODES; t_idx++) {
-    uint32_t target_idx = (target_start + t_idx) % ntargets;
-    ksm_target_cursor = (target_idx + 1) % ntargets;
-    struct mm_struct *mm = targets[target_idx].mm;
-    uint64_t cr3 = targets[target_idx].cr3;
-    uint32_t first = ksm_node_count;
-    unsigned work = 0;
-    bool needs_initial_flush = false;
-    spinlock_acquire(&mm->lock);
-    struct vma *stack[64];
-    int sp = 0;
-    struct vma *cur = mm->vmas.root;
-    while ((cur || sp > 0) && work < KSM_MM_WORK_BUDGET &&
-           ksm_node_count < KSM_MAX_NODES) {
-      while (cur && sp < 64) {
-        if (cur->end <= mm->ksm_scan_cursor) {
-          cur = cur->right;
-          continue;
-        }
-        stack[sp++] = cur;
-        cur = cur->left;
-      }
-      if (cur) /* Do not revisit a subtree if the traversal stack overflows. */
-        break;
-      if (!sp)
-        break;
-      struct vma *v = stack[--sp];
-      cur = v->right;
-      work++;
-      if (!ksm_vma_eligible(v)) {
-        mm->ksm_scan_cursor = v->end;
-        continue;
-      }
-      uint64_t start = v->start > mm->ksm_scan_cursor ? v->start : mm->ksm_scan_cursor;
-      for (uint64_t va = start;
-           va < v->end && work < KSM_MM_WORK_BUDGET &&
-           ksm_node_count < KSM_MAX_NODES; va += PAGE_SIZE) {
-        work++;
-        mm->ksm_scan_cursor = va + PAGE_SIZE;
-        uint64_t *pte = vmm_get_pte_ptr((uint64_t *)cr3, va);
-        if (!pte || !(*pte & PAGE_FLAG_PRESENT) || !(*pte & PAGE_FLAG_USER))
-          continue;
-        uint64_t entry = *pte;
-        uint64_t phys = entry & PAGE_MASK;
-        if (phys == zero_page_phys || phys == vdso_phys ||
-            !pmm_is_managed(phys) || pmm_get_ref((void *)phys) != 1)
-          continue;
-        /* Already-COW pages have no writable translation to revoke: they
-         * were published read-only by fork or an earlier KSM pass. Reusing
-         * them as candidates avoids flushing the whole mm on every scan. */
-        if (!(entry & PAGE_FLAG_RW) && !(entry & PAGE_FLAG_COW))
-          continue;
-        pmm_incref((void *)phys);
-        if (entry & PAGE_FLAG_RW) {
-          *pte = (entry & ~PAGE_FLAG_RW) | PAGE_FLAG_COW;
-          needs_initial_flush = true;
-        }
-        ksm_node_pool[ksm_node_count++] = (struct ksm_node){
-            .phys_page = phys, .va = va};
-      }
-    }
-    if (!cur && !sp && work < KSM_MM_WORK_BUDGET &&
-        ksm_node_count < KSM_MAX_NODES)
-      mm->ksm_scan_cursor = 0; /* Reached the end: wrap on the next pass. */
-    spinlock_release(&mm->lock);
-
-    if (first == ksm_node_count) {
-      sched_yield();
-      continue;
-    }
-    /* Spinlocks mask IRQs, so the synchronous flush MUST be outside them.
-     * No page contents may be read until stale writable mappings are gone. */
-    if (needs_initial_flush)
-      tlb_shootdown_context_for(cr3);
-
-    /* Hash and compare WITHOUT mm->lock.  Contents are stable here: the
-     * frames are frozen (no writable mapping survives the flush above) and
-     * our pin keeps a CoW fault copying to a fresh frame instead of
-     * dirtying the frozen one.  Holding mm->lock across the hashing and
-     * 4 KiB memcmps starved every page fault in this address space - the
-     * fault path takes the same lock - for milliseconds each pass.  The
-     * hash table is scan-local (ksm_scan_active excludes other scanners),
-     * so no other synchronization is needed in this phase. */
-    for (uint32_t idx = first; idx < ksm_node_count; idx++) {
-      struct ksm_node *snapshot = &ksm_node_pool[idx];
-      snapshot->replacement = 0;
-      const uint64_t *words = PHYS_TO_VIRT(snapshot->phys_page);
-      ksm_global_stats.pages_scanned++;
-      if (zero_page_phys && ksm_is_page_zero(words)) {
-        snapshot->replacement = zero_page_phys;
-        ksm_global_stats.zero_pages_merged++;
-        continue;
-      }
-      uint32_t hash = ksm_hash_page(words);
-      snapshot->hash = hash;
-      uint32_t bucket = hash % KSM_BUCKETS;
-      unsigned probes = 0;
-      for (uint32_t curr = ksm_buckets[bucket];
-           curr && probes++ < KSM_MAX_CHAIN_PROBES;
-           curr = ksm_node_pool[curr].next) {
-        struct ksm_node *candidate = &ksm_node_pool[curr];
-        if (candidate->hash == hash && candidate->phys_page != snapshot->phys_page &&
-            memcmp(PHYS_TO_VIRT(candidate->phys_page), words, PAGE_SIZE) == 0) {
-          snapshot->replacement = candidate->phys_page;
-          pmm_incref((void *)snapshot->replacement); /* New mapping's reference. */
-          ksm_global_stats.pages_sharing++;
-          break;
-        }
-      }
-      if (!snapshot->replacement) {
-        /* Unmatched pages - including ones whose PTE will turn out
-         * CoW-broken below, since a pinned frame's contents survive any
-         * break - feed the table as candidates for the rest of this pass. */
-        snapshot->next = ksm_buckets[bucket];
-        ksm_buckets[bucket] = idx;
-        ksm_global_stats.pages_shared++;
-      }
-    }
-
-    /* Apply the decisions: O(1) PTE revalidate + write per page under the
-     * lock, no content hashing or comparisons inside it.  A failed
-     * revalidation means the mm CoW-broke or unmapped the page while the
-     * lock was dropped; replace and insert decisions for it are discarded
-     * (its frozen frame still served as a correct content candidate). */
-    spinlock_acquire(&mm->lock);
-    uint32_t replaced_pages = 0;
-    for (uint32_t idx = first; idx < ksm_node_count; idx++) {
-      struct ksm_node *snapshot = &ksm_node_pool[idx];
-      uint64_t phys = snapshot->phys_page;
-      uint64_t *pte = vmm_get_pte_ptr((uint64_t *)cr3, snapshot->va);
-      bool valid = pte && (*pte & PAGE_FLAG_PRESENT) &&
-                   (*pte & PAGE_MASK) == phys && !(*pte & PAGE_FLAG_RW);
-      if (valid && snapshot->replacement) {
-        *pte = snapshot->replacement |
-               ((*pte & ~PAGE_MASK & ~PAGE_FLAG_RW) | PAGE_FLAG_COW);
-        /* The scan pin on the old frame keeps it alive until the final
-         * shootdown and release below. */
-        pmm_free_page((void *)phys);
-        freed_pages++;
-        replaced_pages++;
-      } else if (snapshot->replacement && snapshot->replacement != zero_page_phys) {
-        /* The comparison reserved a reference for a new mapping. A CoW or
-         * unmap during hashing cancels that mapping, so return its reference.
-         * The candidate's scan pin still protects hash-table readers. */
-        pmm_free_page((void *)snapshot->replacement);
-        snapshot->replacement = 0;
-      }
-    }
-    spinlock_release(&mm->lock);
-    if (replaced_pages)
-      tlb_shootdown_context_for(cr3);
-    sched_yield();
-  }
-
-  /* Every replaced PTE has completed its remote invalidation. Hash-table
-   * references can now be discarded and the old frames returned to PMM. */
-  for (uint32_t idx = 1; idx < ksm_node_count; idx++)
-    pmm_free_page((void *)ksm_node_pool[idx].phys_page);
-  for (int t_idx = 0; t_idx < ntargets; t_idx++)
-    mm_put(targets[t_idx].mm, targets[t_idx].cr3);
-
-  ksm_node_count = 1;
-  ksm_global_stats.scan_cycles++;
-
-  if (freed_pages > 0) {
-    kprintf("%s", ("[KSM] scan pass: merged "));
-    kprintf("%llu", (unsigned long long)(freed_pages));
-    kprintf("%s", (" pages ("));
-    kprintf("%llu", (unsigned long long)((freed_pages * 4) / 1024));
-    kprintf("%s", (" MB RAM freed, zero="));
-    kprintf("%llu", (unsigned long long)(ksm_global_stats.zero_pages_merged));
-    kprintf("%s", (" sharing="));
-    kprintf("%llu", (unsigned long long)(ksm_global_stats.pages_sharing));
-    kprintf("%s", (")\n"));
-  }
-
+  kfree(ksm_seen);
+  kfree(ksm_twice);
+  kfree(ksm_nodes);
+  if (!ksm_give_way || merged)
+    kprintf("[KSM] merged %llu of %llu unused pages, %llu KB freed; %llu distinct "
+          "candidates (total zero=%llu sharing=%llu)\n",
+          (unsigned long long)merged,
+          (unsigned long long)(ksm_global_stats.pages_scanned - scanned),
+          (unsigned long long)merged * 4, (unsigned long long)distinct,
+          (unsigned long long)ksm_global_stats.zero_pages_merged,
+          (unsigned long long)ksm_global_stats.pages_sharing);
   __atomic_store_n(&ksm_scan_active, 0, __ATOMIC_RELEASE);
-  return freed_pages;
+  return merged;
 }
 
 static void ksm_worker(void) {
   struct thread *self = sched_get_current();
   uint32_t interval = KSM_IDLE_INTERVAL;
-  bool idle_mode = true;
+  uint64_t cycles = 0;
   for (;;) {
-    /* Eager under memory pressure, sparse in the background: both scan,
-     * at different cadences, and each backs off on unproductive passes. */
-    bool low_memory = pmm_get_free_pages() < KSM_FREE_EAGER_PAGES;
-
-    if (low_memory != idle_mode) {
-      idle_mode = low_memory;
-      kprintf("%s", (low_memory
-          ? "[KSM] memory pressure: eager scan mode (1.5 s base, max 60 s)\n"
-          : "[KSM] plenty of RAM: background dedup (60 s base, max 2 min)\n"));
-      interval = low_memory ? KSM_EAGER_INTERVAL : KSM_IDLE_INTERVAL;
-    }
-
-    if (!ksm_enabled) {
-      interval = low_memory ? KSM_EAGER_INTERVAL : KSM_IDLE_INTERVAL;
-    } else if (low_memory) {
-      if (ksm_scan_pass())
-        interval = KSM_EAGER_INTERVAL; /* Productive: stay at full rate. */
-      else if (interval < KSM_MAX_EAGER_INTERVAL)
-        interval *= 2; /* Nothing to merge: back off. */
-    } else {
-      __atomic_add_fetch(&ksm_global_stats.passes_idle, 1, __ATOMIC_RELAXED);
-      if (ksm_scan_pass())
-        interval = KSM_IDLE_INTERVAL; /* Productive: stay at idle cadence. */
-      else if (interval < KSM_MAX_IDLE_INTERVAL)
-        interval *= 2; /* Nothing to merge: back off. */
-    }
-
-    self->state = THREAD_SLEEPING;
-    self->wakeup_ticks = lapic_timer_get_ticks() + interval;
+    sched_prepare_sleep(self, lapic_timer_get_ticks() + interval);
     sched_yield();
     self->wakeup_ticks = 0;
     self->state = THREAD_RUNNING;
+
+    if (ksm_enabled && ksm_should_give_way()) {
+      interval = KSM_BUSY_RETRY;
+      continue;
+    }
+    /* Few free pages alone mean nothing: the file cache fills them. */
+    bool low_memory = zram_under_pressure();
+    uint32_t base = low_memory ? KSM_EAGER_INTERVAL : KSM_IDLE_INTERVAL;
+    uint32_t max = low_memory ? KSM_MAX_EAGER_INTERVAL : KSM_MAX_IDLE_INTERVAL;
+    if (!ksm_enabled) {
+      interval = base;
+      continue;
+    }
+    if (!low_memory)
+      __atomic_add_fetch(&ksm_global_stats.passes_idle, 1, __ATOMIC_RELAXED);
+    uint64_t merged = ksm_scan_pass();
+    if (ksm_give_way) {
+      interval = KSM_BUSY_RETRY;
+      continue;
+    }
+    /* The first cycle only starts the aging. */
+    if (cycles++ == 0 || merged >= KSM_WORTHWHILE)
+      interval = base;
+    else
+      interval = interval * 2 > max ? max : interval * 2;
   }
 }
 
 void ksm_init(void) {
   /* Initialization owns the only daemon. Never allocate threads in the
    * timer ISR, which can run before scheduler/KSM initialization. */
-  if (ksm_node_pool)
+  if (ksm_available)
     return;
   /* `ksm=0` on the kernel command line keeps the merger off, so anonymous-
    * memory corruption can be bisected against zram (`zram=0`). */
@@ -388,13 +486,7 @@ void ksm_init(void) {
       s += 5;
     }
   }
-  ksm_node_pool = kmalloc(KSM_MAX_NODES * sizeof(struct ksm_node));
-  if (!ksm_node_pool) {
-    kprintf("%s", ("[KSM] ERROR: failed to allocate node pool\n"));
-    return;
-  }
-  memset(ksm_buckets, 0, sizeof(ksm_buckets));
-  ksm_node_count = 1;
+  ksm_available = true;
   ksm_enabled = true;
 
   ksm_thread = sched_create_kernel_thread(ksm_worker, NULL, true);

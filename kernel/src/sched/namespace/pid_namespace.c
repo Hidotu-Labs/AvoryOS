@@ -12,6 +12,7 @@ struct pid_namespace {
 
 extern spinlock_t tid_lock;
 extern struct thread *global_thread_list;
+extern struct thread *find_thread_by_tid_locked(uint32_t tid);
 
 static void get(struct pid_namespace *ns) {
   if (ns) __atomic_add_fetch(&ns->refs, 1, __ATOMIC_RELAXED);
@@ -124,6 +125,9 @@ bool pid_namespace_nth(struct thread *viewer, uint32_t index, uint32_t *global) 
   spinlock_acquire(&tid_lock);
   for (struct thread *t = global_thread_list; t; t = t->global_next) {
     if (!pid_namespace_tid(viewer, t)) continue;
+    /* One entry per process: other threads are in its task directory. They
+     * are listed themselves only if the main thread is gone already. */
+    if (t->tgid && t->tgid != t->tid && find_thread_by_tid_locked(t->tgid)) continue;
     if (index--) continue;
     *global = t->tid; found = true; break;
   }

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -197,10 +198,77 @@ static void test_sysfs(void) {
     if (capacity) fclose(capacity);
 }
 
+static void *guard_own_stack(void *arg) {
+    pthread_attr_t attr;
+    void *stack = NULL;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        pthread_attr_getstack(&attr, &stack, &size);
+        pthread_attr_destroy(&attr);
+    }
+    if (arg && stack && mprotect(stack, 4 * 4096, PROT_NONE) != 0) stack = NULL;
+    return stack;
+}
+
+/* The JVM leaves its own guard pages PROT_NONE when a thread exits, and libc
+ * hands the cached stack to the next thread. */
+static void test_reused_guarded_stack(void) {
+    pthread_attr_t attr;
+    pthread_t thread;
+    void *first = NULL, *second = NULL;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1024 * 1024);
+    pthread_attr_setguardsize(&attr, 0);
+    int error = pthread_create(&thread, &attr, guard_own_stack, "guard");
+    if (!error) pthread_join(thread, &first);
+    check(!error && first, "thread protects the bottom of its stack");
+    error = pthread_create(&thread, &attr, guard_own_stack, NULL);
+    if (!error) pthread_join(thread, &second);
+    check(!error, "thread starts on a stack with PROT_NONE pages");
+    check(first == second, "libc reused the cached stack");
+    pthread_attr_destroy(&attr);
+}
+
+static void *touch_guard(void *arg) {
+    (void)arg;
+    pthread_attr_t attr;
+    void *stack = NULL;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) _exit(2);
+    pthread_attr_getstack(&attr, &stack, &size);
+    *(volatile char *)stack = 1; /* lowest usable byte */
+    ((volatile char *)stack)[-1] = 1; /* guard page */
+    _exit(3);
+}
+
+/* A thread running off its stack must fault, not write to its neighbour. */
+static void test_stack_guard(void) {
+    char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    errno = 0;
+    check(madvise(page, 4096, 9999) == -1 && errno == EINVAL,
+          "madvise refuses unknown advice");
+    munmap(page, 4096);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        pthread_t thread;
+        signal(SIGSEGV, SIG_DFL);
+        if (pthread_create(&thread, NULL, touch_guard, NULL) != 0) _exit(4);
+        pthread_join(thread, NULL);
+        _exit(5);
+    }
+    int status = 0;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+          WTERMSIG(status) == SIGSEGV, "thread stack guard page faults");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_log = fopen("/dev/kmsg", "w");
     test_capget(); test_peer_groups(); test_shm(); test_nonroot(); test_sysfs();
+    test_reused_guarded_stack();
+    test_stack_guard();
     const char *message = failures ? "SYSCOMPAT: FAIL\n" : "SYSCOMPAT: PASS\n";
     fputs(message, stdout);
     if (test_log) { fputs(message, test_log); fclose(test_log); }

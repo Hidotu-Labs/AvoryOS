@@ -3,6 +3,9 @@
 #include "lib/string.h"
 #include <ascension/mm/pmm.h>
 
+extern size_t mm_file_cache_reclaim(size_t target) __attribute__((weak));
+extern size_t mm_file_cache_reclaim_now(size_t target) __attribute__((weak));
+
 spinlock_t heap_vmem_lock = SPINLOCK_INIT;
 struct big_alloc *heap_big_alloc_head = NULL;
 
@@ -15,16 +18,30 @@ void heap_big_init(void) {
  * plenty of free pages means fragmentation, not exhaustion, and surfaces to
  * userland as ENOMEM (e.g. socket bounce buffers). Log the first few so the
  * two cases can be told apart from the console. */
-static void heap_big_report_failure(size_t size, size_t pages) {
-  static uint32_t reported;
-  if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) >= 32)
-    return;
-  kprintf("[HEAP] big alloc failed size=%llu pages=%llu free_pages=%llu\n",
+static void heap_big_report_failure(size_t size, size_t pages, void *caller) {
+  /* Twice per caller, so one noisy caller cannot hide the others. */
+  static struct { void *caller; uint32_t count; } seen[32];
+  for (unsigned i = 0;; i++) {
+    if (i == 32)
+      return;
+    void *empty = NULL;
+    if (__atomic_load_n(&seen[i].caller, __ATOMIC_RELAXED) == caller ||
+        __atomic_compare_exchange_n(&seen[i].caller, &empty, caller, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED) ||
+        empty == caller) {
+      if (__atomic_fetch_add(&seen[i].count, 1, __ATOMIC_RELAXED) >= 2)
+        return;
+      break;
+    }
+  }
+  kprintf("[HEAP] big alloc failed size=%llu pages=%llu free_pages=%llu "
+          "caller=0x%016llX\n",
         (unsigned long long)size, (unsigned long long)pages,
-        (unsigned long long)pmm_get_free_pages_including_pcp());
+        (unsigned long long)pmm_get_free_pages_including_pcp(),
+        (unsigned long long)(uintptr_t)caller);
 }
 
-void *heap_big_alloc(size_t size, void *caller) {
+static void *big_alloc(size_t size, void *caller, bool reclaim) {
   /* Reject sizes whose header addition or page round-up would wrap:
    * a wrapped total allocated a 0/1-page block that callers then
    * filled for the full requested size. */
@@ -35,10 +52,25 @@ void *heap_big_alloc(size_t size, void *caller) {
 
   void *blocks = pmm_alloc_pages(pages);
   if (!blocks) {
+    if (!reclaim)
+      return NULL;
     heap_oom_reclaim();
     blocks = pmm_alloc_pages(pages);
+    /* Small runs back things the kernel cannot do without. Files are cached
+     * in physically adjacent clusters, so dropping some clean cache frees
+     * whole runs; the pass above only returns a few scattered pages. */
+    for (int pass = 0; !blocks && pages <= 8 && mm_file_cache_reclaim &&
+                       pass < 4; pass++) {
+      if (!mm_file_cache_reclaim(512))
+        break;
+      blocks = pmm_alloc_pages(pages);
+    }
+    /* Reclaim may just be resting after a poor scan. */
+    if (!blocks && pages <= 8 && mm_file_cache_reclaim_now &&
+        mm_file_cache_reclaim_now(512))
+      blocks = pmm_alloc_pages(pages);
     if (!blocks) {
-      heap_big_report_failure(size, pages);
+      heap_big_report_failure(size, pages, caller);
       return NULL;
     }
   }
@@ -58,6 +90,15 @@ void *heap_big_alloc(size_t size, void *caller) {
   spinlock_release(&heap_vmem_lock);
 
   return (void *)((uint8_t *)b + sizeof(struct big_alloc));
+}
+
+void *heap_big_alloc(size_t size, void *caller) {
+  return big_alloc(size, caller, true);
+}
+
+/* One attempt, no reclaim and no report: for callers with another way. */
+void *heap_big_try_alloc(size_t size, void *caller) {
+  return big_alloc(size, caller, false);
 }
 
 bool heap_big_free(void *ptr, uint64_t page_base) {
@@ -130,6 +171,15 @@ static void heap_info_append(char *buf, size_t buf_size, const char *s) {
   if (len + 1 >= buf_size)
     return;
   strncat(buf, s, buf_size - len - 1);
+}
+
+uint64_t heap_big_total_pages(void) {
+  uint64_t pages = 0;
+  spinlock_acquire(&heap_vmem_lock);
+  for (struct big_alloc *b = heap_big_alloc_head; b; b = b->next)
+    pages += b->pages;
+  spinlock_release(&heap_vmem_lock);
+  return pages;
 }
 
 void heap_big_get_info(char *buf, size_t buf_size) {

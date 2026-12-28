@@ -3,6 +3,7 @@
 #include <linux/errno.h>
 #include <linux/mutex.h>
 
+#include <linuxkpi/native.h>
 #include <linuxkpi/native_sched.h>
 
 struct mutex_waiter {
@@ -33,8 +34,24 @@ void mutex_init(struct mutex *lock) {
   lock->owner = NULL;
 }
 
+/* Most sections are shorter than a sleep and wakeup, so wait briefly first.
+ * 50 pauses are a few microseconds at most, in case the owner sleeps. */
+#define MUTEX_SPINS 50
+
+static bool __mutex_spin(struct mutex *lock) {
+  for (int i = 0; i < MUTEX_SPINS; i++) {
+    /* Unlock hands the mutex to a queued waiter, so it will not come free. */
+    if (!list_empty_careful(&lock->wait_list))
+      return false;
+    if (__mutex_try_acquire(lock))
+      return true;
+    linuxkpi_cpu_relax();
+  }
+  return false;
+}
+
 static int __mutex_lock_common(struct mutex *lock, bool interruptible) {
-  if (__mutex_try_acquire(lock))
+  if (__mutex_try_acquire(lock) || __mutex_spin(lock))
     return 0;
 
   struct mutex_waiter waiter;
@@ -51,13 +68,16 @@ static int __mutex_lock_common(struct mutex *lock, bool interruptible) {
   list_add_tail(&waiter.list, &lock->wait_list);
 
   for (;;) {
+    /* Publish the sleep before checking for a signal: signals do not take
+     * wait_lock, so one arriving between the two would not wake us. */
+    set_current_state(interruptible ? TASK_INTERRUPTIBLE : TASK_UNINTERRUPTIBLE);
     if (interruptible && signal_pending(current)) {
+      __set_current_state(TASK_RUNNING);
       list_del_init(&waiter.list);
       spin_unlock(&lock->wait_lock);
       return -ERESTARTSYS;
     }
 
-    set_current_state(interruptible ? TASK_INTERRUPTIBLE : TASK_UNINTERRUPTIBLE);
     spin_unlock(&lock->wait_lock);
     linuxkpi_mutex_wait_set(lock);
     linuxkpi_thread_block();

@@ -248,11 +248,14 @@ typedef struct {
 #define EXT2_BC_BUCKETS 8192
 #define EXT2_SEQ_BUCKETS 2048
 #define EXT2_INFLIGHT_MAX_BLOCKS 32
+/* Most blocks in one contiguous data write, see ext2_write_batch_blocks(). */
+#define EXT2_WRITE_RUN_MAX 128u
 
 typedef struct ext2_inflight_write {
   struct ext2_inflight_write *next;
   uint32_t owner_tid;
   uint32_t count;
+  uint64_t first; /* start of a contiguous run, or 0: see blocks[] */
   uint64_t blocks[EXT2_INFLIGHT_MAX_BLOCKS];
 } ext2_inflight_write_t;
 /* Soft cap on cached blocks as a share of RAM; the shrinker trims below it. */
@@ -282,6 +285,16 @@ typedef struct {
   uint64_t pblock;
   bool valid;
 } ext4_ecache_entry_t;
+
+/* One directory's name index, see ext2_dir_index.c. */
+#define EXT2_DINDEX_DIRS 32
+typedef struct {
+  struct ext2_dindex_slot *slots; /* NULL: entry unused */
+  uint32_t ino;
+  uint32_t capacity; /* power of two */
+  uint32_t used;
+  uint64_t last_used;
+} ext2_dindex_t;
 
 typedef struct ext2_mount {
   struct block_device *dev;
@@ -321,6 +334,11 @@ typedef struct ext2_mount {
   spinlock_t icache_lock;
   ext4_ecache_entry_t ecache[EXT4_ECACHE_SLOTS];
   spinlock_t ecache_lock;
+  /* All dindex* fields are protected by dindex_lock. */
+  ext2_dindex_t dindex[EXT2_DINDEX_DIRS];
+  uint64_t dindex_gen, dindex_clock;
+  uint32_t dindex_bytes;
+  spinlock_t dindex_lock;
   ext2_inflight_write_t *inflight_writes;
   struct ext2_mount *next;
   /* Group-descriptor table and superblock counters are mutated in memory by

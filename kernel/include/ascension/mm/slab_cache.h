@@ -17,6 +17,7 @@
 #define SLAB_CACHE_NAME_MAX 32
 #define SLAB_CACHE_MAX_CACHES 32
 #define SLAB_OBJ_MAGIC 0xCAC4E0B1ECULL
+#define SLAB_PAGE_MAGIC 0xCA04E51A8CA04EULL
 
 struct slab_page;
 
@@ -50,11 +51,13 @@ struct slab_page {
     uint64_t magic;           // Validation magic
     struct slab_page *next;
     struct slab_page *prev;
-    kmem_cache_t *cache;      // Back-pointer to owning cache
-    uint32_t free_count;
-    uint32_t total_count;
-    uint32_t bitmap[4];       // 128 bits — tracks allocated objects
+    uint16_t cache_index;     // Owning cache; an index keeps this at 64 bytes
+    uint16_t free_count;
+    uint16_t total_count;
+    uint32_t bitmap[4];       // Slots taken from the slab (in use or parked)
+    uint32_t freed[4];        // Taken slots whose object is freed, i.e. parked
 } __attribute__((aligned(64)));
+_Static_assert(sizeof(struct slab_page) == 64, "slab_page must stay 64 bytes");
 
 // Global Cache Registry API
 
@@ -88,6 +91,10 @@ void kmem_cache_shrink(kmem_cache_t *cache);
 // Shrink every cache: single bounded OOM-reclaim step. Caller must NOT hold
 // the slab lock. Used before exactly one retry, never in a loop.
 void kmem_cache_shrink_all(void);
+
+// kfree()/ksize() backends for a pointer into a page with SLAB_PAGE_MAGIC.
+void slab_kfree(void *obj);
+size_t slab_ksize(const void *obj);
 
 // Introspection
 

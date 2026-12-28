@@ -49,4 +49,4 @@ Sources: [installer UI](../../userland/installer/main.c),
 [partition validation](../../userland/installer/disks.c),
 [install procedure](../../userland/installer/install.c),
 [package selection](../../userland/installer/packages.c),
-[QEMU installer targets](../../GNUmakefile).
+[QEMU installer targets](../../scripts/make/run.mk).

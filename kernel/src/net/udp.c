@@ -9,10 +9,13 @@
 #include <ascension/sched/sched.h>
 #include <ascension/sched/wait.h>
 #include <ascension/socket/epoll.h>
+#include <ascension/socket/socket.h>
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#define UDP_LOOPBACK 0x7f000001u /* 127.0.0.1 */
 
 static spinlock_t        table_lock = SPINLOCK_INIT;
 static struct udp_socket *udp_hash[UDP_HASH_SIZE];
@@ -132,13 +135,13 @@ struct udp_socket *udp_socket_alloc(void) {
     /* Contiguous 16-page run: degrade under fragmentation instead of failing
      * socket() with ENOMEM (see tcp_buf_alloc). */
     for (uint32_t sz = UDP_DEFAULT_RCVBUF; sz >= UDP_MIN_RCVBUF; sz >>= 1) {
-        s->rx_data = kmalloc(sz);
+        s->rx_data = kmalloc_fallback(sz);
         if (s->rx_data) {
             s->rx_capacity = sz;
             break;
         }
     }
-    s->rx_desc = kmalloc(sizeof(struct udp_rxdesc) * s->rx_depth);
+    s->rx_desc = kmalloc_fallback(sizeof(struct udp_rxdesc) * s->rx_depth);
     if (!s->rx_data || !s->rx_desc) {
         kfree(s->rx_data);
         kfree(s->rx_desc);
@@ -217,7 +220,17 @@ int udp_connect(struct udp_socket *s, uint32_t ip, uint16_t port) {
         int r = udp_bind(s, 0, 0);
         if (r < 0) return r;
     }
+    if (!ip) ip = UDP_LOOPBACK;
     spinlock_acquire(&s->lock);
+    if (s->ip_from_connect) {
+        s->local_ip = 0;
+        s->ip_from_connect = false;
+    }
+    if (!s->local_ip && ipv4_is_loopback(ip)) {
+        s->local_ip = UDP_LOOPBACK;
+        s->ip_from_connect = true;
+    }
+    s->error       = 0;
     s->remote_ip   = ip;
     s->remote_port = port;
     s->connected   = true;
@@ -228,6 +241,11 @@ int udp_connect(struct udp_socket *s, uint32_t ip, uint16_t port) {
 int udp_disconnect(struct udp_socket *s) {
     if (!s) return -22;
     spinlock_acquire(&s->lock);
+    if (s->ip_from_connect) {
+        s->local_ip = 0;
+        s->ip_from_connect = false;
+    }
+    s->error       = 0;
     s->remote_ip   = 0;
     s->remote_port = 0;
     s->connected   = false;
@@ -235,11 +253,41 @@ int udp_disconnect(struct udp_socket *s) {
     return 0;
 }
 
+int udp_take_error(struct udp_socket *s) {
+    return s ? __atomic_exchange_n(&s->error, 0, __ATOMIC_ACQ_REL) : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Transmit                                                            */
 /* ------------------------------------------------------------------ */
 
 #define UDP_HDR_LEN 8
+
+static void udp_resize_rcvbuf(struct udp_socket *s, size_t bytes);
+static bool udp_input(uint32_t src_ip, uint16_t src_port, uint32_t dst_ip,
+                      uint16_t dst_port, const uint8_t *payload,
+                      uint16_t length);
+
+/* A datagram for this machine goes straight to the receiving socket. The
+ * receive queue has two workers, which could deliver datagrams out of order. */
+static ssize_t udp_send_local(struct udp_socket *s, const void *buf, size_t len,
+                              uint32_t dst_ip, uint16_t dst_port) {
+    uint32_t src_ip = s->local_ip;
+    if (!src_ip)
+        src_ip = ipv4_is_loopback(dst_ip) ? UDP_LOOPBACK : dst_ip;
+    if (udp_input(src_ip, s->local_port, dst_ip, dst_port, buf, (uint16_t)len))
+        return (ssize_t)len;
+
+    /* Nobody listens there. A connected socket learns it from its next call. */
+    if (s->connected && s->remote_ip == dst_ip && s->remote_port == dst_port) {
+        __atomic_store_n(&s->error, 111, __ATOMIC_RELEASE); /* ECONNREFUSED */
+        if (s->wait_queue)
+            wait_queue_wake_all((wait_queue_t *)s->wait_queue);
+        if (s->vfs_node)
+            epoll_notify_event((struct vfs_node *)s->vfs_node, 0x1u | 0x8u);
+    }
+    return (ssize_t)len;
+}
 
 ssize_t udp_sendto(struct udp_socket *s, const void *buf, size_t len,
                    uint32_t dst_ip, uint16_t dst_port) {
@@ -251,11 +299,22 @@ ssize_t udp_sendto(struct udp_socket *s, const void *buf, size_t len,
         if (r < 0) return r;
     }
 
+    int err = udp_take_error(s);
+    if (err) return -err;
+
     const struct ipv4_config *cfg = ipv4_get_config();
+    if (!dst_ip) dst_ip = UDP_LOOPBACK;
+    if (ipv4_is_loopback(dst_ip) ||
+        (cfg && cfg->address && dst_ip == cfg->address))
+        return udp_send_local(s, buf, len, dst_ip, dst_port);
     if (!cfg || !cfg->address) return -101;
 
+    if (len > UDP_PAYLOAD_FRAME && s->dont_fragment) return -90;
+
     uint16_t udp_len = (uint16_t)(UDP_HDR_LEN + len);
-    uint8_t seg[UDP_HDR_LEN + UDP_PAYLOAD_MAX];
+    uint8_t small[UDP_HDR_LEN + UDP_PAYLOAD_FRAME];
+    uint8_t *seg = len <= UDP_PAYLOAD_FRAME ? small : kmalloc_fallback(udp_len);
+    if (!seg) return -105;
     put16_be(seg + 0, s->local_port);
     put16_be(seg + 2, dst_port);
     put16_be(seg + 4, udp_len);
@@ -269,6 +328,7 @@ ssize_t udp_sendto(struct udp_socket *s, const void *buf, size_t len,
     uint16_t local_port = s->local_port;
     uint8_t tos = s->tos;
     int r = ipv4_send_raw_tos(dst_ip, 17, tos, seg, udp_len);
+    if (seg != small) kfree(seg);
     return r < 0 ? (ssize_t)r : (ssize_t)len;
 }
 
@@ -278,8 +338,8 @@ ssize_t udp_sendto(struct udp_socket *s, const void *buf, size_t len,
 
 ssize_t udp_recvfrom(struct udp_socket *s, void *buf, size_t len,
                      uint32_t *src_ip, uint16_t *src_port,
-                     bool nonblocking, int timeout_ms) {
-    if (!s || !buf) return -22;
+                     int flags, bool nonblocking, int timeout_ms) {
+    if (!s || (!buf && len)) return -22;
 
     uint64_t deadline = 0;
     if (timeout_ms > 0)
@@ -291,6 +351,11 @@ ssize_t udp_recvfrom(struct udp_socket *s, void *buf, size_t len,
         if (!s->used) {
             spinlock_release(&s->lock);
             return -105;
+        }
+        int err = udp_take_error(s);
+        if (err) {
+            spinlock_release(&s->lock);
+            return -err;
         }
         if (s->q_head != s->q_tail) {
             struct udp_rxdesc *d = &s->rx_desc[s->q_tail % s->rx_depth];
@@ -306,10 +371,12 @@ ssize_t udp_recvfrom(struct udp_socket *s, void *buf, size_t len,
             if (src_ip)   *src_ip   = d->src_ip;
             if (src_port) *src_port = d->src_port;
             size_t full_len = d->len;
-            s->rx_read += d->len;
-            s->q_tail++;
+            if (!(flags & MSG_PEEK)) {
+                s->rx_read += d->len;
+                s->q_tail++;
+            }
             spinlock_release(&s->lock);
-            return (ssize_t)(full_len > len ? len : full_len);
+            return (ssize_t)((flags & MSG_TRUNC) ? full_len : copy);
         }
         spinlock_release(&s->lock);
 
@@ -330,7 +397,7 @@ ssize_t udp_recvfrom(struct udp_socket *s, void *buf, size_t len,
                 self->state = THREAD_BLOCKED;
             }
             spinlock_acquire(&s->lock);
-            bool empty = s->q_head == s->q_tail;
+            bool empty = s->q_head == s->q_tail && !s->error;
             bool alive = s->used;
             spinlock_release(&s->lock);
             if (!alive) {
@@ -371,17 +438,25 @@ ssize_t udp_recvfrom(struct udp_socket *s, void *buf, size_t len,
 /* Delivery                                                            */
 /* ------------------------------------------------------------------ */
 
+/* From the network. The IP layer has checked that it is meant for us. */
 void udp_deliver(uint32_t src_ip, uint16_t src_port,
                  uint16_t dst_port, const uint8_t *payload, uint16_t length) {
     const struct ipv4_config *cfg = ipv4_get_config();
+    udp_input(src_ip, src_port, cfg ? cfg->address : 0, dst_port, payload,
+              length);
+}
 
+/* Returns false when no socket takes the datagram. */
+static bool udp_input(uint32_t src_ip, uint16_t src_port, uint32_t dst_ip,
+                      uint16_t dst_port, const uint8_t *payload,
+                      uint16_t length) {
     spinlock_acquire(&table_lock);
     struct udp_socket *s = NULL;
     for (struct udp_socket *t = udp_hash[dst_port % UDP_HASH_SIZE]; t;
          t = t->hash_next) {
         if (!t->used || !t->bound || t->local_port != dst_port)
             continue;
-        if (t->local_ip != 0 && (!cfg || t->local_ip != cfg->address))
+        if (t->local_ip && t->local_ip != dst_ip)
             continue;
         if (t->connected &&
             (t->remote_ip != src_ip || t->remote_port != src_port))
@@ -393,9 +468,8 @@ void udp_deliver(uint32_t src_ip, uint16_t src_port,
         s->refs++;
     spinlock_release(&table_lock);
 
-    if (!s) {
-        return;
-    }
+    if (!s)
+        return false;
 
     if (s->deliver) {
         s->deliver(s, src_ip, src_port, payload, length);
@@ -404,11 +478,16 @@ void udp_deliver(uint32_t src_ip, uint16_t src_port,
         if (s->refs == 0 && s->reap)
             free_locked(s);
         spinlock_release(&table_lock);
-        return;
+        return true;
     }
 
     size_t copy = length > UDP_PAYLOAD_MAX ? UDP_PAYLOAD_MAX : length;
-    bool wake = false;
+    bool wake = false, queued = false;
+    /* The first ring holds one of the largest datagrams. Grow it once, outside
+     * the lock, unless the program chose a size. */
+    if (!s->rcvbuf_fixed && s->rx_capacity < UDP_GROWN_RCVBUF &&
+        s->rx_capacity - (s->rx_write - s->rx_read) < copy)
+        udp_resize_rcvbuf(s, UDP_GROWN_RCVBUF);
     spinlock_acquire(&s->lock);
     for (;;) {
         size_t free_bytes = s->rx_capacity - (s->rx_write - s->rx_read);
@@ -448,21 +527,25 @@ void udp_deliver(uint32_t src_ip, uint16_t src_port,
         s->rx_write += copy;
         s->q_head++;
         wake = was_empty;
+        queued = true;
     }
     spinlock_release(&s->lock);
 
     if (wake) {
         if (s->wait_queue)
             wait_queue_wake_all((wait_queue_t *)s->wait_queue);
-        if (s->vfs_node)
-            epoll_notify_event((struct vfs_node *)s->vfs_node, 0x00000001u);
     }
+    /* Every datagram is a new event for an edge-triggered watcher, also when
+     * older ones are still unread. */
+    if (queued && s->vfs_node)
+        epoll_notify_event((struct vfs_node *)s->vfs_node, 0x00000001u);
 
     spinlock_acquire(&table_lock);
     s->refs--;
     if (s->refs == 0 && s->reap)
         free_locked(s);
     spinlock_release(&table_lock);
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -472,12 +555,17 @@ void udp_deliver(uint32_t src_ip, uint16_t src_port,
 void udp_set_rcvbuf(struct udp_socket *s, size_t bytes) {
     if (!s)
         return;
+    s->rcvbuf_fixed = true;
+    udp_resize_rcvbuf(s, bytes);
+}
+
+static void udp_resize_rcvbuf(struct udp_socket *s, size_t bytes) {
     if (bytes < UDP_MIN_RCVBUF)
         bytes = UDP_MIN_RCVBUF;
     if (bytes > UDP_MAX_RCVBUF)
         bytes = UDP_MAX_RCVBUF;
 
-    uint8_t *nb = kmalloc(bytes);
+    uint8_t *nb = kmalloc_fallback(bytes);
     if (!nb)
         return;
 

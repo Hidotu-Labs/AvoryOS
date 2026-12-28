@@ -1,6 +1,11 @@
-/* Lazy restore with eager save of live owners. Never retain another task's
- * registers behind CR0.TS: scrub them before dispatch (LazyFP mitigation).
- * An off-CPU task's buffer is always authoritative, including on migration. */
+/* Eager save of live owners: an off-CPU task's buffer is always authoritative,
+ * including on migration. Threads that keep using the FPU are restored at the
+ * switch, the others on their first use (#NM).
+ *
+ * A departing thread's registers stay in place behind CR0.TS where that is
+ * safe, and are reused if it is the next one to need them here. CPUs that can
+ * read them speculatively past CR0.TS (LazyFP, CVE-2018-3665) scrub them
+ * before another user task runs; idle and kernel threads never need that. */
 #include <ascension/cpu/fpu.h>
 #include <ascension/cpu/features.h>
 #include <ascension/sched/sched.h>
@@ -52,8 +57,30 @@ static void restore_state(const void *area) {
     }
 }
 
+static bool fpu_lazyfp_safe; /* set once at boot, before user space */
+
+static inline uint16_t fpu_cpu_tag(const struct cpu_info *cpu) {
+    return (uint16_t)(cpu->cpu_id + 1);
+}
+
+/* Caller has cleared CR0.TS and masked IRQs. The registers are still @t's if
+ * nobody loaded others here since, nor @t's elsewhere or into memory. */
+static void fpu_load(struct cpu_info *cpu, struct thread *t) {
+    if (cpu->fpu_loaded != t || t->fpu_cpu != fpu_cpu_tag(cpu)) {
+        restore_state(t->fpu_state);
+        cpu->fpu_loaded = t;
+        t->fpu_cpu = fpu_cpu_tag(cpu);
+    }
+    cpu->fpu_owner = t;
+}
+
+void fpu_state_modified(struct thread *t) {
+    t->fpu_cpu = 0;
+}
+
 void fpu_init_thread(struct thread *t) {
-    memcpy(t->fpu_state, initial_fpu_state, sizeof(t->fpu_state));
+    t->fpu_cpu = 0;
+    memcpy(t->fpu_state, initial_fpu_state, cpu_fpu_area_size);
 }
 
 bool fpu_validate_legacy(const uint8_t fx[512], const uint8_t *cur_fpu_state) {
@@ -95,38 +122,83 @@ void fpu_init_cpu(void) {
     cr0_clear_ts();
     restore_state(initial_fpu_state);
     cpu_get_current()->fpu_owner = NULL;
+    cpu_get_current()->fpu_loaded = NULL;
     cr0_set_ts();
     hal_irq_restore(flags);
 }
 
-/* IRQs are disabled, current_thread still names the departing thread. */
+/* IRQs are disabled. Saves the owner and leaves no thread's registers behind,
+ * for the suspend paths. */
 void fpu_on_context_switch(void) {
     struct cpu_info *cpu = cpu_get_current();
-    /* No owner implies TS is already set and hardware is clean. This is
-     * the common integer-only path: no CR0 write and no state-area access. */
-    if (!cpu->fpu_owner)
-        return;
+    if (!cpu->fpu_owner && !cpu->fpu_loaded)
+        return; /* TS is set and the hardware is clean */
     cr0_clear_ts();
-    save_state(cpu->fpu_owner->fpu_state);
+    if (cpu->fpu_owner)
+        save_state(cpu->fpu_owner->fpu_state);
     restore_state(initial_fpu_state);
     cpu->fpu_owner = NULL;
+    cpu->fpu_loaded = NULL;
     cr0_set_ts();
+}
+
+/* Slices in a row that must use the FPU before it is loaded at the switch,
+ * and how many switches that is trusted for before one lazy slice checks it. */
+#define FPU_EAGER_STREAK 2u
+#define FPU_EAGER_SLICES 64u
+
+/* The #NM trap, CLTS and restore cost about 500 ns, right when a woken thread
+ * starts to run, so a thread that uses the FPU in every slice gets its
+ * registers here. Integer-only slices are cheaper lazily (two tasks passing
+ * bytes through a pipe), so a lazy slice without a trap resets the streak.
+ * IRQs are disabled, current_thread still names the departing thread. */
+void fpu_switch_to(struct thread *next) {
+    struct cpu_info *cpu = cpu_get_current();
+    struct thread *prev = cpu->current_thread;
+    struct thread *owner = cpu->fpu_owner;
+    bool user = !next->is_idle && !next->is_kthread;
+    if (prev && owner != prev)
+        prev->fpu_streak = 0;
+    if (owner)
+        save_state(owner->fpu_state); /* an owner has TS clear */
+
+    if (user && next->fpu_streak >= FPU_EAGER_STREAK) {
+        if (!owner)
+            cr0_clear_ts();
+        fpu_load(cpu, next);
+        if (++next->fpu_streak >= FPU_EAGER_STREAK + FPU_EAGER_SLICES)
+            next->fpu_streak = FPU_EAGER_STREAK - 1; /* one trap re-arms it */
+        return;
+    }
+
+    cpu->fpu_owner = NULL;
+    if (user && !fpu_lazyfp_safe && cpu->fpu_loaded &&
+        cpu->fpu_loaded != next) {
+        if (!owner)
+            cr0_clear_ts();
+        restore_state(initial_fpu_state);
+        cpu->fpu_loaded = NULL;
+        cr0_set_ts();
+    } else if (owner) {
+        cr0_set_ts();
+    }
 }
 
 void fpu_ensure_loaded(const struct thread *t) {
     hal_irq_state_t flags = hal_irq_save();
     struct cpu_info *cpu = cpu_get_current();
     cr0_clear_ts();
-    if (cpu && t && cpu->fpu_owner != t) {
-        restore_state(t->fpu_state);
-        cpu->fpu_owner = (struct thread *)t;
-    }
+    if (cpu && t && cpu->fpu_owner != t)
+        fpu_load(cpu, (struct thread *)t);
     hal_irq_restore(flags);
 }
 
 void fpu_nm_handler(struct registers *regs) {
     (void)regs;
-    fpu_ensure_loaded(sched_get_current());
+    struct thread *t = sched_get_current();
+    if (t && t->fpu_streak < FPU_EAGER_STREAK)
+        t->fpu_streak++;
+    fpu_ensure_loaded(t);
 }
 
 /* Snapshot a running parent's state without making an integer-only parent
@@ -138,7 +210,8 @@ void fpu_copy_thread(struct thread *child, const struct thread *parent) {
         cr0_clear_ts();
         save_state(cpu->fpu_owner->fpu_state);
     }
-    memcpy(child->fpu_state, parent->fpu_state, sizeof(child->fpu_state));
+    memcpy(child->fpu_state, parent->fpu_state, cpu_fpu_area_size);
+    child->fpu_cpu = 0;
     hal_irq_restore(flags);
 }
 
@@ -149,6 +222,7 @@ void fpu_reset_current(void) {
         cr0_clear_ts();
         restore_state(initial_fpu_state);
         cpu->fpu_owner = NULL;
+        cpu->fpu_loaded = NULL;
     }
     fpu_init_thread(cpu->current_thread);
     cr0_set_ts();
@@ -163,6 +237,10 @@ void fpu_forget_thread(struct thread *t) {
 
 void fpu_init(void) {
     cr0_clear_ts(); /* Early boot has no GS/current thread yet. */
+    uint32_t a = 0, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    /* AMD and Hygon check CR0.TS before forwarding register contents. */
+    fpu_lazyfp_safe = b == 0x68747541u /* "Auth" */ || b == 0x6f677948u /* "Hygo" */;
     register_interrupt_handler(7, fpu_nm_handler);
-    klog_debug_puts("[FPU] Lazy restore with scrubbed switch-out initialized\n");
+    klog_debug_puts("[FPU] Adaptive restore initialized\n");
 }

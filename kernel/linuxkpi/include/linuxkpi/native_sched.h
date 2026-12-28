@@ -10,9 +10,14 @@
 /* The calling thread's native `struct thread *`, as an opaque handle. */
 void *linuxkpi_current_thread(void);
 
+/* True when the calling process is i386, so its ioctl structs are 32-bit. */
+_Bool linuxkpi_current_is_compat32(void);
+
 /* Create a suspended kernel thread with an argument.  Returns the opaque
  * thread handle, or 0 on failure.  `name` is truncated to 15 characters. */
 void *linuxkpi_kthread_create(void (*fn)(void *), void *arg, const char *name);
+/* Set a thread's nice value (-20..19). Takes the run-queue lock. */
+void linuxkpi_thread_set_nice(void *thread, int nice);
 /* Enqueue a thread returned by linuxkpi_kthread_create() after shadow setup. */
 void linuxkpi_kthread_enqueue(void *thread);
 /* Dispose a suspended creation that could not allocate its Linux shadow. */
@@ -26,6 +31,9 @@ void linuxkpi_thread_block(void);
 void linuxkpi_set_current_state(int state);
 void linuxkpi_mutex_wait_set(void *mutex);
 void *linuxkpi_mutex_owner_thread(void *mutex);
+
+/* Sleeps until a monotonic time in ns; false if the caller must wait itself. */
+_Bool linuxkpi_sleep_until_ns(unsigned long long deadline);
 
 /* Block the calling thread for up to `ms` milliseconds.
  * Returns 1 if woken early and 0 if the timeout expired. */

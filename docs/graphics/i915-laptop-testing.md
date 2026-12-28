@@ -64,5 +64,55 @@ system's default entry when it finds an Intel display controller.
    kernel log for engine resets. Video acceleration has not been confirmed
    on hardware yet.
 
-See the [i915 implementation plan](../plans/i915-gpu-support.md) for the
-probe, scanout and rendering acceptance criteria.
+## Panel brightness
+
+i915 and amdgpu register their panel backlight in `/sys/class/backlight`
+(`kernel/linuxkpi/src/backlight.c`). On an Intel laptop the boot log shows
+`backlight: intel_backlight, brightness N of M`. As root, write a value from
+0 to `max_brightness`:
+
+```sh
+cat /sys/class/backlight/intel_backlight/max_brightness
+echo 500 > /sys/class/backlight/intel_backlight/brightness
+```
+
+Brightness keys that the firmware reports through ACPI become ordinary key
+presses on `/dev/input/event0` (`kernel/src/acpi/video.c`), and the desktop
+then changes the brightness. The log shows `[ACPI] video: N adapter(s)` at
+boot and `first brightness key event` on the first press. `acpi_video=0`
+turns the key handling off and leaves the keys to the firmware.
+
+Other laptop keys are handled in `kernel/src/acpi/hotkeys.c`: the ACPI power
+and sleep buttons, and the Lenovo Fn keys of the `VPC2004` device (display
+switch, camera, touchpad, Wi-Fi, microphone mute, Novo and special buttons).
+The boot log shows `[ACPI] hotkeys: Lenovo VPC2004` if the device exists, and
+`first VPC2004 event N` the first time each kind of event arrives. The kernel
+reports keys only: it does not switch the touchpad or radios itself.
+`acpi_hotkeys=0` turns this off. Volume and media keys are ordinary PS/2
+scancodes, mapped in `kernel/src/drivers/input/evdev.c`.
+`scripts/tests/hotkeys/run.sh` tests the driver on the host, and
+`python3 scripts/tests/test_acpi_hotkeys_boot.py` tests all of these keys in
+QEMU with fake devices.
+
+`python3 scripts/tests/test_backlight_boot.py` tests the panel and
+brightness keys in QEMU with a fake
+panel and a fake adapter. It cannot test a real panel.
+
+## Wayland sessions
+
+AvoryOS has one virtual terminal, so SDDM's Xorg never sees the VT switch that
+makes it release the display on Linux. `kernel/linuxkpi/src/drm_master.c`
+releases it when logind requests DRM master for the new session, and shows a
+black screen until the new compositor draws. A Wayland login
+then logs `[DRM] i915: display handed over to a new session`. If that line is
+present and the desktop still does not open, read
+`~/.local/share/sddm/wayland-session.log` and the user journal for KWin's error.
+`scripts/tests/test_drm_master_boot.py` checks the handover with VKMS.
+
+logind opens the card inside its own mount namespace and passes the descriptor
+to KWin. `scripts/tests/test_drm_namespace_event_boot.py` checks that page-flip
+events can be read from such a descriptor; without them KWin shows only a frozen
+cursor.
+
+See [LinuxKPI driver development](linuxkpi-driver-development.md) for how the
+driver is imported and selected.

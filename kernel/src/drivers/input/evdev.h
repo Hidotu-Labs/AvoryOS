@@ -34,6 +34,9 @@ struct input_event {
 #define SYN_MT_REPORT 2
 #define SYN_DROPPED 3
 
+// Switch codes (EV_SW)
+#define SW_LID 0x00 // 1 = closed
+
 // LED codes (EV_LED)
 #define LED_NUML 0x00
 #define LED_CAPSL 0x01
@@ -174,6 +177,50 @@ struct input_event {
 #define KEY_PAGEDOWN_EV 109
 #define KEY_INSERT_EV 110
 #define KEY_DELETE_EV 111
+// Media and system keys (E0-prefixed scancodes and kernel/src/acpi/hotkeys.c)
+#define KEY_SYSRQ 99
+#define KEY_MUTE 113
+#define KEY_VOLUMEDOWN 114
+#define KEY_VOLUMEUP 115
+#define KEY_POWER 116
+#define KEY_PAUSE 119
+#define KEY_LEFTMETA 125
+#define KEY_RIGHTMETA 126
+#define KEY_COMPOSE 127
+#define KEY_STOP 128
+#define KEY_CALC 140
+#define KEY_SLEEP 142
+#define KEY_WAKEUP 143
+#define KEY_PROG1 148
+#define KEY_PROG2 149
+#define KEY_MAIL 155
+#define KEY_BOOKMARKS 156
+#define KEY_COMPUTER 157
+#define KEY_BACK 158
+#define KEY_FORWARD 159
+#define KEY_NEXTSONG 163
+#define KEY_PLAYPAUSE 164
+#define KEY_PREVIOUSSONG 165
+#define KEY_STOPCD 166
+#define KEY_HOMEPAGE 172
+#define KEY_REFRESH 173
+#define KEY_F16 186
+#define KEY_PROG3 202
+#define KEY_PROG4 203
+#define KEY_CAMERA 212
+#define KEY_SEARCH 217
+#define KEY_MEDIA 226
+#define KEY_SWITCHVIDEOMODE 227
+#define KEY_WLAN 238
+#define KEY_MICMUTE 248
+#define KEY_TOUCHPAD_ON 0x213
+#define KEY_TOUCHPAD_OFF 0x214
+// Laptop brightness keys (kernel/src/acpi/video.c)
+#define KEY_BRIGHTNESSDOWN 224
+#define KEY_BRIGHTNESSUP 225
+#define KEY_BRIGHTNESS_CYCLE 243
+#define KEY_BRIGHTNESS_ZERO 244
+#define KEY_DISPLAY_OFF 245
 #define KEY_MAX_EV 0x2ff
 
 // ioctl commands (from linux/input.h)
@@ -209,17 +256,19 @@ struct input_absinfo {
 
 // Bus types
 #define BUS_I8042 0x11
+#define BUS_HOST 0x19
 
 // Evdev device types
 #define EVDEV_KEYBOARD 0
 #define EVDEV_MOUSE 1
+#define EVDEV_LID 2
 
 // Ring buffer size
 #define EVDEV_RING_SIZE 1024
 
 // Evdev device structure
 typedef struct evdev_device {
-  int type;           // EVDEV_KEYBOARD or EVDEV_MOUSE
+  int type;           // EVDEV_KEYBOARD, EVDEV_MOUSE or EVDEV_LID
   char name[64];      // Device name string
   char phys[64];      // Physical path string
   struct input_id id; // Device identification
@@ -229,6 +278,7 @@ typedef struct evdev_device {
   volatile uint32_t tail;
   uint8_t key_state[(KEY_MAX_EV + 8) / 8];
   uint8_t led_state;    // EV_LED state written by userspace (Xorg kbd driver)
+  uint8_t sw_state;     // EV_SW state, bit per switch code (EVIOCGSW)
   int32_t abs_value[2]; // Current normalized ABS_X/ABS_Y for EVIOCGABS
 
   wait_queue_t wait;    // For blocking reads / poll
@@ -248,10 +298,21 @@ void evdev_push_event(evdev_device_t *dev, uint16_t type, uint16_t code,
 // duplicate releases are discarded. Call evdev_sync() once per input packet.
 bool evdev_report_key(evdev_device_t *dev, uint16_t code, bool pressed);
 void evdev_sync(evdev_device_t *dev);
+// Press and release in one go, for keys without a release event. NULL is
+// allowed (no keyboard yet) and does nothing.
+void evdev_tap_key(evdev_device_t *dev, uint16_t code);
+
+// EV_SW reporting: pushes an event and returns true only on a change.
+bool evdev_report_switch(evdev_device_t *dev, uint16_t code, bool on);
 
 // Get device handles so IRQ callbacks can push events
 evdev_device_t *evdev_get_keyboard(void);
 evdev_device_t *evdev_get_mouse(void);
+evdev_device_t *evdev_get_lid(void); // NULL until evdev_register_lid()
+
+// Add the ACPI lid switch as event2, with its sysfs entries. Call once, after
+// evdev_init() and sysfs_init().
+void evdev_register_lid(bool closed);
 
 // Convert a PS/2 set-1 scancode to a Linux evdev keycode
 uint16_t evdev_ps2_to_keycode(uint8_t scancode, bool is_extended);

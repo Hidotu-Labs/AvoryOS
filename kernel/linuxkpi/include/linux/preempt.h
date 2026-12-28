@@ -3,7 +3,7 @@
 
 /* Native-backed Linux <linux/preempt.h> overlay.
  *
- * The preemption counter is per-CPU (linuxkpi/src/preempt.c) and is honored
+ * The preemption counter is per-CPU (linuxkpi/preempt_count.h) and is honored
  * by the native scheduler: a tick or a reschedule IPI will not switch away
  * from a thread whose counter is non-zero (weak linuxkpi_preempt_allowed()
  * hook).  That lets the plain spin_lock()/spin_unlock() pair disable
@@ -19,10 +19,9 @@
 #include <linux/compiler.h>
 #include <linux/types.h>
 #include <linux/cleanup.h>
+#include <linuxkpi/preempt_count.h>
 
 unsigned int __kpi_preempt_count(void);
-void __kpi_preempt_add(int val);
-void __kpi_preempt_sub(int val);
 void __kpi_preempt_disable(void);
 void __kpi_preempt_enable(void);
 void __kpi_preempt_enable_resched(void);
@@ -30,17 +29,17 @@ void __kpi_preempt_enable_resched(void);
 bool __kpi_in_interrupt(void);
 bool __kpi_in_softirq(void);
 
-#define preempt_count() (__kpi_preempt_count())
-#define preempt_disable() __kpi_preempt_disable()
-#define preempt_enable() __kpi_preempt_enable()
+#define preempt_count() (kpi_preempt_count_read())
+#define preempt_disable() kpi_preempt_count_add(1)
+#define preempt_enable() ((void)kpi_preempt_count_sub(1))
 #define preempt_enable_resched() __kpi_preempt_enable_resched()
 #define preempt_disable_notrace() preempt_disable()
 #define preempt_enable_notrace() preempt_enable()
 #define preempt_enable_no_resched() preempt_enable()
 DEFINE_LOCK_GUARD_0(preempt, preempt_disable(), preempt_enable())
 
-static inline void preempt_count_add(int val) { __kpi_preempt_add(val); }
-static inline void preempt_count_sub(int val) { __kpi_preempt_sub(val); }
+static inline void preempt_count_add(int val) { kpi_preempt_count_add((unsigned int)val); }
+static inline void preempt_count_sub(int val) { kpi_preempt_count_sub((unsigned int)val); }
 
 static inline bool in_atomic(void) {
   return preempt_count() != 0 || __kpi_in_interrupt();

@@ -147,9 +147,13 @@ static uint64_t fb_mmap_phys_fault(struct vfs_node *node, uint64_t file_offset) 
 #define FB_MMAP_PTE_FLAGS (PAGE_FLAG_PRESENT | PAGE_FLAG_RW | PAGE_FLAG_USER | \
                            PAGE_FLAG_PAT | PAGE_FLAG_PCD | PAGE_FLAG_PWT)
 
+static const struct vfs_node_ops fb_mmap_node_ops = {
+    .mmap_phys_fault = fb_mmap_phys_fault,
+};
+
 void fb_mmap_demand_register(struct vfs_node *node) {
     node->mmap_phys_pte_flags = FB_MMAP_PTE_FLAGS;
-    node->mmap_phys_fault = fb_mmap_phys_fault;
+    node->ops = &fb_mmap_node_ops;
 }
 
 uint64_t fb_dev_mmap(struct vfs_node *node, uint64_t addr, uint64_t length,
@@ -273,10 +277,26 @@ int fb_dev_ioctl(struct vfs_node *node, uint32_t cmd, uint64_t arg) {
     case KDGKBMODE: {
         if (!arg || !vmm_is_user_addr_range_valid(arg, sizeof(int)))
             return -14;
-        *(int *)arg = 0;
+        *(int *)arg = (fb_get_kd_mode() == KD_TEXT) ? 3 /* K_UNICODE */ : 0 /* K_RAW */;
+        return 0;
+    }
+    case 0x4B33: { /* KDGKBTYPE -> KB_101 */
+        if (!arg || !vmm_is_user_addr_range_valid(arg, sizeof(unsigned char)))
+            return -14;
+        *(unsigned char *)arg = 0x02;
+        return 0;
+    }
+    case 0x4B64: { /* KDGKBLED -> 0 */
+        if (!arg || !vmm_is_user_addr_range_valid(arg, sizeof(unsigned char)))
+            return -14;
+        *(unsigned char *)arg = 0;
         return 0;
     }
     case KDSKBMODE:
+    case 0x4B47: /* KDSKBENT */
+    case 0x4B49: /* KDSKBSENT */
+    case 0x4B4B: /* KDSKBDIACR */
+    case 0x4BFB: /* KDSKBDIACRUC */
         return 0;
 
     case VT_OPENQRY: {

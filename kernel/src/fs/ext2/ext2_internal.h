@@ -65,6 +65,20 @@ int ext2_get_block_num_checked(ext2_mount_t *mnt, ext2_inode_t *inode,
 int      ext2_set_block_num(ext2_mount_t *mnt, ext2_inode_t *inode,
                             uint32_t logical_block, uint64_t disk_block);
 
+/* Blocks one ext2 (block-mapped) write maps per transaction. */
+#define EXT2_MAPPED_WRITE_BATCH 32u
+
+/* Blocks one extent-mapped write puts in a single disk request and journal
+ * transaction. A hard disk does about a hundred separate requests a second,
+ * so this is what bounds unpacking speed: 128 KiB for every block size up to
+ * 4 KiB, and never fewer than 32 blocks. */
+static inline uint32_t ext2_write_batch_blocks(const ext2_mount_t *mnt) {
+  uint32_t blocks = mnt->block_size ? 128u * 1024u / mnt->block_size : 32u;
+  if (blocks > EXT2_WRITE_RUN_MAX)
+    blocks = EXT2_WRITE_RUN_MAX;
+  return blocks < 32u ? 32u : blocks;
+}
+
 uint64_t ext2_alloc_run_hint(ext2_mount_t *mnt, uint64_t goal,
                               uint32_t max_blocks, uint32_t *run_count);
 uint64_t ext2_alloc_run_hint_low(ext2_mount_t *mnt, uint64_t goal,
@@ -76,11 +90,14 @@ uint64_t ext2_alloc_block_extent_hint(ext2_mount_t *mnt, uint64_t goal);
 uint32_t ext2_alloc_inode(ext2_mount_t *mnt);
 int      ext2_free_block(ext2_mount_t *mnt, uint64_t block_num);
 int      ext2_free_inode(ext2_mount_t *mnt, uint32_t inode_num);
+bool     ext2_inode_allocated(ext2_mount_t *mnt, uint32_t inode_num);
 
 void ext2_free_indirect(ext2_mount_t *mnt, uint64_t indirect_block);
 void ext2_free_dindirect(ext2_mount_t *mnt, uint64_t dindirect_block);
 void ext2_free_tindirect(ext2_mount_t *mnt, uint64_t tindirect_block);
 void ext2_free_all_blocks(ext2_mount_t *mnt, ext2_inode_t *inode);
+int  ext2_block_truncate(ext2_mount_t *mnt, uint32_t ino, ext2_inode_t *inode,
+                         uint32_t new_len);
 
 int          ext2_write_inode(ext2_mount_t *mnt, uint32_t inode_num,
                               const ext2_inode_t *inode);
@@ -106,6 +123,20 @@ int              ext2_replace_dir_entry(ext2_mount_t *mnt, uint32_t dir_inode_nu
                                         uint8_t file_type);
 bool             ext2_dir_is_empty(ext2_mount_t *mnt, uint32_t inode_num);
 
+typedef enum {
+  EXT2_DINDEX_NONE,   /* no index: search the directory */
+  EXT2_DINDEX_ABSENT, /* the name is not in the directory */
+  EXT2_DINDEX_MAYBE,  /* probably there; *block is where to look first */
+} ext2_dindex_result_t;
+uint32_t ext2_dindex_hash(const char *name, uint32_t len);
+ext2_dindex_result_t ext2_dindex_lookup(ext2_mount_t *mnt, uint32_t ino,
+                                        uint32_t hash, uint32_t *block);
+void ext2_dindex_found(ext2_mount_t *mnt, uint32_t ino, uint32_t hash,
+                       uint32_t block);
+void ext2_dindex_add(ext2_mount_t *mnt, uint32_t ino, const char *name);
+void ext2_dindex_drop(ext2_mount_t *mnt, uint32_t ino);
+void ext2_dindex_build(ext2_mount_t *mnt, uint32_t ino);
+
 /* Directory blocks come from disk and are untrusted. True when the record at
  * `offset` lies inside its block and is long enough for its own name; only
  * then may its fields be used to compute sizes or to edit the block. */
@@ -124,6 +155,7 @@ int ext2_readdir_batch_impl(vfs_node_t *node, uint64_t cookie,
                             readdir_emit_t emit, void *ctx);
 vfs_node_t      *ext2_finddir_impl(vfs_node_t *node, char *name);
 vfs_node_t      *ext2_finddir_vfs(vfs_node_t *node, char *name);
+void             ext2_node_drop(vfs_node_t *node);
 int              ext2_create_impl(vfs_node_t *node, char *name, uint16_t permission);
 int              ext2_mkdir_impl(vfs_node_t *node, char *name, uint16_t permission);
 
@@ -133,6 +165,8 @@ uint32_t ext2_write_impl(vfs_node_t *node, uint32_t offset, uint32_t size,
                          uint8_t *buffer);
 uint32_t ext2_append_impl(vfs_node_t *node, uint32_t size, uint8_t *buffer,
                           uint32_t *end_offset);
+void     ext2_node_written(vfs_node_t *node, uint32_t offset, uint32_t length,
+                           const uint8_t *buffer);
 int      ext2_truncate_impl(vfs_node_t *node, uint32_t new_len);
 int      ext2_fallocate_impl(vfs_node_t *node, int mode, uint32_t offset,
                               uint32_t len);

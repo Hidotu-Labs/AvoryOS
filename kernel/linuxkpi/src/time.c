@@ -23,13 +23,16 @@ void linuxkpi_jiffies_sync(void) {
   unsigned long now = (unsigned long)linuxkpi_monotonic_ms();
   unsigned long cur = __atomic_load_n(&jiffies, __ATOMIC_RELAXED);
 
+  if (now <= cur)
+    return;
+
   while (now > cur) {
     if (__atomic_compare_exchange_n(&jiffies, &cur, now, false,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-      break;
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      jiffies_64 = now;
+      return;
+    }
   }
-
-  jiffies_64 = __atomic_load_n(&jiffies, __ATOMIC_RELAXED);
 }
 
 void linuxkpi_timer_tick(void) { linuxkpi_jiffies_sync(); }
@@ -133,6 +136,10 @@ long schedule_timeout_killable(long timeout) {
   return schedule_timeout(timeout);
 }
 
+void set_user_nice(struct task_struct *p, long nice) {
+  linuxkpi_thread_set_nice(task_struct_to_thread(p), (int)nice);
+}
+
 int wake_up_process(struct task_struct *p) {
   void *thread = task_struct_to_thread(p);
 
@@ -192,14 +199,9 @@ unsigned long msleep_interruptible(unsigned int msecs) {
   return time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
 }
 
-/* usleep_range() precision: the native tick is 1 ms (HZ=1000), so the old
- * shape - schedule_timeout(usecs_to_jiffies(min)) - rounded every
- * sub-millisecond request UP to one jiffy.  That over-slept (e.g. the PSP
- * fence loop's usleep_range(60, 100) slept ~1 ms per iteration, 10x its
- * max) but never returned early, so it was not the AUTOLOAD_RLC failure.
- * Sleep the whole-millisecond part on the scheduler, then spin out the tail
- * on the calibrated TSC: the call now returns after `min` us (never before),
- * matching upstream's range-sleep semantics. */
+/* Never returns before `min` us. This used to spin away everything below a
+ * millisecond, and drivers call it in polling loops; the native scheduler can
+ * sleep to the nanosecond. */
 void usleep_range(unsigned long min, unsigned long max) {
   unsigned long long start, deadline, now;
 
@@ -216,8 +218,8 @@ void usleep_range(unsigned long min, unsigned long max) {
 
   deadline = start + (unsigned long long)min * 1000ULL;
 
-  if (min >= 1000)
-    schedule_timeout((long)msecs_to_jiffies((unsigned int)(min / 1000)));
+  /* The rest, or all of it where sleeping is not possible, is spun away. */
+  (void)linuxkpi_sleep_until_ns(deadline);
 
   for (;;) {
     now = linuxkpi_monotonic_ns();

@@ -171,6 +171,10 @@ static int test_writable(void) {
     int ro_keep = open("/mnt/Target/ro_keep.bin", O_CREAT | O_EXCL | O_RDWR, 0644);
     REQUIRE(ro_keep >= 0 && write(ro_keep, "ro", 2) == 2 && close(ro_keep) == 0);
     REQUIRE(chmod("/mnt/Target/ro_keep.bin", 0444) == 0);
+    const struct timespec ro_ts[2] = {{1700000004, 0}, {1700000004, 0}};
+    REQUIRE(utimensat(AT_FDCWD, "/mnt/Target/ro_keep.bin", ro_ts, 0) == 0);
+    REQUIRE(open("/mnt/Target/ro_keep.bin", O_RDWR) == -1);
+    REQUIRE(truncate("/mnt/Target/ro_keep.bin", 0) == -1);
 
     const struct timespec ts[2] = {{1700000002, 0}, {1700000001, 0}};
     REQUIRE(utimensat(AT_FDCWD, mp_path, ts, 0) == 0);

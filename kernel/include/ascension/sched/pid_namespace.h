@@ -21,6 +21,7 @@ uint32_t pid_namespace_global_locked(struct thread *viewer, uint32_t local);
 uint32_t pid_namespace_visible_locked(struct thread *viewer, uint32_t global);
 uint32_t pid_namespace_global(struct thread *viewer, uint32_t local);
 uint32_t pid_namespace_visible(struct thread *viewer, uint32_t global);
+/* The index-th process that viewer can see. */
 bool pid_namespace_nth(struct thread *viewer, uint32_t index, uint32_t *global);
 static inline void pid_namespace_cleanup(struct pid_namespace **ns) { pid_namespace_put(*ns); }
 #endif

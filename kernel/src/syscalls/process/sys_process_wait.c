@@ -19,6 +19,7 @@ extern bool ptrace_ever_used;
 #include <ascension/mm/vma.h>
 #include <ascension/mm/vmm.h>
 
+#include <ascension/sched/cputime.h>
 #include <ascension/sched/sched.h>
 #include <ascension/sched/jobctl.h>
 #include <ascension/sched/namespace.h>
@@ -109,7 +110,7 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
           has_matching_children = true;
           /* Job-control state changes are reported once each, without
            * reaping: WIFSTOPPED (sig << 8 | 0x7f), WIFCONTINUED (0xffff). */
-          bool live = t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD;
+          bool live = !sched_thread_is_zombie(t) && t->state != THREAD_DEAD;
           if ((options & WUNTRACED) && live && t->job_stop_signal &&
               !t->job_stop_reported) {
             stopped_tid = pid_namespace_tid(current, t);
@@ -127,7 +128,7 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
               process_fill_thread_rusage(t, &kru, false);
             break;
           }
-          if (t->state == THREAD_ZOMBIE &&
+          if (sched_thread_is_zombie(t) &&
               (!t->tracer_tid || t->tracer_tid == current->tid)) {
             zombie = t;
             zombie_owner = owner;
@@ -239,6 +240,7 @@ static uint64_t sys_wait4(uint64_t pid, uint64_t wstatus_ptr, uint64_t options,
       // kernel stack.  On SMP the awakened parent can run concurrently with
       // process_do_exit(), so direct reaping here would free a live stack.
       TSC_BEGIN(wait4_reap);
+      sched_cputime_add_child(current, zombie);
       sched_queue_reap_and_wait(zombie);
       TSC_END(wait4_reap);
 
@@ -428,7 +430,7 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
 
         has_matching_children = true;
 
-        bool live = t->state != THREAD_ZOMBIE && t->state != THREAD_DEAD;
+        bool live = !sched_thread_is_zombie(t) && t->state != THREAD_DEAD;
         if ((options & WSTOPPED) && live && t->job_stop_signal &&
             !t->job_stop_reported) {
           job_code = CLD_STOPPED;
@@ -451,7 +453,7 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
           break;
         }
 
-        if ((options & WEXITED) && t->state == THREAD_ZOMBIE &&
+        if ((options & WEXITED) && sched_thread_is_zombie(t) &&
             (!t->tracer_tid || t->tracer_tid == current->tid)) {
           zombie = t;
           zombie_owner = owner;
@@ -596,6 +598,7 @@ static uint64_t sys_waitid(uint64_t idtype_val, uint64_t id_val,
 
       if (!(options & WNOWAIT) && zombie_owner && zombie_owner->tgid == current->tgid) {
         /* Consume the zombie – wait until child is truly off-CPU first */
+        sched_cputime_add_child(current, zombie);
         sched_queue_reap_and_wait(zombie);
       }
 

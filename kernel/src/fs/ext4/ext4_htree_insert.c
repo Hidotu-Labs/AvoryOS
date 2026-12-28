@@ -464,6 +464,7 @@ int ext4_htree_add_entry(
         directory_inode->i_size / mount->block_size;
 
     uint64_t new_physical_block;
+    uint32_t new_block_count;
 
     if (ext4_alloc_extent(
             mount,
@@ -471,7 +472,8 @@ int ext4_htree_add_entry(
             directory_inode_number,
             new_logical_block,
             1,
-            &new_physical_block) != 0) {
+            &new_physical_block,
+            &new_block_count) != 0) {
         goto cleanup;
     }
 

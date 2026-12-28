@@ -1,74 +1,9 @@
-#include "drivers/net/e1000.h"
-#include "drivers/net/e1000_regs.h"
-#include "console/klog.h"
-#include <ascension/cpu/tsc.h>
-#include "drivers/manager/device.h"
-#include "drivers/pci/pci.h"
-#include "drivers/pci/pci_irq.h"
-#include <ascension/fs/sysfs_pci.h>
-#include "hal/hal.h"
-#include "lib/string.h"
-#include <ascension/mm/pmm.h>
-#include <ascension/mm/vmm.h>
-#include <ascension/mm/dma_alloc.h>
-#include "net/core.h"
-#include "apic/lapic_timer.h"
-#include <ascension/sched/sched.h>
-#include <ascension/sched/wait.h>
-#include "smp/smp.h"
-#include <ascension/socket/af_netlink.h>
-
-#define PCI_COMMAND_MEMORY (1u << 1)
-#define PCI_COMMAND_MASTER (1u << 2)
-#define PCI_COMMAND_INTX_DISABLE (1u << 10)
-#define RESET_TIMEOUT_MS 100u
+#include "e1000_internal.h"
 #define EEPROM_TIMEOUT_MS 20u
 #define RING_COUNT 256u
 #define BUFFER_SIZE 2048u
 #define TX_TIMEOUT_MS 2000u
-#define SERVICE_INTERVAL_MS 100u
 #define RX_POLL_BUDGET 64u
-#define RX_INT_MASK (E1000_INT_RXDMT0 | E1000_INT_RXO | E1000_INT_RXT0)
-
-extern const char *kernel_boot_cmdline;
-
-struct e1000_profile {
-  const char *driver_name;
-  const char *log_tag;
-  uint16_t vendor_id;
-  uint16_t device_id;
-  uint32_t mmio_size;
-  uint32_t eerd_start;
-  uint32_t eerd_done;
-  uint8_t eerd_address_shift;
-  uint8_t eerd_data_shift;
-};
-
-static const struct e1000_profile profile_82540em = {
-    .driver_name = "e1000",
-    .log_tag = "E1000",
-    .vendor_id = E1000_VENDOR,
-    .device_id = E1000_82540EM,
-    .mmio_size = E1000_MMIO_SIZE,
-    .eerd_start = E1000_EERD_START,
-    .eerd_done = E1000_EERD_DONE,
-    .eerd_address_shift = E1000_EERD_ADDR_SHIFT,
-    .eerd_data_shift = E1000_EERD_DATA_SHIFT,
-};
-
-/* QEMU e1000e models the Intel 82574L. Its EERD address and DONE fields use
- * the newer layout; keep it separate from the 82540EM profile above. */
-static const struct e1000_profile profile_82574l = {
-    .driver_name = "e1000e",
-    .log_tag = "E1000E",
-    .vendor_id = E1000_VENDOR,
-    .device_id = E1000E_82574L,
-    .mmio_size = E1000_MMIO_SIZE,
-    .eerd_start = E1000E_EERD_START,
-    .eerd_done = E1000E_EERD_DONE,
-    .eerd_address_shift = E1000E_EERD_ADDR_SHIFT,
-    .eerd_data_shift = E1000E_EERD_DATA_SHIFT,
-};
 
 struct e1000_rx_desc {
   uint64_t address;
@@ -87,41 +22,16 @@ struct e1000_tx_desc {
 _Static_assert(sizeof(struct e1000_rx_desc) == 16, "RX descriptor layout");
 _Static_assert(sizeof(struct e1000_tx_desc) == 16, "TX descriptor layout");
 
-struct e1000 {
-  const struct e1000_profile *profile;
-  struct pci_device *pci;
-  volatile uint8_t *regs;
-  uint16_t saved_command;
-  uint8_t mac[6];
-  uint64_t cycles_per_ms;
-  struct net_device netdev;
-  spinlock_t lock;
-  struct pci_irq irq;
-  dma_buffer_t *rx_ring, *tx_ring, *rx_data, *tx_data;
-  uint16_t rx_next, tx_next, tx_clean, tx_pending;
-  bool bound, active, rx_discard, rx_poll_pending, quarantined;
-  /* Only task context takes changing; IRQ/data paths take lock and check active. */
-  bool changing, carrier, notify_link, test_configured, test_stall, restore_default;
-  wait_queue_t changing_wq;
-  uint64_t tx_progress_ms;
-  uint32_t last_cause;
-};
+static bool reset_device(struct e1000 *dev);
 
 /* Stable control blocks keep queued net_packet/sysfs references and installed
  * IRQ callbacks valid across unbind. The legacy IRQ registry has no concurrent
  * uninstall grace period, so each slot installs its callback once per boot.
  * DMA allocations are still released after a successful stop/reset. */
-static struct e1000 controllers[NET_DEVICE_MAX];
-static bool shutting_down, monitor_started, monitor_changing;
-static wait_queue_t monitor_wait;
+struct e1000 e1000_controllers[NET_DEVICE_MAX];
+bool shutting_down, monitor_started, monitor_changing;
+wait_queue_t monitor_wait;
 static wait_queue_t monitor_changing_wq;
-static wait_queue_entry_t monitor_entry;
-static void service_worker(void);
-static bool start(struct net_device *netdev);
-static void stop(struct net_device *netdev);
-static bool link_up(struct net_device *netdev);
-static int transmit(struct net_device *netdev, const void *frame, size_t length);
-static bool reset_device(struct e1000 *dev);
 
 enum e1000e_irq_policy {
   E1000E_IRQ_AUTO,
@@ -156,11 +66,7 @@ static enum e1000e_irq_policy e1000e_irq_policy(void) {
   return E1000E_IRQ_AUTO;
 }
 
-static const struct net_device_ops ops = {
-    .start = start, .stop = stop, .link_up = link_up, .transmit = transmit,
-};
-
-static void wait_flag_lock(bool *flag, wait_queue_t *wq) {
+void wait_flag_lock(bool *flag, wait_queue_t *wq) {
   while (__atomic_test_and_set(flag, __ATOMIC_ACQUIRE)) {
     struct thread *self = sched_get_current();
     hal_irq_state_t irq_flags = hal_irq_save();
@@ -189,19 +95,6 @@ static void wait_flag_lock(bool *flag, wait_queue_t *wq) {
   }
 }
 
-static void wait_flag_unlock(bool *flag, wait_queue_t *wq) {
-  __atomic_clear(flag, __ATOMIC_RELEASE);
-  wait_queue_wake_one(wq);
-}
-
-static void lifecycle_lock(struct e1000 *dev) {
-  wait_flag_lock(&dev->changing, &dev->changing_wq);
-}
-
-static void lifecycle_unlock(struct e1000 *dev) {
-  wait_flag_unlock(&dev->changing, &dev->changing_wq);
-}
-
 static bool ensure_worker(void) {
   wait_flag_lock(&monitor_changing, &monitor_changing_wq);
   if (!monitor_started) {
@@ -219,20 +112,8 @@ static bool ensure_worker(void) {
   return ready;
 }
 
-static uint32_t read32(struct e1000 *dev, uint32_t reg) {
-  return *(volatile uint32_t *)(dev->regs + reg);
-}
-
-static void write32(struct e1000 *dev, uint32_t reg, uint32_t value) {
-  *(volatile uint32_t *)(dev->regs + reg) = value;
-}
-
-static void flush(struct e1000 *dev) {
-  (void)read32(dev, E1000_STATUS);
-}
-
 /* TSC deadlines work during early boot, without scheduler/timer IRQ progress. */
-static bool wait32(struct e1000 *dev, uint32_t reg, uint32_t mask,
+bool e1000_wait32(struct e1000 *dev, uint32_t reg, uint32_t mask,
                    uint32_t expected, unsigned timeout_ms) {
   uint64_t start = hal_cpu_cycle_count();
   do {
@@ -246,7 +127,7 @@ static bool wait32(struct e1000 *dev, uint32_t reg, uint32_t mask,
   return false;
 }
 
-static void delay_ms(struct e1000 *dev, unsigned ms) {
+void delay_ms(struct e1000 *dev, unsigned ms) {
   struct thread *self = sched_get_current();
   hal_irq_state_t flags = hal_irq_save();
   hal_irq_restore(flags);
@@ -274,15 +155,10 @@ static void delay_ms(struct e1000 *dev, unsigned ms) {
     hal_cpu_relax();
 }
 
-static void set_command(struct e1000 *dev, uint16_t command) {
-  struct pci_device *pci = dev->pci;
-  pci_config_write16(pci->bus, pci->slot, pci->func, 0x04, command);
-}
-
 /* Leave failed probes and stopped devices unable to initiate DMA or deliver
  * controller interrupts. Keep register decoding enabled while the persistent
  * slot owns MMIO. */
-static void quiesce(struct e1000 *dev) {
+void e1000_quiesce(struct e1000 *dev) {
   if (dev->regs) {
     write32(dev, E1000_IMC, UINT32_MAX);
     write32(dev, E1000_RCTL, 0);
@@ -311,7 +187,7 @@ static bool valid_mac(const uint8_t mac[6]) {
   return !zero && !(mac[0] & 1);
 }
 
-static bool read_mac(struct e1000 *dev) {
+bool read_mac(struct e1000 *dev) {
   /* RAR0 normally holds the auto-loaded permanent address after reset. */
   uint32_t low = read32(dev, E1000_RAL0);
   uint32_t high = read32(dev, E1000_RAH0);
@@ -326,7 +202,7 @@ static bool read_mac(struct e1000 *dev) {
   for (unsigned i = 0; i < 3; i++) {
     write32(dev, E1000_EERD,
             (i << dev->profile->eerd_address_shift) | dev->profile->eerd_start);
-    if (!wait32(dev, E1000_EERD, dev->profile->eerd_done,
+    if (!e1000_wait32(dev, E1000_EERD, dev->profile->eerd_done,
                 dev->profile->eerd_done,
                 EEPROM_TIMEOUT_MS))
       return false;
@@ -379,7 +255,7 @@ static void reclaim_tx(struct e1000 *dev) {
   }
 }
 
-static int transmit(struct net_device *netdev, const void *frame, size_t length) {
+int e1000_transmit(struct net_device *netdev, const void *frame, size_t length) {
   struct e1000 *dev = netdev->driver_private;
   if (!frame || length < 14 || length > NET_FRAME_MAX - 4) {
     __atomic_fetch_add(&netdev->stats.tx_errors, 1, __ATOMIC_RELAXED);
@@ -431,7 +307,7 @@ static int transmit(struct net_device *netdev, const void *frame, size_t length)
 
 /* Run from the service thread with dev->lock held. RX interrupts are masked
  * while polling; return true when another bounded pass is needed. */
-static bool drain_rx(struct e1000 *dev) {
+bool drain_rx(struct e1000 *dev) {
   struct e1000_rx_desc *ring = dev->rx_ring->virt;
   struct net_rx_frame frames[RX_POLL_BUDGET];
   size_t frame_count = 0;
@@ -476,7 +352,7 @@ static bool drain_rx(struct e1000 *dev) {
 }
 
 static void interrupt_slot(unsigned index) {
-  struct e1000 *dev = &controllers[index];
+  struct e1000 *dev = &e1000_controllers[index];
   bool wake_poller = false;
   spinlock_acquire(&dev->lock);
   if (dev->active) {
@@ -592,7 +468,7 @@ static void program_rings(struct e1000 *dev) {
   spinlock_release(&dev->lock);
 }
 
-static bool start_device(struct e1000 *dev) {
+bool start_device(struct e1000 *dev) {
   struct net_device *netdev = &dev->netdev;
   if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) || dev->quarantined)
     return false;
@@ -617,7 +493,7 @@ static bool start_device(struct e1000 *dev) {
     free_dma(dev);
     return false;
   }
-  unsigned index = dev - controllers;
+  unsigned index = dev - e1000_controllers;
   if (dev->irq.mode == PCI_IRQ_NONE) {
     uint32_t modes = PCI_IRQ_MODE_INTX;
     enum e1000e_irq_policy policy = E1000E_IRQ_INTX;
@@ -664,7 +540,7 @@ static bool start_device(struct e1000 *dev) {
   return true;
 }
 
-static bool start(struct net_device *netdev) {
+bool e1000_start(struct net_device *netdev) {
   struct e1000 *dev = netdev->driver_private;
   lifecycle_lock(dev);
   bool ok = start_device(dev);
@@ -672,7 +548,7 @@ static bool start(struct net_device *netdev) {
   return ok;
 }
 
-static bool link_up(struct net_device *netdev) {
+bool link_up(struct net_device *netdev) {
   struct e1000 *dev = netdev->driver_private;
   spinlock_acquire(&dev->lock);
   bool up = dev->active && (read32(dev, E1000_STATUS) & E1000_STATUS_LU);
@@ -698,7 +574,7 @@ static bool reset_device(struct e1000 *dev) {
     dev->netdev.stats.link_changes++;
   }
   dev->notify_link = true;
-  quiesce(dev);
+  e1000_quiesce(dev);
   bool dma = dev->rx_ring || dev->tx_ring || dev->rx_data || dev->tx_data;
   spinlock_release(&dev->lock);
   if (!mask_msi(dev, true))
@@ -712,7 +588,7 @@ static bool reset_device(struct e1000 *dev) {
     flush(dev);
   }
   if (dma) {
-    if (!wait32(dev, E1000_CTRL, E1000_CTRL_RST, 0, RESET_TIMEOUT_MS)) {
+    if (!e1000_wait32(dev, E1000_CTRL, E1000_CTRL_RST, 0, RESET_TIMEOUT_MS)) {
       dev->quarantined = true;
       dev->netdev.stats.recovery_failures++;
       kprintf("[%s] %s reset timeout; DMA buffers quarantined\n",
@@ -720,13 +596,13 @@ static bool reset_device(struct e1000 *dev) {
       return false;
     }
     delay_ms(dev, 10);
-    quiesce(dev);
+    e1000_quiesce(dev);
     dev->netdev.stats.resets++;
   }
   return !dev->quarantined;
 }
 
-static void stop(struct net_device *netdev) {
+void e1000_stop(struct net_device *netdev) {
   struct e1000 *dev = netdev->driver_private;
   lifecycle_lock(dev);
   if (reset_device(dev))
@@ -734,7 +610,7 @@ static void stop(struct net_device *netdev) {
   lifecycle_unlock(dev);
 }
 
-static void service_device(struct e1000 *dev) {
+void service_device(struct e1000 *dev) {
   if (__atomic_test_and_set(&dev->changing, __ATOMIC_ACQUIRE))
     return;
   bool stalled = false;
@@ -791,261 +667,4 @@ static void service_device(struct e1000 *dev) {
       netlink_notify_link(&dev->netdev);
   }
   lifecycle_unlock(dev);
-}
-
-static void service_worker(void) {
-  struct thread *self = sched_get_current();
-  memset(&monitor_entry, 0, sizeof(monitor_entry));
-  monitor_entry.thread = self;
-  for (;;) {
-    bool more_rx = false;
-    for (unsigned i = 0; i < NET_DEVICE_MAX; i++) {
-      struct e1000 *dev = &controllers[i];
-      spinlock_acquire(&dev->lock);
-      if (dev->active &&
-          __atomic_load_n(&dev->rx_poll_pending, __ATOMIC_ACQUIRE)) {
-        bool pending = drain_rx(dev);
-        more_rx |= pending;
-        if (!pending) {
-          __atomic_store_n(&dev->rx_poll_pending, false, __ATOMIC_RELEASE);
-          write32(dev, E1000_IMS, RX_INT_MASK);
-          flush(dev);
-        }
-      }
-      spinlock_release(&dev->lock);
-    }
-    if (!__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE))
-      for (unsigned i = 0; i < NET_DEVICE_MAX; i++)
-        service_device(&controllers[i]);
-
-    if (more_rx) {
-      sched_yield(); /* Keep each poll bounded and let other runnable work run. */
-      continue;
-    }
-
-    /* Pair waiter publication with an RX-pending recheck, so an interrupt
-     * arriving during the park handoff cannot leave the poller asleep. */
-    hal_irq_state_t flags = hal_irq_save();
-    self->wakeup_ticks = lapic_timer_get_ticks() + SERVICE_INTERVAL_MS;
-    self->state = THREAD_SLEEPING;
-    wait_queue_add(&monitor_wait, &monitor_entry);
-    bool pending = false;
-    for (unsigned i = 0; i < NET_DEVICE_MAX; i++)
-      pending |= __atomic_load_n(&controllers[i].rx_poll_pending,
-                                 __ATOMIC_ACQUIRE);
-    if (pending)
-      self->state = THREAD_RUNNING;
-    hal_irq_restore(flags);
-    if (!pending)
-      sched_yield();
-    flags = hal_irq_save();
-    self->state = THREAD_RUNNING;
-    self->wakeup_ticks = 0;
-    wait_queue_remove(&monitor_wait, &monitor_entry);
-    hal_irq_restore(flags);
-  }
-}
-
-void e1000_shutdown(void) {
-  __atomic_store_n(&shutting_down, true, __ATOMIC_RELEASE);
-  for (unsigned i = 0; i < NET_DEVICE_MAX; i++) {
-    struct e1000 *dev = &controllers[i];
-    if (!dev->pci)
-      continue;
-    stop(&dev->netdev);
-    kprintf("[%s] %s shutdown: DMA/interrupts disabled, buffers=%s\n",
-          dev->profile->log_tag, dev->netdev.name,
-          dev->quarantined ? "quarantined" : "released");
-  }
-}
-
-static int probe(struct device *device) {
-  const struct e1000_profile *profile =
-      device && device->driver ? device->driver->private_data : NULL;
-  if (!profile || !device->driver->name ||
-      strcmp(device->driver->name, profile->driver_name))
-    return -1;
-
-  struct pci_device *pci = NULL;
-  for (uint32_t i = 0; i < pci_get_device_count(); i++) {
-    struct pci_device *candidate = asc_pci_get_device(i);
-    if (candidate && candidate->kernel_device == device) {
-      pci = candidate;
-      break;
-    }
-  }
-  if (!pci || pci->linux_driver_name || pci->vendor_id != profile->vendor_id ||
-      pci->device_id != profile->device_id || pci->class_code != 2 ||
-      pci->subclass != 0)
-    return -1;
-
-  /* Supported profiles use a non-prefetchable 32-bit memory BAR0. Fail
-   * closed rather than truncating a 64-bit BAR or mapping I/O. */
-  uint32_t bar = pci->bar[0];
-  uint64_t phys = bar & ~0xfu;
-  if ((bar & 0xfu) || !phys || (phys & (PAGE_SIZE - 1)) ||
-      pci->bar_size[0] < profile->mmio_size ||
-      pci->bar_size[0] > (1ull << 32) - phys) {
-    kprintf("[%s] %s invalid BAR0\n", profile->log_tag, device->name);
-    return -1;
-  }
-  uint64_t khz = tsc_get_freq_khz();
-  if (!khz || khz > UINT64_MAX / RESET_TIMEOUT_MS)
-    return -1;
-  struct e1000 *dev = NULL;
-  for (unsigned i = 0; i < NET_DEVICE_MAX; i++) {
-    if (controllers[i].pci == pci) {
-      dev = &controllers[i];
-      break;
-    }
-    if (!controllers[i].pci && !dev)
-      dev = &controllers[i];
-  }
-  if (!dev || dev->bound || dev->quarantined)
-    return -1;
-  lifecycle_lock(dev);
-  if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) || dev->bound || dev->quarantined) {
-    lifecycle_unlock(dev);
-    return -1;
-  }
-  /* Slot addresses, locks and installed handlers survive unbind/reprobe. */
-  dev->profile = profile;
-  dev->pci = pci;
-  dev->netdev.driver_private = dev;
-  dev->cycles_per_ms = khz;
-  dev->saved_command = pci_config_read16(pci->bus, pci->slot, pci->func, 0x04);
-  set_command(dev, (dev->saved_command | PCI_COMMAND_MEMORY |
-                    PCI_COMMAND_INTX_DISABLE) & ~PCI_COMMAND_MASTER);
-
-  void *mapped = pci_map_mmio(phys, profile->mmio_size);
-  if (!mapped) {
-    kprintf("[%s] %s BAR0 mapping failed\n", profile->log_tag, device->name);
-    goto fail;
-  }
-  dev->regs = (volatile uint8_t *)mapped;
-  write32(dev, E1000_IMC, UINT32_MAX);
-  write32(dev, E1000_RCTL, 0);
-  write32(dev, E1000_TCTL, 0);
-  flush(dev);
-  (void)read32(dev, E1000_ICR);
-  uint32_t ctrl = read32(dev, E1000_CTRL);
-  if (ctrl == UINT32_MAX)
-    goto fail;
-  write32(dev, E1000_CTRL, ctrl | E1000_CTRL_RST);
-  flush(dev);
-  if (!wait32(dev, E1000_CTRL, E1000_CTRL_RST, 0, RESET_TIMEOUT_MS)) {
-    kprintf("[%s] %s reset timeout\n", profile->log_tag, device->name);
-    goto fail;
-  }
-  /* Allow EEPROM auto-read to settle before consuming RAR0 or using EERD. */
-  delay_ms(dev, 10);
-  write32(dev, E1000_IMC, UINT32_MAX);
-  write32(dev, E1000_RCTL, 0);
-  write32(dev, E1000_TCTL, 0);
-  (void)read32(dev, E1000_ICR);
-  if (!read_mac(dev)) {
-    kprintf("[%s] %s MAC/EEPROM read failed\n", profile->log_tag,
-          device->name);
-    goto fail;
-  }
-  write32(dev, E1000_CTRL, read32(dev, E1000_CTRL) | E1000_CTRL_SLU);
-  flush(dev);
-  memcpy(dev->netdev.mac, dev->mac, sizeof(dev->mac));
-  dev->netdev.driver_private = dev;
-  dev->netdev.pci = pci;
-  dev->netdev.mtu = NET_MTU_ETHERNET;
-  dev->netdev.persistent = true;
-  dev->netdev.ops = &ops;
-  if (net_device_find(dev->netdev.name))
-    dev->netdev.name[0] = 0;
-  if (net_device_register(&dev->netdev)) {
-    kprintf("[%s] %s network registration failed\n", profile->log_tag,
-          device->name);
-    goto fail;
-  }
-  dev->bound = true;
-  device->driver_data = dev;
-  dev->netdev.stats.resets++;
-  if (!dev->test_configured) {
-    const char *option = kernel_boot_cmdline ? strstr(kernel_boot_cmdline, "e1000_test_tx_stall=1") : NULL;
-    dev->test_stall = option && (option == kernel_boot_cmdline || option[-1] == ' ') &&
-                       (!option[21] || option[21] == ' ');
-    dev->test_configured = true;
-    if (dev->test_stall)
-      kprintf("[%s] %s diagnostic TX stall armed\n", profile->log_tag,
-            dev->netdev.name);
-  }
-  kprintf("[%s] %s %04x:%04x MAC %02x:%02x:%02x:%02x:%02x:%02x link=%s; "
-        "probe ready, RX/TX/DMA/interrupts disabled\n",
-        profile->log_tag, device->name, profile->vendor_id, profile->device_id,
-        dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3],
-        dev->mac[4], dev->mac[5],
-        (read32(dev, E1000_STATUS) & E1000_STATUS_LU) ? "up" : "down");
-  /* A sysfs rebind after protocol startup must reactivate this NIC without
-   * rerunning the global protocol initialization or creating new workers. */
-  if (net_get_rx_handler()) {
-    if (!start_device(dev)) {
-      net_device_unregister(&dev->netdev);
-      dev->bound = false;
-      device->driver_data = NULL;
-      goto fail;
-    }
-    dev->netdev.started = true;
-    if (dev->restore_default) {
-      net_device_set_default(dev->netdev.name);
-      dev->restore_default = false;
-    }
-  }
-  lifecycle_unlock(dev);
-  return 0;
-
-fail:
-  quiesce(dev);
-  lifecycle_unlock(dev);
-  return -1;
-}
-
-static void remove_device(struct device *device) {
-  struct e1000 *dev = device->driver_data;
-  if (!dev)
-    return;
-  dev->restore_default = net_device_is_default(&dev->netdev);
-  stop(&dev->netdev);
-  net_device_unregister(&dev->netdev);
-  dev->bound = false;
-  device->driver_data = NULL;
-}
-
-static struct device_id e1000_ids[] = {
-    {.type = ID_PCI, .pci = {.vendor = E1000_VENDOR, .device = E1000_82540EM}},
-};
-static struct device_id e1000e_ids[] = {
-    {.type = ID_PCI, .pci = {.vendor = E1000_VENDOR, .device = E1000E_82574L}},
-};
-static struct driver e1000_driver = {
-    .name = "e1000", .ids = e1000_ids, .id_count = 1,
-    .probe = probe, .remove = remove_device, .kind = DRIVER_KERNEL,
-    .private_data = (void *)&profile_82540em,
-};
-static struct driver e1000e_driver = {
-    .name = "e1000e", .ids = e1000e_ids, .id_count = 1,
-    .probe = probe, .remove = remove_device, .kind = DRIVER_KERNEL,
-    .private_data = (void *)&profile_82574l,
-};
-
-void e1000_init(void) {
-  struct driver *drivers[] = {&e1000_driver, &e1000e_driver};
-  struct bus_type *bus = asc_pci_bus_type();
-  for (unsigned i = 0; i < sizeof(drivers) / sizeof(drivers[0]); i++) {
-    drivers[i]->bus = bus;
-    dm_register_driver(drivers[i]);
-    sysfs_pci_driver_registered(drivers[i]);
-  }
-  for (uint32_t i = 0; i < pci_get_device_count(); i++) {
-    struct pci_device *pci = asc_pci_get_device(i);
-    if (pci && pci->kernel_device &&
-        (pci->kernel_device->driver == &e1000_driver ||
-         pci->kernel_device->driver == &e1000e_driver))
-      sysfs_pci_device_bound(pci->kernel_device);
-  }
 }

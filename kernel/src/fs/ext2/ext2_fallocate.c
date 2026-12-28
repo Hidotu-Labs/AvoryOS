@@ -2,10 +2,13 @@
 #include <ascension/fs/ext4/ext4_extent.h>
 
 #define EXT2_FALLOCATE_BATCH_BLOCKS 32
-#define EXT4_FALLOCATE_BATCH_BLOCKS 256
+#define EXT4_FALLOCATE_BATCH_BLOCKS 2048
 
-/* Reserve initialized blocks in bounded transactions. Newly reserved blocks
- * are zeroed before mapping them; existing mappings and bytes are untouched. */
+/* Reserve blocks in bounded transactions; existing mappings and bytes are
+ * untouched. Extent files get unwritten extents, which read as zeros without
+ * touching the data blocks: writing zeros here made programs that reserve a
+ * file before filling it write everything twice. Block-mapped files have no
+ * such marking, so their new blocks are zeroed before being mapped. */
 int ext2_fallocate_impl(vfs_node_t *node, int mode, uint32_t offset,
                         uint32_t len) {
   if (!node || (node->flags & FS_TYPE_MASK) != FS_FILE || !node->device || !len)
@@ -20,13 +23,9 @@ int ext2_fallocate_impl(vfs_node_t *node, int mode, uint32_t offset,
     return -30;
   if (!mnt->block_size)
     return -5;
-  uint32_t zero_size = mnt->block_size * EXT2_FALLOCATE_BATCH_BLOCKS;
-  if (zero_size / EXT2_FALLOCATE_BATCH_BLOCKS != mnt->block_size)
-    return -27;
-  uint8_t *zero = kmalloc(zero_size);
+  uint8_t *zero = kcalloc(1, mnt->block_size);
   if (!zero)
     return -12;
-  memset(zero, 0, zero_size);
   uint32_t end = offset + len;
   uint32_t logical = offset / mnt->block_size;
   uint32_t last = (end - 1) / mnt->block_size;
@@ -54,8 +53,9 @@ int ext2_fallocate_impl(vfs_node_t *node, int mode, uint32_t offset,
            operations++) {
         uint64_t block = 0;
         uint32_t run = 1;
+        bool unwritten;
         if (extents)
-          block = ext4_get_extent_run(mnt, &inode, logical, &run);
+          block = ext4_get_extent_state(mnt, &inode, logical, &run, &unwritten);
         else if (ext2_get_block_num_checked(mnt, &inode, logical, &block)) {
           error = -5;
           break;
@@ -73,9 +73,7 @@ int ext2_fallocate_impl(vfs_node_t *node, int mode, uint32_t offset,
           uint32_t wanted = last - logical + 1;
           if (wanted > budget) wanted = budget;
           if (wanted > run) wanted = run;
-          uint64_t goal = logical
-              ? ext4_get_block_num(mnt, &inode, logical - 1) : 0;
-          if (goal) goal++;
+          uint64_t goal = ext4_alloc_goal(mnt, &inode, node->inode, logical);
           block = ext2_alloc_run_hint(mnt, goal, wanted, &reserved);
         } else {
           block = ext2_alloc_block(mnt);
@@ -84,25 +82,13 @@ int ext2_fallocate_impl(vfs_node_t *node, int mode, uint32_t offset,
           error = -28;
           break;
         }
-        mnt->journal.phase = "fallocate-zero";
-        int zero_result = 0;
-        /* A reservation may exceed the cache-safe device transfer bound.
-         * Reuse the small zero buffer, then publish the complete mapping. */
-        for (uint32_t done = 0; done < reserved;) {
-          uint32_t count = reserved - done;
-          if (count > EXT2_FALLOCATE_BATCH_BLOCKS)
-            count = EXT2_FALLOCATE_BATCH_BLOCKS;
-          zero_result = extents
-              ? ext2_write_blocks(mnt, block + done, count, zero)
-              : ext2_write_block(mnt, block + done, zero);
-          if (zero_result) break;
-          done += count;
-        }
-        if (zero_result) {
-          for (uint32_t n = 0; n < reserved; n++)
-            ext2_free_block(mnt, block + n);
-          error = -5;
-          break;
+        if (!extents) {
+          mnt->journal.phase = "fallocate-zero";
+          if (ext2_write_block(mnt, block, zero)) {
+            ext2_free_block(mnt, block);
+            error = -5;
+            break;
+          }
         }
         /* Mapping helpers can change indirect/tree roots before failing.
          * Persist that inode snapshot even on the error path. */
@@ -110,7 +96,7 @@ int ext2_fallocate_impl(vfs_node_t *node, int mode, uint32_t offset,
         mnt->journal.phase = "fallocate-mapping";
         int result = extents
             ? ext4_extent_insert(mnt, &inode, node->inode, logical, block,
-                                 (uint16_t)reserved)
+                                 (uint16_t)(reserved | EXT4_EXT_INIT_MAX_LEN))
             : ext2_set_block_num(mnt, &inode, logical, block);
         if (result) {
           /* A failed metadata write can already have reached the disk. Do

@@ -29,6 +29,8 @@ struct vgpu_scanout_damage {
 };
 struct vgpu_scanout_source {
     const void *pixels;
+    const uint64_t *sg_pages;
+    uint64_t hhdm;
     uint64_t size, offset;
     uint32_t width, height, pitch, x, y, view_width, view_height;
 };

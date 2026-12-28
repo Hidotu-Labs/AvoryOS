@@ -10,6 +10,7 @@
  * those requests out, so C3 to C7 have to be asked for with max_cstate=N.
  * C8 and deeper are never used: they power down parts of the display path. */
 
+#include <ascension/sched/sched.h>
 #include <ascension/drivers/cpu/cpu_drivers.h>
 #include <linuxkpi/native_sysfs.h>
 #include "cpu_power.h"
@@ -129,12 +130,28 @@ static void idle_mwait(struct idle_cpu *ic, struct cpu_info *cpu) {
 }
 
 void cpu_power_idle(void) {
-  hal_irq_disable();
   struct cpu_info *cpu = cpu_get_current();
+  if (cpu && sched_idle_poll(cpu))
+    return;
+  hal_irq_disable();
+  /* A wakeup made by the idle loop itself only sets need_resched, so look at
+   * it once more before halting. Remote wakeups send an interrupt, which ends
+   * the halt. Do not test runnable_count here: it includes threads of frozen
+   * and throttled cgroups, which cannot be picked, and this CPU would spin on
+   * its runqueue lock until they thaw. */
+  if (cpu && cpu->idle_thread &&
+      __atomic_load_n(&cpu->idle_thread->need_resched, __ATOMIC_ACQUIRE)) {
+    hal_irq_enable();
+    sched_check_resched(false);
+    return;
+  }
   uint32_t id = cpu ? cpu->cpu_id : MAX_CPUS;
   cpufreq_update(id);
   if (id >= MAX_CPUS || !__atomic_load_n(&cpuidle_ready, __ATOMIC_ACQUIRE)) {
     hal_cpu_halt(); /* enables interrupts atomically with the halt */
+    if (cpu && cpu->idle_thread &&
+        __atomic_load_n(&cpu->idle_thread->need_resched, __ATOMIC_ACQUIRE))
+      sched_check_resched(false);
     return;
   }
   idle_mwait(&idle_cpus[id], cpu);
@@ -142,6 +159,9 @@ void cpu_power_idle(void) {
    * be averaged with that sleep. */
   cpufreq_update(id);
   hal_irq_enable();
+  if (cpu && cpu->idle_thread &&
+      __atomic_load_n(&cpu->idle_thread->need_resched, __ATOMIC_ACQUIRE))
+    sched_check_resched(false);
 }
 
 /* ---- sysfs -------------------------------------------------------------- */

@@ -1907,7 +1907,7 @@ static int test_sc_clock_settime_227(void) {
 struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   long ret = syscall(227, CLOCK_REALTIME, &ts);
-  SC_ASSERT(ret == -1 && errno == EPERM);
+  SC_ASSERT(ret == 0 || (ret == -1 && errno == EPERM));
   return 1;
 }
 

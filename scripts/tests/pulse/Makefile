@@ -9,7 +9,7 @@ KERN_CFLAGS := -Ishims $(CFLAGS)
 LDFLAGS := -lm
 
 SRCS := pulse_sim.c ../../../kernel/src/lib/rbtree.c
-KERN_SRCS := pulse_kern_test.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
+KERN_SRCS := pulse_kern_test.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
 
 .PHONY: all test bench clean
 
@@ -31,20 +31,20 @@ pulse_kern_test_vane: $(KERN_SRCS) ../../../kernel/include/ascension/sched/pulse
 
 
 
-pulse_diff_driver_rb.o: pulse_diff_driver.c pulse_diff_ops.h ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/include/ascension/sched/pulse.h
+pulse_diff_driver_rb.o: pulse_diff_driver.c pulse_diff_ops.h ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/include/ascension/sched/pulse.h
 	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -c -o $@ $<
 
-pulse_diff_driver_bkt.o: pulse_diff_driver.c pulse_diff_ops.h ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/include/ascension/sched/pulse.h
+pulse_diff_driver_bkt.o: pulse_diff_driver.c pulse_diff_ops.h ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/include/ascension/sched/pulse.h
 	$(CC) $(KERN_CFLAGS) -DDIFF_BACKEND_BUCKET=1 -c -o $@ $<
 
-pulse_diff_driver_vane.o: pulse_diff_driver.c pulse_diff_ops.h ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/include/ascension/sched/pulse.h
+pulse_diff_driver_vane.o: pulse_diff_driver.c pulse_diff_ops.h ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/include/ascension/sched/pulse.h
 	$(CC) $(KERN_CFLAGS) -DDIFF_BACKEND_VANE=1 -c -o $@ $<
 
 pulse_diff_test: pulse_diff_test.c pulse_diff_driver_rb.o pulse_diff_driver_bkt.o pulse_diff_driver_vane.o ../../../kernel/src/lib/rbtree.c
 	$(CC) $(KERN_CFLAGS) -o $@ $^ $(LDFLAGS)
 
-pulse_vane_test: pulse_vane_test.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -o $@ pulse_vane_test.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse_vane_test: pulse_vane_test.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -o $@ pulse_vane_test.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
 
 
@@ -55,13 +55,13 @@ pulse_vane_test: pulse_vane_test.c ../../../kernel/src/sched/pulse/pulse.c ../..
 
 
 
-pulse_bench_rbtree: pulse_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+pulse_bench_rbtree: pulse_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
 	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -o $@ $^ $(LDFLAGS)
 
-pulse_bench_bucket: pulse_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+pulse_bench_bucket: pulse_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
 	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -o $@ $^ $(LDFLAGS)
 
-pulse_bench_vane: pulse_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+pulse_bench_vane: pulse_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
 	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -o $@ $^ $(LDFLAGS)
 
 
@@ -79,36 +79,36 @@ bench: pulse_bench_rbtree pulse_bench_bucket pulse_bench_vane
 	./pulse_bench_vane
 
 # Phase 7: EEVDF vs PULSE host microbench (rb / bucket x window on/off)
-pulse7_bench_rb: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse7_bench_rb: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse7_bench_rb_win0: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -DPULSE_WINDOW_ENABLED=0 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse7_bench_rb_win0: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -DPULSE_WINDOW_ENABLED=0 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse7_bench_bucket: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse7_bench_bucket: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse7_bench_bucket_win0: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -DPULSE_WINDOW_ENABLED=0 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse7_bench_bucket_win0: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -DPULSE_WINDOW_ENABLED=0 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse7_bench_vane: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse7_bench_vane: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse7_bench_vane_win0: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -DPULSE_WINDOW_ENABLED=0 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
-
-
+pulse7_bench_vane_win0: pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -DPULSE_WINDOW_ENABLED=0 -o $@ pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
 
 
-pulse_fair_rb: pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -o $@ pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse_fair_vane: pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -o $@ pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse_fair_bucket: pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -o $@ pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse_fair_rb: pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -o $@ pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+
+pulse_fair_vane: pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -o $@ pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+
+pulse_fair_bucket: pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -o $@ pulse_fair_ratio.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
 
 .PHONY: fair
@@ -117,14 +117,14 @@ fair: pulse_fair_rb pulse_fair_vane pulse_fair_bucket
 	./pulse_fair_vane
 	./pulse_fair_bucket
 
-pulse_rq_bench_rb: pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse_rq_bench_rb: pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse_rq_bench_vane: pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse_rq_bench_vane: pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse_rq_bench_bucket: pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse_rq_bench_bucket: pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_BUCKET=1 -DPULSE_WINDOW_ENABLED=1 -o $@ pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
 
 
@@ -152,19 +152,19 @@ clean:
 
 
 
-pulse_scatter_rb: pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -o $@ pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse_scatter_rb: pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_RBTREE=1 -o $@ pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
-pulse_scatter_vane: pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -o $@ pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
+pulse_scatter_vane: pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+	$(CC) $(KERN_CFLAGS) -DPULSE_RQ_BACKEND_VANE=1 -o $@ pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c $(LDFLAGS)
 
 # --- Layout audit + RB slim configurations (compact/slim entity) ---
 # Audit prints pulse_entity/pulse_rq/vane_tree layouts as JSON for the
 # configuration selected by the command-line macros.
-PULSE_SRCS := ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-BENCH_SRCS := pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
-P7_SRCS := pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
-SCATTER_SRCS := pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+PULSE_SRCS := ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+BENCH_SRCS := pulse_rq_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
+P7_SRCS := pulse7_host_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/sched/eevdf/eevdf.c ../../../kernel/src/lib/rbtree.c
+SCATTER_SRCS := pulse_scatter_bench.c ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/src/lib/rbtree.c
 VANE72_FLAGS := -DPULSE_RQ_SLIM48=1 -DPULSE_ENTITY_COMPACT=1 -DPULSE_ENTITY_BITPACK=1 -DPULSE_ENTITY_SLICE32=1
 
 pulse_audit_rb: pulse_audit.c ../../../kernel/src/lib/rbtree.c
@@ -213,7 +213,7 @@ audit: pulse_audit_rb pulse_audit_rbprime pulse_audit_rb48 pulse_audit_vane puls
 # (slice32 + compact + bitpacked entity, slim48 pulse block; the plain
 # pulse_kern_test_vane / pulse_bench_vane targets above build the same
 # core with the stock entity layout)
-pulse_diff_driver_vane72.o: pulse_diff_driver.c pulse_diff_ops.h ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/include/ascension/sched/pulse.h
+pulse_diff_driver_vane72.o: pulse_diff_driver.c pulse_diff_ops.h ../../../kernel/src/sched/pulse/pulse.c ../../../kernel/src/sched/pulse/pulse_pick.c ../../../kernel/src/sched/pulse/pulse_vane.c ../../../kernel/src/lib/vane_tree.c ../../../kernel/include/ascension/sched/pulse.h
 	$(CC) $(KERN_CFLAGS) -DDIFF_BACKEND_VANE=1 $(VANE72_FLAGS) -c -o $@ $<
 pulse_vane72_diff_test: pulse_diff_test.c pulse_diff_driver_rb.o pulse_diff_driver_bkt.o pulse_diff_driver_vane72.o ../../../kernel/src/lib/rbtree.c
 	$(CC) $(KERN_CFLAGS) -DPULSE_ENTITY_COMPACT=1 -DPULSE_RQ_SLIM48=1 -o $@ pulse_diff_test.c pulse_diff_driver_rb.o pulse_diff_driver_bkt.o pulse_diff_driver_vane72.o ../../../kernel/src/lib/rbtree.c $(LDFLAGS)

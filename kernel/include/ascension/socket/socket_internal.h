@@ -68,6 +68,9 @@ typedef struct unix_sock {
   bool dgram_peer;
   struct unix_sock *listener; // Listening socket we're connecting to
   uint32_t owner_pid;
+  /* When owner_pid took ownership. PIDs are recycled, so a task that started
+   * later than this is a different process (SO_PEERPIDFD). */
+  uint64_t owner_since_ms;
   uint32_t owner_group_count;
   uint32_t owner_groups[32];
   uint32_t owner_uid;
@@ -116,6 +119,7 @@ typedef struct unix_sock {
   // FreezeDetector SIGABRT). Updated on every successful live query plus at
   // link/accept time; returned when the peer is gone but was connected.
   uint32_t peer_cred_pid;
+  uint64_t peer_cred_since_ms;
   uint32_t peer_group_count;
   uint32_t peer_groups[32];
   uint32_t peer_cred_uid;
@@ -137,16 +141,19 @@ typedef struct unix_sock {
   struct unix_scm_msg *scm_queue_tail;
   size_t bytes_written;                // Total stream bytes written into this socket's recv_buf
   size_t bytes_read;                   // Total stream bytes read from this socket's recv_buf
+  size_t trim_mark;                    // bytes_written at the last idle trim pass
   bool scm_cred_pending;               // Sender credentials for SO_PASSCRED
   int scm_cred_pid;
   int scm_cred_uid;
   int scm_cred_gid;
 } unix_sock_t;
 
-/* Keep supplementary credentials independent of the peer task's lifetime
+/* Also carries the ownership time that qualifies peer_cred_pid.
+ * Keep supplementary credentials independent of the peer task's lifetime
  * and later setgroups() calls, just like the UID/GID connection snapshot. */
 static inline void unix_cache_peer_groups(unix_sock_t *sock,
                                           const unix_sock_t *peer) {
+  sock->peer_cred_since_ms = peer->owner_since_ms;
   sock->peer_group_count = peer->owner_group_count;
   for (uint32_t i = 0; i < sock->peer_group_count; i++)
     sock->peer_groups[i] = peer->owner_groups[i];
@@ -207,6 +214,11 @@ int unix_socket_listen(socket_t *sock, int backlog);
 int unix_socket_accept(socket_t *sock, socket_t **newsock);
 ssize_t unix_socket_send(socket_t *sock, const void *buf, size_t len,
                          int flags);
+/* SO_RCVTIMEO and SO_SNDTIMEO as milliseconds, 0 for none. The layout follows
+ * from the length: 8 bytes are an old 32-bit program's struct timeval. */
+int socket_timeval_get(const void *optval, int optlen); /* negative: errno */
+int socket_timeval_put(void *optval, int *optlen, int klen, int ms);
+uint64_t socket_timeout_deadline(int ms); /* in lapic ticks, 0 for never */
 ssize_t unix_socket_recv(socket_t *sock, void *buf, size_t len, int flags);
 
 // Socket buffer management

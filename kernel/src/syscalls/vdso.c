@@ -43,6 +43,7 @@ struct vdso_data {
     uint64_t boot_mono_nsec;
 };
 
+#ifndef VDSO_HOST_TEST
 static inline const struct vdso_data *get_vdso_data(void) {
     uintptr_t rip;
     __asm__ volatile("lea (%%rip), %0" : "=r"(rip));
@@ -55,6 +56,7 @@ static inline uint64_t rdtsc(void) {
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
 }
+#endif
 
 /* Return elapsed time from the current TSC base, including the monotonic
  * offset carried across ACPI S3. The same elapsed value feeds monotonic and

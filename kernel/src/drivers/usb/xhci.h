@@ -84,18 +84,24 @@ struct xhci_isoch_state {
   uint8_t cycle;
   uint8_t endpoint_id;
   uint16_t max_packet;
+  uint8_t max_burst; /* Packets per burst, less one */
   uint8_t interval;
+  uint32_t interval_bytes; /* Largest TD: the bytes of one service interval */
   struct usb_isoch_packet * volatile packets[XHCI_ISOCH_RING_TRBS];
   uint32_t submitted;
   uint32_t completed;
   uint32_t errors;
   uint32_t cancellations;
+  uint32_t ring_empty; /* Ring Underrun/Overrun: nothing queued in time */
   uint32_t doorbells;
   volatile uint32_t submitting;
   volatile uint32_t reserved;
   bool quarantined;
   volatile bool stopping;
   volatile bool disconnected;
+  /* A Missed Service Error was reported: the controller skipped TDs, which get
+   * no event of their own. The next completion retires them. */
+  volatile bool skipped;
 };
 
 /* Bulk endpoint state.  A transfer is one TD of at most XHCI_BULK_MAX_TRBS
@@ -165,6 +171,8 @@ struct xhci_controller {
   struct xhci_slot slots[256];
   struct xhci_interrupt_state interrupt_pipes[XHCI_MAX_INTERRUPT_PIPES];
   struct xhci_isoch_state isoch_streams[XHCI_MAX_ISOCH_STREAMS];
+  /* An isochronous event arrived; the interrupt handler refills the stream. */
+  volatile bool isoch_event;
   struct xhci_bulk_state bulk_pipes[XHCI_MAX_BULK_PIPES];
   uint32_t pending_ports;
   uint32_t connected_ports;
@@ -262,6 +270,9 @@ struct xhci_controller {
 };
 
 void xhci_init(void);
+/* Before reboot or power-off: stop the controllers and give the ports they
+ * share with EHCI back to it. */
+void xhci_shutdown(void);
 void xhci_msix_watchdog(void);
 void xhci_diag(struct usb_diag *d);
 /* Per-pipe state for a generic (xHCI) interrupt pipe: endpoint state from the

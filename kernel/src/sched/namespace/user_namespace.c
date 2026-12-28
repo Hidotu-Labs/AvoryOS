@@ -1,4 +1,5 @@
 #include <ascension/sched/user_namespace.h>
+#include <ascension/sched/capability.h>
 #include <ascension/sched/sched.h>
 #include <ascension/mm/heap.h>
 #include "../../lib/string.h"
@@ -29,6 +30,7 @@ struct user_namespace *user_namespace_create(struct user_namespace *parent) {
   spinlock_init(&ns->lock);
   ns->level = level;
   ns->parent = user_namespace_get(parent);
+  ns->owner_uid = sched_get_current()->euid;
   return ns;
 }
 
@@ -66,35 +68,54 @@ void user_namespace_mark_owned(struct thread *t, unsigned kind) {
   spinlock_release(&t->namespace_lock);
 }
 
-bool user_namespace_setgroups_denied(struct thread *t) {
-  struct user_namespace *ns = user_namespace_from_thread(t);
-  if (!ns) return false;
+bool user_namespace_setgroups_denied(struct user_namespace *ns) {
   spinlock_acquire(&ns->lock);
   bool denied = ns->setgroups_denied;
   spinlock_release(&ns->lock);
-  user_namespace_put(ns);
   return denied;
 }
 
-/* Translate an initial-namespace id into the view of `ns`. Returns false if
- * the id has no mapping in that namespace. Each namespace records one extent;
- * nested namespaces chain the translation through their parent. */
-static bool map_id_into_ns(const struct user_namespace *ns, bool gid,
-                           uint32_t raw, uint32_t *out) {
+/* Copied out, so callers never format or recurse with the lock held. */
+static struct user_ns_map read_map(struct user_namespace *ns, bool gid) {
+  spinlock_acquire(&ns->lock);
+  struct user_ns_map map = gid ? ns->gid_map : ns->uid_map;
+  spinlock_release(&ns->lock);
+  return map;
+}
+
+/* Translate an initial-namespace id into the view of `ns`, from the outermost
+ * namespace inwards. Returns false if any level has no mapping for it. */
+static bool map_id_into_ns(struct user_namespace *ns, bool gid, uint32_t raw,
+                           uint32_t *out) {
   if (!ns) {
     *out = raw;
     return true;
   }
-  uint32_t parent_id;
-  if (!map_id_into_ns(ns->parent, gid, raw, &parent_id)) return false;
-  spinlock_acquire((spinlock_t *)&ns->lock);
-  bool set = gid ? ns->gid_map_set : ns->uid_map_set;
-  uint32_t inside = gid ? ns->gid_inside : ns->uid_inside;
-  uint32_t outside = gid ? ns->gid_outside : ns->uid_outside;
-  spinlock_release((spinlock_t *)&ns->lock);
-  if (!set || parent_id != outside) return false;
-  *out = inside;
-  return true;
+  uint32_t id;
+  if (!map_id_into_ns(ns->parent, gid, raw, &id)) return false;
+  struct user_ns_map map = read_map(ns, gid);
+  for (uint32_t i = 0; i < map.extents; i++) {
+    const struct user_ns_extent *e = &map.extent[i];
+    if (id >= e->outside && id - e->outside < e->count) {
+      *out = e->inside + (id - e->outside);
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Whether every id of [first, first + count) exists in `ns`. */
+static bool range_mapped_in(struct user_namespace *ns, bool gid, uint32_t first,
+                            uint32_t count) {
+  if (!ns) return true;
+  struct user_ns_map map = read_map(ns, gid);
+  for (uint32_t i = 0; i < map.extents; i++) {
+    const struct user_ns_extent *e = &map.extent[i];
+    if (first >= e->inside && first - e->inside < e->count &&
+        count <= e->count - (first - e->inside))
+      return true;
+  }
+  return false;
 }
 
 bool user_namespace_uid_is_root(struct thread *t, uint32_t uid) {
@@ -126,99 +147,117 @@ static bool skip_blank(const char **p) {
   return true;
 }
 
-/* Accepts one "<inside> <outside> <count>" line. Only a single extent is
- * supported, and an unprivileged writer may map only its own id, as Linux
- * requires. */
-int64_t user_namespace_write_map(struct thread *t, bool gid, const char *buf, uint32_t len) {
-  struct user_namespace *ns = user_namespace_from_thread(t);
+static bool ranges_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) {
+  return a < (uint64_t)b + bn && b < (uint64_t)a + an;
+}
+
+/* One "<inside> <outside> <count>" line per extent. */
+static bool parse_map(const char *p, struct user_ns_map *map) {
+  memset(map, 0, sizeof(*map));
+  while (*p) {
+    struct user_ns_extent e;
+    while (*p == ' ') p++;
+    if (map->extents == USER_NS_MAX_EXTENTS || !parse_u32(&p, &e.inside) ||
+        !skip_blank(&p) || !parse_u32(&p, &e.outside) || !skip_blank(&p) ||
+        !parse_u32(&p, &e.count))
+      return false;
+    while (*p == ' ') p++;
+    if (*p == '\n') p++;
+    else if (*p) return false;
+    /* The last id is reserved: (uid_t)-1 means "no id". */
+    if (!e.count || (uint64_t)e.inside + e.count > 0xFFFFFFFFu ||
+        (uint64_t)e.outside + e.count > 0xFFFFFFFFu)
+      return false;
+    for (uint32_t i = 0; i < map->extents; i++) {
+      const struct user_ns_extent *o = &map->extent[i];
+      if (ranges_overlap(e.inside, e.count, o->inside, o->count) ||
+          ranges_overlap(e.outside, e.count, o->outside, o->count))
+        return false;
+    }
+    map->extent[map->extents++] = e;
+  }
+  return map->extents != 0;
+}
+
+/* Whether `writer` may configure `ns` at all: from inside it, or from its
+ * parent as the namespace's creator or with CAP_SYS_ADMIN there. */
+static bool may_configure(struct user_namespace *ns, struct thread *writer) {
+  if (writer->user_ns == ns) return true;
+  return writer->user_ns == ns->parent &&
+         (writer->euid == ns->owner_uid || capability_ns_has(writer, CAP_SYS_ADMIN));
+}
+
+int64_t user_namespace_write_map(struct user_namespace *ns, struct thread *writer,
+                                 bool gid, const char *buf, uint32_t len) {
   /* The initial namespace is not writable. */
-  if (!ns) return -1;
-  if (len == 0 || len >= USER_NS_MAP_TEXT) { user_namespace_put(ns); return -22; }
+  if (!ns || !writer || !may_configure(ns, writer)) return -1;
+  if (len == 0 || len >= USER_NS_MAP_TEXT) return -22;
 
   char text[USER_NS_MAP_TEXT];
   memcpy(text, buf, len);
   text[len] = '\0';
-  for (uint32_t i = 0; i + 1 < len; i++)
-    if (text[i] == '\n') { user_namespace_put(ns); return -22; }
+  struct user_ns_map map;
+  if (strlen(text) != len || !parse_map(text, &map)) return -22;
 
-  const char *p = text;
-  uint32_t inside, outside, count;
-  if (!parse_u32(&p, &inside) || !skip_blank(&p) || !parse_u32(&p, &outside) ||
-      !skip_blank(&p) || !parse_u32(&p, &count)) {
-    user_namespace_put(ns);
-    return -22;
-  }
-  if (*p == '\n') p++;
-  if (*p || count != 1) { user_namespace_put(ns); return -22; }
+  for (uint32_t i = 0; i < map.extents; i++)
+    if (!range_mapped_in(ns->parent, gid, map.extent[i].outside, map.extent[i].count))
+      return -1;
 
-  uint32_t own_raw = gid ? t->egid : t->euid;
-  uint32_t own_in_parent = 0;
-  if (!map_id_into_ns(ns->parent, gid, own_raw, &own_in_parent) ||
-      outside != own_in_parent) {
-    user_namespace_put(ns);
+  /* Mapping anything but one's own id needs CAP_SETUID/CAP_SETGID in the
+   * parent namespace, which a writer inside `ns` does not have. */
+  bool privileged = writer->user_ns == ns->parent &&
+                    capability_ns_has(writer, gid ? CAP_SETGID : CAP_SETUID);
+  uint32_t own = 0;
+  if (!privileged &&
+      (map.extents != 1 || map.extent[0].count != 1 ||
+       !map_id_into_ns(ns->parent, gid, gid ? writer->egid : writer->euid, &own) ||
+       map.extent[0].outside != own))
     return -1;
-  }
 
   spinlock_acquire(&ns->lock);
-  bool already_set = gid ? ns->gid_map_set : ns->uid_map_set;
-  bool needs_setgroups_deny = gid && !ns->setgroups_denied && own_in_parent != 0;
-  if (already_set || needs_setgroups_deny) {
+  struct user_ns_map *slot = gid ? &ns->gid_map : &ns->uid_map;
+  /* Otherwise an unprivileged user could drop a group that denies access. */
+  bool needs_setgroups_deny = gid && !privileged && !ns->setgroups_denied && own != 0;
+  if (slot->extents || needs_setgroups_deny) {
     spinlock_release(&ns->lock);
-    user_namespace_put(ns);
     return -1;
   }
-  memcpy(gid ? ns->gid_map : ns->uid_map, text, len);
-  if (gid) {
-    ns->gid_inside = inside;
-    ns->gid_outside = outside;
-    ns->gid_map_set = true;
-  } else {
-    ns->uid_inside = inside;
-    ns->uid_outside = outside;
-    ns->uid_map_set = true;
-  }
+  *slot = map;
   spinlock_release(&ns->lock);
-  user_namespace_put(ns);
   return (int64_t)len;
 }
 
 /* "deny" is final once a gid map exists, and "allow" is refused after
  * "deny", as in Linux. */
-int64_t user_namespace_write_setgroups(struct thread *t, const char *buf, uint32_t len) {
-  if (!t) return -1;
+int64_t user_namespace_write_setgroups(struct user_namespace *ns, struct thread *writer,
+                                       const char *buf, uint32_t len) {
+  if (!ns || !writer || !may_configure(ns, writer)) return -1;
   uint32_t n = len;
   if (n && buf[n - 1] == '\n') n--;
   bool deny = n == 4 && memcmp(buf, "deny", 4) == 0;
   bool allow = n == 5 && memcmp(buf, "allow", 5) == 0;
   if (!deny && !allow) return -22;
 
-  struct user_namespace *ns = user_namespace_from_thread(t);
-  if (!ns) return -1;
   spinlock_acquire(&ns->lock);
   int64_t result = (int64_t)len;
   if (deny) {
-    if (ns->gid_map_set && !ns->setgroups_denied) result = -1;
+    if (ns->gid_map.extents && !ns->setgroups_denied) result = -1;
     else ns->setgroups_denied = true;
   } else if (ns->setgroups_denied) {
     result = -1;
   }
   spinlock_release(&ns->lock);
-  user_namespace_put(ns);
   return result;
 }
 
-uint32_t user_namespace_map_text(struct thread *t, bool gid, char *out, uint32_t cap) {
-  if (!t || !out || !cap) return 0;
-  struct user_namespace *ns = user_namespace_from_thread(t);
-  if (!ns) return 0;
-  spinlock_acquire(&ns->lock);
-  const char *src = gid ? ns->gid_map : ns->uid_map;
+uint32_t user_namespace_map_text(struct user_namespace *ns, bool gid, char *out, uint32_t cap) {
+  if (!ns || !out || !cap) return 0;
+  struct user_ns_map map = read_map(ns, gid);
   uint32_t len = 0;
-  while (len + 1 < cap && len < USER_NS_MAP_TEXT && src[len]) {
-    out[len] = src[len];
-    len++;
-  }
-  spinlock_release(&ns->lock);
-  user_namespace_put(ns);
+  out[0] = '\0';
+  for (uint32_t i = 0; i < map.extents && cap - len > 33; i++)
+    len += (uint32_t)snprintf(out + len, cap - len, "%10u %10u %10u\n",
+                              map.extent[i].inside, map.extent[i].outside,
+                              map.extent[i].count);
   return len;
 }

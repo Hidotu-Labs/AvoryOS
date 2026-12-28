@@ -1,4 +1,5 @@
 #include <ascension/cpu/tsc.h>
+#include "lib/recip.h"
 #include "../lib/tsc.h"
 #include "hal/hal.h"
 #include "../drivers/timer/hpet.h"
@@ -22,11 +23,17 @@
  * a stalled HPET counter to ~0.25 s instead of the ~26 s a 1e11 cap gives. */
 #define HPET_CAL_MAX_TSC_CYCLES 1000000000ULL
 
-static uint64_t tsc_freq_khz = 0;
+uint64_t tsc_freq_khz = 0;
+uint64_t tsc_khz_recip = 0;
 static bool tsc_known_from_cpuid = false;
 static tsc_probe_t g_probes[TSC_PROBE_MAX];
 static int g_probe_count = 0;
 static spinlock_t g_probe_lock = SPINLOCK_INIT;
+
+static void tsc_set_khz(uint64_t khz) {
+    tsc_freq_khz = khz;
+    tsc_khz_recip = recip_make((uint32_t)khz);
+}
 
 static inline void tsc_cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
                              uint32_t *ecx, uint32_t *edx) {
@@ -95,7 +102,7 @@ static void pit_calibration_sleep_ms(uint32_t ms) {
 void tsc_init(void) {
     uint64_t cpuid_khz = tsc_detect_cpuid_khz();
     if (cpuid_khz != 0) {
-        tsc_freq_khz = cpuid_khz;
+        tsc_set_khz(cpuid_khz);
         tsc_known_from_cpuid = true;
         kprintf("[CPU] TSC frequency from CPUID: %llu.%03llu MHz (%llu kHz)\n",
                 (unsigned long long)(tsc_freq_khz / 1000),
@@ -111,7 +118,7 @@ void tsc_init(void) {
     uint64_t tsc_end = rdtsc();
 
     uint64_t tsc_elapsed = tsc_end - tsc_start;
-    tsc_freq_khz = tsc_elapsed / CALIBRATION_MS;
+    tsc_set_khz(tsc_elapsed / CALIBRATION_MS);
 
     kprintf("%s", ("     TSC Frequency: "));
     kprintf("%llu", (unsigned long long)(tsc_freq_khz / 1000));
@@ -179,7 +186,7 @@ void tsc_recalibrate_hpet(void) {
     if (khz < 100000 || khz > 100000000)
         return;
 
-    tsc_freq_khz = khz;
+    tsc_set_khz(khz);
 
     kprintf("%s", ("[CPU] TSC re-calibrated against HPET: "));
     kprintf("%llu", (unsigned long long)(khz / 1000));
@@ -201,7 +208,7 @@ uint64_t tsc_get_mhz(void) {
 
 void tsc_set_mhz(uint64_t mhz) {
     if (mhz)
-        tsc_freq_khz = mhz * 1000;
+        tsc_set_khz(mhz * 1000);
 }
 
 int tsc_probe_register(const char *name) {

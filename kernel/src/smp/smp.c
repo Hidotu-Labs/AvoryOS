@@ -1,84 +1,29 @@
-#include "smp/smp.h"
-#include "hal/hal.h"
-#include <ascension/acpi/acpi.h>
-#include "apic/lapic.h"
-#include "apic/lapic_timer.h"
-#include "console/console.h"
-#include "console/klog.h"
-#include <ascension/cpu/features.h>
-#include <ascension/fault/fault.h>
-#include <ascension/cpu/fpu.h>
-#include <ascension/arch/x86_64/gdt.h>
-#include <ascension/arch/x86_64/idt.h>
-#include <ascension/cpu/isr.h>
-#include <ascension/cpu/tsc.h>
-#include "drivers/timer/pit.h"
-#include <ascension/drivers/cpu/cpu_drivers.h>
-#include <ascension/io/io.h>
-#include "lib/string.h"
-#include "lib/tsc.h"
-#include <ascension/mm/pmm.h>
-#include <ascension/mm/numa.h>
-#include <ascension/mm/pcid.h>
-#include <ascension/mm/vmm.h>
-#include <ascension/syscalls/syscall.h>
-#include <ascension/sched/sched.h>
-#include <stdbool.h>
-#include <stddef.h>
-
-// External Trampoline Symbols
-extern uint8_t trampoline_start[];
-extern uint8_t trampoline_end[];
-extern uint8_t trampoline_wake_entry[];
-extern uint8_t trampoline_data_cr3[];
-extern uint8_t trampoline_data_rip[];
-extern uint8_t trampoline_data_ap_count[];
-extern uint8_t trampoline_data_mode[];
-extern uint8_t trampoline_data_resume_rsp[];
-extern uint8_t trampoline_data_resume_rip[];
-extern uint8_t trampoline_data_resume_cr4[];
-extern uint8_t trampoline_data_resume_cr0[];
-extern uint8_t trampoline_data_resume_efer[];
-extern uint8_t trampoline_ap_records[];
-extern uint8_t trampoline_ap_records_end[];
+#include "smp_internal.h"
 
 // Storage
-static struct cpu_info cpus[MAX_CPUS];
-static uint32_t cpu_count = 0;
-static bool trampoline_ready;
-static int s3_park_vector = -1;
-static volatile bool s3_park_requested;
-static volatile uint64_t s3_park_ack_mask;
-static bool s3_aps_quiesced;
-static uint64_t s3_saved_bsp_cr3;
-static uint64_t s3_saved_fs_base;
-static uint64_t s3_saved_kernel_gs_base;
-static uint64_t s3_saved_apic_base;
+struct cpu_info smp_cpus[MAX_CPUS];
+uint32_t cpu_count = 0;
+volatile bool s3_park_requested;
+volatile uint64_t s3_park_ack_mask;
 
-#define MSR_MTRRCAP 0xFEU
-#define MSR_MTRR_DEF_TYPE 0x2FFU
-#define MSR_MTRR_PHYSBASE(i) (0x200U + 2U * (uint32_t)(i))
-#define MSR_MTRR_PHYSMASK(i) (0x201U + 2U * (uint32_t)(i))
-#define CPU_MAX_VAR_MTRRS 16U
-
-static const uint32_t s3_fixed_mtrr_msrs[11] = {
+const uint32_t s3_fixed_mtrr_msrs[11] = {
     0x250U, 0x258U, 0x259U,
     0x268U, 0x269U, 0x26AU, 0x26BU,
     0x26CU, 0x26DU, 0x26EU, 0x26FU,
 };
-static bool s3_mtrr_saved;
-static bool s3_mtrr_fixed_valid;
-static uint32_t s3_mtrr_vcnt;
-static uint64_t s3_mtrr_def_type;
-static uint64_t s3_mtrr_fixed[11];
-static uint64_t s3_mtrr_var_base[CPU_MAX_VAR_MTRRS];
-static uint64_t s3_mtrr_var_mask[CPU_MAX_VAR_MTRRS];
+bool s3_mtrr_saved;
+bool s3_mtrr_fixed_valid;
+uint32_t s3_mtrr_vcnt;
+uint64_t s3_mtrr_def_type;
+uint64_t s3_mtrr_fixed[11];
+uint64_t s3_mtrr_var_base[CPU_MAX_VAR_MTRRS];
+uint64_t s3_mtrr_var_mask[CPU_MAX_VAR_MTRRS];
 /* These early routines also publish shared feature caches and ISR state. */
-static volatile uint32_t ap_shared_init_lock;
+volatile uint32_t ap_shared_init_lock;
 
 // Helpers
 
-static void print_uint32(uint32_t num) {
+void print_uint32(uint32_t num) {
   if (num == 0) {
     console_putchar('0');
     return;
@@ -94,32 +39,12 @@ static void print_uint32(uint32_t num) {
   }
 }
 
-static void print_hex32(uint32_t num) {
-  const char *hex = "0123456789ABCDEF";
-  for (int i = 28; i >= 0; i -= 4) {
-    console_putchar(hex[(num >> i) & 0xF]);
-  }
-}
-
 // MSR helpers for GS base
 
 // IA32_GS_BASE = 0xC0000101  (the actual GS.base used by the CPU)
 // IA32_KERNEL_GS_BASE = 0xC0000102  (swapped in/out by SWAPGS)
 #define MSR_GS_BASE 0xC0000101
-#define MSR_KERNEL_GS_BASE 0xC0000102
 #define MSR_TSC_AUX 0xC0000103
-
-static inline void wrmsr(uint32_t msr, uint64_t value) {
-  uint32_t lo = (uint32_t)(value & 0xFFFFFFFF);
-  uint32_t hi = (uint32_t)(value >> 32);
-  __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
-}
-
-static inline uint64_t rdmsr(uint32_t msr) {
-  uint32_t lo, hi;
-  __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-  return ((uint64_t)hi << 32) | lo;
-}
 
 /* ── Cross-CPU TSC synchronisation ─────────────────────────────────────────
  *
@@ -177,7 +102,7 @@ static uint64_t tsc_sync_tolerance(void) {
 }
 
 /* BSP side: answer sample requests from one AP until it reports done. */
-static void tsc_sync_serve(uint32_t cpu_id) {
+void tsc_sync_serve(uint32_t cpu_id) {
   __atomic_store_n(&tsc_sync.req, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&tsc_sync.ack, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&tsc_sync.done, 0, __ATOMIC_RELAXED);
@@ -294,40 +219,7 @@ static void tsc_sync_ap(struct cpu_info *cpu) {
   }
 }
 
-static bool cpu_supports_mtrr(void) {
-  uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
-  __asm__ volatile("cpuid"
-                   : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                   : "a"(1), "c"(0)
-                   : "memory");
-  return (edx & (1U << 12)) != 0;
-}
-
-static void cpu_save_s3_mtrrs(void) {
-  s3_mtrr_saved = false;
-  s3_mtrr_fixed_valid = false;
-  s3_mtrr_vcnt = 0;
-  if (!cpu_supports_mtrr())
-    return;
-  uint64_t cap = rdmsr(MSR_MTRRCAP);
-  s3_mtrr_def_type = rdmsr(MSR_MTRR_DEF_TYPE);
-  if (cap & (1ULL << 8)) {
-    s3_mtrr_fixed_valid = true;
-    for (size_t i = 0; i < 11; i++)
-      s3_mtrr_fixed[i] = rdmsr(s3_fixed_mtrr_msrs[i]);
-  }
-  uint32_t vcnt = (uint32_t)(cap & 0xFFU);
-  if (vcnt > CPU_MAX_VAR_MTRRS)
-    vcnt = CPU_MAX_VAR_MTRRS;
-  s3_mtrr_vcnt = vcnt;
-  for (uint32_t i = 0; i < vcnt; i++) {
-    s3_mtrr_var_base[i] = rdmsr(MSR_MTRR_PHYSBASE(i));
-    s3_mtrr_var_mask[i] = rdmsr(MSR_MTRR_PHYSMASK(i));
-  }
-  s3_mtrr_saved = true;
-}
-
-static void cpu_restore_s3_mtrrs(void) {
+void cpu_restore_s3_mtrrs(void) {
   if (!s3_mtrr_saved || !(s3_mtrr_def_type & (1ULL << 11)) ||
       !cpu_supports_mtrr())
     return;
@@ -347,7 +239,7 @@ static void cpu_restore_s3_mtrrs(void) {
   wrmsr(MSR_MTRR_DEF_TYPE, s3_mtrr_def_type);
 }
 
-static void cpu_s3_park_ipi(struct registers *regs) { (void)regs; }
+void cpu_s3_park_ipi(struct registers *regs) { (void)regs; }
 
 static bool cpu_ap_park_if_idle(struct cpu_info *cpu) {
   if (!cpu || cpu->cpu_id == 0 ||
@@ -385,22 +277,20 @@ static bool cpu_ap_park_if_idle(struct cpu_info *cpu) {
 volatile bool cpu_gs_installed = false;
 uint64_t cpu_gs_table[MAX_CPUS];
 
-extern uintptr_t __stack_chk_guard;
-
 __attribute__((no_stack_protector)) void
 cpu_early_init_bsp_canary(uint64_t canary) {
-  cpus[0].self = &cpus[0];
-  cpus[0].stack_canary = canary;
-  wrmsr(MSR_GS_BASE, (uint64_t)&cpus[0]);
+  smp_cpus[0].self = &smp_cpus[0];
+  smp_cpus[0].stack_canary = canary;
+  wrmsr(MSR_GS_BASE, (uint64_t)&smp_cpus[0]);
 }
 
 // Set GS base and IA32_TSC_AUX (Linux x86-64 ABI: (node_id << 12) | cpu_id)
 // for the current CPU so user-mode RDTSCP/RDPID and __vdso_getcpu work
 // without entering ring 0.
-static __attribute__((no_stack_protector)) void
+__attribute__((no_stack_protector)) void
 cpu_set_gs_base(struct cpu_info *info) {
   if (info) {
-    size_t idx = (size_t)(info - &cpus[0]);
+    size_t idx = (size_t)(info - &smp_cpus[0]);
     if (idx < MAX_CPUS)
       cpu_gs_table[idx] = (uint64_t)info;
     if (info->stack_canary == 0)
@@ -445,11 +335,68 @@ uint32_t cpu_get_count(void) { return cpu_count; }
 struct cpu_info *cpu_get_info(uint32_t cpu_id) {
   if (cpu_id >= cpu_count)
     return NULL;
-  return &cpus[cpu_id];
+  return &smp_cpus[cpu_id];
 }
 
 __attribute__((no_stack_protector)) struct cpu_info *cpu_get_bsp(void) {
-  return &cpus[0];
+  return &smp_cpus[0];
+}
+
+static void cpu_cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
+  __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
+                   : "a"(leaf), "c"(sub));
+}
+
+/* How many low bits of an APIC ID number the hardware threads of one core. */
+static uint32_t cpu_smt_shift(void) {
+  uint32_t r[4], max_leaf, threads = 1;
+  cpu_cpuid(0, 0, r);
+  max_leaf = r[0];
+  bool amd = r[1] == 0x68747541U || r[1] == 0x6F677948U; /* "Auth", "Hygo" */
+
+  if (max_leaf >= 0xB) {
+    cpu_cpuid(0xB, 0, r);
+    if ((r[1] & 0xFFFFU) && ((r[2] >> 8) & 0xFFU) == 1)
+      return r[0] & 0x1FU;
+  }
+  if (amd) {
+    cpu_cpuid(0x80000000U, 0, r);
+    if (r[0] >= 0x8000001EU) {
+      cpu_cpuid(0x80000001U, 0, r);
+      if (r[2] & (1U << 22)) { /* topology extensions */
+        cpu_cpuid(0x8000001EU, 0, r);
+        threads = ((r[1] >> 8) & 0xFFU) + 1;
+      }
+    }
+  } else if (max_leaf >= 4) {
+    cpu_cpuid(1, 0, r);
+    if (r[3] & (1U << 28)) {
+      uint32_t logical = (r[1] >> 16) & 0xFFU;
+      cpu_cpuid(4, 0, r);
+      threads = logical / ((r[0] >> 26) + 1);
+    }
+  }
+  uint32_t shift = 0;
+  while ((1U << shift) < threads)
+    shift++;
+  return shift;
+}
+
+/* sched_smt=off: schedule as if every hardware thread were a whole core. Set
+ * from the command line before cpu_init(). */
+bool cpu_smt_aware = true;
+
+static void cpu_find_siblings(void) {
+  if (!cpu_smt_aware)
+    return;
+  uint32_t shift = cpu_smt_shift();
+  for (uint32_t i = 0; i < cpu_count && i < 64; i++) {
+    uint64_t mask = 0;
+    for (uint32_t j = 0; j < cpu_count && j < 64; j++)
+      if (j != i && (smp_cpus[i].apic_id >> shift) == (smp_cpus[j].apic_id >> shift))
+        mask |= 1ULL << j;
+    smp_cpus[i].smt_siblings = mask;
+  }
 }
 
 static inline uint32_t get_bsp_apic_id(void) {
@@ -586,9 +533,9 @@ __attribute__((no_stack_protector)) void ap_main(struct cpu_info *bootstrap) {
       vmm_defer_drain(VMM_DEFER_IDLE_NODES);
     /* Pre-zero pool refill on otherwise-dead CPU time (see BSP idle loop):
      * fault paths pop zeroed frames instead of paying memset. */
-    bool zero_refill = pmm_zero_pool_needs_refill();
-    if (zero_refill)
+    if (pmm_zero_pool_needs_refill())
       pmm_zero_pool_refill(32);
+    bool zero_refill = pmm_zero_pool_needs_refill();
     /* Slow tick at 2 s: lockdiag flags a CPU hung after 3 s
      * (LOCKDIAG_HUNG_CPU_MS), so 2 s still reports promptly while halving
      * idle wakeups vs the old 1 s. Phase 8G: when recovering from a stale
@@ -600,7 +547,7 @@ __attribute__((no_stack_protector)) void ap_main(struct cpu_info *bootstrap) {
     struct rb_node *due_node =
         __atomic_load_n(&current->deadline_leftmost, __ATOMIC_ACQUIRE);
     if (due_node) {
-        uint64_t due = rb_entry(due_node, struct thread, deadline_node)->wakeup_ticks;
+        uint64_t due = rb_entry(due_node, struct thread, deadline_node)->deadline_ns / 1000000ULL + 1;
         if (due < arm_ms)
             arm_ms = due;
     }
@@ -642,17 +589,17 @@ void cpu_init(void) {
     uint32_t id = apic_ids[i];
 
     if (!bsp_found && id == bsp_apic_id) {
-      cpus[0].cpu_id = 0;
-      cpus[0].apic_id = id;
-      cpus[0].status = CPU_STATUS_BSP;
-      cpus[0].self = &cpus[0];
+      smp_cpus[0].cpu_id = 0;
+      smp_cpus[0].apic_id = id;
+      smp_cpus[0].status = CPU_STATUS_BSP;
+      smp_cpus[0].self = &smp_cpus[0];
       bsp_found = true;
     } else if (id != bsp_apic_id) {
       if (ap_index < MAX_CPUS) {
-        cpus[ap_index].cpu_id = ap_index;
-        cpus[ap_index].apic_id = id;
-        cpus[ap_index].status = CPU_STATUS_OFFLINE;
-        cpus[ap_index].self = &cpus[ap_index];
+        smp_cpus[ap_index].cpu_id = ap_index;
+        smp_cpus[ap_index].apic_id = id;
+        smp_cpus[ap_index].status = CPU_STATUS_OFFLINE;
+        smp_cpus[ap_index].self = &smp_cpus[ap_index];
         ap_index++;
       }
     }
@@ -662,22 +609,23 @@ void cpu_init(void) {
     console_puts(KLOG_CLR_YELLOW
                  "[ WARN ]" KLOG_CLR_RESET
                  " BSP APIC ID not found in MADT; forcing CPU 0 as BSP.\n");
-    cpus[0].cpu_id = 0;
-    cpus[0].apic_id = bsp_apic_id;
-    cpus[0].status = CPU_STATUS_BSP;
-    cpus[0].self = &cpus[0];
+    smp_cpus[0].cpu_id = 0;
+    smp_cpus[0].apic_id = bsp_apic_id;
+    smp_cpus[0].status = CPU_STATUS_BSP;
+    smp_cpus[0].self = &smp_cpus[0];
   }
   cpu_count = ap_index;
+  cpu_find_siblings();
 
   // Register all discovered CPUs with NUMA subsystem
   for (uint32_t i = 0; i < cpu_count; i++) {
-    numa_register_cpu(cpus[i].cpu_id, cpus[i].apic_id);
+    numa_register_cpu(smp_cpus[i].cpu_id, smp_cpus[i].apic_id);
   }
 
   // Step 3: Allocate kernel stacks
   for (uint32_t i = 0; i < cpu_count; i++) {
-    cpus[i].stack_top = alloc_cpu_stack();
-    if (cpus[i].stack_top == 0) {
+    smp_cpus[i].stack_top = alloc_cpu_stack();
+    if (smp_cpus[i].stack_top == 0) {
       console_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
                                 " Failed to allocate stack for CPU ");
       print_uint32(i);
@@ -689,18 +637,18 @@ void cpu_init(void) {
   uint64_t cr3;
   __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
   for (uint32_t i = 0; i < cpu_count; i++) {
-    cpus[i].kernel_cr3 = cr3;
+    smp_cpus[i].kernel_cr3 = cr3;
     if (i > 0)
-      cpus[i].stack_canary = stack_chk_gen_canary();
+      smp_cpus[i].stack_canary = stack_chk_gen_canary();
   }
   // The BSP is running on the kernel CR3 right now; APs publish their own
   // when they load it in ap_main().
-  cpus[0].active_cr3 = cr3;
+  smp_cpus[0].active_cr3 = cr3;
 
   // Step 5: Set GS base for the BSP
   // We do this EARLY in cpu_init so that any early interrupts or code that
   // depends on cpu_get_current() (e.g. loggers or the early scheduler) works.
-  cpu_set_gs_base(&cpus[0]);
+  cpu_set_gs_base(&smp_cpus[0]);
 
   // Report
   console_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
@@ -711,14 +659,18 @@ void cpu_init(void) {
 
   for (uint32_t i = 0; i < cpu_count; i++) {
     console_puts("     CPU ");
-    print_uint32(cpus[i].cpu_id);
+    print_uint32(smp_cpus[i].cpu_id);
     console_puts(": APIC ID=0x");
-    print_hex32(cpus[i].apic_id);
+    print_hex32(smp_cpus[i].apic_id);
     console_puts(", Stack=0x");
-    print_hex32((uint32_t)(cpus[i].stack_top >> 32));
+    print_hex32((uint32_t)(smp_cpus[i].stack_top >> 32));
     console_puts(", Node ");
-    print_uint32((uint32_t)numa_cpu_to_node(cpus[i].cpu_id));
-    if (cpus[i].status == CPU_STATUS_BSP) {
+    print_uint32((uint32_t)numa_cpu_to_node(smp_cpus[i].cpu_id));
+    if (smp_cpus[i].smt_siblings) {
+      console_puts(", shares core with CPU ");
+      print_uint32((uint32_t)__builtin_ctzll(smp_cpus[i].smt_siblings));
+    }
+    if (smp_cpus[i].status == CPU_STATUS_BSP) {
       console_puts(" [BSP]");
     } else {
       console_puts(" [OFFLINE]");
@@ -728,466 +680,12 @@ void cpu_init(void) {
 
   // Step 6: Verify GS base works
   struct cpu_info *current = cpu_get_current();
-  if (current && current == &cpus[0] && current->status == CPU_STATUS_BSP) {
+  if (current && current == &smp_cpus[0] && current->status == CPU_STATUS_BSP) {
     console_puts(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
                                 " GS base self-pointer verified for BSP.\n");
   } else {
     console_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
                               " GS base verification " KLOG_CLR_RED
                               "FAILED!" KLOG_CLR_RESET "\n");
-  }
-}
-
-// ── AP startup ──────────────────────────────────────────────────────────────
-//
-// These helpers run before any AP is online, so they must not rely on IPIs,
-// the scheduler, or the LAPIC timer (which may not have calibrated).  Delays
-// are TSC busy-waits, paced with I/O port writes only if the TSC frequency is
-// unknown.
-
-static void ap_delay_us(uint32_t us) {
-  uint64_t khz = tsc_get_freq_khz();
-  if (khz != 0) {
-    uint64_t cycles = (khz * (uint64_t)us) / 1000;
-    uint64_t start = rdtsc();
-    while (rdtsc() - start < cycles)
-      hal_cpu_relax();
-    return;
-  }
-  // No TSC timebase.  Port 0x80 is the legacy POST port; each write is a
-  // few hundred nanoseconds on real hardware.  Crude, but bounded.
-  for (uint64_t i = 0; i < (uint64_t)us * 10; i++)
-    outb(0x80, 0);
-}
-
-static bool ap_wait_icr_idle(uint32_t timeout_us) {
-  uint64_t khz = tsc_get_freq_khz();
-  if (khz != 0) {
-    uint64_t cycles = (khz * (uint64_t)timeout_us) / 1000;
-    uint64_t start = rdtsc();
-    while (rdtsc() - start < cycles) {
-      if (lapic_icr_idle())
-        return true;
-      hal_cpu_relax();
-    }
-  } else {
-    for (uint64_t i = 0; i < (uint64_t)timeout_us * 100; i++) {
-      if (lapic_icr_idle())
-        return true;
-      hal_cpu_relax();
-    }
-  }
-  return lapic_icr_idle();
-}
-
-static bool ap_is_online(const struct cpu_info *ap) {
-  return __atomic_load_n(&ap->status, __ATOMIC_ACQUIRE) == CPU_STATUS_ONLINE;
-}
-
-static bool ap_wait_all_online(uint32_t timeout_ms) {
-  uint64_t khz = tsc_get_freq_khz();
-  uint64_t start = rdtsc();
-  uint64_t cycles = khz ? khz * (uint64_t)timeout_ms : 0;
-  uint64_t fallback_iterations = (uint64_t)timeout_ms * 200000;
-
-  for (uint64_t iteration = 0;; iteration++) {
-    bool all_online = true;
-    for (uint32_t i = 1; i < cpu_count; i++) {
-      if (cpus[i].status != CPU_STATUS_BSP && cpus[i].stack_top &&
-          !ap_is_online(&cpus[i])) {
-        all_online = false;
-        break;
-      }
-    }
-    if (all_online)
-      return true;
-    if ((khz && rdtsc() - start >= cycles) ||
-        (!khz && iteration >= fallback_iterations))
-      return false;
-    hal_cpu_relax();
-  }
-}
-
-static inline bool cpu_is_ap_target(uint32_t i) {
-  return cpus[i].status != CPU_STATUS_BSP &&
-         cpus[i].apic_id != cpus[0].apic_id &&
-         cpus[i].stack_top != 0;
-}
-
-// Put an AP back into wait-for-SIPI state after a timed-out batch startup.
-static void ap_park(uint32_t apic_id) {
-  lapic_write_icr(apic_id, LAPIC_ICR_INIT | LAPIC_ICR_LEVEL | LAPIC_ICR_ASSERT);
-  (void)ap_wait_icr_idle(1000);
-  ap_delay_us(10000);
-  if (!lapic_is_x2apic()) {
-    lapic_write_icr(apic_id, LAPIC_ICR_INIT | LAPIC_ICR_LEVEL | LAPIC_ICR_DEASSERT);
-    (void)ap_wait_icr_idle(1000);
-  }
-}
-
-void cpu_init_aps(void) {
-  uint64_t tramp_phys = 0x8000;
-  uint64_t tramp_virt = tramp_phys + pmm_get_hhdm_offset();
-  size_t trampoline_size = (size_t)(trampoline_end - trampoline_start);
-  if (trampoline_size > PAGE_SIZE ||
-      !vmm_map_page(vmm_get_active_pml4(), tramp_phys, tramp_phys,
-                    PAGE_FLAG_RW | PAGE_FLAG_PRESENT)) {
-    kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
-              " S3/AP low-memory trampoline setup failed.\n"));
-    goto publish_gs_fastpath;
-  }
-  memcpy((void *)tramp_virt, trampoline_start, trampoline_size);
-  trampoline_ready = true;
-
-  // Start all APs from immutable per-CPU records. The SIPI trampoline can
-  // therefore resolve each AP independently, while the BSP batches the
-  // protocol's fixed waits instead of paying 10 ms per core.
-  if (cpu_count > 1) {
-    kprintf(KLOG_CLR_GREEN "[  OK  ]" KLOG_CLR_RESET
-                                " Waking up Application Processors...\n");
-
-    uint64_t cr3;
-    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-
-    // Find offsets into the relocated low-memory copy.
-    uint64_t cr3_offset = trampoline_data_cr3 - trampoline_start;
-    uint64_t rip_offset = trampoline_data_rip - trampoline_start;
-    uint64_t count_offset = trampoline_data_ap_count - trampoline_start;
-    uint64_t records_offset = trampoline_ap_records - trampoline_start;
-
-    volatile uint64_t *ptr_cr3 = (volatile uint64_t *)(tramp_virt + cr3_offset);
-    volatile uint64_t *ptr_rip = (volatile uint64_t *)(tramp_virt + rip_offset);
-    volatile uint32_t *ptr_ap_count =
-        (volatile uint32_t *)(tramp_virt + count_offset);
-
-    struct trampoline_ap_record {
-      uint32_t apic_id;
-      uint32_t reserved;
-      uint64_t stack_top;
-      uint64_t cpu_info;
-    };
-    _Static_assert(sizeof(struct trampoline_ap_record) == 24,
-                   "trampoline AP record layout changed");
-    struct trampoline_ap_record *records =
-        (struct trampoline_ap_record *)(tramp_virt + records_offset);
-    size_t record_capacity =
-        (size_t)(trampoline_ap_records_end - trampoline_ap_records) /
-        sizeof(*records);
-    if (cpu_count - 1 > record_capacity) {
-      kprintf("%s", (KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET
-                " AP count exceeds trampoline handoff capacity.\n"));
-      goto publish_gs_fastpath;
-    }
-
-    // These two values are identical for every AP in this startup batch.
-    *ptr_cr3 = cr3;
-    *ptr_rip = (uint64_t)ap_main;
-
-    uint8_t vector = tramp_phys >> 12; // 0x08
-
-    uint32_t record_count = 0;
-    for (uint32_t i = 1; i < cpu_count; i++) {
-      if (!cpu_is_ap_target(i))
-        continue;
-      records[record_count++] = (struct trampoline_ap_record){
-          .apic_id = cpus[i].apic_id,
-          .reserved = 0,
-          .stack_top = cpus[i].stack_top,
-          .cpu_info = (uint64_t)&cpus[i],
-      };
-    }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    *ptr_ap_count = record_count;
-
-    uint32_t hv_eax = 0, hv_ebx = 0, hv_ecx = 0, hv_edx = 0;
-    __asm__ volatile("cpuid"
-                     : "=a"(hv_eax), "=b"(hv_ebx), "=c"(hv_ecx), "=d"(hv_edx)
-                     : "a"(1), "c"(0));
-    bool in_hypervisor = (hv_ecx & (1U << 31)) != 0;
-
-    // INIT is asserted for every AP first. The one mandatory 10 ms wait then
-    // covers the whole machine, rather than being repeated for each AP.
-    for (uint32_t i = 1; i < cpu_count; i++) {
-      if (!cpu_is_ap_target(i))
-        continue;
-      lapic_write_icr(cpus[i].apic_id,
-                      LAPIC_ICR_INIT | LAPIC_ICR_LEVEL | LAPIC_ICR_ASSERT);
-      ap_wait_icr_idle(1000);
-    }
-    ap_delay_us(in_hypervisor ? 100 : 10000);
-
-    // INIT Level De-assert is only valid in xAPIC mode; Intel SDM §12.12.9
-    // prohibits it in x2APIC mode.
-    if (!lapic_is_x2apic()) {
-      for (uint32_t i = 1; i < cpu_count; i++) {
-        if (!cpu_is_ap_target(i))
-          continue;
-        lapic_write_icr(cpus[i].apic_id,
-                        LAPIC_ICR_INIT | LAPIC_ICR_LEVEL | LAPIC_ICR_DEASSERT);
-        ap_wait_icr_idle(1000);
-      }
-      ap_delay_us(in_hypervisor ? 20 : 200);
-    }
-
-    for (uint32_t i = 1; i < cpu_count; i++) {
-      if (!cpu_is_ap_target(i))
-        continue;
-      lapic_write_icr(cpus[i].apic_id,
-                      LAPIC_ICR_STARTUP | LAPIC_ICR_EDGE | vector);
-      if (!ap_wait_icr_idle(1000))
-        kprintf("[SMP] AP %u: first SIPI delivery status stuck busy\n",
-                cpus[i].cpu_id);
-    }
-    ap_delay_us(in_hypervisor ? 50 : 200);
-
-    if (!in_hypervisor || !ap_wait_all_online(2)) {
-      for (uint32_t i = 1; i < cpu_count; i++) {
-        if (!cpu_is_ap_target(i))
-          continue;
-        lapic_write_icr(cpus[i].apic_id,
-                        LAPIC_ICR_STARTUP | LAPIC_ICR_EDGE | vector);
-        if (!ap_wait_icr_idle(1000))
-          kprintf("[SMP] AP %u: second SIPI delivery status stuck busy\n",
-                  cpus[i].cpu_id);
-      }
-      ap_delay_us(in_hypervisor ? 50 : 200);
-
-      // All APs now have private stacks and records, so they can enter together.
-      // Use one timeout for the batch, then park only APs that missed it.
-      (void)ap_wait_all_online(1000);
-    }
-
-    uint32_t online = 1; // the BSP
-    uint32_t failed = 0;
-
-    for (uint32_t i = 1; i < cpu_count; i++) {
-      if (cpus[i].status == CPU_STATUS_BSP ||
-          cpus[i].apic_id == cpus[0].apic_id)
-        continue;
-      if (ap_is_online(&cpus[i])) {
-        online++;
-      } else {
-        failed++;
-        if (cpus[i].stack_top)
-          ap_park(cpus[i].apic_id);
-        console_puts(KLOG_CLR_RED "[ FAIL ]" KLOG_CLR_RESET " CPU ");
-        print_uint32(cpus[i].cpu_id);
-        console_puts(" (APIC ID 0x");
-        print_hex32(cpus[i].apic_id);
-        console_puts(") did not come online.\n");
-      }
-    }
-
-    /* Every AP that came up is now spinning in tsc_sync_ap(); serve them one
-     * at a time. Parked (failed) APs are skipped. */
-    for (uint32_t i = 1; i < cpu_count; i++) {
-      if (cpu_is_ap_target(i) && ap_is_online(&cpus[i]))
-        tsc_sync_serve(cpus[i].cpu_id);
-    }
-
-    if (failed > 0) {
-      /* A timed-out AP may have been reset while holding the early shared
-       * init lock. Every AP still below ONLINE has now been parked, so clear
-       * that abandoned lock before the BSP publishes the fast GS path. */
-      __atomic_store_n(&ap_shared_init_lock, 0, __ATOMIC_RELEASE);
-      console_puts(KLOG_CLR_YELLOW "[ WARN ]" KLOG_CLR_RESET " ");
-      print_uint32(failed);
-      console_puts(" Application Processor(s) failed to start; continuing with ");
-      print_uint32(online);
-      console_puts(" CPU(s).\n");
-    }
-  }
-
-publish_gs_fastpath:
-  /* The BSP and every AP that successfully started have their own GS base.
-   * Keep using RDMSR during bootstrap, then publish the safe GS:0 fast path
-   * once no additional AP can still be running with the trampoline GS state. */
-  __atomic_store_n(&cpu_gs_installed, true, __ATOMIC_RELEASE);
-  if (cpu_count > 1 && s3_park_vector < 0)
-    s3_park_vector = interrupt_vector_alloc(cpu_s3_park_ipi);
-}
-
-uint32_t cpu_s3_wake_vector(void) {
-  if (!trampoline_ready)
-    return 0;
-  return 0x8000u + (uint32_t)(trampoline_wake_entry - trampoline_start);
-}
-
-void cpu_save_s3_context(void) {
-  uint64_t cr3;
-  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-  s3_saved_bsp_cr3 = cr3;
-  s3_saved_fs_base = rdmsr(0xC0000100);
-  s3_saved_kernel_gs_base = rdmsr(MSR_KERNEL_GS_BASE);
-  s3_saved_apic_base = rdmsr(0x1B);
-  cpu_save_s3_mtrrs();
-}
-
-bool cpu_prepare_s3_wake(uint64_t resume_rsp, uint64_t resume_rip) {
-  uint32_t wake_vector = cpu_s3_wake_vector();
-  if (!wake_vector || !resume_rsp || !resume_rip || !s3_aps_quiesced ||
-      !acpi_s3_supported())
-    return false;
-
-  uint64_t tramp_virt = 0x8000u + pmm_get_hhdm_offset();
-  volatile uint32_t *mode = (volatile uint32_t *)(tramp_virt +
-      (uint64_t)(trampoline_data_mode - trampoline_start));
-  volatile uint64_t *cr3_slot = (volatile uint64_t *)(tramp_virt +
-      (uint64_t)(trampoline_data_cr3 - trampoline_start));
-  volatile uint64_t *rsp_slot = (volatile uint64_t *)(tramp_virt +
-      (uint64_t)(trampoline_data_resume_rsp - trampoline_start));
-  volatile uint64_t *rip_slot = (volatile uint64_t *)(tramp_virt +
-      (uint64_t)(trampoline_data_resume_rip - trampoline_start));
-  volatile uint64_t *cr4_slot = (volatile uint64_t *)(tramp_virt +
-      (uint64_t)(trampoline_data_resume_cr4 - trampoline_start));
-  volatile uint64_t *cr0_slot = (volatile uint64_t *)(tramp_virt +
-      (uint64_t)(trampoline_data_resume_cr0 - trampoline_start));
-  volatile uint64_t *efer_slot = (volatile uint64_t *)(tramp_virt +
-      (uint64_t)(trampoline_data_resume_efer - trampoline_start));
-  uint64_t cr0, cr4;
-  __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
-  __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
-  cpu_save_s3_context();
-  *mode = 0;
-  *cr3_slot = cpus[0].kernel_cr3 & PAGE_MASK;
-  *rsp_slot = resume_rsp;
-  *rip_slot = resume_rip;
-  *cr4_slot = cr4;
-  *cr0_slot = cr0;
-  *efer_slot = rdmsr(0xC0000080);
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  if (!acpi_set_waking_vector(wake_vector)) {
-    *rsp_slot = 0;
-    *rip_slot = 0;
-    return false;
-  }
-  return true;
-}
-
-__attribute__((no_stack_protector)) void cpu_restore_s3_context(void) {
-  cpu_set_gs_base(&cpus[0]);
-  cpu_restore_s3_mtrrs();
-  cpu_set_active_cr3(s3_saved_bsp_cr3);
-  __asm__ volatile("mov %0, %%cr3" : : "r"(s3_saved_bsp_cr3) : "memory");
-  cpu_pcid_invalidate_all(&cpus[0]);
-  wrmsr(0xC0000100, s3_saved_fs_base);
-  wrmsr(MSR_KERNEL_GS_BASE, s3_saved_kernel_gs_base);
-  wrmsr(0x1B, s3_saved_apic_base);
-  extern void fred_init_cpu(void);
-  fred_init_cpu();
-}
-
-void cpu_cancel_s3_wake(void) {
-  uint64_t tramp_virt = 0x8000u + pmm_get_hhdm_offset();
-  if (trampoline_ready) {
-    volatile uint32_t *mode = (volatile uint32_t *)(tramp_virt +
-        (uint64_t)(trampoline_data_mode - trampoline_start));
-    volatile uint64_t *rsp_slot = (volatile uint64_t *)(tramp_virt +
-        (uint64_t)(trampoline_data_resume_rsp - trampoline_start));
-    volatile uint64_t *rip_slot = (volatile uint64_t *)(tramp_virt +
-        (uint64_t)(trampoline_data_resume_rip - trampoline_start));
-    *mode = 0;
-    *rsp_slot = 0;
-    *rip_slot = 0;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  }
-  acpi_clear_waking_vector();
-}
-
-bool cpu_quiesce_aps(uint32_t timeout_ms) {
-  if (cpu_count <= 1) {
-    s3_aps_quiesced = true;
-    return true;
-  }
-  if (!timeout_ms)
-    return false;
-  if (s3_park_vector < 0 || !lapic_is_ready())
-    return false;
-
-  uint64_t expected = 0;
-  for (uint32_t i = 1; i < cpu_count; i++) {
-    if (__atomic_load_n(&cpus[i].status, __ATOMIC_ACQUIRE) == CPU_STATUS_ONLINE)
-      expected |= 1ULL << i;
-  }
-  if (!expected) {
-    s3_aps_quiesced = true;
-    return true;
-  }
-
-  __atomic_store_n(&s3_park_ack_mask, 0, __ATOMIC_RELEASE);
-  __atomic_store_n(&s3_park_requested, true, __ATOMIC_RELEASE);
-  for (uint32_t i = 1; i < cpu_count; i++)
-    if (expected & (1ULL << i))
-      lapic_send_ipi(cpus[i].apic_id, (uint8_t)s3_park_vector);
-
-  uint64_t khz = tsc_get_freq_khz();
-  uint64_t start = rdtsc();
-  uint64_t cycles = khz ? khz * (uint64_t)timeout_ms : 0;
-  uint64_t max_iters = (uint64_t)timeout_ms * 200000;
-  for (uint64_t it = 0;; it++) {
-    uint64_t acked = __atomic_load_n(&s3_park_ack_mask, __ATOMIC_ACQUIRE);
-    if ((acked & expected) == expected) {
-      s3_aps_quiesced = true;
-      return true;
-    }
-    if ((khz && rdtsc() - start >= cycles) ||
-        (!khz && it >= max_iters))
-      break;
-    hal_cpu_relax();
-  }
-
-  cpu_release_aps();
-  return false;
-}
-
-void cpu_release_aps(void) {
-  uint64_t acked = __atomic_load_n(&s3_park_ack_mask, __ATOMIC_ACQUIRE);
-  __atomic_store_n(&s3_park_requested, false, __ATOMIC_RELEASE);
-  for (uint32_t i = 1; i < cpu_count; i++)
-    if ((acked & (1ULL << i)) && s3_park_vector >= 0)
-      lapic_send_ipi(cpus[i].apic_id, (uint8_t)s3_park_vector);
-
-  uint64_t khz = tsc_get_freq_khz();
-  uint64_t start = rdtsc();
-  uint64_t cycles = khz ? khz * 1000ULL : 0;
-  for (uint64_t it = 0; it < 200000000ULL; it++) {
-    bool online = true;
-    for (uint32_t i = 1; i < cpu_count; i++) {
-      if ((acked & (1ULL << i)) &&
-          __atomic_load_n(&cpus[i].status, __ATOMIC_ACQUIRE) != CPU_STATUS_ONLINE) {
-        online = false;
-        break;
-      }
-    }
-    if (online || (khz && rdtsc() - start >= cycles))
-      break;
-    hal_cpu_relax();
-  }
-  __atomic_store_n(&s3_park_ack_mask, 0, __ATOMIC_RELEASE);
-  s3_aps_quiesced = false;
-}
-
-void cpu_resume_aps(void) {
-  // S3 firmware leaves application processors in their boot wait state. Reuse
-  // the normal INIT/SIPI bring-up and per-CPU initialization path. The BSP is
-  // still executing the suspend syscall under a process CR3, so run AP startup
-  // with the permanent kernel page tables and restore the caller's CR3 after.
-  __atomic_store_n(&s3_park_requested, false, __ATOMIC_RELEASE);
-  __atomic_store_n(&s3_park_ack_mask, 0, __ATOMIC_RELEASE);
-  s3_aps_quiesced = false;
-  if (cpu_count > 1) {
-    uint64_t saved_cr3;
-    __asm__ volatile("mov %%cr3, %0" : "=r"(saved_cr3));
-    uint64_t kernel_cr3 = cpus[0].kernel_cr3 & PAGE_MASK;
-    bool switched = (saved_cr3 & PAGE_MASK) != kernel_cr3;
-    if (switched) {
-      cpu_set_active_cr3(kernel_cr3);
-      __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_cr3) : "memory");
-    }
-    cpu_init_aps();
-    if (switched) {
-      cpu_set_active_cr3(saved_cr3);
-      __asm__ volatile("mov %0, %%cr3" : : "r"(saved_cr3) : "memory");
-    }
   }
 }

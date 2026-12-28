@@ -3,6 +3,7 @@
 #include "console/klog.h"
 #include "lib/string.h"
 #include <ascension/mm/pmm.h>
+#include <ascension/mm/slab_cache.h>
 #include <ascension/sched/sched.h>
 
 bool heap_initialized = false;
@@ -41,8 +42,31 @@ void *kmalloc(size_t size) {
 extern void *vmalloc(unsigned long size);
 extern void vfree(const void *addr);
 
+void *kmalloc_try(size_t size) {
+  if (size <= HEAP_SLAB_MAX_SIZE)
+    return kmalloc(size);
+  void *ptr = heap_big_try_alloc(size, __builtin_return_address(0));
+  struct thread *cur = ptr ? sched_get_current() : NULL;
+  if (cur)
+    cur->kheap_alloc_bytes += size;
+  return ptr;
+}
+
 void *kmalloc_fallback(size_t size) {
-  void *ptr = kmalloc(size);
+  if (size > HEAP_SLAB_MAX_SIZE) {
+    /* A missing contiguous run is not a reason to drop caches: single pages
+     * mapped side by side serve the caller just as well. */
+    void *big = heap_big_try_alloc(size, __builtin_return_address(0));
+    if (!big)
+      big = vmalloc((unsigned long)size);
+    if (big) {
+      struct thread *cur = sched_get_current();
+      if (cur)
+        cur->kheap_alloc_bytes += size;
+      return big;
+    }
+  }
+  void *ptr = kmalloc(size); /* reclaims, then retries */
   if (ptr || size == 0)
     return ptr;
   return vmalloc((unsigned long)size);
@@ -76,6 +100,11 @@ void kfree(void *ptr) {
 
   if (magic_check == SLAB_MAGIC) {
     heap_slab_free(ptr, page_base);
+    return;
+  }
+
+  if (magic_check == SLAB_PAGE_MAGIC) {
+    slab_kfree(ptr);
     return;
   }
 
@@ -136,6 +165,9 @@ size_t heap_ksize(const void *ptr) {
 
   if (magic_check == SLAB_MAGIC)
     return heap_slab_ksize(ptr, page_base);
+
+  if (magic_check == SLAB_PAGE_MAGIC)
+    return slab_ksize(ptr);
 
   if (magic_check == BIG_MAGIC)
     return heap_big_ksize(ptr, page_base);

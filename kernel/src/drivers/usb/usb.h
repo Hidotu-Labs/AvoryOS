@@ -61,6 +61,17 @@ struct usb_isoch_packet {
   volatile bool completed;
 };
 
+/* An isochronous IN endpoint of any speed, for usb_isoch_open_in(). */
+struct usb_isoch_endpoint {
+  uint8_t address;      // Direction bit included
+  uint8_t interval;     // bInterval
+  uint8_t transactions; // Packets per service interval: 1-3 (high speed), or
+                        // bursts per interval (SuperSpeed)
+  uint8_t max_burst;    // bMaxBurst (SuperSpeed), else 0
+  uint16_t max_packet;  // Bytes per packet
+  uint32_t interval_bytes; // Most bytes the device sends per interval
+};
+
 /* HCD-owned stream handle.  Fields after hcd_data are private to the HCD. */
 struct usb_isoch_stream {
   struct usb_device *dev;
@@ -164,6 +175,11 @@ struct usb_hcd {
   struct usb_isoch_stream *(*isoch_open)(
       struct usb_hcd *hcd, struct usb_device *dev, uint8_t endpoint,
       uint16_t max_packet, uint8_t interval);
+  /* Optional.  Each packet of the stream receives one service interval; a
+   * short packet completes with xHCI code 13 or 1 and its actual_length. */
+  struct usb_isoch_stream *(*isoch_open_in)(
+      struct usb_hcd *hcd, struct usb_device *dev,
+      const struct usb_isoch_endpoint *ep);
   int (*isoch_submit)(struct usb_hcd *hcd, struct usb_isoch_stream *stream,
                       struct usb_isoch_packet *packet);
   /* Optional: retire finished packets. NULL when the HCD does so from its
@@ -230,6 +246,7 @@ struct usb_device {
 #define USB_CLAIM_MOUSE 0x02
 #define USB_CLAIM_HUB 0x04
 #define USB_CLAIM_STORAGE 0x08
+#define USB_CLAIM_VIDEO 0x10
 
 // Diagnostics
 //
@@ -263,6 +280,8 @@ uint32_t usb_xhci_diag_read(uint32_t offset, uint32_t size, uint8_t *buffer);
 // Core API
 
 void usb_init(void);
+/* True when `option` is a whole word on the kernel command line. */
+bool usb_cmdline_has_option(const char *option);
 void usb_enumerate_device(struct usb_device *dev);
 const char *usb_speed_name(enum usb_speed speed);
 bool usb_speed_is_low(enum usb_speed speed);
@@ -294,6 +313,8 @@ struct usb_isoch_stream *usb_isoch_open(struct usb_device *dev,
                                         uint8_t endpoint,
                                         uint16_t max_packet,
                                         uint8_t interval);
+struct usb_isoch_stream *
+usb_isoch_open_in(struct usb_device *dev, const struct usb_isoch_endpoint *ep);
 int usb_isoch_submit(struct usb_isoch_stream *stream,
                      struct usb_isoch_packet *packet);
 /* Call before checking usb_isoch_completed(); some HCDs retire packets here. */

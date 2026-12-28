@@ -35,6 +35,11 @@ bench_desktop.elf: $(DESKTOP_BENCH_SRC) benchmarks/desktop.h $(GLIBC_STAMP) GNUm
 bench_launch.elf: benchmarks/launch.c $(GLIBC_STAMP) GNUmakefile
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) $< -o $@
 
+# CPU usage of identical work on AvoryOS and Linux. Static, so the same file
+# runs on both.
+bench_cpuusage.elf: benchmarks/cpuusage.c $(GLIBC_STAMP) GNUmakefile
+	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) -static -pthread $< -o $@
+
 # Optional real Win32 workload for Wine/other compatibility runners.
 bench_compat.exe: benchmarks/compat_workload.c
 	x86_64-w64-mingw32-gcc -O2 -Wall -Wextra $< -o $@
@@ -55,15 +60,15 @@ avory-login.elf: avory-login.c $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \
 		avory-login.c -lcrypt -o avory-login.elf
 
-admenu.elf: admenu.c
+admenu.elf: admenu.c admenu_font.h admenu_uapi.h
 	@if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then \
 		x86_64-linux-musl-gcc -O2 -Wall -Wextra -Werror -static admenu.c -o admenu.elf; \
 	else \
 		$(GLIBC_CC) $(GLIBC_USER_CFLAGS) -static admenu.c -o admenu.elf; \
 	fi
 
-INSTALLER_SRCS := installer/main.c installer/tui.c installer/disks.c installer/install.c installer/packages.c
-INSTALLER_HDRS := installer/installer.h installer/tui.h installer/disks.h installer/install.h installer/packages.h
+INSTALLER_SRCS := $(sort $(wildcard installer/*.c))
+INSTALLER_HDRS := $(sort $(wildcard installer/*.h))
 
 avory-installer.elf: $(INSTALLER_SRCS) $(INSTALLER_HDRS) $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) -Iinstaller \
@@ -197,7 +202,7 @@ test_tlb_stress.elf: test_tlb_stress.c $(GLIBC_STAMP)
 
 test_syscompat.elf: test_syscompat.c $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \
-		test_syscompat.c -o test_syscompat.elf
+		test_syscompat.c -o test_syscompat.elf -lpthread
 
 test_unix_sockets.elf: test_unix_sockets.c $(GLIBC_STAMP)
 	$(GLIBC_CC) $(GLIBC_USER_CFLAGS) \

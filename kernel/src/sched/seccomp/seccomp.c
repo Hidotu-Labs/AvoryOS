@@ -9,6 +9,7 @@
 #include "../../console/klog.h"
 #include "../../hal/hal.h"
 #include "arch/uaccess.h"
+#include <stddef.h>
 void signal_send(struct thread *t, int sig);
 
 #define SC_ALLOW 0x7fff0000U
@@ -21,8 +22,20 @@ void signal_send(struct thread *t, int sig);
 
 struct sc_instruction { uint16_t code; uint8_t jt, jf; uint32_t k; };
 struct sc_data { uint32_t nr, arch; uint64_t ip, args[6]; };
+
+/* Most filters allow most calls whatever their arguments are. That answer is
+ * worked out once per call number, for the whole chain, and kept in its newest
+ * filter; the program then runs only for calls it wants to inspect. */
+#define SC_CACHE_CALLS 512
+enum { SC_CACHE_X86_64, SC_CACHE_I386, SC_CACHE_ARCHS };
+struct sc_cache {
+  uint64_t known[SC_CACHE_CALLS / 64]; /* the answer below is valid */
+  uint64_t allow[SC_CACHE_CALLS / 64]; /* always allowed */
+};
+
 struct seccomp_filter {
   uint32_t refs, count, path_cost;
+  struct sc_cache cache[SC_CACHE_ARCHS];
   struct seccomp_filter *prev;
   struct sc_instruction insn[];
 };
@@ -46,6 +59,7 @@ void seccomp_inherit(struct thread *child, struct thread *parent) {
   spinlock_acquire(&tid_lock);
   struct seccomp_filter *old = child->seccomp_filter;
   child->no_new_privs = child->no_new_privs || parent->no_new_privs;
+  child->spec_indirect_branch = parent->spec_indirect_branch;
   child->seccomp_filter = parent->seccomp_filter;
   sc_get(child->seccomp_filter);
   spinlock_release(&tid_lock);
@@ -67,7 +81,7 @@ int seccomp_mode(struct thread *t) {
 /* All branches are forward. Propagate the intersection of initialized scratch
  * words at joins, so no path may read uninitialized BPF memory. */
 static int sc_verify(struct seccomp_filter *f) {
-  uint32_t *states = kmalloc(f->count * sizeof(*states));
+  uint32_t *states = kmalloc_fallback(f->count * sizeof(*states));
   if (!states) return -12;
   for (uint32_t i = 0; i < f->count; i++) states[i] = 0x10000U;
   states[0] = 0;
@@ -135,7 +149,11 @@ static int sc_verify(struct seccomp_filter *f) {
   return result;
 }
 
-static uint32_t sc_run(const struct seccomp_filter *f, const struct sc_data *d) {
+/* With @number_only, just the call number and architecture in @d are valid. A
+ * program that reads anything else then gives 0, which is not SC_ALLOW. */
+static inline __attribute__((always_inline)) uint32_t
+sc_run(const struct seccomp_filter *f, const struct sc_data *d,
+       bool number_only) {
   uint32_t a = 0, x = 0, mem[16] = {0};
   for (uint32_t pc = 0; pc < f->count; pc++) {
     struct sc_instruction p = f->insn[pc];
@@ -145,7 +163,10 @@ static uint32_t sc_run(const struct seccomp_filter *f, const struct sc_data *d) 
     case 0x01: x = p.k; break;
     case 0x80: a = sizeof(*d); break;
     case 0x81: x = sizeof(*d); break;
-    case 0x20: memcpy(&a, (const uint8_t *)d + p.k, 4); break;
+    case 0x20:
+      if (number_only && p.k >= offsetof(struct sc_data, ip)) return 0;
+      memcpy(&a, (const uint8_t *)d + p.k, 4);
+      break;
     case 0x60: a = mem[p.k]; break;
     case 0x61: x = mem[p.k]; break;
     case 0x02: mem[p.k] = a; break;
@@ -201,7 +222,7 @@ int64_t seccomp_control(uint32_t op, uint32_t flags, uint64_t args) {
   } else if (copy_from_user(&program, (void *)(args + 8), 8)) return -14;
   if (!count || count > SC_MAX_INSNS) return -22;
   if (!current->no_new_privs && !capability_has_init_ns(current, CAP_SYS_ADMIN)) return -13;
-  struct seccomp_filter *f = kmalloc(sizeof(*f) + count * sizeof(f->insn[0]));
+  struct seccomp_filter *f = kmalloc_fallback(sizeof(*f) + count * sizeof(f->insn[0]));
   if (!f) return -12;
   memset(f, 0, sizeof(*f));
   f->refs = 1;
@@ -252,6 +273,30 @@ int64_t seccomp_control(uint32_t op, uint32_t flags, uint64_t args) {
   return 0;
 }
 
+/* True if every filter of the chain allows this call without a look at its
+ * arguments. A chain never changes once a thread can use it, so an answer
+ * stays right; two CPUs that work it out at once store the same one. */
+static bool sc_always_allowed(struct seccomp_filter *head, uint32_t nr,
+                              uint32_t arch) {
+  if (nr >= SC_CACHE_CALLS || (arch != 0xC000003EU && arch != 0x40000003U))
+    return false;
+  struct sc_cache *c =
+      &head->cache[arch == 0xC000003EU ? SC_CACHE_X86_64 : SC_CACHE_I386];
+  uint32_t word = nr / 64;
+  uint64_t bit = 1ULL << (nr % 64);
+  if (__atomic_load_n(&c->known[word], __ATOMIC_ACQUIRE) & bit)
+    return __atomic_load_n(&c->allow[word], __ATOMIC_RELAXED) & bit;
+
+  struct sc_data data = {.nr = nr, .arch = arch};
+  bool allowed = true;
+  for (struct seccomp_filter *f = head; f && allowed; f = f->prev)
+    allowed = (sc_run(f, &data, true) & SC_MASK) == SC_ALLOW;
+  if (allowed)
+    __atomic_fetch_or(&c->allow[word], bit, __ATOMIC_RELAXED);
+  __atomic_fetch_or(&c->known[word], bit, __ATOMIC_RELEASE);
+  return allowed;
+}
+
 static void sc_kill(struct thread *t, bool group) {
   t->termination_signal = 31;
   t->exit_status = 159;
@@ -262,20 +307,34 @@ static void sc_kill(struct thread *t, bool group) {
 bool seccomp_syscall(struct thread *t, struct syscall_regs *regs,
                       uint32_t nr, uint32_t arch, const uint64_t args[6]) {
   if (!t || !__atomic_load_n(&t->seccomp_filter, __ATOMIC_ACQUIRE)) return true;
-  spinlock_acquire(&tid_lock);
-  struct seccomp_filter *head = t->seccomp_filter;
-  sc_get(head);
-  spinlock_release(&tid_lock);
+  /* A thread's own chain stays alive while it runs: only the thread itself or
+   * a sibling's TSYNC replaces it, and the new chain contains the old one.
+   * Others (io_uring workers) have to take a reference. */
+  bool own = t == sched_get_current();
+  struct seccomp_filter *head;
+  if (own) {
+    head = __atomic_load_n(&t->seccomp_filter, __ATOMIC_ACQUIRE);
+  } else {
+    spinlock_acquire(&tid_lock);
+    head = t->seccomp_filter;
+    sc_get(head);
+    spinlock_release(&tid_lock);
+  }
+  if (!head) return true;
+  if (sc_always_allowed(head, nr, arch)) {
+    if (!own) sc_put(head);
+    return true;
+  }
   struct sc_data data = {.nr = nr, .arch = arch, .ip = regs->rip};
   memcpy(data.args, args, sizeof(data.args));
   uint32_t result = SC_ALLOW;
   for (struct seccomp_filter *f = head; f; f = f->prev) {
-    uint32_t r = sc_run(f, &data);
+    uint32_t r = sc_run(f, &data, false);
     uint32_t action = r & SC_MASK;
     if (!sc_action_supported(action)) r = SC_KILL_PROCESS;
     if ((int32_t)(r & SC_MASK) < (int32_t)(result & SC_MASK)) result = r;
   }
-  sc_put(head);
+  if (!own) sc_put(head);
   switch (result & SC_MASK) {
   case SC_ALLOW: return true;
   case SC_ERRNO: {

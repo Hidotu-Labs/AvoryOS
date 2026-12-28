@@ -8,9 +8,11 @@
 #include <ascension/cpu/msr.h>
 #include <ascension/cpu/tsc.h>
 #include "../drivers/timer/hpet.h"
+#include "../drivers/timer/pit.h"
 #include "../drivers/timer/rtc.h"
 #include "../lib/string.h"
 #include "../lib/tsc.h"
+#include "../lib/recip.h"
 #include "../drivers/usb/xhci.h"
 #include <ascension/io/io.h>
 #include "../lock/lockdiag.h"
@@ -46,24 +48,24 @@ static uint64_t          s3_saved_mono_ns  = 0;
 static uint64_t          s3_saved_rtc       = 0;
 
 static uint64_t monotonic_ms(void) {
-    uint64_t khz = tsc_get_freq_khz();
+    uint64_t khz = tsc_freq_khz, rem;
     if (khz == 0) return 0;
     uint64_t tsc = rdtsc();
     uint64_t elapsed = tsc >= boot_tsc ? tsc - boot_tsc : 0;
-    return boot_mono_ms + elapsed / khz;
+    return boot_mono_ms + recip_div(elapsed, khz, tsc_khz_recip, &rem);
 }
 
 static uint64_t monotonic_ns(void) {
-    uint64_t khz = tsc_get_freq_khz();
+    uint64_t khz = tsc_freq_khz, recip = tsc_khz_recip, rem, unused;
     if (khz == 0) return 0;
     uint64_t tsc = rdtsc();
     uint64_t elapsed = tsc >= boot_tsc ? tsc - boot_tsc : 0;
     /* Split into whole milliseconds + remainder to avoid overflow.
      * khz = cycles/ms, so elapsed/khz = ms, remainder < khz.
      * rem * 1,000,000 fits in uint64 since rem < ~4M (typ. CPU freq). */
-    uint64_t ms  = elapsed / khz;
-    uint64_t rem = elapsed % khz;
-    return boot_mono_ns + ms * 1000000ULL + rem * 1000000ULL / khz;
+    uint64_t ms = recip_div(elapsed, khz, recip, &rem);
+    return boot_mono_ns + ms * 1000000ULL +
+           recip_div(rem * 1000000ULL, khz, recip, &unused);
 }
 
 static uint32_t deadline_to_initial_count(uint64_t deadline_ms) {
@@ -88,6 +90,8 @@ void lapic_timer_handler(struct registers *regs) {
     if (cpu) {
         cpu->timer_deadline_ms = 0;
         cpu->timer_deadline_ns = 0;
+        cpu->timer_requested_ns = 0;
+        cpu->timer_postponed = false;
     }
     if (cpu)
         cpufreq_update(cpu->cpu_id);
@@ -104,7 +108,7 @@ void lapic_timer_handler(struct registers *regs) {
     // isr_handler sends EOI after the handler returns. But the scheduler
     // may switch to another thread, and we need to keep receiving timer
     // interrupts. Double EOI (here + in isr_handler) is harmless.
-    lapic_write(LAPIC_EOI, 0);
+    lapic_send_eoi();
 
     /* Hang detector.  Runs after EOI so a report cannot wedge the local
      * LAPIC in-service bit, and before the scheduler because the report wants
@@ -243,6 +247,7 @@ void lapic_timer_init(void) {
         register_interrupt_handler(LAPIC_TIMER_VECTOR, lapic_timer_handler);
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_TSC | LAPIC_TIMER_VECTOR);
         __asm__ volatile("mfence" ::: "memory");
+        pit_disable();
         kprintf("[OK] LAPIC Timer started: TSC-deadline (vector %llu)\n",
                 (unsigned long long)LAPIC_TIMER_VECTOR);
         lapic_timer_arm_at(monotonic_ms() + LAPIC_SCHED_QUANTUM_MS);
@@ -307,6 +312,7 @@ void lapic_timer_init(void) {
         use_tsc_deadline = true;
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_TSC | LAPIC_TIMER_VECTOR);
         __asm__ volatile("mfence" ::: "memory");
+        pit_disable();
         kprintf("%s", ("[OK] LAPIC Timer started: TSC-deadline (vector "));
     } else {
         // One-shot mode; scheduler and timer users arm the earliest deadline.
@@ -328,6 +334,7 @@ void lapic_timer_init_ap(void) {
     if (use_tsc_deadline) {
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_TSC | LAPIC_TIMER_VECTOR);
         __asm__ volatile("mfence" ::: "memory");
+        pit_disable();
     } else {
         lapic_write(LAPIC_TIMER_DIV, LAPIC_TIMER_DIV_16);
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_ONESHOT | LAPIC_TIMER_VECTOR);
@@ -385,6 +392,7 @@ void lapic_timer_resume_from_s3(bool slept) {
     if (use_tsc_deadline) {
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_TSC | LAPIC_TIMER_VECTOR);
         __asm__ volatile("mfence" ::: "memory");
+        pit_disable();
     } else {
         lapic_write(LAPIC_TIMER_DIV, LAPIC_TIMER_DIV_16);
         lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_ONESHOT | LAPIC_TIMER_VECTOR);
@@ -436,9 +444,18 @@ static void lapic_timer_arm_local(struct cpu_info *cpu, uint64_t deadline_ms) {
     lapic_write(LAPIC_TIMER_INIT, deadline_to_initial_count(deadline_ms));
 }
 
+/* Remember what others asked for, so that the scheduler can move its own
+ * deadline without losing theirs. Every tick answers all requests. */
+static void lapic_timer_note_request(struct cpu_info *cpu, uint64_t deadline_ms) {
+    uint64_t ns = deadline_ms * 1000000ULL;
+    if (cpu && (!cpu->timer_requested_ns || ns < cpu->timer_requested_ns))
+        cpu->timer_requested_ns = ns;
+}
+
 void lapic_timer_arm_at(uint64_t deadline_ms) {
     if ((!use_tsc_deadline && !ticks_per_ms) || !lapic_is_ready()) return;
     hal_irq_state_t flags = hal_irq_save();
+    lapic_timer_note_request(cpu_get_current(), deadline_ms);
     lapic_timer_arm_local(cpu_get_current(), deadline_ms);
     hal_irq_restore(flags);
 }
@@ -456,6 +473,7 @@ void lapic_timer_rearm_if_earlier(uint64_t deadline_ms) {
      * "earlier?" test failed, and the CPU halted for good with expired
      * sleepers and READY threads queued on it - the rare Plasma black screen
      * where plasma_session sat on a dead CPU 0 and never started plasmashell. */
+    lapic_timer_note_request(cpu, deadline_ms);
     if (!cpu || cpu->timer_deadline_ms == 0 ||
         deadline_ms < cpu->timer_deadline_ms ||
         cpu->timer_deadline_ms <= monotonic_ms())
@@ -475,9 +493,12 @@ static void lapic_timer_arm_local_ns(struct cpu_info *cpu, uint64_t deadline_ns)
     if (use_tsc_deadline) {
         uint64_t khz = tsc_get_freq_khz();
         uint64_t target_tsc = boot_tsc;
-        if (deadline_ns > boot_mono_ns)
-            target_tsc += (uint64_t)(((__uint128_t)(deadline_ns - boot_mono_ns) * khz +
-                                      999999ULL) / 1000000ULL);
+        if (deadline_ns > boot_mono_ns) {
+            /* Whole milliseconds apart, so that this needs no 128-bit division. */
+            uint64_t ns = deadline_ns - boot_mono_ns;
+            target_tsc += ns / 1000000ULL * khz +
+                          (ns % 1000000ULL * khz + 999999ULL) / 1000000ULL;
+        }
         if (target_tsc == 0)
             target_tsc = 1;
         wrmsr(IA32_TSC_DEADLINE, target_tsc);
@@ -494,15 +515,26 @@ static void lapic_timer_arm_local_ns(struct cpu_info *cpu, uint64_t deadline_ns)
     lapic_write(LAPIC_TIMER_INIT, count);
 }
 
-void lapic_timer_rearm_if_earlier_ns(uint64_t deadline_ns) {
+/* A task that wakes, works for a few microseconds and sleeps again leaves the
+ * end of its quantum armed. Letting that tick come costs several times as much
+ * as moving the timer to the next deadline that matters. Tasks which switch
+ * back and forth all the time would pay for a move on every switch, though, so
+ * the timer is only moved back once between two ticks. */
+void lapic_timer_arm_sched_ns(uint64_t deadline_ns) {
     if ((!use_tsc_deadline && !ticks_per_ms) || !lapic_is_ready()) return;
     hal_irq_state_t flags = hal_irq_save();
     struct cpu_info *cpu = cpu_get_current();
+    if (cpu && cpu->timer_requested_ns && cpu->timer_requested_ns < deadline_ns)
+        deadline_ns = cpu->timer_requested_ns;
     /* Same lost-interrupt rule as lapic_timer_rearm_if_earlier(). */
     if (!cpu || cpu->timer_deadline_ns == 0 ||
         deadline_ns < cpu->timer_deadline_ns ||
-        cpu->timer_deadline_ns <= monotonic_ns())
+        cpu->timer_deadline_ns <= monotonic_ns()) {
         lapic_timer_arm_local_ns(cpu, deadline_ns);
+    } else if (deadline_ns > cpu->timer_deadline_ns && !cpu->timer_postponed) {
+        cpu->timer_postponed = true;
+        lapic_timer_arm_local_ns(cpu, deadline_ns);
+    }
     hal_irq_restore(flags);
 }
 

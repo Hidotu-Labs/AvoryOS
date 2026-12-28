@@ -1,0 +1,523 @@
+bench_cpuusage: AvoryOS against Linux, 2026-12-24
+
+Identical KVM guests (4 vCPUs, 1 GiB, Ryzen 5 7600), only the kernel differs.
+One boot per run. The host desktop was in use, so the timer figures are noisy.
+
+  PART 1  before and after the fairness, accounting, timer and read changes
+  PART 2  all results of part 1
+  PART 3  earlier single runs, 1 to 6
+
+Reproduce: python3 scripts/tests/test_cpuusage_boot.py {avory,linux}
+
+
+######## PART 1: BEFORE AND AFTER ########
+
+Old and new kernel alternated, 5 boots each. Linux 7.3.5-1-cachyos, 3 boots
+each with mitigations=off and with defaults. Medians, [min..max] over the runs.
+
+                            before            after             Linux    Linux    target   met
+                                                               no mit.  default
+  8 tasks on 4 CPUs,        0.20              0.97             0.71     0.74     >= 0.90  yes
+    slowest/fastest         [0.19..0.20]      [0.96..0.98]
+  largest getrusage         5.3               0.5              2.4      0.7      < 1      yes
+    error, points
+  cached 4 KiB pread, ns    152               130              141      413      < 139    yes (a)
+                            [151..156]        [128..148]
+  sleepers_64, us/op        7.07              4.48             5.13     5.73     <= 4.64  yes (b)
+                            [3.06..9.35]      [3.14..4.89]
+  timer_1000, us/op (c)     15.9              5.73             5.35     5.99     <= 4.21  NO
+                            [7.6..24.5]       [4.47..7.77]
+  longest idle              360               384              509      382      lower    NO
+    interruption, us        [95..404]         [300..670]
+
+  (a) two of 5 runs were not below the target (139 and 148 ns)
+  (b) two of 5 runs were over the target (4.86 and 4.89 us)
+  (c) one old and one new run reported "noise" and are left out, which can
+      raise these medians
+
+Total work with 8 tasks did not change (1780 before, 1770 Mops/s after).
+syscall, pipe, unix socket, page fault and fork stayed within about 3 %.
+
+Wakeup delay in us         typical (p50)       p99
+                           before   after      before   after
+  timer_1000               3.9      3.7        19.4     20.4
+  sleepers_64              3.7      11.3       14.5     14.1
+
+OPEN: the typical sleepers_64 delay was 11.3 us in all 5 new runs, but in only
+1 of 5 old runs. A regression from the timer change is not ruled out.
+
+Causes and fixes
+  Fairness     Only idle CPUs took work from others. Busy CPUs now balance too.
+  Accounting   Time was estimated from irregular ticks. It is now measured with
+               the TSC.
+  Timers       Each EOI left the guest, and quantum ticks came for tasks that
+               already slept. KVM PV EOI and a movable deadline avoid most.
+  Late timers  setitimer and timer_settime could be about 2 s late. Fixed when
+               they are set on the boot CPU.
+  Reads        popfq cost about 20 ns per user copy. Replaced, SMAP kept.
+  Deadlock     IPI waits could migrate and then wait for their own CPU.
+
+Remaining
+  5 or 6 equal tasks on 4 CPUs still get uneven shares, about 0.5.
+  The user/system split can be several points off with very frequent syscalls.
+  Timers set on a CPU other than the boot CPU can still be late.
+  Not confirmed on real hardware. PV EOI only helps under KVM.
+
+
+######## PART 2: ALL RESULTS ########
+
+Cells: median [min..max] standard deviation, number of runs.
+"rusage err" and "stat err" are reported minus really burned CPU, in points.
+
+                         AvoryOS before                   AvoryOS after                    Linux mitigations=off            Linux default
+idle taken %             1.16 [0.804..1.51] 0.25 n5       1.1 [0.933..1.27] 0.12 n5        1.32 [1.2..1.41] 0.1 n3          1.18 [1.04..1.78] 0.39 n3
+idle longest us          360 [95.2..404] 130 n5           384 [300..670] 140 n5            509 [406..1620] 680 n3           382 [102..428] 180 n3
+background %             0.5 [0.44..2.2] 0.75 n5          0.48 [0.43..1.25] 0.36 n5        0.65 [0.62..0.7] 0.04 n3         0.83 [0.73..0.91] 0.09 n3
+timer_100 us/op          39.7 [15.4..67] 21 n4            31.3 [6.85..125] 56 n4           14 [9.48..20.9] 5.7 n3           77.5 [15.5..118] 51 n3
+timer_100 p50            12 [11.2..16.9] 2.3 n5           12.1 [10.3..12.7] 1.1 n5         61.5 [60.6..63.6] 1.5 n3         65.9 [58.7..74.3] 7.8 n3
+timer_100 p99            51.6 [25..306] 120 n5            87.9 [28.5..274] 110 n5          86.2 [81.8..127] 25 n3           125 [89.1..245] 82 n3
+timer_1000 us/op         15.9 [7.6..24.5] 8.8 n4          5.73 [4.47..7.77] 1.4 n4         5.35 [4.84..5.7] 0.43 n3         5.99 [4.2..11.3] 3.7 n3
+timer_1000 p50           3.9 [3..6] 1.2 n5                3.7 [2..5.2] 1.3 n5              54.2 [53..54.3] 0.72 n3          55.1 [54..58.1] 2.1 n3
+timer_1000 p99           19.4 [15.7..155] 61 n5           20.4 [14.7..70.2] 23 n5          66.3 [58.3..72.1] 6.9 n3         66.4 [65.9..78.2] 7 n3
+sleepers_64 us/op        7.07 [3.06..9.35] 2.5 n5         4.48 [3.14..4.89] 0.71 n5        5.13 [4.68..5.42] 0.37 n3        5.73 [5.42..10.3] 2.7 n3
+sleepers_64 p50          3.7 [3.5..12.4] 3.9 n5           11.3 [11.3..11.4] 0.055 n5       53 [52.3..53.5] 0.6 n3           62.1 [57.9..62.1] 2.4 n3
+sleepers_64 p99          14.5 [14..151] 61 n5             14.1 [12.8..15.9] 1.3 n5         64.7 [63.4..66.4] 1.5 n3         64.5 [63.7..89.1] 14 n3
+syscall ns               30 [29..31] 0.84 n5              29 [29..30] 0.45 n5              40 [40..41] 0.58 n3              259 [257..268] 5.9 n3
+syscall sys%             0 [0..0] 0 n5                    92 [91..94] 1.1 n5               71.7 [71.3..75.8] 2.5 n3         31.3 [30..33.7] 1.9 n3
+read_4k ns               152 [151..156] 2 n5              130 [128..148] 8.6 n5            141 [140..146] 3.2 n3            413 [408..434] 14 n3
+read_4k sys%             78.8 [76.8..83.8] 2.9 n5         96 [92.9..99] 2.2 n5             88.9 [88.1..89] 0.49 n3          57 [56.6..59.6] 1.6 n3
+pipe_rt ns               1380 [1350..1420] 27 n5          1380 [1360..1410] 24 n5          1460 [1460..1480] 15 n3          3560 [3500..3700] 110 n3
+pipe_rt sys%             86.1 [85..88] 1.3 n5             88 [88..88] 0 n5                 76 [74.3..79] 2.4 n3             65.7 [65.3..71] 3.2 n3
+unix_rt ns               1560 [1530..1600] 24 n5          1580 [1540..1600] 21 n5          1830 [1810..1860] 26 n3          4580 [4540..4680] 70 n3
+unix_rt sys%             88.9 [87.9..90] 0.83 n5          89.1 [89..90] 0.43 n5            79.8 [79.8..82.8] 1.7 n3         78.2 [77..78.8] 0.92 n3
+pagefault ns             351 [340..353] 5.3 n5            352 [347..362] 6.5 n5            453 [433..459] 14 n3             920 [888..951] 32 n3
+pagefault sys%           11.9 [8..12.1] 1.7 n5            86 [85..91] 2.4 n5               82.2 [82..83] 0.53 n3            72 [71.7..75] 1.8 n3
+fork_wait ns             18600 [18100..19600] 590 n5      19100 [18100..19600] 700 n5      23100 [23100..24600] 890 n3      43000 [39200..43900] 2500 n3
+fork_wait sys%           57 [55..59] 1.6 n5               53 [52.5..53.5] 0.35 n5          92.1 [91.1..92.9] 0.9 n3         87.9 [87.1..89] 0.95 n3
+int_one rate             458 [427..461] 15 n5             459 [452..460] 3.3 n5            451 [440..453] 6.9 n3            460 [454..461] 4.1 n3
+int_one fair             1 [1..1] 0 n5                    1 [1..1] 0 n5                    1 [1..1] 0 n3                    1 [1..1] 0 n3
+int_all rate             1780 [1770..1800] 15 n5          1780 [1740..1800] 25 n5          1760 [1720..1760] 24 n3          1780 [1780..1800] 13 n3
+int_all fair             0.98 [0.97..0.98] 0.0045 n5      0.98 [0.96..0.99] 0.013 n5       0.99 [0.98..0.99] 0.0058 n3      0.98 [0.95..0.98] 0.017 n3
+fp_one rate              236 [230..241] 4.1 n5            233 [223..242] 7.7 n5            234 [229..242] 6.6 n3            239 [239..244] 3 n3
+fp_one fair              1 [1..1] 0 n5                    1 [1..1] 0 n5                    1 [1..1] 0 n3                    1 [1..1] 0 n3
+fp_all rate              950 [897..967] 29 n5             949 [928..971] 16 n5             954 [924..965] 21 n3             963 [952..972] 10 n3
+fp_all fair              0.99 [0.99..0.99] 0 n5           1 [0.98..1] 0.0089 n5            0.99 [0.99..0.99] 0 n3           0.99 [0.98..0.99] 0.0058 n3
+mem_one rate             11000 [8810..13000] 1500 n5      10500 [8960..12500] 1300 n5      10100 [9950..12200] 1300 n3      8790 [8440..13500] 2800 n3
+mem_one fair             1 [1..1] 0 n5                    1 [1..1] 0 n5                    1 [1..1] 0 n3                    1 [1..1] 0 n3
+mem_all rate             8690 [7830..10800] 1200 n5       8520 [7080..9000] 780 n5         7940 [7290..8150] 450 n3         7650 [7320..9290] 1100 n3
+mem_all fair             0.98 [0.45..0.99] 0.24 n5        0.98 [0.73..0.99] 0.11 n5        0.98 [0.98..0.99] 0.0058 n3      0.97 [0.93..0.98] 0.026 n3
+int_2x rate              1780 [1690..1800] 43 n5          1770 [1740..1790] 22 n5          1750 [1720..1770] 28 n3          1780 [1760..1790] 19 n3
+int_2x fair              0.2 [0.19..0.2] 0.0045 n5        0.97 [0.96..0.98] 0.01 n5        0.71 [0.71..0.73] 0.012 n3       0.74 [0.73..0.74] 0.0058 n3
+25pct_100hz rusage err   5 [-5.3..5] 4.6 n5               0 [0..0.1] 0.055 n5              0 [-0.5..0] 0.29 n3              -0.2 [-0.4..0] 0.2 n3
+25pct_100hz stat err     4.8 [-5.2..5.5] 4.6 n5           -0.2 [-0.2..-0.2] 0 n5           -8.2 [-10..-1.4] 4.5 n3          -4.2 [-7.3..-4] 1.9 n3
+75pct_100hz rusage err   4.9 [-5..5] 5.4 n5               0 [0..0.1] 0.055 n5              -1 [-2.4..-0.1] 1.2 n3           -0.4 [-0.6..-0.1] 0.25 n3
+75pct_100hz stat err     4.6 [-5.2..4.8] 5.3 n5           -0.2 [-0.2..0] 0.11 n5           -3.6 [-10.8..-0.9] 5.1 n3        -5.5 [-7.5..-4.2] 1.7 n3
+25pct_935hz rusage err   0.3 [-0.4..0.5] 0.38 n5          0.3 [0.2..0.3] 0.055 n5          0.1 [-0.1..0.2] 0.15 n3          0.2 [0..0.3] 0.15 n3
+25pct_935hz stat err     0.3 [0..0.9] 0.45 n5             0 [-0.1..0.3] 0.15 n5            -4.9 [-4.9..-4.2] 0.4 n3         -5 [-5.1..-4.3] 0.44 n3
+30pct_2700hz rusage err  2.4 [0.8..2.6] 0.73 n5           0.5 [0.5..0.5] 0 n5              0.6 [0.4..0.6] 0.12 n3           0.7 [0.6..0.7] 0.058 n3
+30pct_2700hz stat err    1.9 [0.8..2.2] 0.55 n5           0.1 [-0.1..0.8] 0.46 n5          -4.7 [-6.3..-4.1] 1.1 n3         -5 [-5.1..-4.4] 0.38 n3
+
+
+######## PART 3: EARLIER SINGLE RUNS ########
+
+  1, 2  AvoryOS (Ascension 3.1.0)
+  3     Linux 7.3.5-1-cachyos, default (CPU security mitigations on)
+  4     Linux 7.3.5-1-cachyos, mitigations=off
+  5, 6  AvoryOS after two scheduler fixes ("before" in part 1 has them too)
+
+Runs 1 and 2 show the bugs fixed before runs 5 and 6: tasks woken by a timer
+stayed on the CPU they slept on while others were idle (int_all, fp_all), and
+/proc/stat counted idle time late (user % in COMPUTE too high for one task).
+Regression test: scripts/tests/test_timer_spread_boot.py
+
+==================== 1. avory-vm-1 ====================
+Ascension 3.1.0 | AMD Ryzen 5 7600 6-Core Processor               | cpus=4 target=3 sec=1 tsc=3783MHz
+
+IDLE  nothing running, 4 CPUs
+  /proc/stat busy            0.00 %  (user 0.00, system 0.00)
+  taken from busy CPUs      1.727 %  (worst CPU 2.029 %)
+  interruptions              1933 /s per CPU, longest 773.3 us
+
+FIXED RATE  same work per second on CPU 3, lower is better
+  background load 1.83 %, already subtracted from us/op
+  test             ops/s   real %   stat %     us/op  late p50  late p99
+  timer_100           99     2.70     0.00    87.745   12.5 us   29.0 us
+  timer_1000         999     3.16     0.00    13.379    3.7 us   19.8 us
+  sleepers_64       6336     5.35     5.50     5.678    5.1 us   20.4 us
+  syscall         198000     2.60     0.00     0.039
+  read_4k          49500     1.43     0.00     noise
+  pipe_rt           4950     1.26     8.26     noise
+  unix_rt           4950     2.98     0.00     2.331
+  pagefault        50688     3.76     0.00     0.381
+  fork_wait          198     2.60     0.00    38.786
+
+MAX SPEED  one CPU flat out, higher ops/s is better
+  test                ops/s      ns/op   user % system %
+  syscall          32771000         31    100.0      0.0   getppid
+  read_4k           6295300        159     21.8     78.2   4 KiB cached pread
+  pipe_rt            683140       1464     13.0     87.0   pipe round trip, 2 processes
+  unix_rt            589460       1696     11.0     89.0   unix socket round trip
+  pagefault         2765184        362     92.0      8.0   mmap, touch, munmap (per page)
+  fork_wait           50667      19737     44.0     56.0   fork, exit, wait
+
+COMPUTE  user-mode work, % is of all 4 CPUs
+  test          tasks                rate   user % system % slow/fast
+  int_one           1       449.2 Mops/s      34.6      0.0      1.00
+  int_all           4      1350.4 Mops/s      57.8      0.0      0.58
+  fp_one            1       229.3 Mops/s      27.3      0.0      1.00
+  fp_all            4       654.8 Mops/s      92.4      0.0      0.46
+  mem_one           1      9924.0 MiB/s       20.1      0.0      1.00
+  mem_all           4      8561.5 MiB/s      100.0      0.0      0.42
+  int_2x            8      1292.3 Mops/s      93.2      0.0      0.16
+
+ACCOUNTING  does the kernel report the CPU a task really used?
+  test           burned %   rusage %     stat %
+  25pct_100hz        25.2       20.1       20.2
+  75pct_100hz        75.2       71.1       71.0
+  25pct_935hz        25.0       25.9       26.0
+  30pct_2700hz       30.2       32.4       32.0
+
+==================== 2. avory-vm-2 ====================
+Ascension 3.1.0 | AMD Ryzen 5 7600 6-Core Processor               | cpus=4 target=3 sec=1 tsc=3783MHz
+
+IDLE  nothing running, 4 CPUs
+  /proc/stat busy            0.00 %  (user 0.00, system 0.00)
+  taken from busy CPUs      1.261 %  (worst CPU 2.069 %)
+  interruptions              1827 /s per CPU, longest 371.7 us
+
+FIXED RATE  same work per second on CPU 3, lower is better
+  background load 0.98 %, already subtracted from us/op
+  test             ops/s   real %   stat %     us/op  late p50  late p99
+  timer_100           99     0.91     0.00     noise    6.2 us   19.0 us
+  timer_1000         999     1.99     0.00    10.166    6.2 us   34.5 us
+  sleepers_64       6336     5.32     0.91     6.995    5.8 us   17.3 us
+  syscall         198000     1.47     0.00     0.025
+  read_4k          49500     1.94     0.00     0.195
+  pipe_rt           4950     1.23     0.00     0.510
+  unix_rt           4950     1.52     0.00     1.102
+  pagefault        50688     3.41     0.00     0.480
+  fork_wait          198     2.31     0.00    67.192
+
+MAX SPEED  one CPU flat out, higher ops/s is better
+  test                ops/s      ns/op   user % system %
+  syscall          32669000         31    100.0      0.0   getppid
+  read_4k           6432100        155     20.0     80.0   4 KiB cached pread
+  pipe_rt            687440       1455     13.9     86.1   pipe round trip, 2 processes
+  unix_rt            630800       1585     12.1     87.9   unix socket round trip
+  pagefault         2749184        364     88.1     11.9   mmap, touch, munmap (per page)
+  fork_wait           51593      19382     44.0     56.0   fork, exit, wait
+
+COMPUTE  user-mode work, % is of all 4 CPUs
+  test          tasks                rate   user % system % slow/fast
+  int_one           1       454.1 Mops/s      50.0      0.0      1.00
+  int_all           4       994.9 Mops/s      52.1      0.0      0.37
+  fp_one            1       235.7 Mops/s      37.2      0.0      1.00
+  fp_all            4       518.0 Mops/s      52.3      0.0      0.37
+  mem_one           1     10654.3 MiB/s       50.0      0.0      1.00
+  mem_all           4      8588.9 MiB/s       52.4      0.0      0.33
+  int_2x            8      1338.2 Mops/s      99.7      0.0      0.17
+
+ACCOUNTING  does the kernel report the CPU a task really used?
+  test           burned %   rusage %     stat %
+  25pct_100hz        25.2       30.2       30.3
+  75pct_100hz        75.2       80.1       80.0
+  25pct_935hz        25.1       25.4       25.0
+  30pct_2700hz       30.1       30.6       31.7
+
+==================== 3. linux-vm ====================
+Linux 7.3.5-1-cachyos | AMD Ryzen 5 7600 6-Core Processor | cpus=4 target=3 sec=1 tsc=3793MHz
+
+IDLE  nothing running, 4 CPUs
+  /proc/stat busy            0.00 %  (user 0.00, system 0.00)
+  taken from busy CPUs      1.050 %  (worst CPU 1.409 %)
+  interruptions              2458 /s per CPU, longest 205.8 us
+
+FIXED RATE  same work per second on CPU 3, lower is better
+  background load 0.80 %, already subtracted from us/op
+  test             ops/s   real %   stat %     us/op  late p50  late p99
+  timer_100           99     0.91     0.00    11.609   63.7 us  139.0 us
+  timer_1000         999     1.64     0.00     8.404   56.6 us   68.9 us
+  sleepers_64       6336     6.83     1.00     9.716   62.3 us   66.4 us
+  syscall         198000     5.97     1.00     0.261
+  read_4k          49500     3.48     0.00     0.543
+  pipe_rt           4950     2.71     0.00     3.865
+  unix_rt           4950     3.70     0.00     5.858
+  pagefault        50688     5.76     1.96     0.980
+  fork_wait          198     2.35     0.00    78.631
+
+MAX SPEED  one CPU flat out, higher ops/s is better
+  test                ops/s      ns/op   user % system %
+  syscall           3805000        263     62.6     37.4   getppid
+  read_4k           2428600        412     45.0     55.0   4 KiB cached pread
+  pipe_rt            283630       3526     36.0     64.0   pipe round trip, 2 processes
+  unix_rt            218610       4574     21.2     78.8   unix socket round trip
+  pagefault         1093696        914     24.8     75.2   mmap, touch, munmap (per page)
+  fork_wait           23303      42913     11.0     89.0   fork, exit, wait
+
+COMPUTE  user-mode work, % is of all 4 CPUs
+  test          tasks                rate   user % system % slow/fast
+  int_one           1       456.9 Mops/s      24.8      0.0      1.00
+  int_all           4      1807.9 Mops/s     100.0      0.0      1.00
+  fp_one            1       240.6 Mops/s      25.0      0.0      1.00
+  fp_all            4       964.9 Mops/s      99.5      0.2      1.00
+  mem_one           1     10293.7 MiB/s       24.8      0.0      1.00
+  mem_all           4      8379.7 MiB/s       95.4      2.3      0.88
+  int_2x            8      1798.2 Mops/s      99.7      0.3      0.73
+
+ACCOUNTING  does the kernel report the CPU a task really used?
+  test           burned %   rusage %     stat %
+  25pct_100hz        25.2       25.2       15.2
+  75pct_100hz        75.2       75.1       74.0
+  25pct_935hz        25.0       25.2       22.0
+  30pct_2700hz       30.1       30.8       25.3
+
+==================== 4. linux-vm-nomit ====================
+Linux 7.3.5-1-cachyos | AMD Ryzen 5 7600 6-Core Processor | cpus=4 target=3 sec=1 tsc=3793MHz
+
+IDLE  nothing running, 4 CPUs
+  /proc/stat busy            0.00 %  (user 0.00, system 0.00)
+  taken from busy CPUs      1.375 %  (worst CPU 2.294 %)
+  interruptions              2552 /s per CPU, longest 355.2 us
+
+FIXED RATE  same work per second on CPU 3, lower is better
+  background load 0.77 %, already subtracted from us/op
+  test             ops/s   real %   stat %     us/op  late p50  late p99
+  timer_100           99     0.90     0.00    13.418   67.3 us  123.1 us
+  timer_1000         999     1.19     0.00     4.206   48.3 us   64.1 us
+  sleepers_64       6336     3.65     0.00     4.642   52.7 us   64.2 us
+  syscall         198000     1.77     0.00     0.051
+  read_4k          49500     1.73     0.00     0.195
+  pipe_rt           4950     1.57     0.00     1.614
+  unix_rt           4950     1.90     0.00     2.287
+  pagefault        50688     3.04     0.00     0.448
+  fork_wait          198     1.48     3.00    35.978
+
+MAX SPEED  one CPU flat out, higher ops/s is better
+  test                ops/s      ns/op   user % system %
+  syscall          25178000         40     30.3     69.7   getppid
+  read_4k           7194000        139     11.0     89.0   4 KiB cached pread
+  pipe_rt            697170       1434     27.7     72.3   pipe round trip, 2 processes
+  unix_rt            542380       1844     20.0     80.0   unix socket round trip
+  pagefault         2214080        452     17.2     82.8   mmap, touch, munmap (per page)
+  fork_wait           45138      22154      9.0     91.0   fork, exit, wait
+
+COMPUTE  user-mode work, % is of all 4 CPUs
+  test          tasks                rate   user % system % slow/fast
+  int_one           1       458.6 Mops/s      24.8      0.0      1.00
+  int_all           4      1785.9 Mops/s      99.5      0.0      0.97
+  fp_one            1       244.4 Mops/s      25.0      0.0      1.00
+  fp_all            4       962.0 Mops/s      99.7      0.0      0.99
+  mem_one           1     11197.1 MiB/s       25.0      0.0      1.00
+  mem_all           4      8120.7 MiB/s       98.4      0.8      0.95
+  int_2x            8      1783.5 Mops/s      99.2      0.3      0.73
+
+ACCOUNTING  does the kernel report the CPU a task really used?
+  test           burned %   rusage %     stat %
+  25pct_100hz        25.2       25.2       20.0
+  75pct_100hz        75.2       75.1       69.0
+  25pct_935hz        25.1       25.2       20.0
+  30pct_2700hz       30.2       30.7       25.0
+
+==================== 5. avory-vm-fixed-1 ====================
+Ascension 3.1.0 | AMD Ryzen 5 7600 6-Core Processor               | cpus=4 target=3 sec=1 tsc=3783MHz
+
+IDLE  nothing running, 4 CPUs
+  /proc/stat busy            0.00 %  (user 0.00, system 0.00)
+  taken from busy CPUs      0.848 %  (worst CPU 1.259 %)
+  interruptions              1824 /s per CPU, longest 334.1 us
+
+FIXED RATE  same work per second on CPU 3, lower is better
+  background load 0.86 %, already subtracted from us/op
+  test             ops/s   real %   stat %     us/op  late p50  late p99
+  timer_100           99     1.10     0.00    24.104   18.3 us  206.7 us
+  timer_1000         999     1.80     0.00     9.401    3.0 us   25.6 us
+  sleepers_64       6336     5.74     0.99     7.858    8.9 us   79.5 us
+  syscall         198000     1.08     0.00     0.011
+  read_4k          49500     2.09     0.00     0.250
+  pipe_rt           4950     2.53    10.00     3.381
+  unix_rt           4950     1.26     0.00     0.806
+  pagefault        50688     2.22     0.00     0.268
+  fork_wait          198     0.97     0.00     5.808
+
+MAX SPEED  one CPU flat out, higher ops/s is better
+  test                ops/s      ns/op   user % system %
+  syscall          30782000         32    100.0      0.0   getppid
+  read_4k           6723000        149     20.0     80.0   4 KiB cached pread
+  pipe_rt            731360       1367     13.1     86.9   pipe round trip, 2 processes
+  unix_rt            652920       1532     12.9     87.1   unix socket round trip
+  pagefault         2921920        342     89.0     11.0   mmap, touch, munmap (per page)
+  fork_wait           55667      17964     46.0     54.0   fork, exit, wait
+
+COMPUTE  user-mode work, % is of all 4 CPUs
+  test          tasks                rate   user % system % slow/fast
+  int_one           1       461.4 Mops/s      24.8      0.0      1.00
+  int_all           4      1797.2 Mops/s     100.0      0.0      0.98
+  fp_one            1       238.7 Mops/s      25.0      0.0      1.00
+  fp_all            4       954.9 Mops/s     100.0      0.0      0.99
+  mem_one           1     13550.9 MiB/s       25.0      0.0      1.00
+  mem_all           4      9840.2 MiB/s      100.0      0.0      0.60
+  int_2x            8      1799.9 Mops/s     100.0      0.0      0.20
+
+ACCOUNTING  does the kernel report the CPU a task really used?
+  test           burned %   rusage %     stat %
+  25pct_100hz        25.2       19.9       20.8
+  75pct_100hz        75.2       70.2       70.0
+  25pct_935hz        25.0       25.0       25.0
+  30pct_2700hz       30.0       30.2       30.0
+
+==================== 6. avory-vm-fixed-2 ====================
+Ascension 3.1.0 | AMD Ryzen 5 7600 6-Core Processor               | cpus=4 target=3 sec=1 tsc=3783MHz
+
+IDLE  nothing running, 4 CPUs
+  /proc/stat busy            0.00 %  (user 0.00, system 0.00)
+  taken from busy CPUs      0.963 %  (worst CPU 1.709 %)
+  interruptions              1806 /s per CPU, longest 307.0 us
+
+FIXED RATE  same work per second on CPU 3, lower is better
+  background load 0.68 %, already subtracted from us/op
+  test             ops/s   real %   stat %     us/op  late p50  late p99
+  timer_100           99     0.61     0.00     noise   13.2 us   35.8 us
+  timer_1000         999     1.36     0.00     6.851    3.1 us   23.3 us
+  sleepers_64       6336     4.11     0.99     5.521    3.3 us   13.7 us
+  syscall         198000     1.60     0.00     0.047
+  read_4k          49500     1.93     0.00     0.253
+  pipe_rt           4950     1.51     0.00     1.685
+  unix_rt           4950     1.36     0.00     1.366
+  pagefault        50688     2.30     5.88     0.320
+  fork_wait          198     1.04     0.00    18.076
+
+MAX SPEED  one CPU flat out, higher ops/s is better
+  test                ops/s      ns/op   user % system %
+  syscall          33674000         30     99.0      1.0   getppid
+  read_4k           6623800        151     21.2     78.8   4 KiB cached pread
+  pipe_rt            706090       1416     16.0     84.0   pipe round trip, 2 processes
+  unix_rt            624140       1602     12.9     87.1   unix socket round trip
+  pagefault         2891072        346     87.9     12.1   mmap, touch, munmap (per page)
+  fork_wait           53019      18861     43.6     56.4   fork, exit, wait
+
+COMPUTE  user-mode work, % is of all 4 CPUs
+  test          tasks                rate   user % system % slow/fast
+  int_one           1       448.8 Mops/s      25.0      0.0      1.00
+  int_all           4      1769.6 Mops/s     100.0      0.0      0.99
+  fp_one            1       220.7 Mops/s      25.0      0.0      1.00
+  fp_all            4       916.4 Mops/s     100.0      0.0      0.98
+  mem_one           1     10757.4 MiB/s       25.0      0.0      1.00
+  mem_all           4      8334.3 MiB/s      100.0      0.0      0.97
+  int_2x            8      1766.8 Mops/s     100.0      0.0      0.20
+
+ACCOUNTING  does the kernel report the CPU a task really used?
+  test           burned %   rusage %     stat %
+  25pct_100hz        25.2       19.9       19.2
+  75pct_100hz        75.2       80.2       80.0
+  25pct_935hz        25.0       25.3       25.7
+  30pct_2700hz       30.2       30.4       30.3
+
+==================== compare: A = Linux default, B = AvoryOS run 2, before the fixes ====================
+metric                                          A            B      B/A
+idle.stat_pct                                0.00         0.00        -  same
+idle.real_pct                                1.05         1.26    1.20x  A better
+idle.worst_cpu_pct                           1.41         2.07    1.47x  A better
+idle.interrupts_per_s                     2458.00      1827.50    0.74x  B better
+idle.longest_gap_us                        205.82       371.71    1.81x  A better
+fixed.background.real_pct                    0.80         0.98    1.23x  A better
+fixed.timer_100.ops_per_s                   99.00        99.00    1.00x  
+fixed.timer_100.real_pct                     0.91         0.91    1.00x  same
+fixed.timer_100.stat_pct                     0.00         0.00        -  
+fixed.timer_100.late_p50_us                 63.67         6.22    0.10x  B better
+fixed.timer_100.late_p99_us                138.97        18.97    0.14x  B better
+fixed.timer_100.busy_late_p99_us            70.50        25.45    0.36x  B better
+fixed.timer_1000.ops_per_s                 999.00       999.00    1.00x  
+fixed.timer_1000.real_pct                    1.64         1.99    1.22x  A better
+fixed.timer_1000.stat_pct                    0.00         0.00        -  
+fixed.timer_1000.us_per_op                   8.40        10.17    1.21x  A better
+fixed.timer_1000.late_p50_us                56.63         6.16    0.11x  B better
+fixed.timer_1000.late_p99_us                68.93        34.53    0.50x  B better
+fixed.timer_1000.busy_late_p99_us           45.66        12.82    0.28x  B better
+fixed.sleepers_64.ops_per_s               6336.00      6336.00    1.00x  
+fixed.sleepers_64.real_pct                   6.83         5.32    0.78x  B better
+fixed.sleepers_64.stat_pct                   1.00         0.91    0.91x  
+fixed.sleepers_64.us_per_op                  9.72         6.99    0.72x  B better
+fixed.sleepers_64.late_p50_us               62.28         5.77    0.09x  B better
+fixed.sleepers_64.late_p99_us               66.36        17.26    0.26x  B better
+fixed.sleepers_64.busy_late_p99_us          73.15        18.08    0.25x  B better
+fixed.syscall.ops_per_s                 198000.00    198000.00    1.00x  
+fixed.syscall.real_pct                       5.97         1.47    0.25x  B better
+fixed.syscall.stat_pct                       1.00         0.00    0.00x  
+fixed.syscall.us_per_op                      0.26         0.02    0.09x  B better
+fixed.read_4k.ops_per_s                  49500.00     49500.00    1.00x  
+fixed.read_4k.real_pct                       3.48         1.94    0.56x  B better
+fixed.read_4k.stat_pct                       0.00         0.00        -  
+fixed.read_4k.us_per_op                      0.54         0.19    0.36x  B better
+fixed.pipe_rt.ops_per_s                   4950.00      4950.00    1.00x  
+fixed.pipe_rt.real_pct                       2.71         1.23    0.45x  B better
+fixed.pipe_rt.stat_pct                       0.00         0.00        -  
+fixed.pipe_rt.us_per_op                      3.87         0.51    0.13x  B better
+fixed.unix_rt.ops_per_s                   4950.00      4950.00    1.00x  
+fixed.unix_rt.real_pct                       3.70         1.52    0.41x  B better
+fixed.unix_rt.stat_pct                       0.00         0.00        -  
+fixed.unix_rt.us_per_op                      5.86         1.10    0.19x  B better
+fixed.pagefault.ops_per_s                50688.00     50688.00    1.00x  
+fixed.pagefault.real_pct                     5.76         3.41    0.59x  B better
+fixed.pagefault.stat_pct                     1.96         0.00    0.00x  
+fixed.pagefault.us_per_op                    0.98         0.48    0.49x  B better
+fixed.fork_wait.ops_per_s                  198.00       198.00    1.00x  
+fixed.fork_wait.real_pct                     2.35         2.31    0.98x  same
+fixed.fork_wait.stat_pct                     0.00         0.00        -  
+fixed.fork_wait.us_per_op                   78.63        67.19    0.85x  B better
+max.syscall.ops_per_s                  3805000.00  32669000.00    8.59x  B better
+max.syscall.user_pct                        62.63       100.00    1.60x  
+max.syscall.system_pct                      37.37         0.00    0.00x  
+max.read_4k.ops_per_s                  2428600.00   6432100.00    2.65x  B better
+max.read_4k.user_pct                        45.00        20.00    0.44x  
+max.read_4k.system_pct                      55.00        80.00    1.45x  
+max.pipe_rt.ops_per_s                   283630.00    687440.00    2.42x  B better
+max.pipe_rt.user_pct                        36.00        13.86    0.39x  
+max.pipe_rt.system_pct                      64.00        86.14    1.35x  
+max.unix_rt.ops_per_s                   218610.00    630800.00    2.89x  B better
+max.unix_rt.user_pct                        21.21        12.12    0.57x  
+max.unix_rt.system_pct                      78.79        87.88    1.12x  
+max.pagefault.ops_per_s                1093696.00   2749184.00    2.51x  B better
+max.pagefault.user_pct                      24.75        88.12    3.56x  
+max.pagefault.system_pct                    75.25        11.88    0.16x  
+max.fork_wait.ops_per_s                  23303.00     51593.00    2.21x  B better
+max.fork_wait.user_pct                      11.00        44.00    4.00x  
+max.fork_wait.system_pct                    89.00        56.00    0.63x  
+compute.int_one.rate                       456.88       454.09    0.99x  same
+compute.int_one.user_pct                    24.81        50.00    2.02x  
+compute.int_one.system_pct                   0.00         0.00        -  same
+compute.int_all.rate                      1807.93       994.95    0.55x  A better
+compute.int_all.user_pct                   100.00        52.14    0.52x  
+compute.int_all.system_pct                   0.00         0.00        -  same
+compute.int_all.slowest_vs_fastest           1.00         0.37    0.37x  A better
+compute.fp_one.rate                        240.60       235.74    0.98x  same
+compute.fp_one.user_pct                     25.00        37.17    1.49x  
+compute.fp_one.system_pct                    0.00         0.00        -  same
+compute.fp_all.rate                        964.91       518.00    0.54x  A better
+compute.fp_all.user_pct                     99.50        52.26    0.53x  
+compute.fp_all.system_pct                    0.25         0.00    0.00x  B better
+compute.fp_all.slowest_vs_fastest            1.00         0.37    0.37x  A better
+compute.mem_one.rate                     10293.74     10654.28    1.04x  same
+compute.mem_one.user_pct                    24.81        50.00    2.02x  
+compute.mem_one.system_pct                   0.00         0.00        -  same
+compute.mem_all.rate                      8379.70      8588.92    1.02x  same
+compute.mem_all.user_pct                    95.41        52.38    0.55x  
+compute.mem_all.system_pct                   2.30         0.00    0.00x  B better
+compute.mem_all.slowest_vs_fastest           0.88         0.33    0.37x  A better
+compute.int_2x.rate                       1798.19      1338.22    0.74x  A better
+compute.int_2x.user_pct                     99.75        99.67    1.00x  
+compute.int_2x.system_pct                    0.25         0.00    0.00x  B better
+compute.int_2x.slowest_vs_fastest            0.73         0.17    0.23x  A better
+account.25pct_100hz.burned_pct              25.19        25.19    1.00x  
+account.25pct_100hz.rusage_error             0.01         5.04  559.62x  A better
+account.25pct_100hz.stat_error              10.04         5.11    0.51x  B better
+account.75pct_100hz.burned_pct              75.20        75.19    1.00x  
+account.75pct_100hz.rusage_error             0.15         4.91   33.46x  A better
+account.75pct_100hz.stat_error               1.20         4.81    4.00x  A better
+account.25pct_935hz.burned_pct              25.04        25.06    1.00x  
+account.25pct_935hz.rusage_error             0.20         0.35    1.75x  A better
+account.25pct_935hz.stat_error               3.04         0.06    0.02x  B better
+account.30pct_2700hz.burned_pct             30.09        30.06    1.00x  
+account.30pct_2700hz.rusage_error            0.66         0.54    0.82x  B better
+account.30pct_2700hz.stat_error              4.84         1.62    0.33x  B better
+
+Differences under 10% count as the same.

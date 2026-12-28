@@ -294,3 +294,37 @@ uint64_t pmm_reclaim_region(uint64_t phys_start, uint64_t len) {
   hal_irq_restore(flags);
   return reclaimed;
 }
+
+uint64_t pmm_release_boot_range(uint64_t phys_start, uint64_t len) {
+  if (!len || phys_start > UINT64_MAX - PAGE_SIZE ||
+      len > UINT64_MAX - PAGE_SIZE - phys_start)
+    return 0;
+  uint64_t start = (phys_start + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+  uint64_t end = (phys_start + len) & ~(uint64_t)(PAGE_SIZE - 1);
+  if (start >= end)
+    return 0;
+
+  /* Hibernation saves every kernel range and every used page, so a freed page
+   * must not stay in a kernel range. */
+  for (size_t i = 0; i < pmm_kernel_range_count; i++) {
+    struct pmm_phys_range *r = &pmm_kernel_ranges[i];
+    uint64_t rbase = r->base, rend = r->base + r->length;
+    if (end <= rbase || start >= rend)
+      continue;
+    if (start > rbase && end < rend) {
+      if (pmm_kernel_range_count == PMM_MAX_KERNEL_RANGES)
+        return 0;
+      pmm_kernel_ranges[pmm_kernel_range_count++] =
+          (struct pmm_phys_range){.base = end, .length = rend - end};
+      r->length = start - rbase;
+    } else if (start > rbase) {
+      r->length = start - rbase;
+    } else if (end < rend) {
+      r->base = end;
+      r->length = rend - end;
+    } else {
+      r->length = 0;
+    }
+  }
+  return pmm_reclaim_region(start, end - start);
+}

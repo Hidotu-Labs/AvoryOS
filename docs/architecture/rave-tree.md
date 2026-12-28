@@ -86,7 +86,7 @@ Exact AvoryOS slab accounting (`kmalloc` classes `{32, 56, 64, 128, 256, 512, 57
 - **Allocation calls**: Because a split window uses `RAVE-4` + `RAVE-16` (2 allocations vs 1 `RAVE-64`), allocation call count is ~2x higher on sparse inserts; `RAVE-4` (64B) and `RAVE-16` (256B) do hit AvoryOS's per-CPU `kmalloc` magazines, unlike `RAVE-64` (576B).
 
 ## 6. Kernel Integration & Rollback
-- Page cache (`vfs_node_t.pages` in `kernel/include/ascension/fs/vfs.h`, `kernel/src/fs/core/page_cache.c`, `kernel/src/fs/core/vfs.c`, `kernel/src/mm/vmm_fault.c`) is wired through `vfs_pc_tree_t` controlled by `CONFIG_PAGE_CACHE_RAVE` in `kernel/GNUmakefile`.
+- Page cache (`vfs_node_t.pages` in `kernel/include/ascension/fs/vfs.h`, `kernel/src/fs/core/page_cache.c`, `kernel/src/fs/core/vfs.c`, `kernel/src/mm/vmm/vmm_fault.c`) is wired through `vfs_pc_tree_t` controlled by `CONFIG_PAGE_CACHE_RAVE` in `kernel/GNUmakefile`.
 - **Default**: `PAGE_CACHE_RAVE ?= 0` (legacy `asc_radix_tree`).
 - **Enable Rave Tree page cache**: `make -C kernel PAGE_CACHE_RAVE=1`
 - **Rollback**: `make -C kernel PAGE_CACHE_RAVE=0` (or omit `PAGE_CACHE_RAVE`).

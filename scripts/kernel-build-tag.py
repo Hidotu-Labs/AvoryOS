@@ -12,7 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "build" / "kernel-build-tag"
 INPUT_DIRS = (ROOT / "kernel" / "src", ROOT / "kernel" / "linuxkpi", ROOT / "kernel" / "linux")
-INPUT_FILES = (ROOT / "kernel" / "GNUmakefile", *sorted((ROOT / "kernel" / "linker-scripts").glob("*")))
+INPUT_FILES = (ROOT / "kernel" / "GNUmakefile", ROOT / "kernel" / "linux-objects.mk",
+               *sorted((ROOT / "kernel" / "linker-scripts").glob("*")))
 
 
 def source_fingerprint(input_dirs: tuple[Path, ...]) -> str:

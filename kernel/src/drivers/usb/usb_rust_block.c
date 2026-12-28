@@ -35,9 +35,13 @@ static struct usb_rust_disk *disk_of(struct block_device *dev) {
  * caller must then not touch ctx or ops. */
 static bool usb_rust_disk_enter(struct usb_rust_disk *d,
                                 struct block_device *dev) {
+  /* Unplugging waits for inflight to reach 0, so the caller must not be
+   * killed before it leaves. */
+  sched_hold_enter();
   __atomic_add_fetch(&d->inflight, 1, __ATOMIC_SEQ_CST);
   if (block_device_gone(dev)) {
     __atomic_sub_fetch(&d->inflight, 1, __ATOMIC_SEQ_CST);
+    sched_hold_exit();
     return false;
   }
   return true;
@@ -45,6 +49,7 @@ static bool usb_rust_disk_enter(struct usb_rust_disk *d,
 
 static void usb_rust_disk_leave(struct usb_rust_disk *d) {
   __atomic_sub_fetch(&d->inflight, 1, __ATOMIC_SEQ_CST);
+  sched_hold_exit();
 }
 
 static bool usb_rust_range_ok(const struct block_device *dev, uint64_t lba,

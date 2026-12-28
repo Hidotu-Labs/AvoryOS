@@ -90,7 +90,10 @@ static void pci_symlink(vfs_node_t *parent, const char *name,
   strncpy(node->name, name, sizeof(node->name) - 1);
   node->flags = FS_SYMLINK | FS_PERSISTENT;
   node->mask = 0777;
-  node->readlink = pci_readlink;
+  static const struct vfs_node_ops pci_symlink_ops = {
+      .readlink = pci_readlink,
+  };
+  node->ops = &pci_symlink_ops;
   char *owned_target = kmalloc(strlen(target) + 1);
   if (!owned_target) {
     kfree(node);
@@ -350,9 +353,9 @@ vfs_node_t *sysfs_pci_device_node(struct pci_device *pci) {
 static void remove_driver_links(struct pci_device *pci, struct driver *driver) {
   vfs_node_t *ddir = device_dir(pci);
   vfs_node_t *drvdir = driver_dir(driver);
-  if (ddir && ddir->unlink)
+  if (ddir && VFS_OP(ddir, unlink))
     vfs_unlink(ddir, "driver");
-  if (drvdir && drvdir->unlink)
+  if (drvdir && VFS_OP(drvdir, unlink))
     vfs_unlink(drvdir, (char *)pci->kernel_device->name);
 }
 

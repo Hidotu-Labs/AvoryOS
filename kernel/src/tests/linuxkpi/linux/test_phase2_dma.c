@@ -163,7 +163,22 @@ static bool test_sg_table(void) {
     ok = false;
 
   sg_free_table(&sgt);
-  return ok;
+
+  /* A 16 MiB buffer's table: 128 KiB, which may not be one physical run. */
+  if (sg_alloc_table(&sgt, 4096, GFP_KERNEL))
+    return false;
+  seen = 0;
+  for_each_sgtable_sg(&sgt, sg, i) {
+    if (sg->page_link & ~SG_END)
+      ok = false;
+    sg->length = i;
+    seen++;
+  }
+  if (seen != 4096 || sgt.sgl[4095].length != 4095 ||
+      !sg_is_last(sgt.sgl + 4095))
+    ok = false;
+  sg_free_table(&sgt);
+  return ok && !sgt.sgl;
 }
 
 /* ── masks ──────────────────────────────────────────────────────────────── */

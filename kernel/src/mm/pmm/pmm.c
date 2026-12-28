@@ -1,11 +1,4 @@
-#include <ascension/mm/pmm.h>
-#include "mm/pmm/pmm_internal.h"
-#include <ascension/mm/numa.h>
-#include "console/klog.h"
-#include "hal/hal.h"
-#include "lib/string.h"
-#include <ascension/sched/sched.h>
-#include "smp/smp.h"
+#include "pmm_parts.h"
 
 #define PMM_ZONE_LOCK_CPUS 64
 static uint32_t pmm_zone_lock_depth[PMM_ZONE_LOCK_CPUS];
@@ -138,7 +131,7 @@ struct pmm_site {
 
 static struct pmm_site pmm_alloc_sites[PMM_SITE_SLOTS];
 static struct pmm_site pmm_free_sites[PMM_SITE_SLOTS];
-static bool pmm_sites_enabled;
+bool pmm_sites_enabled;
 static spinlock_t pmm_sites_lock = SPINLOCK_INIT;
 
 static struct pmm_site *pmm_site_of(struct pmm_site *table, void *caller) {
@@ -262,7 +255,7 @@ static void pmm_report_ref_error(const char *operation, uint64_t phys,
 
 /* Never publish an underflow value: another CPU can allocate a PCP page
  * between a fetch_sub(0) and the attempted store(0) repair. */
-static bool pmm_put_ref(uint64_t phys, void *caller) {
+bool pmm_put_ref(uint64_t phys, void *caller) {
   uint16_t *ref = &pmm_refcounts[phys / PAGE_SIZE - pmm_lowest_page];
   uint16_t old = __atomic_load_n(ref, __ATOMIC_ACQUIRE);
   for (;;) {
@@ -282,7 +275,7 @@ static bool pmm_put_ref(uint64_t phys, void *caller) {
  * pmm_bitmap, plus a count of tagged frames.  A frame is tagged when a fault,
  * copy or swap-in path installs it as private anonymous memory, and untagged
  * when its last reference is dropped or it is returned to the buddy in bulk. */
-static uint64_t pmm_anon_frames;
+uint64_t pmm_anon_frames;
 
 static bool pmm_anon_index(uint64_t phys, uint64_t *idx) {
   if (!pmm_anon_bitmap || (phys & (PAGE_SIZE - 1)) || !pmm_is_managed(phys))
@@ -304,7 +297,7 @@ void pmm_mark_anon(void *ptr, size_t count) {
   }
 }
 
-static void pmm_anon_clear(uint64_t phys, size_t count) {
+void pmm_anon_clear(uint64_t phys, size_t count) {
   for (size_t i = 0; i < count; i++) {
     uint64_t idx;
     if (!pmm_anon_index(phys + i * PAGE_SIZE, &idx))
@@ -350,6 +343,15 @@ void pmm_incref(void *ptr) {
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
       return;
   }
+}
+
+/* For a frame the kernel shares with every process without counting the
+ * mappings (the vDSO). The saturated count makes every release a no-op. */
+void pmm_pin_forever(void *ptr) {
+  if (!ptr || ((uint64_t)ptr & (PAGE_SIZE - 1)) || !pmm_is_managed((uint64_t)ptr))
+    return;
+  __atomic_store_n(&pmm_refcounts[(uint64_t)ptr / PAGE_SIZE - pmm_lowest_page],
+                   UINT16_MAX, __ATOMIC_RELEASE);
 }
 
 __attribute__((optimize("O3"))) void pmm_decref(void *ptr) {
@@ -436,6 +438,10 @@ void pmm_set_low_watermark(size_t pages, void (*hook)(void)) {
   __atomic_store_n(&pmm_low_watermark_hook, hook, __ATOMIC_RELEASE);
 }
 
+bool pmm_memory_low(void) {
+  return pmm_get_free_pages() < pmm_low_watermark_pages;
+}
+
 __attribute__((optimize("O3"))) void *pmm_alloc_pages(size_t count) {
   if (count == 0)
     return NULL;
@@ -453,10 +459,17 @@ __attribute__((optimize("O3"))) void *pmm_alloc_pages(size_t count) {
     if (pmm_sites_enabled)
       pmm_site_record_alloc(count, __builtin_return_address(0));
   }
-  void (*hook)(void) = __atomic_load_n(&pmm_low_watermark_hook, __ATOMIC_ACQUIRE);
-  if (res && hook && pmm_get_free_pages_including_pcp() < pmm_low_watermark_pages)
-    hook();
+  if (res)
+    pmm_check_low_watermark();
   return res;
+}
+
+void pmm_check_low_watermark(void) {
+  if (!hal_irq_enabled())
+    return;
+  void (*hook)(void) = __atomic_load_n(&pmm_low_watermark_hook, __ATOMIC_ACQUIRE);
+  if (hook && pmm_get_free_pages_including_pcp() < pmm_low_watermark_pages)
+    hook();
 }
 
 void *pmm_alloc_pages_constrained(size_t count, uint64_t max_phys_addr) {
@@ -504,7 +517,8 @@ __attribute__((optimize("O3"))) void *pmm_alloc_page(void) {
       pmm_site_record_alloc(1, __builtin_return_address(0));
     return page;
   }
-  return pmm_alloc_pages(1);
+  page = pmm_alloc_pages(1);
+  return page ? page : pmm_pcp_steal_page();
 }
 
 __attribute__((optimize("O3"))) void *pmm_alloc_huge_page(void) {
@@ -517,132 +531,3 @@ __attribute__((optimize("O3"))) void *pmm_alloc_huge_page(void) {
   }
   return phys;
 }
-
-__attribute__((optimize("O3"))) void pmm_free_pages(void *ptr, size_t count) {
-  /* Callers re-releasing a frame report here; kept local so source-slicing
-   * test harnesses that extract this function compile standalone. */
-  static volatile uint64_t buddy_double_free_skips;
-
-  if (!ptr || count == 0 || (uint64_t)ptr == pmm_zero_page_phys)
-    return;
-
-  size_t order = pmm_get_order(count);
-  if (order >= MAX_ORDER)
-    return;
-
-  uint64_t addr = (uint64_t)ptr;
-  uint64_t pfn = addr / PAGE_SIZE;
-  size_t num_pages = 1ULL << order;
-
-  if (pfn < pmm_lowest_page || pfn >= pmm_highest_page ||
-      num_pages > pmm_highest_page - pfn ||
-      (addr & (num_pages * PAGE_SIZE - 1))) {
-    return;
-  }
-  /* Validate the entire rounded allocation before touching any references. */
-  for (size_t i = 0; i < num_pages; i++)
-    if (!pmm_is_managed(addr + i * PAGE_SIZE))
-      return;
-
-  int node = numa_phys_to_node(addr);
-  struct numa_node *n = numa_get_node(node);
-
-  for (size_t i = 0; i < num_pages; i++)
-    if (numa_phys_to_node(addr + i * PAGE_SIZE) != node)
-      return;
-
-  pmm_zone_lock(&n->zone.lock);
-
-  if (order > 0 && num_pages <= 512) {
-    uint64_t released_bits[8] = {0};
-    size_t released_count = 0;
-    for (size_t i = 0; i < num_pages; i++) {
-      uint64_t phys = addr + i * PAGE_SIZE;
-      if (!pmm_put_ref(phys, __builtin_return_address(0)))
-        continue;
-      pmm_anon_clear(phys, 1);
-      if (!pmm_bitmap_test(pmm_bitmap, pfn + i - pmm_lowest_page)) {
-        uint64_t skips =
-            __atomic_add_fetch(&buddy_double_free_skips, 1, __ATOMIC_RELAXED);
-        if (skips <= 8) {
-          kprintf("%s", (KLOG_CLR_RED
-                    "[PMM] WARN: free of already-free page " KLOG_CLR_RESET));
-          kprintf("0x%016llX", (unsigned long long)(phys));
-          kprintf("%s", (" caller="));
-          kprintf("0x%016llX", (unsigned long long)((uint64_t)__builtin_return_address(0)));
-          kprintf("%s", (" - ignored\n"));
-        }
-        continue;
-      }
-      released_bits[i >> 6] |= 1ULL << (i & 63);
-      released_count++;
-    }
-
-    if (released_count == num_pages) {
-      buddy_free_internal(&n->zone, addr, order);
-    } else if (released_count > 0) {
-      size_t freed_so_far = 0;
-      for (size_t i = 0; i < num_pages; i++) {
-        if (!(released_bits[i >> 6] & (1ULL << (i & 63))))
-          continue;
-        if (freed_so_far && (freed_so_far & 63) == 0) {
-          buddy_zone_publish_free_pages(&n->zone);
-          pmm_zone_unlock(&n->zone.lock);
-          tlb_shootdown_poll();
-          pmm_zone_lock(&n->zone.lock);
-        }
-        buddy_free_internal_nopublish(&n->zone, addr + i * PAGE_SIZE, 0);
-        freed_so_far++;
-      }
-      buddy_zone_publish_free_pages(&n->zone);
-    }
-  } else {
-    for (size_t i = 0; i < num_pages; i++) {
-      /* A big block is released page by page, each with its own coalescing
-       * pass. Holding the zone lock (interrupts masked) across all of it keeps
-       * this CPU from answering TLB shootdown IPIs for tens of milliseconds and
-       * stalls every other CPU queued on the lock. Pages already freed stay
-       * freed and the rest are still ours, so letting go between batches is
-       * safe. */
-      if (i && (i & 63) == 0) {
-        buddy_zone_publish_free_pages(&n->zone);
-        pmm_zone_unlock(&n->zone.lock);
-        tlb_shootdown_poll();
-        pmm_zone_lock(&n->zone.lock);
-      }
-      uint64_t phys = addr + i * PAGE_SIZE;
-      /* Mixed/shared blocks must release every last-reference page, even if
-       * another page remains shared or was already released. Buddy coalescing
-       * rebuilds the larger block when its final constituent becomes free. */
-      if (!pmm_put_ref(phys, __builtin_return_address(0)))
-        continue;
-      pmm_anon_clear(phys, 1);
-      /* Mirror pmm_decref(): never link a page that is already on the buddy
-       * free list.  put_ref can only reach zero for such a page if the
-       * reference count and the allocation bitmap disagree - the frame was
-       * released through another path - and linking it again would hand it
-       * to a second owner. */
-      if (!pmm_bitmap_test(pmm_bitmap, pfn + i - pmm_lowest_page)) {
-        uint64_t skips =
-            __atomic_add_fetch(&buddy_double_free_skips, 1, __ATOMIC_RELAXED);
-        if (skips <= 8) {
-          kprintf("%s", (KLOG_CLR_RED
-                    "[PMM] WARN: free of already-free page " KLOG_CLR_RESET));
-          kprintf("0x%016llX", (unsigned long long)(phys));
-          kprintf("%s", (" caller="));
-          kprintf("0x%016llX", (unsigned long long)((uint64_t)__builtin_return_address(0)));
-          kprintf("%s", (" - ignored\n"));
-        }
-        continue;
-      }
-      buddy_free_internal_nopublish(&n->zone, phys, 0);
-    }
-    buddy_zone_publish_free_pages(&n->zone);
-  }
-
-  pmm_zone_unlock(&n->zone.lock);
-  if (pmm_sites_enabled)
-    pmm_site_record_free(num_pages, __builtin_return_address(0));
-}
-
-void pmm_free_page(void *ptr) { pmm_decref(ptr); }

@@ -121,6 +121,11 @@ static int ww_lock_common(struct ww_mutex *lock, struct ww_acquire_ctx *ctx,
     goto out;
   }
   for (;;) {
+    /* Publish the sleep before checking for a wound: a wound is sent under
+     * the other lock's wait_lock, so its wake-up can arrive right here. */
+    if (queued)
+      set_current_state(interruptible ? TASK_INTERRUPTIBLE
+                                      : TASK_UNINTERRUPTIBLE);
     bool first = list_empty(&lock->base.wait_list) ||
                  (queued && lock->base.wait_list.next == &waiter.list);
     if (!__atomic_load_n(&lock->base.owner, __ATOMIC_RELAXED) && first) {
@@ -144,7 +149,6 @@ static int ww_lock_common(struct ww_mutex *lock, struct ww_acquire_ctx *ctx,
        * may now be first with owner == NULL and no future unlock to wake us. */
       continue;
     }
-    set_current_state(interruptible ? TASK_INTERRUPTIBLE : TASK_UNINTERRUPTIBLE);
     spin_unlock_irqrestore(&lock->base.wait_lock, flags);
     linuxkpi_mutex_wait_set(&lock->base);
     linuxkpi_thread_block();
@@ -152,6 +156,7 @@ static int ww_lock_common(struct ww_mutex *lock, struct ww_acquire_ctx *ctx,
     spin_lock_irqsave(&lock->base.wait_lock, flags);
   }
   if (queued) {
+    __set_current_state(TASK_RUNNING);
     list_del_init(&waiter.list);
     /* A canceled head may leave a free lock in front of sleeping waiters. */
     if (ret && !__atomic_load_n(&lock->base.owner, __ATOMIC_RELAXED))

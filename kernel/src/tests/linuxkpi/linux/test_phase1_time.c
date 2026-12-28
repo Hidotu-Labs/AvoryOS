@@ -13,6 +13,7 @@
 #include <linux/workqueue.h>
 
 #include <linuxkpi/log.h>
+#include <linuxkpi/native_sched.h>
 
 /* ── jiffies / msleep ───────────────────────────────────────────────────── */
 
@@ -21,6 +22,31 @@ static bool test_jiffies(void) {
   msleep(20);
   unsigned long elapsed = jiffies - start;
   return elapsed >= 15 && elapsed < 200;
+}
+
+/* Short waits must sleep, not spin, and never end early. */
+static bool test_usleep(void) {
+  static const unsigned int waits[] = {5, 40, 80, 300, 999, 1500};
+  u64 total = 0;
+  for (unsigned i = 0; i < 60; i++) {
+    unsigned int us = waits[i % 6];
+    u64 start = ktime_get_ns();
+    usleep_range(us, us * 2);
+    u64 took = ktime_get_ns() - start;
+    if (took < us * 1000ULL)
+      return false;
+    total += took;
+  }
+  /* 29 ms were asked for. */
+  /* The timer may fire a little early; usleep_range() spins that part. */
+  u64 start = ktime_get_ns();
+  (void)linuxkpi_sleep_until_ns(start + 300000);
+  bool slept = ktime_get_ns() - start >= 200000;
+  preempt_disable();
+  bool atomic = linuxkpi_sleep_until_ns(ktime_get_ns() + 300000);
+  preempt_enable();
+  kprintf("[LINUXKPI] usleep_range: 29 ms of waits took %llu us\n", total / 1000);
+  return slept && !atomic && total < 200000000ULL;
 }
 
 /* ── timer_list ─────────────────────────────────────────────────────────── */
@@ -568,6 +594,7 @@ void linuxkpi_test_phase1_time(void) {
     bool (*fn)(void);
   } tests[] = {
       {"jiffies/msleep", test_jiffies},
+      {"usleep_range", test_usleep},
       {"timer_list", test_timer_list},
       {"timer sleep resampled after callback", test_timer_resample},
       {"inactive timer modification", test_timer_inactive_mod},

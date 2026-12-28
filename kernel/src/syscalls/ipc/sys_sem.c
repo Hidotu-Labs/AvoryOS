@@ -358,8 +358,12 @@ int64_t sys_semtimedop(uint64_t semid, uint64_t sops_addr, uint64_t nsops, uint6
         t->state = THREAD_BLOCKED;
         t->wakeup_ticks = deadline;
         wait_queue_add(&sem_wq, &entry);
+        /* A signal sent before BLOCKED was set woke nobody: look again. */
+        if (thread_has_pending_signal(t))
+            t->state = THREAD_RUNNING;
         spinlock_release(&sem_lock);
-        sched_yield();
+        if (t->state == THREAD_BLOCKED)
+            sched_yield();
         t->state = THREAD_RUNNING;
         t->wakeup_ticks = 0;
         wait_queue_remove(&sem_wq, &entry);

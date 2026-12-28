@@ -105,8 +105,8 @@ void jobctl_flush_continued(void) {
   uint32_t capacity = __atomic_load_n(&global_thread_count, __ATOMIC_ACQUIRE);
   if (!capacity)
     return;
-  struct thread **wake = kmalloc(capacity * sizeof(*wake));
-  bool *notify = kmalloc(capacity * sizeof(*notify));
+  struct thread **wake = kmalloc_fallback(capacity * sizeof(*wake));
+  bool *notify = kmalloc_fallback(capacity * sizeof(*notify));
   uint32_t count = 0;
 
   spinlock_acquire(&tid_lock);
@@ -152,7 +152,7 @@ void jobctl_park(struct thread *current) {
 
 bool jobctl_do_stop(struct thread *current, int sig) {
   uint32_t capacity = __atomic_load_n(&global_thread_count, __ATOMIC_ACQUIRE);
-  struct thread **kick = capacity ? kmalloc(capacity * sizeof(*kick)) : NULL;
+  struct thread **kick = capacity ? kmalloc_fallback(capacity * sizeof(*kick)) : NULL;
   uint32_t count = 0;
 
   spinlock_acquire(&tid_lock);
@@ -200,12 +200,23 @@ void jobctl_exit_orphan_check(struct thread *exiting) {
   unsigned ncand = 0, ngroups = 0;
 
   spinlock_acquire(&tid_lock);
-  candidates[ncand++] = exiting->pgid;
+  /* Only a group that this very exit orphans is hung up. Its own group counts
+   * only if this process was the link to the rest of the session: the group
+   * of a session leader, which a whole desktop runs in, is orphaned from the
+   * start, and one crashed program must not take the others with it. */
+  struct thread *parent = exiting->parent;
+  if (parent && jobctl_thread_live(parent) && parent->pgid != exiting->pgid &&
+      parent->sid == exiting->sid)
+    candidates[ncand++] = exiting->pgid;
   for (struct thread *owner = global_thread_list; owner; owner = owner->global_next) {
     if (owner->tgid != exiting->tgid)
       continue;
     for (struct thread *c = owner->children; c && ncand <= MAX_GROUPS;
          c = c->sibling_next) {
+      /* Likewise for a child: this process linked it to the session only from
+       * another group of the same session. */
+      if (c->pgid == exiting->pgid || c->sid != exiting->sid)
+        continue;
       bool seen = false;
       for (unsigned i = 0; i < ncand; i++)
         seen |= candidates[i] == c->pgid;
@@ -231,6 +242,8 @@ void jobctl_exit_orphan_check(struct thread *exiting) {
   spinlock_release(&tid_lock);
 
   for (unsigned i = 0; i < ngroups; i++) {
+    kprintf("[JOBCTL] exit of pid %u orphaned stopped group %u: SIGHUP\n",
+            exiting->tgid, groups[i]);
     signal_send_pgid(groups[i], SIGHUP);
     signal_send_pgid(groups[i], SIGCONT);
   }

@@ -16,8 +16,13 @@ typedef int64_t ssize_t;
 #define UDP_MAX_RCVBUF         (4 * 1024 * 1024)
 #define UDP_DEFAULT_RX_DEPTH   256
 #define UDP_HASH_SIZE          256
-/* IPv4 fragmentation is reassembled by the IP layer. */
-#define UDP_PAYLOAD_MAX        1472
+/* Default for a queue that still has room for a few of the largest datagrams;
+ * the ring grows to it when the first one arrives. */
+#define UDP_GROWN_RCVBUF       (256 * 1024)
+/* Largest IPv4 datagram. The IP layer fragments and reassembles it. */
+#define UDP_PAYLOAD_MAX        65507
+/* Fits one Ethernet frame, and a buffer on the kernel stack. */
+#define UDP_PAYLOAD_FRAME      1472
 
 struct udp_socket;
 
@@ -44,6 +49,8 @@ struct udp_socket {
     uint16_t local_port;
     uint32_t remote_ip;
     uint16_t remote_port;
+    bool     ip_from_connect;   /* local_ip was chosen by connect(), not bind() */
+    int      error;             /* pending ECONNREFUSED, reported once */
 
     uint8_t *rx_data;           /* byte ring */
     size_t   rx_capacity;
@@ -59,6 +66,8 @@ struct udp_socket {
     int      rcvtimeo_ms;
     int      sndtimeo_ms;
     uint8_t  tos;               /* IP_TOS / DSCP passthrough */
+    bool     dont_fragment;     /* IP_MTU_DISCOVER asks for EMSGSIZE instead */
+    bool     rcvbuf_fixed;      /* SO_RCVBUF was set */
     uint64_t dropped;
 
     int      refs;              /* transient references under the table lock */
@@ -81,7 +90,9 @@ ssize_t udp_sendto(struct udp_socket *s, const void *buf, size_t len,
 
 ssize_t udp_recvfrom(struct udp_socket *s, void *buf, size_t len,
                      uint32_t *src_ip, uint16_t *src_port,
-                     bool nonblocking, int timeout_ms);
+                     int flags, bool nonblocking, int timeout_ms);
+/* Returns and clears the pending error, as SO_ERROR does. */
+int udp_take_error(struct udp_socket *s);
 
 void udp_deliver(uint32_t src_ip, uint16_t src_port,
                  uint16_t dst_port, const uint8_t *payload, uint16_t length);

@@ -109,6 +109,19 @@ static bool pidfd_task_state(uint32_t pid, bool *exited) {
   return found;
 }
 
+bool process_pidfd_task_since(uint32_t pid, uint64_t since_ms) {
+  bool found = false;
+  spinlock_acquire(&tid_lock);
+  for (struct thread *t = global_thread_list; t; t = t->global_next) {
+    if (t->tid == pid && t->tgid == t->tid) {
+      found = t->start_time_ms <= since_ms;
+      break;
+    }
+  }
+  spinlock_release(&tid_lock);
+  return found;
+}
+
 static int pidfd_poll(vfs_node_t *node, int events) {
   struct pidfd_ctx *ctx = node ? node->device : NULL;
   bool exited = true;
@@ -195,7 +208,7 @@ static struct pidfd_ctx *pidfd_ctx_of(vfs_node_t *node) {
 int process_pidfd_target(struct thread *t, uint32_t fd, uint32_t *pid_out) {
   if (!pid_out || !FD_IN_RANGE(t, fd))
     return -9;
-  struct pidfd_ctx *ctx = pidfd_ctx_of(t->fds[fd]);
+  struct pidfd_ctx *ctx = pidfd_ctx_of(t->files->fds[fd]);
   if (!ctx)
     return -9;
   *pid_out = ctx->pid;
@@ -228,7 +241,7 @@ int64_t process_pidfd_reserve(struct thread *t, int *out_fd, vfs_node_t **out_no
   ctx->pid = 0;
   vfs_node_init(node);
   strcpy(node->name, "pidfd");
-  node->flags = FS_CHARDEV;
+  node->flags = FS_CHARDEV | FS_POLL_NOTIFIES;
   node->mask = 0600;
   node->device = ctx;
   node->poll = pidfd_poll;
@@ -254,10 +267,10 @@ void process_pidfd_publish(struct thread *t, int fd, vfs_node_t *node,
   pidfd_list = ctx;
   spinlock_release(&pidfd_list_lock);
   spinlock_acquire(&t->files->lock);
-  t->fds[fd] = node;
+  t->files->fds[fd] = node;
   spinlock_release(&t->files->lock);
-  t->fd_offsets[fd] = 0;
-  t->fd_flags[fd] = FD_FLAGS_CLOEXEC_BIT |
+  t->files->fd_offsets[fd] = 0;
+  t->files->fd_flags[fd] = FD_FLAGS_CLOEXEC_BIT |
                     (flags & PIDFD_NONBLOCK ? O_NONBLOCK : 0);
 }
 
@@ -269,7 +282,7 @@ void process_pidfd_abort(struct thread *t, int fd, vfs_node_t *node) {
     kfree(node);
   }
   spinlock_acquire(&t->files->lock);
-  t->fds[fd] = NULL;
+  t->files->fds[fd] = NULL;
   spinlock_release(&t->files->lock);
   if ((uint32_t)fd < t->files->next_fd)
     t->files->next_fd = (uint32_t)fd;
@@ -311,7 +324,7 @@ static uint64_t sys_pidfd_send_signal(uint64_t pidfd, uint64_t sig,
   struct thread *current = sched_get_current();
   if (!FD_IN_RANGE(current, pidfd))
     return (uint64_t)-9; // EBADF
-  vfs_node_t *node = current->fds[pidfd];
+  vfs_node_t *node = current->files->fds[pidfd];
   struct pidfd_ctx *ctx = pidfd_ctx_of(node);
   if (!ctx)
     return (uint64_t)-9;
@@ -364,7 +377,7 @@ static uint64_t sys_pidfd_getfd(uint64_t pidfd, uint64_t targetfd,
   struct thread *current = sched_get_current();
   if (!FD_IN_RANGE(current, pidfd))
     return (uint64_t)-9;
-  vfs_node_t *pnode = current->fds[pidfd];
+  vfs_node_t *pnode = current->files->fds[pidfd];
   struct pidfd_ctx *ctx = pidfd_ctx_of(pnode);
   if (!ctx)
     return (uint64_t)-9;
@@ -391,20 +404,20 @@ static uint64_t sys_pidfd_getfd(uint64_t pidfd, uint64_t targetfd,
     spinlock_release(&tid_lock);
     return (uint64_t)-1;
   }
-  if (!target->files || !target->fds || !FD_IN_RANGE(target, targetfd)) {
+  if (!target->files || !target->files->fds || !FD_IN_RANGE(target, targetfd)) {
     spinlock_release(&tid_lock);
     return (uint64_t)-9;
   }
   spinlock_acquire(&target->files->lock);
-  vfs_node_t *node = target->fds[targetfd];
+  vfs_node_t *node = target->files->fds[targetfd];
   if (!node || node == FD_RESERVED) {
     spinlock_release(&target->files->lock);
     spinlock_release(&tid_lock);
     return (uint64_t)-9;
   }
   uint64_t description_id = fd_description_id_locked(target, (int)targetfd);
-  uint64_t offset = target->fd_offsets[targetfd];
-  uint64_t status = target->fd_flags[targetfd] | FD_FLAGS_CLOEXEC_BIT;
+  uint64_t offset = target->files->fd_offsets[targetfd];
+  uint64_t status = target->files->fd_flags[targetfd] | FD_FLAGS_CLOEXEC_BIT;
   vfs_node_ref(node);
   spinlock_release(&target->files->lock);
   spinlock_release(&tid_lock);
@@ -416,10 +429,10 @@ static uint64_t sys_pidfd_getfd(uint64_t pidfd, uint64_t targetfd,
     return (uint64_t)-24; // EMFILE
   }
   spinlock_acquire(&current->files->lock);
-  current->fd_offsets[new_fd] = offset;
-  current->fd_flags[new_fd] = status;
+  current->files->fd_offsets[new_fd] = offset;
+  current->files->fd_flags[new_fd] = status;
   fd_description_set_locked(current, new_fd, description_id);
-  current->fds[new_fd] = node;
+  current->files->fds[new_fd] = node;
   spinlock_release(&current->files->lock);
   return (uint64_t)new_fd;
 }

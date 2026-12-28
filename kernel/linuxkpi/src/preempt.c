@@ -1,8 +1,7 @@
 /* Per-CPU preemption counter and hardirq/softirq context accessors backing
  * the LinuxKPI <linux/preempt.h>.  See that header for the contract.
  *
- * The preemption counter is per-CPU: preempt_disable() prevents migration, so
- * the calling CPU is a stable owner for the duration of the section.  IRQ
+ * The preemption counter is per-CPU (linuxkpi/preempt_count.h).  IRQ
  * nesting is per-thread and implemented in kernel/src/linuxkpi/native_sched.c
  * (it touches struct thread), because the scheduler can switch to another
  * thread from inside a handler; the switched-in thread must not inherit the
@@ -15,61 +14,20 @@
 #include <linuxkpi/native.h>
 #include <linuxkpi/native_sched.h>
 
-/* Native MAX_CPUS is 64 (kernel/src/smp/cpu.h); keep in sync via
- * linuxkpi_max_cpus() at runtime for any future growth. */
-#define KPI_MAX_CPUS 64
+/* Out-of-line forms for native code; Linux code uses the inline ones. */
+unsigned int __kpi_preempt_count(void) { return kpi_preempt_count_read(); }
 
-static unsigned int preempt_counts[KPI_MAX_CPUS];
+void __kpi_preempt_disable(void) { kpi_preempt_count_add(1); }
 
-static inline int kpi_cpu(void) {
-  int cpu = linuxkpi_cpu_id();
-  return (cpu >= 0 && cpu < KPI_MAX_CPUS) ? cpu : 0;
-}
-
-unsigned int __kpi_preempt_count(void) {
-  unsigned long flags;
-  unsigned int count;
-  local_irq_save(flags);
-  count = __atomic_load_n(&preempt_counts[kpi_cpu()], __ATOMIC_RELAXED);
-  local_irq_restore(flags);
-  return count;
-}
-
-void __kpi_preempt_add(int val) {
-  unsigned long flags;
-  /* The CPU lookup itself is not a pin. A timer interrupt between lookup
-   * and increment can migrate the task, leaving the new CPU preemptible
-   * and charging an unrelated CPU. Mask IRQs until the count pins us. */
-  local_irq_save(flags);
-  __atomic_add_fetch(&preempt_counts[kpi_cpu()], (unsigned int)val,
-                     __ATOMIC_ACQ_REL);
-  local_irq_restore(flags);
-}
-
-void __kpi_preempt_sub(int val) {
-  unsigned long flags;
-  local_irq_save(flags);
-  unsigned int *count = &preempt_counts[kpi_cpu()];
-  unsigned int cur = __atomic_load_n(count, __ATOMIC_RELAXED);
-
-  if (cur >= (unsigned int)val)
-    __atomic_sub_fetch(count, (unsigned int)val, __ATOMIC_ACQ_REL);
-  local_irq_restore(flags);
-}
-
-void __kpi_preempt_disable(void) { __kpi_preempt_add(1); }
-
-void __kpi_preempt_enable(void) { __kpi_preempt_sub(1); }
+void __kpi_preempt_enable(void) { kpi_preempt_count_sub(1); }
 
 void __kpi_preempt_enable_resched(void) {
-  __kpi_preempt_sub(1);
-
   /* Reschedule only when it is safe and useful: the section is fully exited,
    * this is task context (an ISR exit handles its own resched), and IRQs are
    * on so the scheduler's unconditional hal_irq_enable() cannot clobber an
    * outer interrupt-disabled region. */
-  if (__kpi_preempt_count() == 0 && !__kpi_in_interrupt() && !irqs_disabled() &&
-      linuxkpi_need_resched())
+  if (kpi_preempt_count_sub(1) == 0 && linuxkpi_need_resched() &&
+      !irqs_disabled() && !__kpi_in_interrupt())
     linuxkpi_yield();
 }
 

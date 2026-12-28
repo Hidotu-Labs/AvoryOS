@@ -62,9 +62,13 @@ static struct drm_gem_object *gem_object_create_impl(struct drm_device *dev,
      * not allowed, so reclaim page/dentry caches before falling back or failing. */
     for (uint32_t attempt = 1; !phys && attempt <= (allow_sg ? 1 : 3); attempt++) {
         size_t target = (size_t)pages * attempt;
-        mm_file_cache_reclaim(target);
+        mm_file_cache_reclaim_now(target);
         vfs_dentry_reclaim_pages(target);
         heap_oom_reclaim();
+        if (zram_is_enabled()) {
+            uint32_t ztarget = target > 1024 ? 1024 : (uint32_t)(target < 64 ? 64 : target);
+            zram_reclaim(ztarget);
+        }
         phys = pmm_alloc_blocks(pages);
     }
 
@@ -101,7 +105,7 @@ static struct drm_gem_object *gem_object_create_impl(struct drm_device *dev,
                 continue;
             }
             if (!p) {
-                mm_file_cache_reclaim(remaining);
+                mm_file_cache_reclaim_now(remaining);
                 heap_oom_reclaim();
                 p = pmm_alloc_pages(want);
             }

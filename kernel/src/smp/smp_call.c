@@ -45,11 +45,14 @@ int smp_call_single(uint32_t cpu_id, smp_call_fn_t fn, void *ctx) {
   if (!cpu_is_callable(target))
     return -19; /* ENODEV */
 
-  struct cpu_info *self = cpu_get_current();
-  if (self == target) {
+  /* Masked, so that fn runs here and not on a CPU this thread is moved to. */
+  hal_irq_state_t flags = hal_irq_save();
+  if (cpu_get_current() == target) {
     fn(ctx);
+    hal_irq_restore(flags);
     return 0;
   }
+  hal_irq_restore(flags);
   if (!lapic_is_ready())
     return -38; /* ENOSYS */
 
@@ -65,6 +68,13 @@ int smp_call_single(uint32_t cpu_id, smp_call_fn_t fn, void *ctx) {
   if (!cpu_is_callable(target)) {
     spinlock_release(&smp_call_lock);
     return -19;
+  }
+  /* The thread may have been moved to the target before the lock masked
+   * interrupts. An IPI to this CPU could not be taken while waiting below. */
+  if (cpu_get_current() == target) {
+    fn(ctx);
+    spinlock_release(&smp_call_lock);
+    return 0;
   }
 
   smp_call_fn = fn;

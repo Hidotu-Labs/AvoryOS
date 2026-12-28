@@ -44,6 +44,11 @@ int zram_swapoff(const char *path);
 bool zram_get_disk_swap(char *name_out, size_t name_sz, uint64_t *total_kb,
                         uint64_t *used_kb, int *prio);
 void zram_swap_totals(uint64_t *total_pages, uint64_t *free_pages);
+struct block_device;
+/* First page of dev past every page the active disk swap area stores there, or
+ * 0 when dev is not that area. Takes no lock: hibernation calls it with the
+ * other CPUs stopped, where a held lock would never be released. */
+uint32_t zram_disk_swap_end(const struct block_device *dev);
 
 /* Swap areas, for store.c and zram.c. */
 enum { ZRAM_AREA_ZRAM, ZRAM_AREA_DISK };

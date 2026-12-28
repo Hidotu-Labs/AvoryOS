@@ -70,7 +70,7 @@ typedef struct epitem {
   struct eventpoll *ep;        // Parent epoll instance
   
   // Edge-triggered state tracking
-  uint32_t last_events;        // Last known event state (for ET mode)
+  uint32_t last_events;        // Readiness seen by the last poll (ET rescans)
   /* Notification mask recorded when producers queue this item.  Consumed
    * by ep_check_events(), which always polls current readiness before
    * delivery: a notification can outlive the data that caused it. */
@@ -81,6 +81,7 @@ typedef struct epitem {
    * the queued-item fast path and lose a notification during the poll. */
   bool in_scan;
   uint64_t notify_seq;         // Notifications racing an unlocked readiness poll
+  uint64_t miss_seq; /* notify_seq after a rescan found an event first, or 0 */
   uint64_t ctl_seq;            // Rearms racing delivery, protected by ep->lock
   bool oneshot;                // One-shot mode active
   bool oneshot_disabled;        // One-shot has fired, needs re-arm
@@ -110,6 +111,10 @@ typedef struct eventpoll {
   /* Tick at which the next rate-limited fallback rescan may run.  Zero means
    * "due now", so the first wait after create still performs a full scan. */
   uint64_t next_scan_ticks;
+  uint32_t scan_interval_ms;   // Current gap between rescans
+  uint32_t scan_misses;        // Lost notifications the rescan had to repair
+  uint32_t scan_clean;         // Rescans in a row that found no lost one
+  bool scan_soon;              // New source that needs rescans: back to the short gap
 
   // Ready list - FDs with events pending
   struct list_head rdllist;    // Ready list head

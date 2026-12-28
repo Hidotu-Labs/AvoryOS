@@ -7,6 +7,7 @@
 // Address reg → af_unix_addr.c
 
 #include <ascension/socket/af_unix_internal.h>
+#include "../../apic/lapic_timer.h"
 
 // ── Forward declarations from sub-modules ────────────────────────────────────
 
@@ -356,6 +357,7 @@ int unix_create(socket_t *sock, int protocol) {
   if (owner) {
     _Static_assert(MAX_SUPPLEMENTARY_GROUPS <= 32, "Unix credential group storage");
     usk->owner_pid = owner->tgid;
+    usk->owner_since_ms = lapic_timer_get_ms();
     usk->owner_uid = owner->euid;
     usk->owner_gid = owner->egid;
     usk->owner_group_count = owner->supplementary_group_count;

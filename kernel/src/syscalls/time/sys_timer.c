@@ -105,10 +105,18 @@ static void timer_update_earliest_locked(void) {
         earliest = posix_timers[i].expire_ms;
     }
   }
+  uint64_t before = __atomic_load_n(&posix_timer_earliest, __ATOMIC_RELAXED);
   __atomic_store_n(&posix_timer_armed, armed, __ATOMIC_RELAXED);
   __atomic_store_n(&posix_timer_earliest, earliest, __ATOMIC_RELAXED);
-  if (earliest)
-    lapic_timer_rearm_if_earlier(earliest);
+  if (earliest && earliest != before)
+    sched_signal_timer_changed();
+}
+
+/* When the BSP's tick has to run posix_timer_tick() next, or 0. */
+uint64_t posix_timer_next_ms(void) {
+  if (__atomic_load_n(&posix_timer_armed, __ATOMIC_ACQUIRE) == 0)
+    return 0;
+  return __atomic_load_n(&posix_timer_earliest, __ATOMIC_ACQUIRE);
 }
 
 /* Serviced from sched_tick on the BSP, next to the ITIMER_REAL block. */
@@ -117,10 +125,13 @@ void posix_timer_tick(void) {
     return;
   uint64_t earliest = __atomic_load_n(&posix_timer_earliest, __ATOMIC_RELAXED);
   uint64_t now = lapic_timer_get_ms();
-  if (earliest && now < earliest)
-    return;
   if (cpu_get_current() != cpu_get_bsp())
     return;
+  if (earliest && now < earliest) {
+    /* This tick used up the request made when the timer was set. */
+    lapic_timer_rearm_if_earlier(earliest);
+    return;
+  }
 
   // Collect delivery targets on the stack (no kmalloc in tick context),
   // then notify after releasing locks (same order as signal_send_pgid).
@@ -198,7 +209,6 @@ void posix_timer_tick(void) {
 
     if (tm->interval_ms) {
       tm->expire_ms = now + tm->interval_ms;
-      lapic_timer_rearm_if_earlier(tm->expire_ms);
     } else {
       tm->expire_ms = 0;
     }
@@ -206,6 +216,8 @@ void posix_timer_tick(void) {
       next_earliest = tm->expire_ms;
   }
   __atomic_store_n(&posix_timer_earliest, next_earliest, __ATOMIC_RELAXED);
+  if (next_earliest)
+    lapic_timer_rearm_if_earlier(next_earliest);
   // Recompute armed count cheaply while holding the lock.
   {
     uint32_t armed = 0;

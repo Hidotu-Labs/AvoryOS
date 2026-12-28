@@ -216,6 +216,36 @@ bool vmm_is_huge_page(uint64_t *pml4_phys, uint64_t virtual_addr) {
   return (entry & PAGE_FLAG_PS) != 0;
 }
 
+bool vmm_huge_frames_shared(uint64_t huge_phys) {
+  for (size_t p = 0; p < 512; p++)
+    if (pmm_get_ref((void *)(huge_phys + p * PAGE_SIZE)) > 1)
+      return true;
+  return false;
+}
+
+bool vmm_huge_page_test_cold(uint64_t *pml4_phys, uint64_t virtual_addr) {
+  bool cold = false;
+  vmm_lock_acquire_for(pml4_phys, virtual_addr);
+  if (!pml4_phys || !vmm_is_huge_page(pml4_phys, virtual_addr))
+    goto out;
+  uint64_t *table = PHYS_TO_VIRT((uint64_t)pml4_phys & PAGE_MASK);
+  uint64_t entry = table[(virtual_addr >> 39) & 0x1FF];
+  table = PHYS_TO_VIRT(entry & PAGE_MASK);
+  entry = table[(virtual_addr >> 30) & 0x1FF];
+  if (entry & PAGE_FLAG_PS)
+    goto out;
+  table = PHYS_TO_VIRT(entry & PAGE_MASK);
+  uint64_t *pde = &table[(virtual_addr >> 21) & 0x1FF];
+  if (*pde & PAGE_FLAG_A)
+    *pde &= ~PAGE_FLAG_A;
+  else
+    cold = !(*pde & PAGE_FLAG_MLOCKED) &&
+           !vmm_huge_frames_shared(*pde & PAGE_MASK & ~0x1FFFFFULL);
+out:
+  vmm_lock_release();
+  return cold;
+}
+
 bool vmm_huge_slot_free(uint64_t *pml4_phys, uint64_t virtual_addr) {
   if (!pml4_phys)
     return false;
@@ -236,7 +266,10 @@ bool vmm_huge_slot_free(uint64_t *pml4_phys, uint64_t virtual_addr) {
   return !(pd_virt[(virtual_addr >> 21) & 0x1FF] & PAGE_FLAG_PRESENT);
 }
 
-uint64_t vmm_user_resident_bytes(uint64_t cr3) {
+uint64_t vmm_user_resident_bytes(uint64_t cr3, uint64_t *swap_bytes) {
+  uint64_t swapped = 0;
+  if (swap_bytes)
+    *swap_bytes = 0;
   if (!cr3)
     return 0;
 
@@ -269,11 +302,15 @@ uint64_t vmm_user_resident_bytes(uint64_t cr3) {
         for (size_t l = 0; l < 512; l++) {
           if (pt_virt[l] & PAGE_FLAG_PRESENT)
             pages++;
+          else if (zram_pte_slot(pt_virt[l]))
+            swapped++;
         }
       }
     }
   }
 
+  if (swap_bytes)
+    *swap_bytes = swapped * PAGE_SIZE;
   return pages * PAGE_SIZE;
 }
 
@@ -303,6 +340,28 @@ uint64_t *vmm_get_pte_ptr(uint64_t *pml4_phys, uint64_t virtual_addr) {
 
   uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(entry & PAGE_MASK);
   return &pt_virt[pt_index];
+}
+
+uint64_t vmm_range_resident_bytes(uint64_t cr3, uint64_t start, uint64_t end,
+                                  uint64_t *huge) {
+  uint64_t bytes = 0;
+  *huge = 0;
+  for (uint64_t va = start; va < end;) {
+    uint64_t next = (va | 0x1FFFFFULL) + 1;
+    if (next > end)
+      next = end;
+    uint64_t *pte = vmm_get_pte_ptr((uint64_t *)cr3, va);
+    if (pte) {
+      for (; va < next; va += PAGE_SIZE, pte++)
+        if (*pte & PAGE_FLAG_PRESENT)
+          bytes += PAGE_SIZE;
+    } else if (vmm_is_huge_page((uint64_t *)cr3, va)) {
+      bytes += next - va;
+      *huge += next - va;
+    }
+    va = next;
+  }
+  return bytes;
 }
 
 uint64_t *vmm_get_leaf_entry_ptr(uint64_t *pml4_phys, uint64_t virtual_addr) {

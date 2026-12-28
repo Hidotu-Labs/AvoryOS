@@ -71,7 +71,7 @@ bool vmm_map_page_locked(uint64_t *pml4, uint64_t virtual_addr,
 
 // Install up to 64 fresh user pages with one walk per page-table window.
 // Caller holds the owning mm and VMM locks. Occupied entries are preserved;
-// consumed frames are set to NULL. True means the first slot is handled.
+// consumed frames are set to NULL, and NULL frames are skipped. True means the first slot is handled.
 bool vmm_map_fresh_pages_locked(uint64_t *pml4, uint64_t virtual_addr,
                                 void **frames, size_t count, uint64_t flags);
 
@@ -94,6 +94,10 @@ bool vmm_prepopulate_pml4(uint64_t *pml4, uint64_t start_va, size_t count,
 
 // Unmap a virtual page
 void vmm_unmap_page(uint64_t *pml4, uint64_t virtual_addr);
+void vmm_unmap_kernel_range(uint64_t *pml4, uint64_t start_va, size_t pages);
+/* Like vmm_unmap_page() for each page of [start_va, end_va), with one TLB flush
+ * per page table. The frames are not released. Do not hold mm->lock. */
+void vmm_unmap_user_range(uint64_t *pml4, uint64_t start_va, uint64_t end_va);
 /* Batch unmap primitives for teardown_range(): the caller must hold mm->lock
  * and vmm_lock. vmm_unmap_page_locked() clears one 4 KB PTE (queuing the
  * invalidation) and reports the frame; 2 MB PDEs are reported as
@@ -114,6 +118,26 @@ vmm_unmap_kind_t vmm_unmap_page_locked(uint64_t *pml4, uint64_t virtual_addr,
                                        uint64_t *frame_out);
 void vmm_unmap_huge_locked(uint64_t *pml4, uint64_t virtual_addr,
                            uint64_t *base_out);
+
+/* Move every private page and swap entry of [from, from + len) to the empty
+ * range at `to`, with the access rights of `prot`. False, with nothing moved,
+ * if a page table cannot be had or a 2 MB page is in the way. Caller holds
+ * mm->lock and the vmm lock, and has made the old range inaccessible with its
+ * TLB flush complete. Drain the deferred work afterwards. */
+bool vmm_move_pages_locked(uint64_t *pml4, uint64_t from, uint64_t to,
+                           uint64_t len, uint64_t prot);
+/* Create the page tables down to the PTE of a user address. */
+bool vmm_ensure_table_locked(uint64_t *pml4, uint64_t virtual_addr);
+
+/* Gathered unmap for large ranges; see vmm_map.c. */
+struct vmm_gather;
+struct vmm_gather *vmm_gather_begin(uint64_t *pml4);
+uint64_t vmm_gather_unmap_locked(struct vmm_gather *g, uint64_t va,
+                                 uint64_t end, bool owns_huge,
+                                 uint32_t *budget, bool *slow);
+bool vmm_gather_needs_flush(const struct vmm_gather *g);
+void vmm_gather_flush(struct vmm_gather *g);
+void vmm_gather_end(struct vmm_gather *g);
 /* Caller holds vmm_lock. True when any present leaf (4 KB or huge) covers
  * the address; allocates no page-table levels. */
 bool vmm_page_present_nolock(uint64_t *pml4, uint64_t virtual_addr);
@@ -133,9 +157,18 @@ bool vmm_is_huge_page(uint64_t *pml4, uint64_t virtual_addr);
 bool vmm_huge_slot_free(uint64_t *pml4, uint64_t virtual_addr);
 
 /* Transparent huge page policy for anonymous VMAs. */
-enum { THP_MODE_MADVISE = 0, THP_MODE_ALWAYS = 1 };
+enum { THP_MODE_MADVISE = 0, THP_MODE_ALWAYS = 1, THP_MODE_NEVER = 2 };
 int vmm_thp_mode(void);
 void vmm_set_thp_mode(int mode);
+
+/* True when any of the 512 frames of a 2 MB block has more than one reference.
+ * Parts of a block are shared or pinned on their own once another address
+ * space splits its mapping, so the first frame says nothing about the rest. */
+bool vmm_huge_frames_shared(uint64_t huge_phys);
+
+/* For reclaim: true when virtual_addr lies in a 2 MB page that only this
+ * address space uses and that was not touched since the last call. */
+bool vmm_huge_page_test_cold(uint64_t *pml4, uint64_t virtual_addr);
 
 // Replaces a 2 MB leaf mapping with 512 4 KB entries so that only part of it
 // can be torn down.  Returns false only if the page table for the split could
@@ -163,7 +196,31 @@ uint64_t vmm_virt_to_phys(uint64_t *pml4, uint64_t virtual_addr);
 // reads it as the process "footprint" and kills the web process above its
 // threshold, so an estimate here is a process killed or spared at random.
 // Lock free by design - see the comment at the definition.
-uint64_t vmm_user_resident_bytes(uint64_t cr3);
+uint64_t vmm_user_resident_bytes(uint64_t cr3, uint64_t *swap_bytes);
+/* Mapped bytes in [start, end), and in *huge those in 2 MB pages. Caller holds
+ * mm->lock. */
+uint64_t vmm_range_resident_bytes(uint64_t cr3, uint64_t start, uint64_t end,
+                                  uint64_t *huge);
+/* Page tables of all processes, and in *huge their anonymous 2 MB pages; one
+ * shared after a fork counts once per process. */
+uint64_t vmm_count_user_pt_pages(uint64_t *huge);
+/* 2 MB regions converted from 4 KB pages since boot. */
+uint64_t vmm_collapsed_regions(void);
+
+/* Out-of-memory handling, vmm_oom.c. */
+struct thread;
+uint64_t vmm_oom_reserve_pages(void);
+void vmm_oom_make_room(struct thread *current, void (*reclaim_all)(void));
+/* Before an allocation in code that can return an error: when memory is short,
+ * free some without killing anything. False when there is none to free. Pass
+ * true to try again after the allocation failed all the same. */
+bool vmm_make_room_for_page(bool failed);
+/* Wait for memory before a system call that needs a lot of it, such as fork.
+ * Call with no locks held. */
+void vmm_wait_for_memory(void);
+bool oom_score_adj_get(uint32_t tid, int *adj);
+int oom_score_adj_set(uint32_t tid, int adj);
+int oom_score(uint32_t tid);
 
 // ---- Bring-up diagnostics (temporary) -----------------------------------
 // Raw page-table walk that never follows a frame that is not RAM, so it is
@@ -199,7 +256,7 @@ uint64_t vmm_clone_user_mappings_vma(uint64_t *src_pml4_phys,
                                      struct vma_list *vmas);
 
 uint64_t vmm_clone_for_fork(uint64_t *src_pml4_phys, struct vma_list *vmas,
-                            bool copy_writable);
+                            bool copy_pinned);
 
 // Create a new blank address space (shallow copy of kernel-space only)
 uint64_t *vmm_create_pml4(void);
@@ -228,6 +285,7 @@ void vmm_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas);
 struct mm_struct;
 void vmm_queue_free_user_pages_vma(uint64_t cr3, struct vma_list *vmas);
 void vmm_queue_free_mm(uint64_t cr3, struct mm_struct *mm);
+void vmm_queue_free_vmas(uint64_t cr3, struct vma_list *vmas);
 // Drains up to max_nodes deferred teardowns (all of them when max_nodes <= 0).
 int vmm_defer_drain(int max_nodes);
 void vmm_defer_sync(void);
@@ -281,7 +339,14 @@ void vmm_init_vsyscall_page(void);
 void vmm_map_vsyscall_page(uint64_t *pml4);
 bool vmm_emulate_vsyscall(uint64_t fault_addr, struct registers *regs);
 void vmm_update_vdso_data(void);
-uint64_t vmm_get_vsyscall_page_phys(void);
+/* The code and clock pages of 64-bit and 32-bit programs. Every process maps
+ * these frames and no mapping holds a reference: never free, copy, merge or
+ * swap them. Both are 0 until vmm_init_vsyscall_page() has run. */
+extern uint64_t vmm_vdso_phys, vmm_vdso32_phys;
+extern uint32_t vmm_vdso32_entry; /* __kernel_vsyscall, offset in its page */
+static inline bool vmm_is_vdso_frame(uint64_t phys) {
+  return phys && (phys == vmm_vdso_phys || phys == vmm_vdso32_phys);
+}
 
 
 // ---- Internal helpers used across vmm_*.c modules -----------------------
@@ -309,6 +374,18 @@ bool vmm_cpu_holds_lock(uint32_t cpu_id);
   vmm_lock_acquire_at((uint64_t)__builtin_return_address(0))
 #define vmm_lock_acquire_for(pml4, va)                                         \
   vmm_lock_acquire_at_for((pml4), (va), (uint64_t)__builtin_return_address(0))
+
+/* Unmap private file pages that no program used for at least `min_age_ms`, so
+ * that the page cache can release about `target` of them. Returns how many it
+ * can release. */
+size_t vmm_unmap_cold_file_pages(size_t target, uint32_t min_age_ms);
+struct vfs_node;
+struct tmpfs_page;
+/* Unmap pages just removed from a shmem file, sorted by index, from every
+ * program. Call without locks. */
+void vmm_unmap_shmem_pages(struct vfs_node *node, struct tmpfs_page **pages,
+                           size_t count);
+void vmm_file_reclaim_stats(uint64_t *out_sweeps, uint64_t *out_unmapped);
 
 // Returns the physical address of the permanent kernel PML4.
 uint64_t *vmm_get_kernel_pml4(void);

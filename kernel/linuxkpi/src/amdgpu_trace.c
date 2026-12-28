@@ -227,7 +227,13 @@ int amdgpu_fence_emit(struct amdgpu_ring *ring, struct dma_fence **f,
   return ret;
 }
 
+/* gpu_frames.c */
+extern ktime_t kpi_gpu_job_start(struct dma_fence *, struct drm_gpu_scheduler **);
+extern void kpi_gpu_job_done(struct drm_gpu_scheduler *, ktime_t);
+
 int dma_fence_signal(struct dma_fence *fence) {
+  struct drm_gpu_scheduler *job_sched = NULL;
+  ktime_t job_start = fence ? kpi_gpu_job_start(fence, &job_sched) : 0;
   bool trace = fence && gpu_diag_resource_enabled();
   u64 context = trace ? fence->context : 0, seqno = trace ? fence->seqno : 0;
   if (trace)
@@ -249,6 +255,8 @@ int dma_fence_signal(struct dma_fence *fence) {
     __atomic_fetch_add(&vcn_dec_done_logged, 1, __ATOMIC_RELAXED);
   }
   int ret = linuxkpi_original_dma_fence_signal(fence);
+  if (job_start)
+    kpi_gpu_job_done(job_sched, job_start);
   /* Callbacks may release references. Never dereference after signaling. */
   if (trace)
     gpu_diag_record(GPU_DIAG_FENCE_SIGNAL, fence, context, seqno, 1, 0, ret);

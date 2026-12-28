@@ -1,21 +1,16 @@
 // AF_UNIX – Socket options (getsockopt / setsockopt)
 
 #include <ascension/socket/af_unix_internal.h>
+#include <ascension/syscalls/sys_process_internal.h>
 
-// Local types for SO_PEERCRED and SO_RCVTIMEO / SO_SNDTIMEO
+// Local type for SO_PEERCRED
 struct ucred_local {
   int pid;
   int uid;
   int gid;
 };
 
-struct timeval_local {
-  int64_t tv_sec;
-  int64_t tv_usec;
-};
-
 #define UCRED_SIZE   sizeof(struct ucred_local)
-#define TIMEVAL_SIZE sizeof(struct timeval_local)
 
 // ── getsockname / getpeername ─────────────────────────────────────────────────
 
@@ -162,6 +157,7 @@ int unix_getsockopt_impl(socket_t *sock, int level, int optname,
       usk->peer_cred_uid = usk->peer->owner_uid;
       usk->peer_cred_gid = usk->peer->owner_gid;
       usk->peer_cred_valid = true;
+      unix_cache_peer_groups(usk, usk->peer);
       spinlock_release(&sock->lock);
     }
     int out_len = (int)UCRED_SIZE;
@@ -172,39 +168,45 @@ int unix_getsockopt_impl(socket_t *sock, int level, int optname,
     return 0;
   }
 
-  case SO_RCVTIMEO:
+  case SO_PEERPIDFD: {
     if (klen < (int)sizeof(int))
       return -22;
-    if (klen >= (int)TIMEVAL_SIZE) {
-      struct timeval_local tv = {
-        .tv_sec = usk->rcvtimeo_ms / 1000,
-        .tv_usec = (usk->rcvtimeo_ms % 1000) * 1000,
-      };
-      int out_len = (int)TIMEVAL_SIZE;
-      if (!is_user_range(optval, TIMEVAL_SIZE) ||
-          copy_to_user(optval, &tv, TIMEVAL_SIZE) != 0 ||
-          copy_to_user(optlen, &out_len, sizeof(int)) != 0)
-        return -14;
-      return 0;
+    uint32_t pid = 0;
+    uint64_t since_ms = 0;
+    spinlock_acquire(&sock->lock);
+    if (usk->peer && !usk->dgram_peer) {
+      pid = usk->peer->owner_pid;
+      since_ms = usk->peer->owner_since_ms;
+    } else if (!usk->peer && usk->was_connected && usk->peer_cred_valid) {
+      pid = usk->peer_cred_pid;
+      since_ms = usk->peer_cred_since_ms;
     }
-    return unix_opt_put_int(optval, optlen, klen, usk->rcvtimeo_ms);
+    spinlock_release(&sock->lock);
+    if (!pid)
+      return -61; // ENODATA: no peer process
+    if (!process_pidfd_task_since(pid, since_ms))
+      return -22; // EINVAL: the peer was already reaped
+
+    struct thread *current = sched_get_current();
+    int fd = -1;
+    vfs_node_t *node = NULL;
+    int err = (int)process_pidfd_reserve(current, &fd, &node);
+    if (err < 0)
+      return err;
+    err = unix_opt_put_int(optval, optlen, klen, fd);
+    if (err < 0) {
+      process_pidfd_abort(current, fd, node);
+      return err;
+    }
+    process_pidfd_publish(current, fd, node, pid, 0);
+    return 0;
+  }
+
+  case SO_RCVTIMEO:
+    return socket_timeval_put(optval, optlen, klen, usk->rcvtimeo_ms);
 
   case SO_SNDTIMEO:
-    if (klen < (int)sizeof(int))
-      return -22;
-    if (klen >= (int)TIMEVAL_SIZE) {
-      struct timeval_local tv = {
-        .tv_sec = usk->sndtimeo_ms / 1000,
-        .tv_usec = (usk->sndtimeo_ms % 1000) * 1000,
-      };
-      int out_len = (int)TIMEVAL_SIZE;
-      if (!is_user_range(optval, TIMEVAL_SIZE) ||
-          copy_to_user(optval, &tv, TIMEVAL_SIZE) != 0 ||
-          copy_to_user(optlen, &out_len, sizeof(int)) != 0)
-        return -14;
-      return 0;
-    }
-    return unix_opt_put_int(optval, optlen, klen, usk->sndtimeo_ms);
+    return socket_timeval_put(optval, optlen, klen, usk->sndtimeo_ms);
 
   case 10: // SO_OOBINLINE: AF_UNIX has no OOB data; report off like Linux.
     return unix_opt_put_int(optval, optlen, klen, 0);
@@ -258,9 +260,8 @@ int unix_getsockopt_impl(socket_t *sock, int level, int optname,
 
   case 31: // SO_PEERSEC
   case 76: // SO_PASSPIDFD
-  case 77: // SO_PEERPIDFD
   case 83: // SO_PASSRIGHTS
-    return -92; // ENOPROTOOPT (unsupported security context / pidfd / passrights)
+    return -92; // ENOPROTOOPT (unsupported security context / passpidfd / passrights)
 
   default:
     kprintf("%s", ("[WARN] unix_getsockopt: unknown optname "));
@@ -416,47 +417,15 @@ int unix_setsockopt_impl(socket_t *sock, int level, int optname,
     return 0;
   }
 
-  case SO_RCVTIMEO: {
-    if (optlen < (int)sizeof(int))
-      return -22;
-    if (optlen >= (int)TIMEVAL_SIZE) {
-      struct timeval_local tv;
-      if (!is_user_range(optval, TIMEVAL_SIZE) ||
-          copy_from_user(&tv, optval, TIMEVAL_SIZE) != 0)
-        return -14;
-      usk->rcvtimeo_ms = (int)(tv.tv_sec * 1000 + tv.tv_usec / 1000);
-    } else {
-      int val = 0;
-      int err = unix_opt_get_int(optval, optlen, &val);
-      if (err < 0)
-        return err;
-      usk->rcvtimeo_ms = val;
-    }
-    klog_debug_puts("[OK] unix_setsockopt: SO_RCVTIMEO set to ");
-    klog_debug_uint64(usk->rcvtimeo_ms);
-    klog_debug_puts(" ms\n");
-    return 0;
-  }
-
+  case SO_RCVTIMEO:
   case SO_SNDTIMEO: {
-    if (optlen < (int)sizeof(int))
-      return -22;
-    if (optlen >= (int)TIMEVAL_SIZE) {
-      struct timeval_local tv;
-      if (!is_user_range(optval, TIMEVAL_SIZE) ||
-          copy_from_user(&tv, optval, TIMEVAL_SIZE) != 0)
-        return -14;
-      usk->sndtimeo_ms = (int)(tv.tv_sec * 1000 + tv.tv_usec / 1000);
-    } else {
-      int val = 0;
-      int err = unix_opt_get_int(optval, optlen, &val);
-      if (err < 0)
-        return err;
-      usk->sndtimeo_ms = val;
-    }
-    klog_debug_puts("[OK] unix_setsockopt: SO_SNDTIMEO set to ");
-    klog_debug_uint64(usk->sndtimeo_ms);
-    klog_debug_puts(" ms\n");
+    int ms = socket_timeval_get(optval, optlen);
+    if (ms < 0)
+      return ms;
+    if (optname == SO_RCVTIMEO)
+      usk->rcvtimeo_ms = ms;
+    else
+      usk->sndtimeo_ms = ms;
     return 0;
   }
 

@@ -176,10 +176,14 @@ static void vfs_rcu_grace_period(void) {
   if (count <= 1 || !lapic_is_ready())
     return; /* a single CPU cannot have a suspended reader section */
 
+  spinlock_acquire(&vfs_rcu_barrier_lock);
+
+  /* Read the CPU only now that interrupts are masked. Before that the drainer
+   * can be moved to another CPU: it would then wait forever for its own
+   * acknowledgement, and never ask the CPU it left, whose readers could still
+   * hold a node this grace period frees. */
   struct cpu_info *self = cpu_get_current();
   uint32_t self_id = self ? self->cpu_id : 0;
-
-  spinlock_acquire(&vfs_rcu_barrier_lock);
 
   uint64_t pending = 0;
   for (uint32_t i = 0; i < count; i++) {

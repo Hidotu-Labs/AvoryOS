@@ -6,7 +6,9 @@
 #include <stdint.h>
 unsigned model_read(unsigned reg, int size);
 void model_write(unsigned reg, unsigned value, int size);
-#include "hda_driver.c"
+#include "hda.c"
+#include "hda_playback.c"
+#include "hda_vfs.c"
 #include "drivers/pci/pci_irq.h"
 #include "smp/smp.h"
 

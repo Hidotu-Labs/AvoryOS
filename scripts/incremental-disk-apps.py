@@ -340,7 +340,7 @@ def main():
                         default=ROOT / "build/arch/disk-partition.img")
     parser.add_argument("--manifest", type=Path,
                         default=ROOT / "build/arch/disk-apps.json")
-    parser.add_argument("--makefile", type=Path, default=ROOT / "GNUmakefile")
+    parser.add_argument("--makefile", type=Path, default=ROOT / "scripts/make/disk-image.mk")
     parser.add_argument("--apps", nargs="*", default=[])
     args = parser.parse_args()
     disk = args.disk if args.disk.is_absolute() else ROOT / args.disk
